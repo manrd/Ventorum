@@ -590,10 +590,14 @@ def _thick_wing_rule() -> str:
     from ventorum.core import _thick_wing as rule
     from ventorum.core.trust import _rating_from_score
 
-    (high, low), (first, second) = rule.HEIGHTS, (_rating_from_score(1.0 - value) for value in rule.PENALTIES)
+    heights = []
+    for name, solver in (("Vortex lattice", "vlm"), ("3D panel method", "panel3d")):
+        high, low = rule.HEIGHTS[solver]
+        first, second = (f"{rating if rating == 'UNRELIABLE' else f'at most {rating}'} (penalty {penalty:.2f})"
+                         for penalty in rule.PENALTIES[solver] for rating in [_rating_from_score(1.0 - penalty)])
+        heights.append(f"  - {name}: below {high:g} the rating is {first}. Below {low:g} it is {second}.\n")
     return (
-        f"- Height: the clearance ratio h_min/c_max is below {high:g}. The rating is then at most {first} "
-        f"(penalty {rule.PENALTIES[0]:.2f}). Below {low:g} it is at most {second} (penalty {rule.PENALTIES[1]:.2f}).\n"
+        "- Height: the clearance ratio h_min/c_max is below the limits of the solver.\n" + "".join(heights) +
         f"- Thickness: the mean streamwise t/c of the main wing is {rule.MIN_THICKNESS:g} or more. The chord is the "
         "weight of the mean over the span.\n"
         f"- Lift: the lift coefficient $C_L$ is below the limit ${rule.LIFT_FACTOR:g}\\,\\cos^2\\Lambda\\,"

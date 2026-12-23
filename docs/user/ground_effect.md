@@ -143,8 +143,10 @@ the strip height. Its warning near the ground gives the limit of that method.
 
 The trust score has a rule for this case. It applies to the vortex lattice and
 to the 3D panel method: steady solves, sweeps, batches, unsteady runs and GPU
-solves. The result gets the note "Thick wing near the ground at low lift". The
-note tells you if the lift is too high or too low. Then do these steps:
+solves. The rule of the 3D panel method starts at a larger height, and its rating
+very near the ground is lower. The result gets the note "Thick wing near the
+ground at low lift". The note tells you if the lift is too high or too low. Then
+do these steps:
 
 1. Solve the case with the other solver too. Use the same geometry, angle of
    attack and height.

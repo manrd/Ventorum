@@ -102,25 +102,29 @@ The wings are rectangular with a NACA 0012 section, on a 32 x 32 mesh (spanwise 
 <!-- ground-spread:end -->
 
 <!-- thick-wing-rule:start -->
-- Height: the clearance ratio h_min/c_max is below 0.45. The rating is then at most MODERATE (penalty 0.20). Below 0.3 it is at most LOW (penalty 0.40).
+- Height: the clearance ratio h_min/c_max is below the limits of the solver.
+  - Vortex lattice: below 0.45 the rating is at most MODERATE (penalty 0.20). Below 0.3 it is at most LOW (penalty 0.40).
+  - 3D panel method: below 0.7 the rating is at most MODERATE (penalty 0.20). Below 0.3 it is UNRELIABLE (penalty 0.65).
 - Thickness: the mean streamwise t/c of the main wing is 0.06 or more. The chord is the weight of the mean over the span.
 - Lift: the lift coefficient $C_L$ is below the limit $1.6\,\cos^2\Lambda\,\frac{AR}{AR + 2}\,\sqrt{t/c}\,\ln(\bar c/\bar h)$. A zero or a negative lift is also a low lift.
 <!-- thick-wing-rule:end -->
 
 <!-- thick-wing-limits:start -->
-| Aspect ratio | t/c | h/c = 0.12 | h/c = 0.2 | h/c = 0.3 | h/c = 0.44 | h/c = 0.6 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 0.06 | 0.36, 0.35 (0.42) | 0.26, 0.26 (0.32) | 0.17, 0.17 (0.24) | 0.10, 0.10 (0.16) | 0.05, 0.05 (no rule) |
-| 2 | 0.12 | 0.49, 0.49 (0.59) | 0.39, 0.38 (0.45) | 0.28, 0.28 (0.33) | 0.18, 0.18 (0.23) | 0.11, 0.11 (no rule) |
-| 2 | 0.18 | 0.59, 0.58 (0.72) | 0.48, 0.47 (0.55) | 0.37, 0.36 (0.41) | 0.25, 0.25 (0.28) | 0.16, 0.16 (no rule) |
-| 6 | 0.06 | 0.63, 0.62 (0.62) | 0.47, 0.46 (0.47) | 0.33, 0.32 (0.35) | 0.19, 0.19 (0.24) | 0.11, 0.11 (no rule) |
-| 6 | 0.12 | 0.80, 0.79 (0.88) | 0.64, 0.63 (0.67) | 0.47, 0.47 (0.50) | 0.31, 0.31 (0.34) | 0.19, 0.19 (no rule) |
-| 6 | 0.18 | 0.92, 0.92 (1.08) | 0.76, 0.76 (0.82) | 0.58, 0.59 (0.61) | 0.40, 0.41 (0.42) | 0.26, 0.27 (no rule) |
-| 10 | 0.06 | 0.72, 0.70 (0.69) | 0.54, 0.53 (0.53) | 0.38, 0.37 (0.39) | 0.23, 0.23 (0.27) | 0.13, 0.13 (no rule) |
-| 10 | 0.12 | 0.89, 0.88 (0.98) | 0.71, 0.71 (0.74) | 0.54, 0.53 (0.56) | 0.36, 0.36 (0.38) | 0.22, 0.22 (no rule) |
-| 10 | 0.18 | 1.02, 1.02 (1.20) | 0.84, 0.85 (0.91) | 0.65, 0.66 (0.68) | 0.46, 0.46 (0.46) | 0.30, 0.31 (no rule) |
+| Aspect ratio | t/c | h/c = 0.12 | h/c = 0.2 | h/c = 0.3 | h/c = 0.44 | h/c = 0.6 | h/c = 0.69 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 0.06 | 0.36, 0.35 (0.42) | 0.26, 0.26 (0.32) | 0.17, 0.17 (0.24) | 0.10, 0.10 (0.16) | 0.05, 0.05 (0.11) | 0.04, 0.04 (0.08) |
+| 2 | 0.12 | 0.49, 0.49 (0.59) | 0.39, 0.38 (0.45) | 0.28, 0.28 (0.33) | 0.18, 0.18 (0.23) | 0.11, 0.11 (0.16) | 0.08, 0.08 (0.12) |
+| 2 | 0.18 | 0.59, 0.58 (0.72) | 0.48, 0.47 (0.55) | 0.37, 0.36 (0.41) | 0.25, 0.25 (0.28) | 0.16, 0.16 (0.20) | 0.12, 0.12 (0.16) |
+| 6 | 0.06 | 0.63, 0.62 (0.62) | 0.47, 0.46 (0.47) | 0.33, 0.32 (0.35) | 0.19, 0.19 (0.24) | 0.11, 0.11 (0.16) | 0.08, 0.08 (0.12) |
+| 6 | 0.12 | 0.80, 0.79 (0.88) | 0.64, 0.63 (0.67) | 0.47, 0.47 (0.50) | 0.31, 0.31 (0.34) | 0.19, 0.19 (0.24) | 0.15, 0.15 (0.18) |
+| 6 | 0.18 | 0.92, 0.92 (1.08) | 0.76, 0.76 (0.82) | 0.58, 0.59 (0.61) | 0.40, 0.41 (0.42) | 0.26, 0.27 (0.31) | 0.21, 0.21 (0.24) |
+| 10 | 0.06 | 0.72, 0.70 (0.69) | 0.54, 0.53 (0.53) | 0.38, 0.37 (0.39) | 0.23, 0.23 (0.27) | 0.13, 0.13 (0.18) | 0.10, 0.10 (0.13) |
+| 10 | 0.12 | 0.89, 0.88 (0.98) | 0.71, 0.71 (0.74) | 0.54, 0.53 (0.56) | 0.36, 0.36 (0.38) | 0.22, 0.22 (0.26) | 0.17, 0.17 (0.20) |
+| 10 | 0.18 | 1.02, 1.02 (1.20) | 0.84, 0.85 (0.91) | 0.65, 0.66 (0.68) | 0.46, 0.46 (0.46) | 0.30, 0.31 (0.34) | 0.24, 0.24 (0.26) |
 
-Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule is in parentheses. The rule was checked on 22 wings: the wings of the table and wings with sweep, taper, dihedral, twist, camber and flaps. There are 1936 cases of both solvers below h/c = 0.45. Without the rule, the thickness effect is at most 6.4 % of the lift. At a negative lift it is at least 5.0 %. Of the cases with the rule and a positive lift, 9 % have an effect below 5 %. In 73 % of the cases with the rule, the effect is larger than the band `uncertainty_CL` of the result. At h/c = 0.6 the effect is still 5 % of the lift at a lift coefficient of 0.05 to 0.31 on the wings of the table. No rule applies there.
+Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule is in parentheses. Above h/c = 0.45 it is the limit of the 3D panel method, because the rule of the vortex lattice stops there. The rule was checked on 22 wings: the wings of the table and wings with sweep, taper, dihedral, twist, camber and flaps. There are 2420 cases of both solvers below their height limits. Without the rule, the thickness effect is at most 6.4 % of the lift. Of the cases with the rule and a positive lift, 11 % have an effect below 5 %. In 63 % of the cases with the rule, the effect is larger than the band `uncertainty_CL` of the result.
+
+The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean chord. At the heights of the table above h/c = 0.45, the measured limit of the 3D panel method is 49 % to 93 % of the limit of the rule. The rule thus starts at a higher lift than necessary on thin wings with a low aspect ratio. At a negative lift the effect is at least 5.0 % of the lift below h/c = 0.45, and at least 2.4 % at the heights above it. At h/c = 0.8 the effect is still 5 % of the lift at a lift coefficient of 0.03 to 0.19 on the wings of the table. No rule applies at h/c = 0.7 or more.
 <!-- thick-wing-limits:end -->
 
 <!-- lifting-line-ground:start -->

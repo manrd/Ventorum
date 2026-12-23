@@ -260,7 +260,7 @@ def _thick_wing_input(
     coupling: True when the section polar holds the height above the ground.
     """
     wing = lattice.geom_cache.get("thick_main_wing")
-    if wing is None or ground is None or h_over_c is None or not h_over_c < _thick_wing.HEIGHTS[0]:
+    if wing is None or ground is None or h_over_c is None or not h_over_c < _thick_wing.HEIGHTS["vlm"][0]:
         return None
     on = _thick_wing.on_main_wing(wing, lattice.strip_surface)
     lowest = ground.height(lattice.le_left)

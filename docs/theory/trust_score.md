@@ -132,7 +132,7 @@ still set the reported aspect ratio and the coefficient references.
 | `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
 | `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | The cap uses minimum clearance over the largest physical chord $h_\text{min}/c_\text{max}$ (penalty 0.20 below 0.3, 0.45 below 0.1); for a body-alone 3D panel case the reference size is the largest body diameter $D$ ($h_\text{min}/D$). A body alone in ground effect (3D panel method) is at most MODERATE (owner rule): the penalty is at least the strong ground effect value, and a note gives the measured ground suction error of the default body mesh. A wing with bodies in ground effect gets that note without the cap. The 3D panel method includes section thickness. Thin-wing methods omit it. Neither ground model resolves viscous flow in the gap. Chordwise panels longer than the gap give a separate warning without a penalty. The ground term of the error model rates them for the vortex lattice. | [Ground effect](ground_effect.md) |
-| `thick_wing_ground` | vortex lattice and 3D panel method in ground effect, also in unsteady runs and with a viscous coupling | Cap: a thick main wing near the ground at low lift. The vortex lattice gives too much lift, and the 3D panel method gives too little. The larger of this penalty and the `ground_proximity` penalty counts, and this factor is the rest above that penalty. The result gets a note with the direction of the error. The rule does not apply when section polars at the strip height cover the main wing | [Thick wing near the ground](#thick-wing-near-the-ground) |
+| `thick_wing_ground` | vortex lattice and 3D panel method in ground effect, also in unsteady runs and with a viscous coupling | Cap: a thick main wing near the ground at low lift. The vortex lattice gives too much lift, and the 3D panel method gives too little. Each solver has its own height limits and penalties. The larger of this penalty and the `ground_proximity` penalty counts, and this factor is the rest above that penalty. The result gets a note with the direction of the error. The rule does not apply when section polars at the strip height cover the main wing | [Thick wing near the ground](#thick-wing-near-the-ground) |
 | `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds the penalty 0.40. A strip spike in the converged primary post-stall root of the viscous lifting line adds a separate penalty 0.40. The two penalties are independent numerical indicators and add if both rules apply. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | [Saw-tooth rule](#saw-tooth-rule), [Strip-spike rule](#strip-spike-rule-viscous-lifting-line) |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
 | `mesh_resolution` | 3D panel method with a lifting surface, or a body alone (pressure force check) | Cap: the near-field and far-field drag differ. For a body alone a closed body without a wake has no pressure force in potential flow (d'Alembert); a blunt base or a sharp edge gives a spurious force. The body check measures the force on q times the largest body section area, so it does not depend on `S_ref`; its levels are above the largest corner force of the pointed bodies of `validation/panel3d_body_mesh.py --force-table` (the numbers of the body rules are below the table) | [Ventorum-3DP](panel3d.md) |
@@ -218,12 +218,14 @@ its span of the smallest clearance. The
 [user page](../user/ground_effect.md#rating-of-a-thick-wing-at-low-lift) defines
 each value. It also gives the measured limits and the sources of the test.
 
-The height limits and the ratings are owner rules. The limit of the lift
-coefficient is a fit, not a theory. `validation/thick_wing_ground.py` measures the
-lift coefficient at which the ground lift gains of the two solvers differ by 5 %
-of the lift. One formula describes wings of different thickness, aspect ratio,
-sweep, taper, twist, dihedral, camber and flap angle. Two of its factors have a
-simple meaning:
+The height limits and the ratings are owner rules, with one set for each solver.
+A viscous coupling of the 3D panel method follows the set of that method. The
+limit of the lift coefficient is a fit, not a theory.
+`validation/thick_wing_ground.py` measures the lift coefficient at which the
+ground lift gains of the two solvers differ by 5 % of the lift. One formula
+describes wings of different thickness, aspect ratio, sweep, taper, twist,
+dihedral, camber and flap angle, up to the height limit of the 3D panel method.
+Two of its factors have a simple meaning:
 
 - $AR/(AR + 2)$ is the lift slope of an elliptic wing in the Lanchester–Prandtl
   lifting-line theory divided by the section slope $2\pi$.

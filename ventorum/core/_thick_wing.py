@@ -18,8 +18,9 @@ the measured lift is between the two solvers:
 The rule lowers the rating of both solvers when three conditions apply:
 
 * Height: the clearance ratio of the ground proximity rule, h_min/c_max, is
-  below :data:`HEIGHTS`. It is the smallest clearance of the lattice sheet or
-  of the panel skin divided by the largest physical chord.
+  below the limits :data:`HEIGHTS` of the solver. It is the smallest clearance
+  of the lattice sheet or of the panel skin divided by the largest physical
+  chord.
 * Thickness: the mean streamwise t/c of the main wing is
   :data:`MIN_THICKNESS` or more.
 * Lift: the lift coefficient of the result on the area of the main wing is
@@ -31,7 +32,9 @@ The rule lowers the rating of both solvers when three conditions apply:
 
   A zero or a negative lift is also a low lift. :math:`\bar c` is the mean
   chord and :math:`\bar h` the mean clearance of the main wing,
-  :math:`\Lambda` its quarter-chord sweep and K = :data:`LIFT_FACTOR`.
+  :math:`\Lambda` its quarter-chord sweep and K = :data:`LIFT_FACTOR`. The
+  limit falls with the height, and it is zero at a mean clearance of one
+  mean chord.
 
 The limit is a fit, not a theory. ``validation/thick_wing_ground.py`` finds
 the lift coefficient at which the ground lift gains of the two solvers differ
@@ -42,8 +45,8 @@ pressure ratio of the flow normal to the quarter-chord line, which sets the
 pressures of a long swept wing (R. T. Jones, "Wing plan forms for high-speed
 flight", NACA Report 863, 1947, https://ntrs.nasa.gov/citations/19930091936).
 
-The height limits and the ratings are owner rules. They are caps: they are
-not calibrated against measurements.
+The height limits and the ratings are owner rules, with one set for each
+solver. They are caps: they are not calibrated against measurements.
 """
 
 from __future__ import annotations
@@ -57,15 +60,19 @@ import numpy as np
 if TYPE_CHECKING:
     from ventorum.core.datatypes import Aircraft, WingSection
 
-#: Height limits h_min/c_max [-]: below the first the rating is at most
-#: MODERATE, below the second it is at most LOW.
-HEIGHTS = (0.45, 0.30)
-#: Cap penalties [-] of the two height ranges (cap scores 0.80 and 0.60). The
-#: larger of this penalty and the ground proximity penalty counts, so the
-#: ground penalty never falls when the wing goes down. The small reduction keeps
-#: a sum with the penalties of other rules at or below its exact value. Without
-#: it, round-off can turn the lowest LOW score (0.40) into UNRELIABLE.
-PENALTIES = (0.20 - 1e-14, 0.40 - 1e-14)
+#: Height limits h_min/c_max [-] of each solver. Below the first the rating is
+#: at most MODERATE. Below the second the rating of the vortex lattice is at
+#: most LOW, and the rating of the 3D panel method is UNRELIABLE.
+HEIGHTS = {"vlm": (0.45, 0.30), "panel3d": (0.70, 0.30)}
+#: Cap penalties [-] of the two height ranges (cap scores 0.80 and 0.60 of the
+#: vortex lattice, 0.80 and 0.35 of the 3D panel method). The larger of this
+#: penalty and the ground proximity penalty counts, so the ground penalty never
+#: falls when the wing goes down. The small reduction keeps a sum with the
+#: penalties of other rules at or below its exact value. Without it, round-off
+#: can turn the lowest LOW score (0.40) into UNRELIABLE.
+PENALTIES = {"vlm": (0.20 - 1e-14, 0.40 - 1e-14), "panel3d": (0.20 - 1e-14, 0.65 - 1e-14)}
+#: The solver names of the trust score and their entry in the two tables.
+SOLVERS = {"vlm": "vlm", "viscous_vlm": "vlm", "panel3d": "panel3d", "3dp": "panel3d", "viscous_panel3d": "panel3d"}
 #: Smallest mean streamwise thickness ratio t/c [-] of the main wing.
 MIN_THICKNESS = 0.06
 #: Factor K [-] of the lift limit.
@@ -243,18 +250,17 @@ def outcome(solver: str | None, h_over_c: float | None, wing: dict | None) -> tu
     tuple of (float, str) or None
         The penalty of the height range and the note.
     """
-    if wing is None or h_over_c is None or not h_over_c < HEIGHTS[0]:
+    name = (solver or "").lower()
+    family = SOLVERS.get(name)
+    if wing is None or h_over_c is None or family is None or not h_over_c < HEIGHTS[family][0]:
         return None
     lift, limit = wing["CL"], wing["CL_limit"]
     if not (limit > 0.0 and lift < limit):
         return None
-    name = (solver or "").lower()
-    if name in ("vlm", "viscous_vlm"):
+    if family == "vlm":
         text = LATTICE_TEXT + (FREE_POLAR_TEXT if name == "viscous_vlm" else "")
-    elif name in ("panel3d", "3dp", "viscous_panel3d"):
-        text = PANEL_TEXT + (COUPLED_TEXTS[int(lift > 0.0)] if name == "viscous_panel3d" else "")
     else:
-        return None
+        text = PANEL_TEXT + (COUPLED_TEXTS[int(lift > 0.0)] if name == "viscous_panel3d" else "")
     note = (f"{LABEL} (h_min/c_max={h_over_c:.3f}, t/c={wing['t_over_c']:.3f}, "
             f"wing CL={lift:.3f} < {limit:.3f}): {text}")
-    return PENALTIES[int(h_over_c < HEIGHTS[1])], note
+    return PENALTIES[family][int(h_over_c < HEIGHTS[family][1])], note

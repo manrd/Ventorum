@@ -629,8 +629,10 @@ a minor version can change a public interface.
 - The trust score lowers the rating of a thick main wing near the ground at low
   lift. The rule applies to the vortex lattice and to the 3D panel method:
   steady solves, sweeps, batches, GPU solves, unsteady runs and the viscous
-  coupling. Below h_min/c_max 0.45 the rating is at most MODERATE, and below
-  0.3 it is at most LOW. The mean thickness ratio must be 0.06 or more. The
+  coupling. The rating of the vortex lattice is at most MODERATE below
+  h_min/c_max 0.45 and at most LOW below 0.3. The rating of the 3D panel
+  method, also with a viscous coupling, is at most MODERATE below 0.7 and
+  UNRELIABLE below 0.3. The mean thickness ratio must be 0.06 or more. The
   lift coefficient must be below a limit that depends on the height, the
   thickness, the aspect ratio and the sweep. The new factor is
   `thick_wing_ground`. A note says that the lattice gives too much lift, or

@@ -2941,7 +2941,7 @@ class PanelMethodSolver(BaseSolver):
                                 [h_min] + [gap for _, gap in body_ground_gaps[key]]
                             )
                         mean_clearance = None
-                        if thick_wing is not None and h_min / max_chord < _thick_wing.HEIGHTS[0]:
+                        if thick_wing is not None and h_min / max_chord < _thick_wing.HEIGHTS["panel3d"][0]:
                             mean_clearance = _mean_wing_clearance(full_mesh, thick_wing["surfaces"], gnd)
                         clearance[key] = h_min, te_clearance_value, mean_clearance
             results: list[SolverResult] = []

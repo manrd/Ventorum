@@ -36,8 +36,9 @@ an upper bound of the error that the thickness causes in each solver.
 The rectangular wings of :data:`AR_VALUES` and :data:`SHAPES` give the table.
 The wings of :data:`OTHER_WINGS` check that the limit also describes sweep,
 taper, dihedral, twist, camber and flaps. :func:`check` compares the rule of
-the solver results with the measured effect of each case. The last height of
-:data:`GAPS` is above the height limit of the rule. It shows the effect that
+the solver results with the measured effect of each case. The rule of the 3D
+panel method has a higher height limit than the rule of the vortex lattice.
+The last height of :data:`GAPS` is above both limits. It shows the effect that
 the rule leaves out.
 """
 
@@ -57,7 +58,7 @@ from ventorum.solvers.factory import make_solver
 AR_VALUES = (2.0, 6.0, 10.0)
 SHAPES = ("0006", "0012", "0018")
 #: Clearance ratios h_min/c_max of the lattice sheet [-].
-GAPS = (0.12, 0.2, 0.3, 0.44, 0.6)
+GAPS = (0.12, 0.2, 0.3, 0.44, 0.6, 0.69, 0.8)
 #: Angles of attack [deg], in increasing order.
 ALPHAS_DEG = (-6.0, -2.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 #: Thickness effect that sets the measured limit, as a fraction of the lift [-].
@@ -236,17 +237,19 @@ def measure() -> dict:
 
 
 def cases(data: dict) -> dict[str, np.ndarray]:
-    """Return all cases of both solvers below the height limit of the rule as flat arrays.
+    """Return all cases of each solver below the height limit of its rule as flat arrays.
 
     ``share`` is the thickness effect divided by the absolute lift [-],
     ``CL`` the lift coefficient [-], ``on`` True where the result has the
-    rule and ``beyond`` True where the effect is larger than the band
-    ``uncertainty_CL`` of the trust score.
+    rule, ``beyond`` True where the effect is larger than the band
+    ``uncertainty_CL`` of the trust score and ``high`` True above the height
+    limit of the vortex lattice, where only the 3D panel method has the rule.
     """
-    out = {"share": [], "CL": [], "on": [], "beyond": []}
+    out = {"share": [], "CL": [], "on": [], "beyond": [], "high": []}
     for wing in data.values():
         for solver in SOLVERS:
-            low = wing[solver]["h_over_c"] < rule.HEIGHTS[0]
+            low = wing[solver]["h_over_c"] < rule.HEIGHTS[solver][0]
+            out["high"].append(wing[solver]["h_over_c"][low] >= rule.HEIGHTS["vlm"][0])
             lift = wing[solver]["CL"][low]
             out["share"].append(wing["effect"][low] / np.maximum(np.abs(lift), 1e-6))
             out["CL"].append(lift)
@@ -259,19 +262,21 @@ def summary(data: dict) -> dict[str, float]:
     """Return the numbers of the documentation from the cases of :func:`measure`.
 
     ``wings`` and ``n`` are the numbers of wings and of cases below the
-    height limit of the rule. ``missed`` is the largest effect [%] without
-    the rule and ``negative`` the smallest effect [%] at a negative lift.
-    ``early`` [%] is the part of the cases with the rule and a positive lift
-    whose effect is below :data:`LEVEL`. ``beyond`` [%] is the part of the
-    cases with the rule whose effect is larger than the band
+    height limits of the rule. ``missed`` is the largest effect [%] without
+    the rule. ``negative`` and ``negative_high`` are the smallest effects [%]
+    at a negative lift, below and above the height limit of the vortex
+    lattice. ``early`` [%] is the part of the cases with the rule and a
+    positive lift whose effect is below :data:`LEVEL`. ``beyond`` [%] is the
+    part of the cases with the rule whose effect is larger than the band
     ``uncertainty_CL`` of the trust score.
     """
     flat = cases(data)
-    share, lift, on = 100.0 * flat["share"], flat["CL"], flat["on"]
+    share, lift, on, high = 100.0 * flat["share"], flat["CL"], flat["on"], flat["high"]
     early = share[on & (lift > 0.0)] < 100.0 * LEVEL
     return {"wings": len(data), "n": int(share.size), "missed": float(share[~on].max(initial=0.0)),
-            "negative": float(share[lift < 0.0].min(initial=math.inf)), "early": 100.0 * float(np.mean(early)),
-            "beyond": 100.0 * float(np.mean(flat["beyond"][on]))}
+            "negative": float(share[(lift < 0.0) & ~high].min(initial=math.inf)),
+            "negative_high": float(share[(lift < 0.0) & high].min(initial=math.inf)),
+            "early": 100.0 * float(np.mean(early)), "beyond": 100.0 * float(np.mean(flat["beyond"][on]))}
 
 
 def check(data: dict) -> None:
@@ -288,21 +293,28 @@ def check(data: dict) -> None:
         raise RuntimeError("A result with a zero or negative lift does not have the rule.")
 
 
+def _columns() -> list[tuple[float, str]]:
+    """Return the heights of the table [-] and the solver whose rule the table gives there."""
+    return [(gap, "vlm" if gap < rule.HEIGHTS["vlm"][0] else "panel3d") for gap in GAPS
+            if gap < rule.HEIGHTS["panel3d"][0]]
+
+
 def table(data: dict) -> str:
     """Return the limits of the rectangular wings as a Markdown table.
 
     Each cell has the measured limits of the vortex lattice and of the 3D
-    panel method. The limit of the rule for the lattice sheet is in
-    parentheses. A height above the height limit of the rule has none.
+    panel method. The limit of the rule is in parentheses: for the lattice
+    sheet, and above its height limit for the 3D panel method.
     """
-    lines = ["| Aspect ratio | t/c | " + " | ".join(f"h/c = {gap:g}" for gap in GAPS) + " |",
-             "| ---: | ---: |" + " ---: |" * len(GAPS)]
+    columns = _columns()
+    lines = ["| Aspect ratio | t/c | " + " | ".join(f"h/c = {gap:g}" for gap, _ in columns) + " |",
+             "| ---: | ---: |" + " ---: |" * len(columns)]
     for ar in AR_VALUES:
         for shape in SHAPES:
             entry = data[f"AR {ar:g}, NACA {shape}"]
-            cells = [f"{lattice:.2f}, {panel:.2f} " + (f"({limit:.2f})" if gap < rule.HEIGHTS[0] else "(no rule)")
-                     for gap, lattice, panel, limit in zip(GAPS, measured_limit(entry, "vlm"),
-                                                           measured_limit(entry, "panel3d"), rule_limit(entry, "vlm"))]
+            limits = {solver: rule_limit(entry, solver) for solver in SOLVERS}
+            cells = [f"{lattice:.2f}, {panel:.2f} ({limits[solver][i]:.2f})" for i, ((_, solver), lattice, panel) in
+                     enumerate(zip(columns, measured_limit(entry, "vlm"), measured_limit(entry, "panel3d")))]
             lines.append(f"| {ar:g} | {int(shape[2:]) / 100:.2f} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
@@ -311,21 +323,31 @@ def text(data: dict) -> str:
     """Return the table and the sentences of the manual (Markdown). A failed :func:`check` raises ``RuntimeError``."""
     check(data)
     numbers = summary(data)
-    high = [value for name in data if name.startswith("AR ") for solver in SOLVERS
-            for value in measured_limit(data[name], solver)[-1:]]
+    (lattice, _), (panels, _) = rule.HEIGHTS["vlm"], rule.HEIGHTS["panel3d"]
+    wings = [entry for name, entry in data.items() if name.startswith("AR ")]
+    last = [value for entry in wings for solver in SOLVERS for value in measured_limit(entry, solver)[-1:]]
+    above = [i for i, (_, solver) in enumerate(_columns()) if solver == "panel3d"]
+    ratio = np.array([100.0 * measured_limit(entry, "panel3d")[above] / rule_limit(entry, "panel3d")[above]
+                      for entry in wings])
     return (
         f"{table(data)}\n\n"
         f"Each cell gives the measured limits of the vortex lattice and of the 3D panel method. The limit of the rule "
-        f"is in parentheses. The rule was checked on {numbers['wings']} wings: the wings of the table and wings with "
-        "sweep, taper, dihedral, twist, camber and flaps. "
-        f"There are {numbers['n']} cases of both solvers below h/c = {rule.HEIGHTS[0]:g}. "
+        f"is in parentheses. Above h/c = {lattice:g} it is the limit of the 3D panel method, because the rule of the "
+        f"vortex lattice stops there. The rule was checked on {numbers['wings']} wings: the wings of the table and "
+        "wings with sweep, taper, dihedral, twist, camber and flaps. "
+        f"There are {numbers['n']} cases of both solvers below their height limits. "
         f"Without the rule, the thickness effect is at most {numbers['missed']:.1f} % of the lift. "
-        f"At a negative lift it is at least {numbers['negative']:.1f} %. "
         f"Of the cases with the rule and a positive lift, {numbers['early']:.0f} % have an effect below "
         f"{100 * LEVEL:g} %. In {numbers['beyond']:.0f} % of the cases with the rule, the effect is larger than the "
-        f"band `uncertainty_CL` of the result. At h/c = {GAPS[-1]:g} the effect is still {100 * LEVEL:g} % of the "
-        f"lift at a lift coefficient of {min(high):.2f} to {max(high):.2f} on the wings of the table. No rule applies "
-        "there."
+        "band `uncertainty_CL` of the result.\n\n"
+        f"The limit of the lift coefficient falls with the height. It is zero when the mean clearance is one mean "
+        f"chord. At the heights of the table above h/c = {lattice:g}, the measured limit of the 3D panel method is "
+        f"{ratio.min():.0f} % to {ratio.max():.0f} % of the limit of the rule. The rule thus starts at a higher lift "
+        "than necessary on thin wings with a low aspect ratio. At a negative lift the effect is at least "
+        f"{numbers['negative']:.1f} % of the lift below h/c = {lattice:g}, and at least "
+        f"{numbers['negative_high']:.1f} % at the heights above it. At h/c = {GAPS[-1]:g} the effect is still "
+        f"{100 * LEVEL:g} % of the lift at a lift coefficient of {min(last):.2f} to {max(last):.2f} on the wings of the "
+        f"table. No rule applies at h/c = {panels:g} or more."
     )
 
 
@@ -337,11 +359,11 @@ def main() -> None:
     print()
     data = measure()
     print("| Wing | Solver | " + " | ".join(f"h/c = {gap:g}" for gap in GAPS)
-          + f" | Largest effect without the rule below h/c {rule.HEIGHTS[0]:g} [%] |")
+          + " | Largest effect without the rule below its height limit [%] |")
     print("| --- | --- |" + " ---: |" * (len(GAPS) + 1))
     for name, entry in data.items():
         for solver in SOLVERS:
-            low = entry[solver]["h_over_c"] < rule.HEIGHTS[0]
+            low = entry[solver]["h_over_c"] < rule.HEIGHTS[solver][0]
             share = 100.0 * entry["effect"] / np.maximum(np.abs(entry[solver]["CL"]), 1e-6)
             off = share[low & ~entry[solver]["on"]]
             print(f"| {name} | {solver} | " + " | ".join(f"{v:.3f}" for v in measured_limit(entry, solver))

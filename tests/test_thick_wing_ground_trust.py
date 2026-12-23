@@ -59,12 +59,17 @@ def _plain(solver, h_over_c, lift=0.2, **extra):
                                          n_chord=64, n_panels=64, **extra)
 
 
-@pytest.mark.parametrize("solver", SOLVERS)
-@pytest.mark.parametrize("h_over_c, rating, score", [
-    (0.05, "LOW", 0.55), (0.0999, "LOW", 0.55), (0.1, "LOW", 0.60), (0.2999, "LOW", 0.60),
-    (0.3, "MODERATE", 0.80), (0.4499, "MODERATE", 0.80), (0.45, None, None), (0.6, None, None), (None, None, None)])
+@pytest.mark.parametrize("solver, h_over_c, rating, score", [
+    *[(solver, *case) for solver in LATTICE for case in [
+        (0.05, "LOW", 0.55), (0.0999, "LOW", 0.55), (0.1, "LOW", 0.60), (0.2999, "LOW", 0.60),
+        (0.3, "MODERATE", 0.80), (0.4499, "MODERATE", 0.80), (0.45, None, None), (0.6, None, None), (None, None, None)]],
+    *[(solver, *case) for solver in PANELS for case in [
+        (0.05, "UNRELIABLE", 0.35), (0.0999, "UNRELIABLE", 0.35), (0.1, "UNRELIABLE", 0.35),
+        (0.2999, "UNRELIABLE", 0.35), (0.3, "MODERATE", 0.80), (0.45, "MODERATE", 0.80), (0.6999, "MODERATE", 0.80),
+        (0.7, None, None), (0.9, None, None), (None, None, None)]],
+])
 def test_rating_just_below_and_above_each_height(solver, h_over_c, rating, score):
-    """At most LOW below h/c 0.3, at most MODERATE below 0.45, and no change above."""
+    """Lattice: at most LOW below h/c 0.3 and at most MODERATE below 0.45. Panels: UNRELIABLE below 0.3, MODERATE below 0.7."""
     trust, plain = _trust(solver, h_over_c), _plain(solver, h_over_c)
     if rating is None:
         assert trust.to_dict() == plain.to_dict()
@@ -78,8 +83,8 @@ def test_rating_just_below_and_above_each_height(solver, h_over_c, rating, score
         trust.factors["ground_proximity"] + trust.factors["thick_wing_ground"], abs=1e-12)
 
 
-@pytest.mark.parametrize("solver", SOLVERS)
-@pytest.mark.parametrize("h_over_c", [0.05, 0.2, 0.35])
+@pytest.mark.parametrize("solver, h_over_c", [
+    *[(solver, h) for solver in SOLVERS for h in (0.05, 0.2, 0.35)], *[(solver, 0.6) for solver in PANELS]])
 def test_rule_stops_at_the_lift_limit(solver, h_over_c):
     """The rule applies to each lift below the limit, also to zero and negative lift."""
     for lift in (-0.8, 0.0, 0.3999):
@@ -93,17 +98,16 @@ def test_rule_stops_at_the_lift_limit(solver, h_over_c):
 
 
 @pytest.mark.parametrize("solver", PANELS)
-@pytest.mark.parametrize("h_over_c, CD_nearfield, other, before", [(0.35, 0.02, 0.40, 0.60), (0.2, 0.0062, 0.20, 0.60)])
-def test_round_off_does_not_lower_the_rating_at_a_score_limit(solver, h_over_c, CD_nearfield, other, before):
-    """The penalties of the rules add. With the drag comparison of the panels the sum is 0.60 at both heights.
+@pytest.mark.parametrize("h_over_c", [0.35, 0.6])
+def test_round_off_does_not_lower_the_rating_at_a_score_limit(solver, h_over_c):
+    """The penalties of the rules add. With the drag comparison of the panels (0.40) the sum is 0.60.
 
     The score is 0.40 then, the lowest LOW score. Round-off in the sum must
     not give UNRELIABLE. At low lift the drag comparison often has a penalty.
     """
-    drag = dict(CD_nearfield=CD_nearfield)
+    drag = dict(CD_nearfield=0.02)
     plain, trust = _plain(solver, h_over_c, **drag), _trust(solver, h_over_c, **drag)
-    assert (plain.factors["mesh_resolution"], plain.rating) == (other, "LOW")
-    assert plain.score == pytest.approx(before, abs=1e-12)
+    assert (plain.factors["mesh_resolution"], plain.rating) == (0.40, "LOW")
     assert trust.score == pytest.approx(0.40, abs=1e-12)
     assert trust.rating == "LOW"
 
@@ -112,7 +116,7 @@ def test_round_off_does_not_lower_the_rating_at_a_score_limit(solver, h_over_c, 
 def test_score_is_monotone_in_height_and_lift(solver):
     """No jump up when the wing goes down at one lift, and none when the lift falls at one height."""
     wing = rule.main_wing(_wing("0012"))
-    heights = np.r_[np.linspace(0.02, 0.7, 137), 0.1, 0.3, 0.45, 0.0999999, 0.2999999, 0.4499999]
+    heights = np.r_[np.linspace(0.02, 0.8, 157), 0.1, 0.3, 0.45, 0.7, 0.0999999, 0.2999999, 0.4499999, 0.6999999]
     heights = np.sort(heights)
     lifts = np.linspace(-0.6, 1.2, 73)
     scores = np.array([[tr._evaluate_aerodynamic_trust_case(
@@ -125,11 +129,11 @@ def test_score_is_monotone_in_height_and_lift(solver):
     assert scores.min() < 0.6 and np.unique(scores).size > 3
 
 
-@pytest.mark.parametrize("solver, text", [
-    ("vlm", LATTICE_TEXT), ("viscous_vlm", LATTICE_TEXT + FREE_POLAR_TEXT), ("panel3d", PANEL_TEXT),
-    ("3dp", PANEL_TEXT), ("viscous_panel3d", PANEL_TEXT)])
+@pytest.mark.parametrize("solver, text, h_over_c", [(solver, text, h) for solver, text, heights in [
+    ("vlm", LATTICE_TEXT, (0.05, 0.2, 0.4)), ("viscous_vlm", LATTICE_TEXT + FREE_POLAR_TEXT, (0.05, 0.2, 0.4)),
+    ("panel3d", PANEL_TEXT, (0.05, 0.2, 0.4, 0.6)), ("3dp", PANEL_TEXT, (0.05, 0.2, 0.4, 0.6)),
+    ("viscous_panel3d", PANEL_TEXT, (0.05, 0.2, 0.4, 0.6))] for h in heights])
 @pytest.mark.parametrize("lift", [-0.2, 0.2])
-@pytest.mark.parametrize("h_over_c", [0.05, 0.2, 0.4])
 def test_note_gives_the_direction_and_the_advice(solver, text, lift, h_over_c):
     """The note names the case, the direction of the error and the other solver."""
     if solver == "viscous_panel3d":
@@ -276,15 +280,18 @@ def _check(result, on, trust=None):
     assert len(_notes(trust)) == int(on)
     assert ("thick_wing_ground" in trust.factors) == on
     if on:
-        h_over_c = result.details["h_min"]  # The largest chord is 1 m.
-        assert _rank(trust) <= RATINGS.index("LOW" if h_over_c < 0.3 else "MODERATE")
+        near = "UNRELIABLE" if "panel3d" in result.solver_type else "LOW"
+        # The largest chord is 1 m.
+        assert _rank(trust) <= RATINGS.index(near if result.details["h_min"] < 0.3 else "MODERATE")
     return trust
 
 
 @pytest.mark.parametrize("solver", ["vlm", "panel3d"])
 def test_single_solves_start_and_stop_the_rule(solver):
     """One case below and one above the height limits, the lift limit and the thickness limit."""
-    for shape, gap, alpha, on in [("0012", 0.2, 2.0, True), ("0012", 0.38, 1.0, True), ("0012", 0.6, 2.0, False),
+    panels = solver == "panel3d"
+    for shape, gap, alpha, on in [("0012", 0.2, 2.0, True), ("0012", 0.38, 1.0, True), ("0012", 0.6, 1.0, panels),
+                                  ("0012", 0.6, 5.0, False), ("0012", 0.6, -2.0, panels), ("0012", 0.8, 1.0, False),
                                   ("0012", 0.2, 9.0, False), ("0012", 0.2, -3.0, True), ("0012", 0.2, 0.0, True),
                                   ("0005", 0.2, 2.0, False)]:
         result = vt.analyze(_wing(shape), _condition(gap, alpha), _settings(solver))
@@ -310,7 +317,7 @@ def test_batches_and_sweeps_give_the_rule_of_the_single_solve(solver, device):
     """A height batch and an angle sweep apply the rule per case, on the CPU and the GPU."""
     if device == "gpu" and not vt.gpu.available():
         pytest.skip(vt.gpu.unavailable_reason())
-    aircraft, gaps = _wing("0015"), (0.15, 0.28, 0.4, 0.7)
+    aircraft, gaps = _wing("0015"), (0.15, 0.28, 0.4, 0.6, 0.9)
     conditions = [_condition(gap) for gap in gaps]
     previous = vt.gpu.get_device()
     vt.gpu.set_device(device)
@@ -321,7 +328,7 @@ def test_batches_and_sweeps_give_the_rule_of_the_single_solve(solver, device):
                                                 np.radians([-2.0, 1.0, 12.0]))
     finally:
         vt.gpu.set_device(previous)
-    for result, on in zip(batch, (True, True, True, False), strict=True):
+    for result, on in zip(batch, (True, True, True, solver == "panel3d", False), strict=True):
         assert result.details["dispatch"]["device"] == device
         _check(result, on)
     assert batch[1].totals.trust.rating == _check(single, True).rating
@@ -354,7 +361,7 @@ def test_ground_effect_tools_carry_the_rule():
 @pytest.mark.parametrize("solver", ["vlm", "panel3d"])
 def test_time_response_keeps_the_rule_of_its_mean_state(solver):
     """An unsteady run reports the rule of its steady mean state, once."""
-    for gap, on in ((0.25, True), (0.8, False)):
+    for gap, on in ((0.25, True), (0.6, solver == "panel3d"), (0.8, False)):
         result = vt.time_response(_wing("0012"), _condition(gap), _settings(solver), n_steps=2)
         _check(result.base, on)
         _check(result.base, on, result.trust)
@@ -477,8 +484,8 @@ def _proximity(result):
 @pytest.mark.parametrize("model, text", [
     ("vlm", LATTICE_TEXT + FREE_POLAR_TEXT), ("panel3d", PANEL_TEXT + COUPLED_TEXT[1])])
 def test_coupling_with_free_air_polars_has_the_rule(model, text):
-    """Free-air polars have no thickness effect of the ground, so the rule stays."""
-    for gap, on in ((0.2, True), (0.4, True), (0.8, False)):
+    """Free-air polars have no thickness effect of the ground, so the rule stays, with the heights of the solver."""
+    for gap, on in ((0.2, True), (0.4, True), (0.6, model == "panel3d"), (0.8, False)):
         trust = _check(_coupled(FREE, gap, model), on)
         assert all(note.endswith(text) for note in _notes(trust))
 
@@ -520,11 +527,12 @@ def test_moment_only_coupling_keeps_the_rule_of_the_inviscid_forces():
 def test_strip_layer_coupling_has_the_rule():
     """The strip boundary layers on the thick panels keep the rule and get a true ground text."""
     shape = vt.airfoil.airfoil("0012", closed_te=True)
-    for gap, on in ((0.25, True), (0.8, False)):
+    for gap, on in ((0.25, True), (0.6, True), (0.8, False)):
         result = _coupled(None, gap, "panel3d", _wing(shape, semi=2.0), coupling="v2_strip_ibl")
         trust = _check(result, on)
         if on:
             assert _notes(trust)[0].endswith(PANEL_TEXT + COUPLED_TEXT[int(np.sign(result.totals.CL))])
+        if gap < 0.3:
             assert _proximity(result).endswith(PANEL_POLAR_TEXT)
 
 
@@ -538,7 +546,7 @@ def test_the_rule_leaves_the_loads_unchanged(monkeypatch, solver):
         return bool(_notes(result.totals.trust)), totals, strips
 
     on = values()
-    monkeypatch.setattr(rule, "HEIGHTS", (0.0, 0.0))
+    monkeypatch.setattr(rule, "HEIGHTS", dict.fromkeys(rule.HEIGHTS, (0.0, 0.0)))
     off = values()
     assert (on[0], off[0]) == (True, False)
     assert repr(on[1]) == repr(off[1]) and on[2] == off[2]

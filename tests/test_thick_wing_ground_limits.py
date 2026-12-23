@@ -14,7 +14,7 @@ from ventorum.core import _thick_wing as rule
 from ventorum.solvers.factory import make_solver
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
-GAPS = (0.15, 0.28, 0.44)
+GAPS = (0.15, 0.28, 0.44, 0.65)
 ALPHAS_DEG = (-5.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.5, 9.0)
 
 
@@ -32,7 +32,10 @@ def test_the_rule_describes_the_measured_effect(name):
     assert flat["share"][~flat["on"]].max() < 0.07
     positive = flat["on"] & (flat["CL"] > 0.0)
     assert flat["share"][positive].min() > 0.015
-    assert flat["share"][flat["CL"] < 0.0].min() > 0.045
+    # Above the height limit of the lattice, only the panel method has the rule. The effect is smaller there.
+    negative, high = flat["CL"] < 0.0, flat["high"]
+    assert flat["share"][negative & ~high].min() > 0.045
+    assert high.any() and flat["share"][negative & high].min(initial=1.0) > 0.02
     for solver in study.SOLVERS:
         # The effect of the thickness falls when the lift rises, so one limit describes a height.
         limits = study.measured_limit(data[name], solver)
@@ -59,7 +62,7 @@ def _heights(solver, alpha_deg, gaps, **wing):
                                   dict(shape="4415", flap_deg=8.0)], ids=["0012", "AR 10", "swept", "flap"])
 def test_the_rule_does_not_stop_when_the_wing_goes_down(solver, wing):
     """At one attitude the lift changes with the height. The ground penalties must not fall on the way down."""
-    gaps = np.array([0.06, 0.099, 0.101, 0.15, 0.2, 0.25, 0.299, 0.301, 0.36, 0.42, 0.449, 0.451, 0.6])
+    gaps = np.array([0.06, 0.099, 0.101, 0.15, 0.2, 0.25, 0.299, 0.301, 0.36, 0.449, 0.451, 0.6, 0.699, 0.701, 0.85])
     started = 0
     for alpha in (-2.0, 1.0, 3.0, 4.5, 6.0):
         trusts = [result.totals.trust for result in _heights(solver, alpha, gaps, **wing)]
@@ -169,10 +172,18 @@ def test_check_finds_a_rule_that_misses_the_effect():
 
 
 def test_cases_leave_out_the_heights_above_the_rule():
-    """The numbers of the manual describe the cases below the height limit."""
-    lift, effect = [[0.2, 0.4], [0.2, 0.4]], [[0.1, 0.1], [0.1, 0.1]]
-    data = {"wing": _data(effect, lift, [[True, True], [False, False]], (0.2, 0.6))}
-    assert study.summary(data)["n"] == 4 and study.cases(data)["on"].all()
+    """The numbers of the manual describe the cases below the height limit of each solver."""
+    lift, effect = [[0.2, 0.4]] * 3, [[0.1, 0.1]] * 3
+    data = {"wing": _data(effect, lift, [[True, True], [True, True], [False, False]], (0.2, 0.6, 0.8))}
+    flat = study.cases(data)
+    # Two lattice cases at h/c 0.2, and four panel cases at 0.2 and 0.6.
+    assert study.summary(data)["n"] == 6 and flat["on"].all()
+    assert flat["high"].tolist() == [False] * 4 + [True] * 2
+
+
+def test_table_gives_the_limit_of_the_solver_that_has_the_rule():
+    """Above the height limit of the lattice, the table gives the limit of the 3D panel method."""
+    assert study._columns() == [(gap, "vlm") for gap in (0.12, 0.2, 0.3, 0.44)] + [(0.6, "panel3d"), (0.69, "panel3d")]
 
 
 def test_summary_compares_the_effect_with_the_band_of_the_trust_score():
@@ -222,9 +233,11 @@ def test_manual_takes_the_rule_from_the_constants():
     included = (DOCS / "_measured.inc").read_text(encoding="utf-8")
     block = included.split("<!-- thick-wing-rule:start -->\n")[1].split("\n<!-- thick-wing-rule:end -->")[0]
     assert block == numbers._thick_wing_rule()
-    for value in (*rule.HEIGHTS, rule.MIN_THICKNESS, rule.LIFT_FACTOR):
+    for value in (*rule.HEIGHTS["vlm"], *rule.HEIGHTS["panel3d"], rule.MIN_THICKNESS, rule.LIFT_FACTOR):
         assert f"{value:g}" in block
-    assert "at most MODERATE (penalty 0.20)" in block and "at most LOW (penalty 0.40)" in block
+    lattice, panels = [line for line in block.splitlines() if line.strip().startswith(("- Vortex", "- 3D panel"))]
+    assert "at most MODERATE (penalty 0.20)" in lattice and "at most LOW (penalty 0.40)" in lattice
+    assert "at most MODERATE (penalty 0.20)" in panels and "UNRELIABLE (penalty 0.65)" in panels
     limits = included.split("<!-- thick-wing-limits:start -->\n")[1].split("\n<!-- thick-wing-limits:end -->")[0]
     # The limits of the rule in the table follow the constants too.
     data = study.make_wing(ar=6.0, shape="0012")
