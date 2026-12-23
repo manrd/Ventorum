@@ -74,10 +74,11 @@ changed with :func:`set_cache_limit` or the environment variable
 ``VENTORUM_GPU_CACHE_BYTES``. After each GPU batch the least recently used
 lattices above the limit lose their GPU data (the CPU lattice stays
 cached). :func:`release` frees the GPU data of all cached lattices and the
-cached blocks of the PyTorch memory pool. A GPU solve that runs out of
-memory releases the GPU data and runs once more; a second out-of-memory
-error gives one warning, and the cases are solved on the CPU (the reason
-is in ``details["dispatch"]["reason"]``). See :mod:`ventorum.gpu.memory`.
+cached blocks of the PyTorch memory pool. A GPU solve whose memory estimate
+is above the free memory, or that runs out of memory, releases the GPU data
+and tries once more. A second memory problem gives one warning, and the CPU
+solves the cases (the reason is in ``details["dispatch"]["reason"]`` and in a
+note of the result). See :mod:`ventorum.gpu.memory`.
 
 The GPU pipelines need the package ``torch`` with a GPU (CUDA or ROCm).
 The package ``warp-lang`` is optional: it adds the Warp kernels on NVIDIA
@@ -330,6 +331,18 @@ def _driver_check_needed() -> bool:
         and "torch" not in sys.modules
         and _driver_probe_enabled()
     )
+
+
+def _auto_decision_imports_torch() -> bool:
+    """Return True if the automatic device decision of a new process imports PyTorch.
+
+    The decision asks PyTorch for the GPU (:func:`_check`), also on a
+    machine whose GPU PyTorch cannot use. It does not import PyTorch only
+    when the driver check runs (Windows and Linux, not turned off) and finds
+    no CUDA or ROCm driver library. The answer does not depend on the state
+    of this process. The tuner uses it for the cost of a PyTorch LU.
+    """
+    return not (sys.platform in _DRIVER_NAMES and _driver_probe_enabled() and _driver_library() is None)
 
 
 def _arch_entry(name: str) -> tuple[str, int, int, bool] | None:

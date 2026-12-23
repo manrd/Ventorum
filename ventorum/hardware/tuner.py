@@ -61,6 +61,8 @@ import copy
 import datetime as _dt
 import math
 import os
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -555,17 +557,66 @@ def _cpu_lu_seconds(solver, mat: np.ndarray, rhs: np.ndarray, backend: str,
         solver.cpu_lu = previous
 
 
-def _pick_cpu_lu(scipy_times: dict[str, float], torch_times: dict[str, float]) -> str:
+def _pick_cpu_lu(scipy_times: dict[str, float], torch_times: dict[str, float],
+                 import_seconds: float | None = None) -> str:
     """Return "torch" only if PyTorch beats SciPy by more than _TIE in every timing.
 
     The keys of both dicts are the thread settings of the largest mesh.
     A tie, or a loss at one thread count, keeps SciPy (the default).
+    *import_seconds* [s] is the one-time PyTorch import cost that a machine
+    without a GPU driver adds to each PyTorch time (None or 0 adds nothing).
     """
-    wins = [torch_times[key] * (1.0 + _TIE) < scipy_times[key] for key in scipy_times]
+    extra = 0.0 if import_seconds is None else float(import_seconds)
+    wins = [(torch_times[key] + extra) * (1.0 + _TIE) < scipy_times[key] for key in scipy_times]
     return "torch" if wins and all(wins) else "scipy"
 
 
-def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
+#: Time limit [s] of the fresh process that measures the PyTorch import.
+_TORCH_IMPORT_TIMEOUT = 600.0
+
+#: The program of that process: it prints the time [s] of ``import torch``.
+_TORCH_IMPORT_PROGRAM = (
+    "import time\n"
+    "start = time.perf_counter()\n"
+    "import torch\n"
+    "print(repr(time.perf_counter() - start))\n"
+)
+
+
+def _torch_import_seconds() -> float | None:
+    """Return the time [s] of ``import torch`` in a fresh Python process, or None.
+
+    The process is a new interpreter (``sys.executable``) with the environment
+    of the tuner, so the time is the one-time import cost that a new process
+    pays on its first PyTorch use. The time does not include the start of
+    the interpreter. A failed process, a timeout (:data:`_TORCH_IMPORT_TIMEOUT`)
+    or an output without a finite, non-negative number gives None. An
+    embedded interpreter that does not know its program (``sys.executable``
+    None or empty) gives None too.
+
+    Returns
+    -------
+    float or None
+        The import time [s], or None.
+    """
+    if not sys.executable:
+        return None
+    try:
+        proc = subprocess.run([sys.executable, "-c", _TORCH_IMPORT_PROGRAM], capture_output=True, text=True,
+                              timeout=_TORCH_IMPORT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = (proc.stdout or "").strip().splitlines()
+    try:
+        value = float(lines[-1]) if lines else math.nan
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0.0 else None
+
+
+def _measure_cpu_lu(say, no_gpu: bool = False) -> tuple[str, dict[str, Any]]:
     """Measure the SciPy and PyTorch CPU LU steps of real panel systems.
 
     Each timing is one cold LU step of a free-air solve
@@ -578,11 +629,31 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
     wins only if it is faster at the largest panel size with both thread
     counts; ties and missing PyTorch fall back to SciPy.
 
+    On a machine without a GPU driver (and in a *no_gpu* run, which does not
+    ask the GPU) a 3D panel solve needs PyTorch only for this LU, so the
+    PyTorch LU brings the PyTorch import into a process that does not use
+    PyTorch for another reason (for example a gradient). The owner decided
+    that the tuner then adds the one-time import cost to each PyTorch time:
+    the tuner measures it once per run in a fresh process
+    (:func:`_torch_import_seconds`) and records it. When that measurement
+    fails, the tuner keeps SciPy. With a driver library the automatic device
+    decision of a panel solve imports PyTorch anyway, also when PyTorch then
+    finds no usable GPU (for example a CPU-only PyTorch build), and the cost
+    is not added (:func:`ventorum.gpu._auto_decision_imports_torch`).
+
+    Parameters
+    ----------
+    say : callable
+        Progress output (one line per call).
+    no_gpu : bool, optional
+        True for a ``--no-gpu`` run (default False).
+
     Returns
     -------
     tuple
         The chosen backend ("scipy" or "torch") and the measurements dict
-        (times in s).
+        (times in s; ``torch_import_seconds``, ``torch_import_added`` and
+        ``torch_import_reason`` give the import cost and its use).
     """
     import importlib.util
 
@@ -590,7 +661,22 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
         say("cpu_lu: PyTorch is not available: scipy default")
         return "scipy", {"choice": "scipy", "reason": "PyTorch is not available"}
 
+    from ventorum import gpu
     from ventorum.utils.parallel import cpu_cores
+
+    if no_gpu:
+        add_import, import_reason = True, "--no-gpu run: a panel solve needs PyTorch only for this LU"
+    elif gpu.available():
+        add_import, import_reason = False, "a usable GPU: the device decision of a panel solve imports PyTorch"
+    elif gpu._auto_decision_imports_torch():
+        add_import, import_reason = False, ("no usable GPU, but the driver check does not exclude one: the device "
+                                            "decision of a panel solve imports PyTorch")
+    else:
+        add_import, import_reason = True, "no GPU driver: a panel solve needs PyTorch only for this LU"
+    import_seconds = _torch_import_seconds() if add_import else None
+    if add_import:
+        shown = "failed" if import_seconds is None else f"{import_seconds:.3f} s"
+        say(f"cpu_lu: PyTorch import in a fresh process: {shown} ({import_reason})")
 
     settings = [None if t is None else min(t, cpu_cores()) for t in _CPU_LU_THREADS]
     labels = ["default" if t is None else f"{t} threads" for t in settings]
@@ -610,8 +696,13 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
         del solver, mat, rhs
 
     largest = str(sizes[-1])
-    winner = _pick_cpu_lu({label: scipy_times[label][largest] for label in labels},
-                          {label: torch_times[label][largest] for label in labels})
+    if add_import and import_seconds is None:
+        # No import measurement: a PyTorch win cannot be shown, keep SciPy.
+        winner = "scipy"
+    else:
+        winner = _pick_cpu_lu({label: scipy_times[label][largest] for label in labels},
+                              {label: torch_times[label][largest] for label in labels},
+                              import_seconds=import_seconds)
     say(f"cpu_lu winner: {winner}")
     meas = {
         "sizes": sizes,
@@ -619,6 +710,9 @@ def _measure_cpu_lu(say) -> tuple[str, dict[str, Any]]:
         "threads": labels,
         "scipy_seconds": scipy_times,
         "torch_seconds": torch_times,
+        "torch_import_seconds": import_seconds,
+        "torch_import_added": add_import,
+        "torch_import_reason": import_reason,
         "choice": winner,
     }
     return winner, meas
@@ -692,7 +786,7 @@ def _measure_panel3d(quick: bool, say, no_gpu: bool = False) -> tuple[dict[str, 
     else:
         note = reason if no_gpu else f"GPU rows skipped ({reason})"
         say(f"panel3d: {note}")
-    cpu_lu_choice, cpu_lu_meas = _measure_cpu_lu(say)
+    cpu_lu_choice, cpu_lu_meas = _measure_cpu_lu(say, no_gpu=no_gpu)
     if reason is not None:
         # No GPU rows: keep the CPU LU entry alone. The profile reader takes
         # it from settings.gpu.panel3d.cpu_lu. The record keeps the shape of

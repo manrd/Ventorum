@@ -2840,6 +2840,9 @@ def gradients(
         if _cpu_kernels_in_float64(prep["partials"]):
             notes.append(CPU_KERNELS_FLOAT64_NOTE)
     notes.extend(_backend_notes(prep))
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes([prep["result"].details.get("notes", ())]))
     return GradientResult(
         values=values, jacobian=jacobian, device=prep["device"],
         precision_primal=prep["precision_primal"], precision_gradient=prep["precision"],

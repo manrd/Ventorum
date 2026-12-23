@@ -254,11 +254,20 @@ def test_fallback_reason_worker_thread(monkeypatch):
 
 
 def test_fallback_reason_cost_model(monkeypatch):
-    """GPU fallback reason gives the two cost-model times when the model rejects the GPU."""
+    """GPU fallback reason gives the two cost-model times when the model rejects the GPU.
+
+    The early memory checks of the build and the solve must not ask the GPU:
+    the reason says that the availability was not checked, and that must be
+    true.
+    """
     old_dev = gpu.get_device()
     try:
         gpu.set_device("auto")
-        monkeypatch.setattr(gpu, "available", lambda: True)
+
+        def refused(*args, **kwargs):
+            raise AssertionError("the cost-model CPU decision asked the GPU")
+
+        monkeypatch.setattr(gpu, "available", refused)
         # Cost model where CPU is faster than GPU
         fake_model = {
             "n": [100, 1000],

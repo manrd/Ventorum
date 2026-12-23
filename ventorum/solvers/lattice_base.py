@@ -408,13 +408,23 @@ def ground_probe_lattice(
 
 
 def _out_of_memory_note(results: list, reason: str | None) -> list:
-    """Add the out-of-memory note to CPU results when the GPU ran out of memory twice (*reason*)."""
-    if reason is None or "out of memory" not in reason:
+    """Add the memory note to CPU results after a GPU memory fallback (*reason*).
+
+    Two GPU out-of-memory errors give :data:`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`.
+    A short device memory at the device check of the GPU path, and one GPU
+    out-of-memory error after it, give the note of
+    :func:`ventorum.gpu.memory.device_memory_note` with the device reason.
+    Other reasons add no note.
+    """
+    if reason is None or ("out of memory" not in reason and "device memory short" not in reason):
         return results
+    from ventorum.gpu import memory as gpu_memory
     from ventorum.gpu import pipeline
 
     if reason == pipeline.REASON_OUT_OF_MEMORY:
         pipeline.add_out_of_memory_note(results)
+    elif gpu_memory.is_memory_fallback_reason(reason):
+        gpu_memory.add_device_memory_note(results, reason)
     return results
 
 
@@ -738,6 +748,7 @@ class LatticeSolver(BaseSolver):
         ))
         # The memory limit can be lower now than when the lattice was cached.
         # The ground plane is the one of the solve (condition.h with its bank).
+        # The GPU path checks the device memory itself (host_only).
         low_memory = _nonlinear_low_memory(settings, self.name)
         if not low_memory:
             # Before the body binding, the path of a body in ground effect is
@@ -745,7 +756,8 @@ class LatticeSolver(BaseSolver):
             memory_ground = _memory_ground(lattice, condition, ground, ref_point)
             check_solve_memory(
                 _unknown_count(lattice, condition, memory_ground, settings), self.name,
-                full_tensor=self.name == "nonlinear" and bool(aircraft.bodies) and memory_ground is not None)
+                full_tensor=self.name == "nonlinear" and bool(aircraft.bodies) and memory_ground is not None,
+                host_only=True)
         if aircraft.bodies:
             from ventorum.bodies.lattice import bind_bodies
 
@@ -756,7 +768,7 @@ class LatticeSolver(BaseSolver):
             memory_ground = _memory_ground(lattice, condition, ground, ref_point)
             check_solve_memory(
                 _unknown_count(lattice, condition, memory_ground, settings), self.name,
-                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground))
+                low_memory=True, full_tensor=_full_tensor_case(lattice, memory_ground), host_only=True)
         if ground is not None or condition.h is not None:
             # The ground clearance rule uses the base grid. A fitted hinge
             # row can make a chord panel longer than the gap allows.
@@ -818,7 +830,8 @@ class LatticeSolver(BaseSolver):
         low_memory = _nonlinear_low_memory(settings, self.name)
         full_tensor = self.name == "nonlinear" and _full_tensor_case(lattice, memory_ground)
         with _memory_query_scope():
-            check_solve_memory(n_unknowns, self.name, low_memory=low_memory, full_tensor=full_tensor)
+            check_solve_memory(n_unknowns, self.name, low_memory=low_memory, full_tensor=full_tensor,
+                               host_only=True)
             with solve_threads(lattice.n_panels), memory.allocation_guard(
                     "dense lattice solve",
                     dense_work_bytes(n_unknowns, self.name, low_memory=low_memory and not full_tensor)):
@@ -1417,7 +1430,8 @@ class LatticeSolver(BaseSolver):
                     for c, g in zip(conditions, explicit)),
                 self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name),
                 full_tensor=self.name == "nonlinear" and _full_tensor_batch(lattice, conditions, explicit,
-                                                                            ref_point))
+                                                                            ref_point),
+                host_only=True)
             gpu_reason = None
             if not _cpu_only:
                 gpu_results, gpu_reason = self._gpu_batch(

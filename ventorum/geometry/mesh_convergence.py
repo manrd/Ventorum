@@ -672,6 +672,15 @@ class _Sample:
     values: dict[str, float]
     n_chord: int | None
     precision: str
+    # The GPU memory notes of each solve of the sample (a CPU fallback).
+    memory_notes: list[list[str]]
+
+
+def _memory_notes(result: SolverResult) -> list[str]:
+    """Return the notes of *result* on a CPU fallback after a memory problem of the GPU."""
+    from ventorum.gpu.memory import is_memory_note
+
+    return [n for n in result.details.get("notes", ()) if is_memory_note(n)]
 
 
 def _level_samples(
@@ -687,6 +696,7 @@ def _level_samples(
     from ventorum import analyze
 
     def sample(result: SolverResult) -> _Sample:
+        memory_notes = [_memory_notes(result)]
         lattice = result.details.get("lattice")
         nc = lattice.n_chord if lattice is not None else result.details.get("panel", {}).get("n_chord")
         values = {"CL": result.totals.CL, "CDi": result.totals.CDi}
@@ -702,11 +712,12 @@ def _level_samples(
                     stepped = (result.condition or condition).clone()
                     stepped.beta += delta
                     side = analyze(aircraft, condition=stepped, settings=fixed)
+                    memory_notes.append(_memory_notes(side))
                     pair.append(getattr(side.totals, coeff))
                 values[target] = float((pair[0] - pair[1]) / (2.0 * step))
             else:
                 values[target] = float(getattr(result.totals, target))
-        return _Sample(values, nc, _level_precision(result))
+        return _Sample(values, nc, _level_precision(result), memory_notes)
 
     base = sample(primary)
     sweep = _solve_sweep(aircraft, condition, settings, angles, primary)
@@ -1431,6 +1442,11 @@ def run_mesh_convergence_study(
     # 4. Compute GCI for triplets
     _compute_gci_triplets(points_by_spacing, aircraft, n_base, notes)
     scope = _study_scope(ref_aircraft, base_cond, ref_settings, chord_counts, notes)
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes(
+        solve for samples in (ref_samples, *(level[-1] for level in solved_levels.values()))
+        for sample in samples for solve in sample.memory_notes))
 
     # 5. Identify Minimal Mesh
     # Must be accurate and safe. Among those, minimum total_panels, then

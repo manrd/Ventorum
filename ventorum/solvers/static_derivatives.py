@@ -299,6 +299,9 @@ def static_derivatives(
     stepped = stepped_trust_minimum(results, labels)
     if stepped is not None:
         notes.append(stepped_trust_note(stepped))
+    from ventorum.gpu.memory import combined_memory_notes
+
+    notes.extend(combined_memory_notes(r.details.get("notes", ()) for r in results))
     return StaticDerivativesResult(
         derivatives=derivs,
         matrix=matrix,
