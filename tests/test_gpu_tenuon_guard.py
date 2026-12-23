@@ -480,6 +480,7 @@ def test_forced_vjp_tenuon_on_gpu_falls_back_with_a_warning(tenuon_env, monkeypa
 
     _capable(tenuon_env, monkeypatch)
     monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    monkeypatch.setattr(K, "_warp_state", None)  # An earlier test on a machine without CUDA can leave False here.
     monkeypatch.setattr(K, "_HAVE_TORCH", True)
     monkeypatch.setattr(K.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(K, "_forced", "tenuon")
