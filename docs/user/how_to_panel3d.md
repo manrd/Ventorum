@@ -192,15 +192,23 @@ print(res_on_body.details["mesh_stats"]["junction"])
 ```
 
 * **What is accepted**: one symmetric wing and one body with pointed ends, in
-  free air without sideslip and body rates. The largest body radius is at most
-  0.2 of the semi-span. The wing has no incidence or twist at the root, no root
-  dihedral and no deflected control, and its section at the body side is at
-  most half as high as the body. `panel_body_n_circ` is a multiple of 4. The
-  message of a refusal gives each reason.
-* **What is refused**: a second surface (a tail) or a second body, ground
-  effect, the viscous couplings, the gradients and the unsteady solvers. For
-  a tail, sideslip, body rates, ground effect or gradients use the vortex
+  free air or above level ground, without sideslip, bank and body rates. The
+  largest body radius is at most 0.2 of the semi-span. The wing has no
+  incidence or twist at the root, no root dihedral and no deflected control,
+  and its section at the body side is at most half as high as the body.
+  `panel_body_n_circ` is a multiple of 4. The message of a refusal gives each
+  reason.
+* **What is refused**: a second surface (a tail) or a second body, the
+  viscous couplings, the gradients and the unsteady solvers. For a tail,
+  sideslip, bank near the ground, body rates or gradients use the vortex
   lattice with the body (see [Slender bodies](how_to_bodies.md)).
+* **Ground effect**: set `h`, the height of the moment reference point. A
+  positive angle of attack brings the tail of the body down, and a body that
+  touches the ground raises `GroundStrikeError`. `details["h_min"]` is the
+  smallest clearance of the wing and the body, and the ground rules of the
+  trust score use it. The height derivative of `Cm` and the height centre
+  converge more slowly with the mesh than the lift: compare them on two
+  meshes.
 * **Loads**: the strips of `result.spanwise` are those of the exposed wing.
   `CDi` includes the width of the body, because the wake of the wing root lies
   along the body side. The reference area is that of the wing through the
@@ -213,8 +221,8 @@ print(res_on_body.details["mesh_stats"]["junction"])
   lift: solve two meshes and compare them.
 * **Limits**: potential flow has no boundary layer, so the result has no
   corner flow at the wing root and no separation of the afterbody. A result
-  outside the range of the checks (body fineness, sweep and angle of attack)
-  has a trust note.
+  outside the range of the checks (body fineness, sweep, angle of attack and
+  clearance from the ground) has a trust note.
 
 See [Wing-Body Junction](../theory/panel3d.md#wing-body-junction) for the
 method and for the measured errors.

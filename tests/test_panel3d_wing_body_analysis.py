@@ -218,18 +218,6 @@ def test_a_flow_that_is_not_checked_is_refused_before_the_mesh_and_by_the_solver
     assert str(early.value) == str(direct.value) and "solver_type='vlm'" in str(early.value)
 
 
-def test_ground_effect_is_refused_before_the_mesh(monkeypatch):
-    """An analysis refuses a level ground, as a height and as a plane of the caller. PanelSolver solves it."""
-    from ventorum.aero.system import GroundPlane
-    from ventorum.solvers import panel3d as factory
-
-    monkeypatch.setattr(factory, "_build_geometry", None)
-    plane = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-3.0)
-    for condition, ground in ((_condition(h=2.0), None), (_condition(), plane)):
-        with pytest.raises(ValidityError, match="^Ground effect is not checked for a wing-body junction.*'vlm'"):
-            factory.PanelMethodSolver().solve(_aircraft(), condition, _settings(), ground=ground)
-
-
 _OTHER_ANALYSES = {
     "gradients": lambda ac, s: vt.gradients(ac, _condition(), s, outputs=("CL",), wrt=("alpha",)),
     "gradient check": lambda ac, s: vt.check_gradients(ac, _condition(), s, outputs=("CL",), wrt=("alpha",)),
@@ -567,6 +555,201 @@ def test_gpu_analysis_of_a_wing_on_a_body_matches_the_cpu(half, precision, tol):
 
 
 # --------------------------------------------------------------------------
+# Level ground below the aircraft
+# --------------------------------------------------------------------------
+
+def _above(axis_height: float, alpha_deg: float = 4.0, **changes) -> FlightCondition:
+    """Return a condition above level ground. The reference point of these tests is on the body axis at x = 4 m."""
+    return _condition(alpha_deg, h=axis_height, **changes)
+
+
+def _centred(surfaces=None, **changes) -> Aircraft:
+    """Return the test aircraft with the moment reference point at the middle of the body."""
+    return _aircraft(surfaces, ref_point=np.array([4.0, 0.0, 0.0]), **changes)
+
+
+@pytest.mark.parametrize("surface", [_wing(0.2), _swept_wing()], ids=["straight", "swept"])
+def test_analysis_above_the_ground_gives_the_loads_of_the_direct_panel_solve(surface):
+    """The height of the condition and an explicit plane give the loads of PanelSolver on the same mesh."""
+    from ventorum.aero.system import GroundPlane, ground_normal
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    aircraft = _centred([surface])
+    result = _analyze(aircraft, _above(1.0))
+    solved = aircraft.clone()
+    solved.compute_reference_values()
+    direct = PanelSolver(result.details["mesh"], S_ref=solved.S_ref, b_ref=solved.b_ref, c_ref=solved.c_ref,
+                         backend="numba", ref_point=np.array([4.0, 0.0, 0.0])).solve(_above(1.0))
+    totals = result.totals
+    for value, reference in ((totals.CL, direct.CL), (totals.Cm, direct.Cm), (totals.CDi, direct.CDi_trefftz),
+                             (totals.CDi_nearfield, direct.CD_pressure)):
+        assert value == pytest.approx(reference, rel=1e-9, abs=1e-9)
+    assert totals.CL > 1.03 * _analyze(aircraft).totals.CL and result.symmetry_used and result.converged
+    normal = ground_normal(np.radians(4.0))
+    plane = GroundPlane(normal=normal, offset=float(normal @ [4.0, 0.0, 0.0]) - 1.0)
+    given = PanelMethodSolver().solve(aircraft, _condition(), _settings(), ground=plane)
+    np.testing.assert_allclose(_numbers(given), _numbers(result), rtol=0.0, atol=1e-7)
+
+
+@pytest.mark.parametrize("surface", [_wing(), _highly_swept_wing(1.0 / 6.0)], ids=["straight", "swept"])
+def test_full_mesh_and_sweeps_above_the_ground_give_the_single_half_mesh_solves(surface):
+    """The full mesh, a sweep, a list with two heights and a parallel sweep give each load of the single solve."""
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    aircraft, alphas = _centred([surface]), np.radians([-3.0, 0.0, 6.0])
+    single = [_analyze(aircraft, _above(1.0, np.degrees(a)), panel_cache=False) for a in alphas]
+    full = _analyze(aircraft, _above(1.0, 6.0), use_symmetry=False)
+    assert full.details["mesh"].half is False
+    np.testing.assert_allclose(_numbers(full), _numbers(single[2]), rtol=0.0, atol=1e-8)
+    listed = PanelMethodSolver().solve(aircraft, [_condition(6.0), *(_above(1.0, np.degrees(a)) for a in alphas),
+                                                  _above(1.7, 6.0)], _settings())
+    sweep = vt.alpha_sweep(aircraft, _above(1.0), _settings(), alphas)
+    parallel = vt.alpha_sweep(aircraft, _above(1.0), _settings(), alphas, n_jobs=2)
+    for results in (listed[1:4], sweep, parallel):
+        for a, b in zip(results, single):
+            np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=0.0, atol=1e-7)
+            assert a.totals.trust.warnings == b.totals.trust.warnings
+    # Free air in the same list keeps its own loads, and the lift falls with the height.
+    np.testing.assert_allclose(_numbers(listed[0]), _numbers(_analyze(aircraft, _condition(6.0))), rtol=0.0, atol=1e-10)
+    assert single[2].totals.CL > listed[4].totals.CL > listed[0].totals.CL
+
+
+def test_ground_strike_of_the_body_is_refused_before_the_mesh_with_advice(monkeypatch):
+    """The exact skin of the body touches the ground: the message names the body and says what to change."""
+    from ventorum.core.errors import GroundStrikeError
+    from ventorum.solvers import panel3d as factory
+
+    monkeypatch.setattr(factory, "_build_geometry", None)
+    with pytest.raises(GroundStrikeError, match="'Fuselage' touches.*Increase the height above the ground, or decrease"):
+        _analyze(_centred(), _above(0.6, 8.0))
+    # A body clear of the wing keeps its text.
+    with pytest.raises(GroundStrikeError) as exc:
+        _analyze(_centred([_wing(position=np.array([3.5, 0.0, 2.0]))]), _above(0.6, 8.0))
+    assert "Increase the height" not in str(exc.value)
+
+
+def test_clearance_of_the_trust_rules_is_the_smallest_one_of_wing_and_body():
+    """The ground rules use the gap below the body, which is much smaller than the gap below the wing."""
+    from ventorum.aero.system import ground_plane_from_condition
+    from ventorum.bodies.clearance import probe_gap
+    from types import SimpleNamespace
+
+    condition = _above(0.75, 2.0)
+    result = _analyze(_centred(), condition)
+    plane = ground_plane_from_condition(None, condition, np.array([4.0, 0.0, 0.0]))
+    gap = probe_gap(SimpleNamespace(geom_cache={"probe_bodies": (_body(),)}), plane, float("inf"))
+    assert result.details["h_min"] == pytest.approx(gap, rel=1e-12) and 0.1 < gap < 0.3
+    trust = result.totals.trust
+    assert any(f"Strong ground effect (h_min/c_max={gap:.3f} < 0.3)" in w for w in trust.warnings)
+    assert trust.factors["ground_proximity"] < 1.0
+    # The wing alone at this height is far from the limit of the rule.
+    alone = _analyze(_centred(bodies=[]), condition)
+    assert alone.details["h_min"] > 0.6 and not any("Strong ground effect" in w for w in alone.totals.trust.warnings)
+
+
+def test_thick_wing_rule_applies_to_a_wing_on_a_body():
+    """At low lift the rule lowers the rating with the clearance of the body. The wing alone at this height has no note."""
+    from ventorum.core import _thick_wing
+
+    low, high = (_analyze(_centred(), _above(0.9, a)).totals for a in (0.0, 6.0))
+    note, = [w for w in low.trust.warnings if w.startswith(_thick_wing.LABEL)]
+    assert "h_min/c_max=0.400" in note and low.CL < 0.0
+    assert not any(w.startswith(_thick_wing.LABEL) for w in high.trust.warnings)
+    alone = _analyze(_centred(bodies=[]), _above(0.9, 0.0)).totals.trust
+    assert not any(w.startswith(_thick_wing.LABEL) for w in alone.warnings)
+    assert low.trust.score < alone.score
+
+
+def test_notes_of_a_junction_above_the_ground(recwarn):
+    """The wake note is that of level ground, one note is on the height derivatives, and no note is a Python warning."""
+    from ventorum.core import trust
+
+    result = _analyze(_centred(), _above(1.5))
+    warnings = result.totals.trust.warnings
+    for note in (trust._PANEL3D_JUNCTION_GROUND_WAKE_NOTE, trust._PANEL3D_JUNCTION_HEIGHT_NOTE,
+                 trust._PANEL3D_JUNCTION_LIFT_NOTE, trust._PANEL3D_BODY_GROUND_NOTE):
+        assert warnings.count(note) == 1
+    assert trust._PANEL3D_JUNCTION_WAKE_NOTE not in warnings
+    assert not any("outside the range" in w or "load on the wake" in w for w in warnings)
+    assert not [w for w in recwarn if "body" in str(w.message)]
+    free = _analyze(_centred()).totals.trust.warnings
+    assert trust._PANEL3D_JUNCTION_WAKE_NOTE in free and trust._PANEL3D_JUNCTION_HEIGHT_NOTE not in free
+
+
+@pytest.mark.parametrize(("h_over_c", "angle", "text"), [
+    (0.15, 8.0, None),
+    (3.0, -8.0, None),
+    (0.149, 0.0, "smallest clearance 0.149 chords (checked from 0.15)"),
+    (1.0, 8.2, "ground plane at 8.2 deg to the free stream (checked up to 8 deg)"),
+    (1.0, -9.0, "ground plane at 9 deg to the free stream (checked up to 8 deg)"),
+])
+def test_range_note_has_the_clearance_and_the_angle_of_the_ground(h_over_c, angle, text):
+    """At the ends of the range there is no note, and a value outside it is named with the range."""
+    from ventorum.core.trust import _panel3d_junction_notes
+
+    junction = {"fineness": 8.0, "sweep_deg": (0.0, 0.0), "root_strip_ratio": 1.0, "wake_angle_deg": angle}
+    notes = [n for n in _panel3d_junction_notes(junction, 0.0, h_over_c) if "outside the range" in n]
+    assert notes == [] if text is None else len(notes) == 1 and text in notes[0]
+
+
+def test_wake_above_level_ground_has_no_drag_and_above_a_tilted_plane_the_balance_holds():
+    """The wake runs along the free stream above level ground. With a plane along the body axis it has the drag of the balance."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.solvers.panel3d import PanelMethodSolver
+    from validation import panel3d_wing_body_ground as script
+
+    level = _analyze(_centred(), _above(1.0, 6.0)).details["mesh_stats"]["junction"]
+    assert level["CD_wake"] == 0.0 and level["CZ_wake"] is None and level["wake_angle_deg"] == 0.0
+    plane = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-1.0)
+    result = PanelMethodSolver().solve(_centred(), _condition(6.0), _settings(), ground=plane)
+    load, totals = result.details["mesh_stats"]["junction"], result.totals
+    assert load["wake_angle_deg"] == pytest.approx(6.0, abs=1e-9) and load["CD_wake"] > 0.1 * totals.CDi
+    solver = PanelSolver(result.details["mesh"], S_ref=6.0, b_ref=6.0, c_ref=1.0, backend="numba",
+                         ref_point=np.array([4.0, 0.0, 0.0]))
+    direct = solver.solve(_condition(6.0), ground=plane)
+    assert totals.CDi_nearfield / (totals.CDi - load["CD_wake"]) == pytest.approx(
+        script.balance(solver, direct, np.radians(6.0)), rel=1e-8)
+    assert any("for the load on the wake along the body" in w for w in result.totals.trust.warnings)
+
+
+def test_mesh_error_estimate_of_a_wing_on_a_body_works_above_the_ground():
+    """The estimate solves the finer wing meshes above the same ground plane."""
+    result = _analyze(_centred(), _above(1.2), n_panels=4, n_chord=6, panel_estimate_mesh_error=True)
+    assert set(result.details["mesh_convergence"]) and result.totals.CL > _analyze(_centred(), n_panels=4, n_chord=6).totals.CL
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("precision", "tol"), [("float64", 1e-10), ("float32", 2e-6)])
+@pytest.mark.parametrize("half", [True, False], ids=["half", "full"])
+def test_gpu_analysis_above_the_ground_matches_the_cpu(half, precision, tol):
+    """The GPU gives the totals, the component loads and the strip loads of the CPU at one height in both precisions."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
+    if torch.cuda.mem_get_info()[0] < 512 * 2**20:
+        pytest.skip("Less than 512 MiB are free on the shared GPU.")
+    alphas = np.radians([0.0, 4.0, 8.0])
+    aircraft = _centred([_highly_swept_wing(1.0 / 6.0)])
+    settings = _settings(use_symmetry=half, n_panels=12, panel_ground_solver="direct")
+    device, kept = gpu.get_device(), gpu.get_precision()
+    try:
+        gpu.set_precision(precision)
+        on_gpu = vt.alpha_sweep(aircraft, _above(1.2), dataclasses.replace(settings, panel_backend="gpu"), alphas)
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(kept)
+    for a, b in zip(on_gpu, vt.alpha_sweep(aircraft, _above(1.2), settings, alphas)):
+        assert a.details["dispatch"]["backend"] == "gpu" and a.details["precision"] == precision
+        np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=0.0, atol=50.0 * tol)
+        assert a.totals.CL == pytest.approx(b.totals.CL, abs=tol)
+        assert a.totals.CDi == pytest.approx(b.totals.CDi, abs=tol)
+
+
+# --------------------------------------------------------------------------
 # Acceptance table of the analysis (validation/panel3d_wing_body.py --analysis)
 # --------------------------------------------------------------------------
 
@@ -737,13 +920,31 @@ def test_panel_tool_solves_a_wing_on_a_body_and_counts_its_panels():
     assert _panel_counts(aircraft, 6, 8, 0.0)[1] == solved - 2 * 8
 
 
+def test_panel_tool_solves_a_wing_on_a_body_above_the_ground():
+    """The tool takes the height, and gives the loads and the notes of the analysis. A ground strike is an error."""
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.core import trust
+
+    specification = _specification() | {"ref_point_m": [4.0, 0.0, 0.0]}
+    arguments = {"aircraft": specification, "n_chord": 8, "n_span": 6,
+                 "flight_condition": {"V_inf_m_s": 30.0, "alpha_deg": 4.0, "h_m": 1.0}}
+    answer = vt.call_tool("ventorum_panel_analysis", arguments)
+    assert answer["status"] == "success", answer
+    result = _analyze(build_aircraft_from_spec(aircraft=specification), _above(1.0), panel_body_n_rings=None,
+                      panel_body_n_circ=None)
+    assert sum(row["CL"] for row in answer["component_loads"]) == pytest.approx(result.totals.CL, abs=2e-6)
+    assert trust._PANEL3D_JUNCTION_GROUND_WAKE_NOTE in answer["trust"]["warnings"]
+    arguments["flight_condition"] = {"V_inf_m_s": 30.0, "alpha_deg": 8.0, "h_m": 0.6}
+    strike = vt.call_tool("ventorum_panel_analysis", arguments)
+    assert strike["status"] == "error" and "Increase the height above the ground" in strike["error"]["message"]
+
+
 def test_agent_tools_refuse_a_wing_on_a_body_outside_the_envelope_with_the_reason():
     """The reason comes before the limits on the mesh and on the work, which it does not depend on."""
     condition = {"V_inf_m_s": 30.0, "alpha_deg": 4.0}
     for changes, text in (
         (dict(aircraft=_specification(2.0)), "at most 0.2 of the semi-span"),
         (dict(aircraft=_specification(2.0), n_chord=200, n_span=400), "at most 0.2 of the semi-span"),
-        (dict(flight_condition=condition | {"h_m": 2.0}), "Ground effect is not checked"),
         (dict(flight_condition=condition | {"beta_deg": 2.0}), "Sideslip is not checked"),
     ):
         arguments = dict(aircraft=_specification(), flight_condition=condition, n_chord=8, n_span=6) | changes
@@ -823,6 +1024,63 @@ def test_committed_tables_have_every_check_and_agree_with_the_code():
         assert float(line.split("|")[4].split("/")[0]) == pytest.approx(row[key], abs=tolerance)
 
 
+@pytest.mark.parametrize("key", ["wing-body-ground-acceptance", "wing-body-ground-centres", "wing-body-ground-gain"])
+def test_theory_page_includes_the_ground_tables_of_the_validation_script(key):
+    """The page takes its tables from the file that the ground script writes, and the text names the failed check."""
+    directive = (f":::{{include}} ../_panel3d_wing_body_ground.inc\n:start-after: <!-- {key}:start -->\n"
+                 f":end-before: <!-- {key}:end -->\n:::")
+    page, tables = _document("theory/panel3d.md"), _document("_panel3d_wing_body_ground.inc")
+    assert page.count(directive) == 1
+    assert tables.startswith("<!-- Generated by validation/panel3d_wing_body_ground.py. -->")
+    assert tables.count(f"<!-- {key}:start -->") == tables.count(f"<!-- {key}:end -->") == 1
+    assert "The check C is outside its limit: the height centre" in page
+
+
+def test_committed_ground_tables_have_every_check_and_agree_with_the_code():
+    """Only the height centre is outside its limit, and one case at level 3 gives the values of the table again."""
+    from test_panel3d_junction_ground import _made_up_gains, _made_up_moments, _made_up_row
+
+    from validation import panel3d_wing_body as free
+    from validation import panel3d_wing_body_ground as script
+
+    tables = _document("_panel3d_wing_body_ground.inc")
+    section = tables.split("<!-- wing-body-ground-acceptance:start -->")[1].split("<!-- wing-body-ground-acceptance:end -->")[0]
+    rows = [line.split("|") for line in section.splitlines() if line.startswith("|")][2:]
+    items = script.acceptance([_made_up_row()], _made_up_moments(), _made_up_gains(script))
+    assert [row[1].strip() for row in rows] == [c["item"] for c in items]
+    assert {row[1].strip() for row in rows if row[6].strip() != "pass"} == {"C"}
+    assert "at the levels 3, 4 and 6. The check C is outside the limit." in section
+    solver = script.solvers(3, 0.2, free.CYLINDER)["body"]
+    neutral, high = script.centres(solver, 0.4 + free.RADIUS)
+    group = tables.split("Straight wing on a cylinder:")[1]
+    for name, value in (("neutral point", neutral), ("height centre", high)):
+        line, = [q for q in group.splitlines() if q.startswith(f"| 0.2 | 0.4 | {name} | 3 / 4 / 6 |")]
+        assert float(line.split("|")[5].split("/")[0]) == pytest.approx(value, abs=2e-4)
+
+
+def test_ground_script_writes_the_page_only_from_the_whole_table(tmp_path, monkeypatch, capsys):
+    """The option --write needs every level and ratio, and writes the three tables of the page."""
+    import json
+
+    from test_panel3d_junction_ground import _made_up_gains, _made_up_moments, _made_up_row
+
+    from validation import panel3d_wing_body_ground as script
+
+    monkeypatch.setattr(script, "measure", None)
+    monkeypatch.setattr(script, "INCLUDE", tmp_path / "tables.inc")
+    with pytest.raises(SystemExit):
+        script.main(["--write", "--levels", "3", "4"])
+    assert "--write needs the default levels and all ratios" in capsys.readouterr().err
+    rows = [_made_up_row(level, script.free.TAUS[name], clearance) | {"shape": shape.name}
+            for shape in script.SHAPES.values() for level in script.LEVELS for name in script.RATIOS
+            for clearance in script.CLEARANCES]
+    file = tmp_path / "rows.json"
+    file.write_text(json.dumps({"rows": rows, "moments": _made_up_moments(), "gains": _made_up_gains(script)}))
+    assert script.main(["--write", "--data", str(file)]) == 0
+    text = (tmp_path / "tables.inc").read_text(encoding="utf-8")
+    assert "Every measured check passes." in text and text.count(":start -->") == text.count(":end -->") == 3
+
+
 def test_documents_say_that_the_analysis_solves_a_wing_on_a_body():
     """No page says that the junction is refused or not modelled for every configuration, and the ranges are right."""
     from ventorum.core import trust
@@ -837,7 +1095,8 @@ def test_documents_say_that_the_analysis_solves_a_wing_on_a_body():
     for name in ("theory/panel3d.md", "user/how_to_panel3d.md", "user/how_to_bodies.md", "agent/index.md"):
         text = " ".join(_document(name).split())
         for old in ("does not use this mesh yet", "does not model the junction", "refuses a wing-body junction",
-                    "is refused as a wing-body junction", "a junction is refused",
+                    "is refused as a wing-body junction", "a junction is refused", "still refuses ground effect",
+                    "in free air without sideslip",
                     "carry-over at a junction is not modelled"):
             assert old not in text, (name, old)
         assert "mid wing" in text, name

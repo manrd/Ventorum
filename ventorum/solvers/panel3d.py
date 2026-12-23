@@ -164,7 +164,12 @@ from ventorum.panel3d import cache as panel_cache
 from ventorum.panel3d import solver as panel_solver_module
 from ventorum.panel3d.cache import CachedGeometry
 from ventorum.panel3d.post import _condition_arrays, integrate_component_loads
-from ventorum.panel3d.solver import PanelResult, PanelSolver, _check_junction_condition
+from ventorum.panel3d.solver import (
+    _JUNCTION_STRIKE_ADVICE,
+    PanelResult,
+    PanelSolver,
+    _check_junction_condition,
+)
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
 from ventorum.utils.validation import (
@@ -2871,8 +2876,6 @@ class PanelMethodSolver(BaseSolver):
                 raise _junction_refusal("The viscous coupling")
             for cond in cond_list:
                 _check_junction_condition(cond, ground)
-                if ground is not None or cond.h is not None:
-                    raise _junction_refusal("Ground effect")
 
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)
@@ -2939,8 +2942,9 @@ class PanelMethodSolver(BaseSolver):
                     probe = SimpleNamespace(geom_cache={"probe_bodies": (body.clone(),)})
                     gap = float(probe_gap(probe, gnd, float("inf")))
                     if not (math.isfinite(gap) and gap > 0.0):
+                        advice = "" if junction is None else f" {_JUNCTION_STRIKE_ADVICE}"
                         raise GroundStrikeError(
-                            f"Body {body.name!r} touches or crosses the ground. Minimum clearance {gap:g} m."
+                            f"Body {body.name!r} touches or crosses the ground. Minimum clearance {gap:g} m.{advice}"
                         )
                     gaps.append((body.name, gap))
                 body_ground_gaps[gkey] = gaps
@@ -3265,11 +3269,14 @@ class PanelMethodSolver(BaseSolver):
                     junction_notes = []
                     if junction is not None:
                         # The load on the wake depends on the condition: each result has its own statistics.
+                        _, direction, _ = solver._config_key(cond, ground)
                         mesh_stats = {**shared_stats, "junction": {
                             **shared_stats["junction"],
-                            **_junction_wake_load(solver.wake, p_res, float(s_ref), use_half),
+                            **_junction_wake_load(solver.wake, p_res, float(s_ref), use_half, direction),
                         }}
-                        junction_notes = _panel3d_junction_notes(mesh_stats["junction"], float(cond.alpha))
+                        junction_notes = _panel3d_junction_notes(
+                            mesh_stats["junction"], float(cond.alpha),
+                            None if h_min is None else h_min / ground_reference)
                     separate = (PANEL3D_BODY_NO_WAKE_NOTE, PANEL3D_BODY_CARRYOVER_NOTE) if junction is None else ()
                     for msg in (*separate, *junction_notes, _PANEL3D_BODY_POTENTIAL_FLOW_NOTE):
                         if msg not in all_notes:

@@ -721,7 +721,8 @@ and gives the body Cm change between the two wing meshes at the smallest
 measured gaps (the script derives and checks this range).
 
 In ground effect the body panels get the same method-of-images system as
-the lifting surfaces. The clearance of a body above the pitched ground
+the lifting surfaces, also for a wing on a body. The clearance of a body
+above the pitched ground
 plane uses the exact skin of the body (`ventorum.bodies.clearance.probe_gap`),
 not the inscribed panel mesh, and enters `details["h_min"]`; contact raises
 `GroundStrikeError` with the body name. For a body alone the ground
@@ -741,14 +742,14 @@ A wing that passes through a body needs a mesh in which the two components are o
 
 ### What an analysis accepts
 
-`vt.analyze` with the 3D panel solver accepts one lifting surface that crosses one body, in steady symmetric flow in free air. `ventorum.panel3d.junction.check_junction` checks the geometry:
+`vt.analyze` with the 3D panel solver accepts one lifting surface that crosses one body, in steady symmetric flow, in free air or above a level ground plane. `ventorum.panel3d.junction.check_junction` checks the geometry:
 
 - The body is a body of revolution with pointed ends, its axis is along $x$ in the plane $y = 0$, and the wing chord lies inside its length.
 - The surface is a symmetric mid wing. Its root chord line is on the body axis, and it has no incidence or twist at the root, no root dihedral and no deflected control. The section at the body side is not higher than half of the local body diameter.
 - The largest body radius is at most `JUNCTION_RATIO_LIMIT` times the semi-span of the wing. The wing meets the body only at its root.
 - The number of panels around the body (`panel_body_n_circ`) is a multiple of 4.
 
-Each other contact of a lifting surface and a body is refused with its reasons, also with a second surface or a second body. Sideslip, body rates, the relaxed wake, the viscous couplings, the gradients and the unsteady solvers are refused too, because the loads of this mesh are not checked for them. Ground effect is refused because one of its checks is outside the limit (see [Level ground below a wing on a body](#level-ground-below-a-wing-on-a-body)). For sideslip, body rates, ground effect and gradients use the vortex lattice, which has a slender-body model (see [Slender bodies](bodies.md)).
+Each other contact of a lifting surface and a body is refused with its reasons, also with a second surface or a second body. Sideslip, body rates, the relaxed wake, the viscous couplings, the gradients and the unsteady solvers are refused too, because the loads of this mesh are not checked for them. Near the ground, bank is refused too. For sideslip, bank, body rates and gradients use the vortex lattice, which has a slender-body model (see [Slender bodies](bodies.md)).
 
 The strips of the result are those of the exposed wing: the first strip starts at the body side. The body and the wing have their own component loads. The body panel cap counts the body alone at the same counts, because the rings at the root chord depend on the wing mesh. The total cap counts all solved panels.
 
@@ -843,7 +844,7 @@ The mesh builder and `PanelSolver` have no limit on $r/s$, so the script can als
 
 ### Level ground below a wing on a body
 
-`PanelSolver` solves this mesh above a level ground plane, with the images of the section [Ground Effect by Method of Images](#ground-effect-by-method-of-images). A level plane has no bank and lies below the aircraft. A body or a wing that touches the plane raises `GroundStrikeError`. An analysis still refuses ground effect for a wing on a body, because one check is outside its limit (see the end of this section).
+The solver takes this mesh above a level ground plane, with the images of the section [Ground Effect by Method of Images](#ground-effect-by-method-of-images). A level plane has no bank and lies below the aircraft. A body or a wing that touches the plane raises `GroundStrikeError`. The clearance ratio of the trust score uses the smallest clearance of the wing and the body, and the rule for a thick wing near the ground applies to a wing on a body too.
 
 **Path of the root wake.** Near the ground the strips run along the free stream, parallel to the ground. The body has an incidence to this direction. The root strip lies on the panel edges of the side line to the tail, as in free air. Then it leaves the point on the axis at the tail along the free stream. Its outboard edge is the straight edge of the next strip. These two edges are not in one plane, so the faces beside the body are triangles. A quadrilateral would be projected on its mean plane and would leave gaps on both edges.
 
@@ -857,7 +858,7 @@ $$
 D_{near} = D_T \cos\varepsilon - \left(\rho V \cos\varepsilon \sum_s \Gamma_s\, \Delta y_s - Z_{near}\right) \sin\varepsilon,
 $$
 
-with $Z_{near}$ the force of the surface pressures normal to the wake direction [N]. In free air the wake lies along $x$ and $\varepsilon = \alpha$. The height of a condition gives a plane along the free stream, so $\varepsilon = 0$ and $D_{near} = D_T$: the drag of the surface pressures tends to the Trefftz drag when the mesh becomes finer, as for a wing alone. With an explicit plane that is parallel to the body axis the wake lies along this axis, and $\varepsilon = \alpha$ again.
+with $Z_{near}$ the force of the surface pressures normal to the wake direction [N]. In free air the wake lies along $x$ and $\varepsilon = \alpha$. The height of a condition gives a plane along the free stream, so $\varepsilon = 0$ and $D_{near} = D_T$: the drag of the surface pressures tends to the Trefftz drag when the mesh becomes finer, as for a wing alone. With an explicit plane that is parallel to the body axis the wake lies along this axis, and $\varepsilon = \alpha$ again. The trust score uses the balance with $\varepsilon$, and the entry `junction` of `details["mesh_stats"]` has this angle.
 
 **Measured errors.** `validation/panel3d_wing_body_ground.py` takes the bodies, the levels and the limits of the free-air table to three clearances of the body from the ground. Some checks need another form near the ground:
 
@@ -866,7 +867,24 @@ with $Z_{near}$ the force of the surface pressures normal to the wake direction 
 
 The script also compares the loads far above the ground with free air, the velocity through the ground with zero, the moment that the wing induces on the body with the panel values of `validation/body_field_panel.json`, and the gain of the lift from the ground with that of the joined exposed wing for a body that becomes smaller. A separate table compares the two drags for a plane that is parallel to the body axis, with the load on the wake. There the difference on the coarsest level can be above the limit of the check 6a, and it becomes small on the finer levels.
 
-One check of its table is outside the limit: the height centre, $x_{ref} - c\,(\partial C_m / \partial h) / (\partial C_L / \partial h)$. At small clearances it moves by more than 0.01 m from level 4 to level 6, most for a small ratio of the body radius to the semi-span. The moment of the body changes with the height, so this centre is far ahead of that of the wing alone, and the wing mesh of level 4 is coarse for a wing of large span. The neutral point and all other checks are inside their limits. Read the tables before you use the loads of `PanelSolver` near the ground, and solve two meshes when you need the height derivative of the moment.
+:::{include} ../_panel3d_wing_body_ground.inc
+:start-after: <!-- wing-body-ground-acceptance:start -->
+:end-before: <!-- wing-body-ground-acceptance:end -->
+:::
+
+The check C is outside its limit: the height centre, $x_{ref} - c\,(\partial C_m / \partial h) / (\partial C_L / \partial h)$. At small clearances it moves by more than 0.01 m from level 4 to level 6, most for a small ratio of the body radius to the semi-span. The moment of the body changes with the height, so this centre is far ahead of that of the wing alone, and the wing mesh of level 4 is coarse for a wing of large span. A result in ground effect has a trust note on this. Solve two meshes when you need the height derivative of the moment. The two centres at each level:
+
+:::{include} ../_panel3d_wing_body_ground.inc
+:start-after: <!-- wing-body-ground-centres:start -->
+:end-before: <!-- wing-body-ground-centres:end -->
+:::
+
+The gain of the lift from the ground, for a body that becomes smaller on the same wing at the mesh level 4. The slope has the plane parallel to the body axis. The lift at 4 deg includes the force to the ground from the thickness:
+
+:::{include} ../_panel3d_wing_body_ground.inc
+:start-after: <!-- wing-body-ground-gain:start -->
+:end-before: <!-- wing-body-ground-gain:end -->
+:::
 
 ## Six Unit-Onset Superposition
 
