@@ -28,10 +28,10 @@ Definitions
   interpolation between two angles of attack.
 
 Both solvers are inviscid. The script compares two models. It does not compare
-a model with a measurement. The measured lift of a thick wing is between the
-two results (Kjelgaard and Paulson, NASA TM-80199, 1981; Paulson and
-Kjelgaard, NASA TP-2068, 1982), so the effect is an upper bound of the error
-of each solver near the ground.
+a model with a measurement. In a wind-tunnel test of thick wings the measured
+lift is between the two results (Kjelgaard and Paulson, NASA TM-80199, 1981;
+Paulson and Kjelgaard, NASA TP-2068, 1982). Where this is true, the effect is
+an upper bound of the error that the thickness causes in each solver.
 
 The rectangular wings of :data:`AR_VALUES` and :data:`SHAPES` give the table.
 The wings of :data:`OTHER_WINGS` check that the limit also describes sweep,
