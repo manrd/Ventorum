@@ -338,7 +338,10 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
     ``rho V sum((W1 - x_P W0) w)``. The rule is the midpoint rule on
     cosine-spaced cells with an edge at each joint of the body. The slope of
     the area comes from the areas at the cell edges. An open end or
-    ``separation_x`` adds the end terms of the integration by parts.
+    ``separation_x`` adds the end terms of the integration by parts. If the
+    shape of the section changes along the body, the added mass has the
+    square of the local width (for a vertical stream) and not the area, as in
+    :func:`ventorum.bodies.isolated_loads`.
 
     Parameters
     ----------
@@ -356,7 +359,6 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
     """
     k1, ky, kz = inertia_factors(body)
     _, s, c = _upward(body._frame()[1])
-    transverse = 1.0 + ky * s * s + kz * c * c
     first, last = body.x[0], body.x[-1] if body.separation_x is None else body.separation_x
     edges = first + 0.5 * (last - first) * (1.0 - np.cos(np.linspace(0.0, np.pi, cells + 1)))
     edges[-1] = last
@@ -364,8 +366,16 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
     # The two last stations carry the end terms. They are zero at a pointed end.
     x = np.concatenate((0.5 * (edges[1:] + edges[:-1]), [first, last]))
     area = body.area(x)
-    w0 = np.concatenate(((1.0 + k1) * np.diff(body.area(edges)), transverse * area[-2:] * [1.0, -1.0]))
-    w1 = transverse * area * np.concatenate((np.diff(edges), np.zeros(2))) + x * w0
+    # The displaced area and the added mass of the doublets. The width sets the added mass for a vertical stream
+    # and the height for a lateral stream. For a section shape that is constant along the body, the last two terms are zero.
+    doublet = (1.0 + ky * s * s + kz * c * c) * area
+    if body.profile == "linear":
+        width, height = (np.interp(x, body.x, size) for size in (body.width, body.height))
+        ratio = np.max(body.height) / np.max(body.width)
+        doublet += (kz - k1) * c * c * (ratio * (np.pi / 4 * width * width) - area)
+        doublet += (ky - k1) * s * s * (np.pi / 4 * height * height / ratio - area)
+    w0 = np.concatenate(((1.0 + k1) * np.diff(body.area(edges)), doublet[-2:] * [1.0, -1.0]))
+    w1 = doublet * np.concatenate((np.diff(edges), np.zeros(2))) + x * w0
     return np.column_stack((x, np.zeros_like(x), _section(body, x)[4])), np.column_stack((w0, w1))
 
 
@@ -727,11 +737,14 @@ def _distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarr
 def _open_ends(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
     """Return the centre and the radii of each open end in local axes [m], shape (3,) each.
 
-    The radius along the axis is the geometric mean of the two radii of the section.
+    The radius along the axis is the geometric mean of the two radii of the
+    section. An end that is an edge has half its length as each radius.
     """
     ends = body.x[[0, -1]]
     a, b, _, _, centre = _section(body, ends)
     centres, radii = np.column_stack((ends, np.zeros(2), centre)), np.column_stack((np.sqrt(a * b), a, b))
+    edge = radii[:, 0] == 0.0
+    radii[edge] = np.maximum(a, b)[edge, None]
     return [(centres[k], radii[k]) for k in np.flatnonzero(radii[:, 0])]
 
 

@@ -85,12 +85,58 @@ def test_uniform_upwash_gives_the_munk_moment():
     assert errors[3] == pytest.approx(errors[0] / 4.0, rel=0.02)
 
 
+@pytest.mark.parametrize("roll", [0.0, 0.4])
+def test_uniform_upwash_on_sections_that_change_along_the_body(roll):
+    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area."""
+    from ventorum.bodies import isolated_loads
+
+    condition = vt.FlightCondition(alpha=1e-4)
+    for height in ([0.0, 1.0, 0.35, 0.0], [0.0, 0.35, 1.0, 0.0], [0.0, 0.6, 0.6, 0.0]):
+        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [0.0, 1.0, 0.8, 0.0], height, roll=roll)
+        weights = induced.axis_rule(body, 1000)[1]
+        isolated = isolated_loads(body, condition, 1.0, 1.0, 1.0).moment[1]
+        assert abs(weights[:, 0].sum()) < 1e-14
+        assert weights[:, 1].sum() == pytest.approx(isolated / (condition.rho * condition.V_inf**2 * condition.alpha), rel=3e-5)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("width, height", [(1.0, 0.35), (0.35, 1.0)])
+def test_fuselage_with_a_flat_or_a_thin_rear_below_a_wing(width, height):
+    """The moment in the field of the wing is within 0.03 per rad of the 3D panel solver.
+
+    The section is a circle at the nose. The width or the height decreases
+    toward the tail. The wing is clear of the body.
+    """
+    angle = np.linspace(0.0, 0.5 * np.pi, 11)
+    x = np.concatenate((2.0 - 2.0 * np.cos(angle), np.arange(3.0, 6.0), 6.0 + 2.0 * np.sin(angle)))
+    size = np.concatenate((np.sin(angle), np.ones(3), np.cos(angle)))
+    size[-1] = 0.0
+    body = SlenderBody(x - 3.75, *(size * np.interp(x, [2.0, 6.0], [1.0, end]) for end in (width, height)))
+    wing = vt.LiftingSurface(name="Wing", semi_span=3.0, position=np.array([0.0, 0.0, 1.0]),
+                             sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])
+    panel = vt.SolverSettings(solver_type="panel3d", n_panels=16, n_chord=20, panel_body_n_rings=12, panel_body_n_circ=28)
+
+    def slope(surfaces, settings, pick):
+        aircraft = vt.Aircraft(surfaces=surfaces, bodies=[body], S_ref=6.0, b_ref=6.0, c_ref=1.0,
+                               ref_point=np.array([0.25, 0.0, 0.0]))
+        low, high = (pick(vt.analyze(aircraft, vt.FlightCondition(alpha=a), settings)).Cm for a in (-0.05, 0.05))
+        return (high - low) / 0.1
+
+    def pressure(result):
+        return next(load for load in result.details["component_loads"] if load.kind == "body")
+
+    reference = slope([wing], panel, pressure) - slope([], panel, pressure)
+    value = slope([wing], _settings(), lambda result: result.details["body_induced_loads"][0])
+    assert value == pytest.approx(reference, abs=0.03)
+
+
 @pytest.mark.parametrize("profile", ["spheroid", "linear"])
 @pytest.mark.parametrize("end", [None, 1.5])
 def test_open_ends_match_the_momentum_flux(profile, end):
     """The end terms give the load of the two-term model on the part ahead of the base.
 
-    Integrate the load per unit length for a quadratic upwash directly.
+    Integrate the load per unit length for a quadratic upwash directly. The
+    square of the local width sets the added mass.
     """
     if profile == "spheroid":
         body = _spheroid(0.4, 0.5, 3.0, separation_x=end)
@@ -108,7 +154,13 @@ def test_open_ends_match_the_momentum_flux(profile, end):
     for a, b in zip(edges[:-1], edges[1:]):
         x = 0.5 * (a + b) + 0.5 * (b - a) * nodes
         w, slope = upwash(x)
-        load = (kz - k1) * (body.area_slope(x) * w + body.area(x) * slope) + (1.0 + k1) * body.area(x) * slope
+        added, change = body.area(x), body.area_slope(x)
+        if profile == "linear":
+            # The added mass with the factor of the ellipsoid with the largest width and height.
+            width, rate = np.interp(x, body.x, body.width), np.diff(np.interp([a, b], body.x, body.width)) / (b - a)
+            ratio = np.max(body.height) / np.max(body.width)
+            added, change = ratio * np.pi / 4.0 * width**2, ratio * np.pi / 2.0 * width * rate
+        load = (kz - k1) * (change * w + added * slope) + (1.0 + k1) * body.area(x) * slope
         force += 0.5 * (b - a) * weight @ load
         moment -= 0.5 * (b - a) * weight @ (x * load)
     points, weights = induced.axis_rule(body, 2000)

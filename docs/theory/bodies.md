@@ -337,13 +337,13 @@ $$
 
 An open end or `separation_x` adds the end terms of this integration. A
 constant upwash gives a closed body no force and the couple
-$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. There are two
-differences from the isolated load. At an open end this load keeps the
-factor $k_2-k_1$ on the force in a constant upwash, and the
-[isolated load](#open-ends) has the factor one. And this load uses the area
-$S$ with one factor for the complete body, also when the shape of the
-section changes along the body. Lagally's theorem
-gives the same form, with the density $(1+k_1)S'$ of the sources and the
+$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. If the shape of the
+section changes along the body, $\kappa_z A_z$ replaces $(k_2-k_1)S$ in the
+first term and in the moment: the square of the local width sets the added
+mass, as for the isolated body. There is one difference from the isolated
+load. At an open end this load keeps the factor $k_2-k_1$ on the force in a
+constant upwash, and the [isolated load](#open-ends) has the factor one.
+Lagally's theorem gives the same form, with the density $(1+k_1)S'$ of the sources and the
 density $(1+k_2)S$ of the doublets on the axis. So the form also holds for
 a vortex near the skin, where $w$ changes quickly along the body. Only the
 two densities are approximate for a body that is not a spheroid.
