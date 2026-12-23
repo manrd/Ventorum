@@ -21,7 +21,12 @@ from ventorum.core.datatypes import Aircraft, ControlSurface, LiftingSurface, Wi
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.panel3d.body_mesh import mesh_body
 from ventorum.panel3d.images import _reconstruct_full_mesh_reference, reconstruct_full_mesh
-from ventorum.panel3d.junction import JUNCTION_RING_GROWTH, check_junction, mesh_wing_body
+from ventorum.panel3d.junction import (
+    JUNCTION_RING_GROWTH,
+    JUNCTION_ROOT_STRIP_LIMIT,
+    check_junction,
+    mesh_wing_body,
+)
 from ventorum.panel3d.mesh import check_mesh, combine_panel_meshes, mesh_lifting_surface
 
 #: Systematic mesh levels: body rings, panels around the body, chordwise and spanwise counts.
@@ -285,6 +290,71 @@ def test_wing_keeps_the_geometry_of_the_input_surface():
     # The planform kink at 40 % of the semi-span stays on a strip edge.
     y_kink = 0.4 * surface.semi_span
     assert np.min(np.abs(np.asarray(mesh.nodes)[wing_nodes, 1] - y_kink)) < 1e-12
+
+
+# --------------------------------------------------------------------------
+# Width of the root strip against the body panel beside it
+# --------------------------------------------------------------------------
+
+def _highly_swept_wing(tau: float = 0.1, x_le: float = 2.5, sweep_deg: float = 45.0, **changes) -> LiftingSurface:
+    """Return a tapered mid wing with a leading-edge sweep [deg] whose automatic spacing alone clusters at the root."""
+    semi = _RADIUS / tau
+    return _wing(tau, position=np.array([x_le, 0.0, 0.0]), sections=[
+        WingSection(y_frac=0.0, chord=1.3, x_le=0.0, shape="0012"),
+        WingSection(y_frac=1.0, chord=0.5, x_le=semi * math.tan(math.radians(sweep_deg)), shape="0012"),
+    ], **changes)
+
+
+def _edge_stations(mesh) -> np.ndarray:
+    """Return the trailing-edge stations y [m] of the right half wing, from the body side to the tip."""
+    ids = np.unique(np.asarray(mesh.wake_edges)[:, 2:])
+    y = np.asarray(mesh.nodes)[ids, 1]
+    return np.sort(y[y > 0.0])
+
+
+def _panel_beside_the_root(mesh, n_circ: int) -> float:
+    """Return the largest width [m] of a body panel around the body at the root chord."""
+    root = np.unique(mesh.panels[mesh.component == 0])
+    shared = np.intersect1d(root, np.unique(mesh.panels[mesh.component == 1]))
+    return 2.0 * math.pi * float(np.max(np.asarray(mesh.nodes)[shared, 1])) / n_circ
+
+
+def test_automatic_spacing_limits_the_root_strip_of_a_swept_wing_against_the_body_panels():
+    """The root strip never gets much narrower than the body panel beside it, at any strip or panel count.
+
+    The automatic spacing of a swept wing alone clusters at the root. The
+    exposed wing keeps it while the root strip is at least the limit times
+    the body panel, and has the half-cosine stations below that.
+    """
+    surface = _highly_swept_wing()
+    kept = 0
+    for n_span, n_circ in ((8, 16), (16, 16), (16, 32), (16, 64), (24, 32), (40, 32), (80, 32), (80, 64)):
+        counts = dict(half=True, n_chord=4, n_rings=16, n_span=n_span, n_circ=n_circ)
+        clustered = _edge_stations(_mesh(surface, spacing="cosine", **counts))
+        wide = _edge_stations(_mesh(surface, spacing="half-cosine", **counts))
+        mesh = _mesh(surface, **counts)
+        used = _edge_stations(mesh)
+        panel = _panel_beside_the_root(mesh, n_circ)
+        keep = (clustered[1] - clustered[0]) / panel >= JUNCTION_ROOT_STRIP_LIMIT
+        kept += keep
+        np.testing.assert_array_equal(used, clustered if keep else wide)
+        assert (used[1] - used[0]) / panel > JUNCTION_ROOT_STRIP_LIMIT * 0.98
+    assert 0 < kept < 8
+
+
+def test_root_strip_limit_does_not_change_a_straight_wing_or_a_given_spacing():
+    """The rule acts on the automatic spacing only: a straight wing and a wing with its own spacing keep their strips."""
+    counts = dict(half=True, n_chord=4, n_rings=16, n_circ=16, n_span=60)
+    np.testing.assert_array_equal(np.asarray(_mesh(_wing(0.2), **counts).nodes),
+                                  np.asarray(_mesh(_wing(0.2), spacing="half-cosine", **counts).nodes))
+    own = _edge_stations(_mesh(_highly_swept_wing(spacing="cosine"), **counts))
+    given = _edge_stations(_mesh(_highly_swept_wing(), spacing="cosine", **counts))
+    np.testing.assert_array_equal(own, given)
+    # The cosine rule of the exposed span, written out: a root strip of about 3 mm beside a panel of 196 mm.
+    side = own[0]
+    cosine = side + (5.0 - side) * 0.5 * (1.0 - np.cos(np.pi * np.arange(61) / 60))
+    np.testing.assert_allclose(own, cosine, atol=2e-3)
+    assert own[1] - own[0] < 0.02 * _panel_beside_the_root(_mesh(_highly_swept_wing(), **counts), 16)
 
 
 @pytest.mark.parametrize("surface", [_wing(0.1), _wing(0.3), _swept_wing()], ids=["tau01", "tau03", "swept"])

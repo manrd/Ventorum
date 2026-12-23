@@ -614,10 +614,12 @@ a minor version can change a public interface.
   revolution with pointed ends, in free air. The wing root nodes are body
   nodes, the surface gradient ends at the line where the root wake lies
   against the body side (`PanelMesh.cut_edges`), and the root wake follows
-  the body to its tail. The relaxed wake, ground effect, the unsteady march
-  and the viscous couplings refuse this mesh. `vt.analyze` still refuses a
-  lifting surface that touches a body. `validation/panel3d_wing_body.py`
-  measures the mesh. Other results do not change.
+  the body to its tail. The automatic spanwise spacing limits how narrow the
+  root strip can be beside the body panels (`JUNCTION_ROOT_STRIP_LIMIT`). The
+  relaxed wake, ground effect, the unsteady march and the viscous couplings
+  refuse this mesh. `vt.analyze` still refuses a lifting surface that touches a
+  body. `validation/panel3d_wing_body.py` measures the mesh. Other results do
+  not change.
 
 ### Changed
 

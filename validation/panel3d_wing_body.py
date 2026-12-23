@@ -5,13 +5,16 @@ Run from the repository root::
     python validation/panel3d_wing_body.py                     # acceptance table (levels 3, 4 and 6)
     python validation/panel3d_wing_body.py --levels 3 4 6 8    # with a finer level for the extrapolation
     python validation/panel3d_wing_body.py --growth-table      # effect of the ring grading of the body
+    python validation/panel3d_wing_body.py --root-strip-table  # effect of the width of the root strip of the wing
 
-The configuration is a spheroid of length 8 m and diameter 1 m with a
-rectangular NACA 0012 mid wing of chord 1 m. The body radius over the wing
-semi-span is 0.1, 1/6, 0.2 and 0.3. A level k has 8 k body rings (before the
-rings at the root chord), 8 k panels around the body, 4 k chordwise panels per
-side and 3 k spanwise panels per exposed half wing, so every direction has the
-same refinement ratio.
+The configuration of the acceptance table is a spheroid of length 8 m and
+diameter 1 m with a rectangular NACA 0012 mid wing of chord 1 m. The body
+radius over the wing semi-span is 0.1, 1/6, 0.2 and 0.3. A level k has 8 k body
+rings (before the rings at the root chord), 8 k panels around the body, 4 k
+chordwise panels per side and 3 k spanwise panels per exposed half wing, so
+every direction has the same refinement ratio. The table of the root strip also
+has a swept and tapered wing, and the panel counts of a default analysis (many
+spanwise panels beside a coarser body).
 
 References and checks
 ---------------------
@@ -48,6 +51,7 @@ in the chosen levels and ratios gives "not measured".
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import sys
@@ -58,8 +62,8 @@ import numpy as np
 from ventorum.airfoil import airfoil
 from ventorum.bodies import SlenderBody
 from ventorum.bodies.aerodynamics import interference_factors
-from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
-from ventorum.panel3d.body_mesh import mesh_body
+from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
+from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, mesh_body
 from ventorum.panel3d.junction import JUNCTION_RING_GROWTH, _build_wing_body, _mirror_wing_body
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.post import (
@@ -70,9 +74,10 @@ from ventorum.panel3d.post import (
 )
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.panel3d.wake import BODY_TRACE_POINTS
+from ventorum.solvers.panel3d import _DEFAULT_N_CHORD
 
-LENGTH, RADIUS, CHORD, X_LE = 8.0, 0.5, 1.0, 3.5
-X_TE, X_QC, X_REF = X_LE + CHORD, X_LE + 0.25 * CHORD, 0.5 * LENGTH
+LENGTH, RADIUS, C_REF = 8.0, 0.5, 1.0
+X_REF = 0.5 * LENGTH
 S_REF = 6.0
 SPEED, DENSITY = 30.0, 1.225
 WAKE_LENGTH = 50.0
@@ -80,27 +85,61 @@ TAUS = {"0.1": 0.1, "1/6": 1.0 / 6.0, "0.2": 0.2, "0.3": 0.3}
 ALPHAS = (0.0, 2.0, 4.0, 6.0, 8.0)
 #: Default levels: two working levels and one finer level for the convergence.
 LEVELS = (3, 4, 6)
+#: Mesh name of the panel counts of a default analysis.
+DEFAULT = "default"
 
 
-def body() -> SlenderBody:
-    """Return the spheroid body [m]."""
-    return SlenderBody(name="Body", x=[0.0, 0.5 * LENGTH, LENGTH], width=[0.0, 2.0 * RADIUS, 0.0],
-                       height=[0.0, 2.0 * RADIUS, 0.0], profile="spheroid")
+@dataclasses.dataclass(frozen=True)
+class Shape:
+    """A body of revolution of radius ``RADIUS`` [m] with a mid wing that has straight edges and NACA 0012 sections.
+
+    Attributes
+    ----------
+    name : str
+        Name in the tables.
+    x_le, chord : float
+        Leading edge and chord of the wing in the plane y = 0 [m].
+    taper : float
+        Tip chord over the chord in the plane y = 0 [-].
+    sweep : float
+        Sweep of the leading edge [deg].
+    """
+
+    name: str
+    x_le: float
+    chord: float = 1.0
+    taper: float = 1.0
+    sweep: float = 0.0
+
+    def body(self) -> SlenderBody:
+        """Return the spheroid body [m]."""
+        return SlenderBody(name="Body", x=[0.0, 0.5 * LENGTH, LENGTH], width=[0.0, 2.0 * RADIUS, 0.0],
+                           height=[0.0, 2.0 * RADIUS, 0.0], profile="spheroid")
+
+    def wing(self, semi_span: float, inboard: float = 0.0) -> LiftingSurface:
+        """Return the wing with its semi-span [m], or its part outboard of y = *inboard* [m] joined at y = 0."""
+        t = inboard / semi_span
+        slope = math.tan(math.radians(self.sweep))
+        root = self.chord * (1.0 - t + t * self.taper)
+        return LiftingSurface(
+            name="Wing", semi_span=semi_span - inboard,
+            sections=[WingSection(y_frac=0.0, chord=root, x_le=0.0, shape="0012"),
+                      WingSection(y_frac=1.0, chord=self.chord * self.taper, x_le=slope * (semi_span - inboard),
+                                  shape="0012")],
+            is_symmetric=True, position=np.array([self.x_le + slope * inboard, 0.0, 0.0]),
+        )
 
 
-def wing(semi_span: float, x_le: float = X_LE) -> LiftingSurface:
-    """Return the rectangular NACA 0012 mid wing with its semi-span [m]."""
-    return LiftingSurface(
-        name="Wing", semi_span=semi_span,
-        sections=[WingSection(y_frac=0.0, chord=CHORD, shape="0012"),
-                  WingSection(y_frac=1.0, chord=CHORD, shape="0012")],
-        is_symmetric=True, position=np.array([x_le, 0.0, 0.0]),
-    )
+STRAIGHT = Shape("straight wing", 3.5)
+SWEPT = Shape("swept wing", 3.0, taper=0.5, sweep=30.0)
 
 
-def counts(level: int) -> dict:
-    """Return the panel counts of a mesh level [-]."""
-    return dict(n_rings=8 * level, n_circ=8 * level, n_chord=4 * level, n_span=3 * level)
+def counts(mesh: int | str) -> dict:
+    """Return the panel counts of a mesh level, or those of a default analysis for the name ``DEFAULT`` [-]."""
+    if mesh == DEFAULT:
+        return dict(n_rings=BODY_N_RINGS, n_circ=BODY_N_CIRC, n_chord=_DEFAULT_N_CHORD,
+                    n_span=SolverSettings().n_panels)
+    return dict(n_rings=8 * mesh, n_circ=8 * mesh, n_chord=4 * mesh, n_span=3 * mesh)
 
 
 def conditions() -> list[FlightCondition]:
@@ -110,7 +149,7 @@ def conditions() -> list[FlightCondition]:
 
 def _solver(mesh, semi_span: float, wake_length: float = WAKE_LENGTH) -> PanelSolver:
     """Return the panel solver of one mesh with the common reference values."""
-    return PanelSolver(mesh, S_ref=S_REF, b_ref=2.0 * semi_span, c_ref=CHORD, backend="numba",
+    return PanelSolver(mesh, S_ref=S_REF, b_ref=2.0 * semi_span, c_ref=C_REF, backend="numba",
                        ref_point=np.array([X_REF, 0.0, 0.0]), wake_length=wake_length)
 
 
@@ -143,7 +182,7 @@ def entries_across_the_side_line(solver, operator=None) -> int:
     coo = (solver._grad_op if operator is None else operator).tocoo()
     used = coo.data != 0.0
     row, col = coo.row[used] // 3, coo.col[used]
-    aft = (mesh.component == 1) & (centre[:, 0] > X_TE)
+    aft = (mesh.component == 1) & (centre[:, 0] > mesh.nodes[mesh.cut_edges[0, 0], 0])
     same_side = np.sign(centre[row, 1]) == np.sign(centre[col, 1])
     return int(np.count_nonzero(aft[row] & aft[col] & same_side & (centre[row, 2] * centre[col, 2] < 0.0)))
 
@@ -210,16 +249,23 @@ def balance_ratio(solver, result) -> float:
     return float(result.CD_pressure / (result.CDi_trefftz * math.cos(alpha) - (far - near) * math.sin(alpha)))
 
 
-def measure(level: int, tau: float, *, growth: float = JUNCTION_RING_GROWTH,
-            wake_length: float = WAKE_LENGTH) -> dict:
+def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: str | None = None,
+            growth: float = JUNCTION_RING_GROWTH, wake_length: float = WAKE_LENGTH) -> dict:
     """Solve the configuration, the joined exposed wing and the body alone on one mesh level.
+
+    The joined wing has the automatic spanwise spacing of a wing alone. For a
+    swept wing this puts narrow strips at its centre kink.
 
     Parameters
     ----------
-    level : int
-        Mesh level k [-] (see :func:`counts`).
+    level : int or str
+        Mesh level k [-], or the name of the default counts (see :func:`counts`).
     tau : float
         Body radius over the semi-span of the wing [-].
+    shape : Shape
+        Body and wing.
+    spacing : str or None
+        Spanwise spacing of the exposed wing. None is the automatic rule.
     growth : float
         Largest ratio of two neighbour ring steps of the body [-].
     wake_length : float
@@ -233,18 +279,18 @@ def measure(level: int, tau: float, *, growth: float = JUNCTION_RING_GROWTH,
     """
     n = counts(level)
     semi = RADIUS / tau
-    surface = wing(semi)
     coords = np.asarray(airfoil("0012").coords)
-    half, info = _build_wing_body(surface, coords, body(), n["n_chord"], n["n_span"], "cosine", None,
+    half, info = _build_wing_body(shape.wing(semi), coords, shape.body(), n["n_chord"], n["n_span"], "cosine", spacing,
                                   n["n_rings"], n["n_circ"], "cosine", growth)
     conds = conditions()
     solver = _solver(half, semi, wake_length)
     results = solver.solve_conditions(conds)
-    exposed = semi * (1.0 - float(info["eta_e"][0]))
-    joined = _solver(mesh_lifting_surface(wing(exposed), coords, n_chord=n["n_chord"], n_span=n["n_span"], half=True),
-                     exposed, wake_length)
+    side = semi * float(info["eta_e"][0])
+    joined = _solver(mesh_lifting_surface(shape.wing(semi, side), coords, n_chord=n["n_chord"], n_span=n["n_span"],
+                                          half=True), semi - side, wake_length)
     joined_results = joined.solve_conditions(conds)
-    alone = _solver(mesh_body(body(), n_circ=n["n_circ"], half=True, _stations=info["stations"]), semi, wake_length)
+    alone = _solver(mesh_body(shape.body(), n_circ=n["n_circ"], half=True, _stations=info["stations"]), semi,
+                    wake_length)
     alone_results = alone.solve_conditions(conds)
 
     alpha = np.radians(ALPHAS)
@@ -252,16 +298,21 @@ def measure(level: int, tau: float, *, growth: float = JUNCTION_RING_GROWTH,
     cm = np.array([r.Cm for r in results])
     cl_joined = np.array([r.CL for r in joined_results])
     names, kinds = ["Wing", "Body"], ["surface", "body"]
-    parts = [_component_loads(solver, r, names, kinds, X_QC) for r in results]
-    alone_cm = [_component_loads(alone, r, ["Body"], ["body"], X_QC)[0].Cm for r in alone_results]
+    x_qc = shape.x_le + 0.25 * shape.chord
+    parts = [_component_loads(solver, r, names, kinds, x_qc) for r in results]
+    alone_cm = [_component_loads(alone, r, ["Body"], ["body"], x_qc)[0].Cm for r in alone_results]
     pressure = 0.5 * DENSITY * SPEED**2 * S_REF
     k_wing, k_body = interference_factors(tau)
     root = (half.strip == 0) & (half.component == 0)
     jump = side_line_jump(solver, results[ALPHAS.index(4.0)])
+    # Beyond one chord behind the trailing edge, with the chord at the body side.
+    beyond = jump[:, 0] > half.nodes[half.cut_edges[0, 0], 0] + shape.wing(semi, side).sections[0].chord
     slope = float(np.sum(cl * alpha) / np.sum(alpha**2))
     lifting = slice(1, None)
     return {
-        "level": level, "tau": tau, "growth": growth, "n_panels": 2 * len(half.panels),
+        "level": level, "tau": tau, "shape": shape.name, "spacing": spacing or "automatic", "growth": growth,
+        "n_panels": 2 * len(half.panels), "root_strip": float((info["eta_e"][1] - info["eta_e"][0]) * semi),
+        "root_strip_ratio": float((info["eta_e"][1] - info["eta_e"][0]) * semi / (2.0 * math.pi * side / n["n_circ"])),
         "n_body_panels": 2 * int(np.sum(half.component == 1)), "n_rings": len(info["stations"]),
         "alpha": list(ALPHAS), "CL": cl.tolist(), "CL_joined": cl_joined.tolist(),
         "edges": edge_counts(_mirror_wing_body(half)),
@@ -271,8 +322,8 @@ def measure(level: int, tau: float, *, growth: float = JUNCTION_RING_GROWTH,
             solver._full_geom.normal, solver._full_geom.area, solver._full_mesh.wake_edges,
             kinds=solver._full_mesh.kind)),
         "jump_first": float(abs(jump[0, 1] - 1.0)), "jump_first_line": float(abs(jump[0, 2] - 1.0)),
-        "jump_aft": float(np.max(np.abs(jump[jump[:, 0] > X_TE + CHORD, 1] - 1.0))),
-        "jump_aft_line": float(np.max(np.abs(jump[jump[:, 0] > X_TE + CHORD, 2] - 1.0))),
+        "jump_aft": float(np.max(np.abs(jump[beyond, 1] - 1.0))),
+        "jump_aft_line": float(np.max(np.abs(jump[beyond, 2] - 1.0))),
         "cp_min_body": [float(np.min(r.cp[half.component == 1])) for r in results],
         "cp_min_root": [float(np.min(r.cp[root])) for r in results],
         "linearity": float(cl[4] / (4.0 * cl[1])), "linearity_joined": float(cl_joined[4] / (4.0 * cl_joined[1])),
@@ -288,7 +339,7 @@ def measure(level: int, tau: float, *, growth: float = JUNCTION_RING_GROWTH,
         "body_axial": [float(p[1].force[0] / pressure / r.CDi_trefftz) for p, r in zip(parts[1:], results[1:])],
         "strip_sum": [float(strip_sum(half, r.mu_w)[0] / r.CDi_trefftz - 1.0) for r in results[1:]],
         "CL_alpha": float(np.polyfit(alpha, cl, 1)[0]),
-        "x_np": float(X_REF - CHORD * np.polyfit(cl, cm, 1)[0]),
+        "x_np": float(X_REF - C_REF * np.polyfit(cl, cm, 1)[0]),
         "body_moment": float(np.polyfit(alpha, [p[1].Cm for p in parts], 1)[0] - np.polyfit(alpha, alone_cm, 1)[0]),
         "alone_CL": float(alone_results[-1].CL),
     }
@@ -490,16 +541,55 @@ def growth_table(levels=(4, 6), growths=(1.5, 2.0, 3.0, 1e9), tau: float = 1.0 /
     return "\n".join(lines), rows
 
 
+def root_strip_table(meshes=(3, 4, 6, DEFAULT), taus=("0.1", "1/6", "0.2"),
+                     spacings=(None, "cosine", "half-cosine")) -> tuple[str, list[dict]]:
+    """Return the effect of the width of the root strip as Markdown, and its rows.
+
+    The rows are those of the checks 2a, 2b and 6a of the acceptance table,
+    for a straight and a swept wing on the spheroid. An excess over the limit
+    of the check has the mark (over). The checks 2a and 2b hold from level 4.
+    """
+    at4, at8 = ALPHAS.index(4.0) - 1, ALPHAS.index(8.0) - 1
+    lines = [
+        "| wing | r/s | mesh | spacing | root strip [mm] | root strip / body panel | jump first / aft [%] "
+        "| near / Trefftz minus the joined wing at 4 / 8 deg | lift slope [1/rad] | x_np [m] |",
+        "| " + " | ".join(["---"] * 10) + " |",
+    ]
+    rows = []
+
+    def mark(value: float, limit: float, digits: int, checked: bool = True, scale: float = 1.0) -> str:
+        """Return a value with the mark (over) above its limit."""
+        return f"{scale * value:.{digits}f}" + (" (over)" if checked and abs(value) > limit else "")
+
+    for shape in (STRAIGHT, SWEPT):
+        for name in taus:
+            for mesh in meshes:
+                for spacing in spacings:
+                    r = measure(mesh, TAUS[name], shape=shape, spacing=spacing)
+                    rows.append(r)
+                    fine = mesh == DEFAULT or mesh >= 4
+                    gap = [r["near"][i] - r["near_joined"][i] for i in (at4, at8)]
+                    lines.append(
+                        f"| {shape.name} | {name} | {mesh if mesh == DEFAULT else f'level {mesh}'} | {r['spacing']} "
+                        f"| {1e3 * r['root_strip']:.1f} | {r['root_strip_ratio']:.3f} "
+                        f"| {mark(r['jump_first'], 0.04, 2, fine, 100.0)} / {mark(r['jump_aft'], 0.015, 2, fine, 100.0)} "
+                        f"| {mark(gap[0], 0.2, 3)} / {mark(gap[1], 0.2, 3)} | {r['CL_alpha']:.4f} | {r['x_np']:.4f} |"
+                    )
+                    print(lines[-1], file=sys.stderr, flush=True)
+    return "\n".join(lines), rows
+
+
 def main(argv=None) -> int:
     """Run the measurement, print the tables and return the exit code."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--levels", type=int, nargs="+", default=list(LEVELS), help="mesh levels k")
     parser.add_argument("--taus", nargs="+", default=list(TAUS), choices=list(TAUS), help="body radius over semi-span")
     parser.add_argument("--growth-table", action="store_true", help="measure the ring grading only")
+    parser.add_argument("--root-strip-table", action="store_true", help="measure the root strip of the wing only")
     parser.add_argument("--data", type=Path, help="JSON file with finished cases: read, extended and written")
     args = parser.parse_args(argv)
-    if args.growth_table:
-        text, _ = growth_table()
+    if args.growth_table or args.root_strip_table:
+        text, _ = growth_table() if args.growth_table else root_strip_table()
         print(text)
         return 0
     rows = json.loads(args.data.read_text()) if args.data and args.data.exists() else []

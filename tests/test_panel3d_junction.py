@@ -8,7 +8,17 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from test_panel3d_junction_mesh import _LEVELS, _RADIUS, _coords, _edges, _loop, _mesh, _swept_wing, _wing
+from test_panel3d_junction_mesh import (
+    _LEVELS,
+    _RADIUS,
+    _coords,
+    _edges,
+    _highly_swept_wing,
+    _loop,
+    _mesh,
+    _swept_wing,
+    _wing,
+)
 
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.panel3d.post import (
@@ -477,6 +487,43 @@ def test_body_doublet_jump_equals_the_root_wake_strength():
     ratio = np.array(ratio)
     assert abs(ratio[0, 0] - 1.0) < 0.04
     assert np.all(np.abs(ratio[ratio[:, 1] > 5.5, 0] - 1.0) < 0.015)
+
+
+def test_jump_behind_a_swept_wing_with_many_strips_equals_the_root_wake_strength():
+    """With the 80 strips of a default analysis, the body jump beyond one chord is within the limit of 1.5 %.
+
+    The cosine spacing of a swept wing gives a root strip of less than 2 mm
+    beside a body panel of 98 mm. The jump is then outside this limit, and
+    the root strip loses a part of its circulation.
+    """
+    surface = _highly_swept_wing()
+    counts = dict(half=True, n_chord=6, n_span=80, n_rings=32, n_circ=32)
+    error, strength = {}, {}
+    for spacing in (None, "cosine"):
+        solver = _solver(_mesh(surface, spacing=spacing, **counts))
+        result = solver.solve(_condition(4.0))
+        owners, _ = _edges(solver.mesh.panels)
+        root = _root_strips(solver)[0][0]
+        x_te = solver.mesh.nodes[solver.mesh.cut_edges[0, 0], 0]
+        ratio = []
+        for a, b in np.asarray(solver.mesh.cut_edges)[:-1].tolist():
+            low, up = sorted(owners[(min(a, b), max(a, b))], key=lambda p: solver.centroids[p, 2])
+            if solver.centroids[up, 0] > x_te + 1.3:
+                ratio.append((result.mu[up] - result.mu[low]) / result.mu_w[root])
+        error[spacing] = np.max(np.abs(np.array(ratio) - 1.0))
+        strength[spacing] = abs(result.mu_w[root])
+    assert error[None] < 0.011
+    # A given cosine spacing is used as it is.
+    assert error["cosine"] > 0.015 and strength["cosine"] < 0.98 * strength[None]
+
+
+def test_swept_wing_ahead_of_the_widest_section_can_have_many_strips():
+    """The wake of the wide root strip stays clear of a body that still grows a little behind the wing."""
+    surface = _highly_swept_wing(1.0 / 6.0, x_le=2.0, sweep_deg=30.0)
+    counts = dict(half=True, n_chord=6, n_span=80, n_rings=32, n_circ=32)
+    assert _solver(_mesh(surface, **counts)).solve(_condition(4.0)).CL > 0.0
+    with pytest.raises(ValidityError, match="wake of the wing enters the body"):
+        _solver(_mesh(surface, spacing="cosine", **counts)).solve(_condition(4.0))
 
 
 def test_wake_that_enters_a_body_behind_the_wing_is_refused():

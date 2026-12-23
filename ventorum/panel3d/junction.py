@@ -30,7 +30,22 @@ enters the body again outboard of this point is refused: the mesh has only one
 junction on each side. The exposed wing starts at the outermost junction node.
 Its spanwise stations are those of a wing with the span of the exposed part,
 so a strip has the same width as on the two exposed halves joined without the
-body.
+body, except when the root strip would be too narrow (next section).
+
+Width of the root strip
+-----------------------
+The automatic spacing of a swept wing puts narrow strips at the root, because
+the two halves of a wing alone meet there at a kink. On a body the two halves
+do not meet. The doublet of the body is constant on each panel, so a root strip
+that is much narrower than the body panel beside it gets a wrong strength: the
+jump of the body doublet behind the wing then differs from the strength of the
+root wake, and the lift is too low. So the automatic spacing keeps the
+clustered strips only while the root strip is at least
+``JUNCTION_ROOT_STRIP_LIMIT`` times the width of the body panel beside it, as on
+a coarse mesh. Below this limit the exposed wing has the half-cosine stations,
+which are wide at the root and narrow at the tip. A spacing rule that the
+caller gives is used as it is. validation/panel3d_wing_body.py measures both
+rules (option --root-strip-table).
 
 Body rings
 ----------
@@ -90,12 +105,23 @@ from ventorum.panel3d.mesh import (
     mesh_lifting_surface,
 )
 
-__all__ = ["JUNCTION_RING_GROWTH", "check_junction", "mesh_wing_body"]
+__all__ = ["JUNCTION_RING_GROWTH", "JUNCTION_ROOT_STRIP_LIMIT", "check_junction", "mesh_wing_body"]
 
 #: Largest ratio [-] of two neighbour ring steps of the body next to the root
 #: chord. A smaller ratio gives more rings. validation/panel3d_wing_body.py
 #: measures the effect of the ratio on the loads.
 JUNCTION_RING_GROWTH = 2.0
+
+#: Smallest width of the root strip over the width of the body panel beside it
+#: [-] for which the automatic spacing keeps strips that are clustered at the
+#: root. Below it the exposed wing gets the half-cosine spacing. A mesh choice
+#: from the measurements of validation/panel3d_wing_body.py (option
+#: --root-strip-table): with this value the jump of the body doublet and the
+#: near-field drag of a swept wing are inside the limits of the acceptance table
+#: on the coarse levels, on the fine level and at the counts of a default
+#: analysis. The joined exposed wing, the reference of the drag check, needs the
+#: clustered strips at its centre kink on a coarse mesh.
+JUNCTION_ROOT_STRIP_LIMIT = 0.25
 
 #: Largest height of the root section over the local body diameter [-]. At
 #: this limit the arc of the body above the section still spans 120 deg, so
@@ -453,12 +479,16 @@ def _graded_distances(distance: np.ndarray, keep: np.ndarray, first: float, grow
     return np.asarray(out, dtype=float)
 
 
-def _exposed_stations(surface, eta_root: float, n_span: int, spacing: str | None) -> tuple[np.ndarray, np.ndarray]:
+def _exposed_stations(surface, eta_root: float, n_span: int, spacing: str | None,
+                      body_panel: float) -> tuple[np.ndarray, np.ndarray]:
     """Return the span fractions [-] of the strip edges and control points of the exposed half wing.
 
     The spacing rule acts on the exposed part: the stations are those of a
     wing with the sections of the exposed part. The rule keeps a planform
-    kink and a control limit on a strip edge, as on a wing alone.
+    kink and a control limit on a strip edge, as on a wing alone. The
+    automatic rule changes to half-cosine when the root strip is narrower
+    than ``JUNCTION_ROOT_STRIP_LIMIT`` times *body_panel*, the width [m] of
+    the body panel beside it (see the module notes).
     """
     scale = 1.0 - eta_root
     order = sorted(surface.sections, key=lambda s: float(s.y_frac))
@@ -489,6 +519,9 @@ def _exposed_stations(surface, eta_root: float, n_span: int, spacing: str | None
     exposed.controls = controls
     rule = surface.spacing if surface.spacing is not None else spacing
     edges, mids = _surface_eta(exposed, n_span, resolve_spacing(rule, surface, "vlm"))
+    automatic = (rule or "auto").lower() == "auto"
+    if automatic and float(edges[1]) * exposed.semi_span < JUNCTION_ROOT_STRIP_LIMIT * body_panel:
+        edges, mids = _surface_eta(exposed, n_span, "half-cosine")
     edges = eta_root + scale * np.asarray(edges, dtype=float)
     edges[0], edges[-1] = eta_root, 1.0
     return edges, eta_root + scale * np.asarray(mids, dtype=float)
@@ -552,7 +585,9 @@ def _build_wing_body(
         # The chord stations of the mesh are not those of the envelope check.
         raise _refusal(surface, body, [exc.reason()]) from None
     count = (int(surface.n_panels) if surface.n_panels is not None else 20) if n_span is None else int(n_span)
-    eta_e, eta_mid = _exposed_stations(surface, curve.eta_root, count, spacing)
+    # Widest body panel beside the root chord: the root section is nearly at the side of the body.
+    body_panel = 2.0 * math.pi * curve.eta_root * float(surface.semi_span) / n_circ
+    eta_e, eta_mid = _exposed_stations(surface, curve.eta_root, count, spacing, body_panel)
     wing = mesh_lifting_surface(
         surface, section_coords, n_chord=n_chord, chord_spacing=chord_spacing, tip="flat", half=True,
         n_span=count, spacing=spacing, _stations=(eta_e, eta_mid),
@@ -720,7 +755,8 @@ def mesh_wing_body(
         "cosine" (default) or "uniform" in x.
     spacing : str or None
         Spanwise spacing rule of the exposed half wing. None uses the
-        spacing of the surface when set, else the solver default.
+        spacing of the surface when set, else the automatic rule with the
+        limit on the width of the root strip (see the module notes).
     n_rings : int
         Axial base intervals of the body [-], as in
         :func:`ventorum.panel3d.body_mesh.mesh_body`. The rings at the root

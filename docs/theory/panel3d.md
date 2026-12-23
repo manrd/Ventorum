@@ -752,6 +752,12 @@ $$
 
 with $r$ the body radius [m] and $y$, $z$ measured from the body axis [m]. The wing panels start at these nodes, and the wing has no root cap. The body has no panel inside the root section. It has a ring of nodes at each chord station of the root, and on such a ring an upper and a lower arc end on the two junction nodes. Outside the root chord the rings are those of the body mesh. The chord stations are very close at the leading and the trailing edge, so the ring steps next to the root chord grow by a ratio of at most `JUNCTION_RING_GROWTH` until they reach the steps of the body stations. The trailing-edge node of the root is on the side meridian of the body.
 
+### Width of the root strip
+
+The spanwise strips of the exposed wing are those of a wing with the span of the exposed part. The automatic spacing of a swept wing puts narrow strips at the root, because the two halves of a wing alone meet there at a kink. On a body the two halves do not meet, and the kink is absent. The doublet of the body is constant on each panel, so a root strip that is much narrower than the body panel beside it gets a wrong strength: the jump of the body doublet behind the wing differs from the strength of the root wake, the lift is too low and the neutral point is too far forward. More strips alone make this worse.
+
+So the automatic spacing keeps the clustered strips only while the root strip is at least `JUNCTION_ROOT_STRIP_LIMIT` times as wide as the body panel beside it. This is the case on a coarse mesh. Below the limit the exposed wing has the half-cosine stations, which are wide at the root. A spacing rule that the caller gives is used as it is. The half-cosine stations also give a narrow root strip when there are very many of them. Then use more panels around the body: a body panel about as wide as the root strip is a good choice. `validation/panel3d_wing_body.py --root-strip-table` measures the effect for a straight and a swept wing.
+
 ### Jump line of the surface gradient
 
 The wake of the wing root lies against the body side from the trailing edge to the tail. The sheet separates the flow over the wing from the flow under it, so the doublet of the body surface jumps across this line by the strength of the root wake strip,
