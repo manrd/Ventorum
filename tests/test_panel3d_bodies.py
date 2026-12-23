@@ -927,8 +927,9 @@ def test_parity_wing_body_default_body_mesh_loads_are_unchanged():
     assert wing.Cm == pytest.approx(-0.09053336087072116, rel=1e-10, abs=1e-14)
     assert body.CL == pytest.approx(-0.003900117560674904, rel=1e-10, abs=1e-14)
     assert body.Cm == pytest.approx(0.07702276723748654, rel=1e-10, abs=1e-14)
+    # The roll and yaw moments are zero by symmetry: their round-off follows the size of the pitching moment.
     np.testing.assert_allclose(np.asarray(body.moment), [0.0, 169.8352017586578, 0.0],
-                               rtol=1e-10, atol=1e-12)
+                               rtol=1e-10, atol=1e-11)
 
 
 def test_body_alone_trust_does_not_depend_on_wing_settings():

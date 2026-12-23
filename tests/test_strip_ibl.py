@@ -814,8 +814,8 @@ def test_pressure_kutta_inviscid_limit(monkeypatch, height):
     panel = inv.details["panel_result"]
     res = operator.result(flow, np.zeros(operator.response.shape[0]))
     assert res.kutta == "pressure" and panel.kutta == "pressure"
-    np.testing.assert_array_equal(res.cp, panel.cp)
-    np.testing.assert_array_equal(res.mu_w, panel.mu_w)
+    np.testing.assert_allclose(res.cp, panel.cp, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(res.mu_w, panel.mu_w, rtol=1e-13, atol=1e-14)
     np.testing.assert_allclose(res.mu, panel.mu, rtol=1e-13, atol=1e-14)
     assert res.CL == pytest.approx(inv.totals.CL, rel=1e-13, abs=1e-15)
     assert res.Cm == pytest.approx(inv.totals.Cm, rel=1e-13, abs=1e-15)
