@@ -285,7 +285,10 @@ def on_gpu(clean_limit):
         pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
     old_dev, old_prec = gpu.get_device(), gpu._precision
     gpu.set_device("gpu")
+    # The tests count the bytes of the GPU data. An earlier test can leave data in each cache that
+    # gpu.release() empties (lattices, 3D panel solver, ring arrays, Tenuon handles): start with none.
     lattice_cache.clear()
+    gpu.release()
     yield
     gpu.release()
     lattice_cache.clear()
@@ -297,6 +300,28 @@ def _gpu_sweep(span: float = 5.0, n_panels: int = 20):
     res = vt.analyze_sweep(_wing(span), ALPHAS, solver="vlm", n_panels=n_panels, n_jobs=1)
     assert res[0].details["dispatch"]["device"] == "gpu"
     return res
+
+
+@pytest.mark.gpu
+def test_the_gpu_tests_start_without_the_gpu_data_of_an_earlier_test(request):
+    """The fixture of the GPU tests releases the data that an earlier test left in any GPU cache.
+
+    Regression: the fixture emptied the lattice cache only. A 3D panel solver
+    of an earlier test stayed in its own cache, so ``gpu.release()`` returned
+    more bytes than ``gpu.cache_bytes()``, which counts the lattices.
+    """
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(name="w", semi_span=2.0, sections=[
+        vt.WingSection(y_frac=0.0, chord=0.8, shape="0012"), vt.WingSection(y_frac=1.0, chord=0.5, shape="0012")])])
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=5, n_chord=6, panel_backend="gpu")
+    PanelMethodSolver().solve(aircraft, vt.FlightCondition(V_inf=30.0, alpha=0.05), settings)
+    assert panel_cache.cache_info()["device_bytes"] > 0
+    request.getfixturevalue("on_gpu")
+    assert gpu.release() == 0
 
 
 @pytest.mark.gpu

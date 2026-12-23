@@ -1004,6 +1004,22 @@ a minor version can change a public interface.
   set numpy for the whole process: a CPU solve of another thread ran on the
   slower numpy kernels during a check, and numpy could stay selected after
   it.
+- Ventorum-2D: a case setup outside a solver
+  (`ventorum.panel2d.viscous.prepare_case`) no longer changes the last bits
+  of a later free-air solve of the same section in the same process. The
+  setup factorized the inviscid matrix with all BLAS threads and left the
+  factors in the cache that the solvers use, and the solvers factorize on
+  one thread. The factorization of this cache now always uses one BLAS
+  thread. The results of the solvers do not change.
+- `validation/benchmark_suite.py` measures the Fourier solver again. The
+  solver refused the benchmark wing, whose quarter-chord line is swept, and
+  the script hid the error behind nan in each Fourier column. The Fourier
+  solver now gets a wing with the same chords and an unswept quarter-chord
+  line, and a solver that gives no time gets a line with its error.
+- The record and compare modes of `validation/perf_history.py` say that
+  `ventorum` cannot be imported when neither the tree under test nor the
+  Python installation has the package. Before, the child process stopped
+  with a traceback before it reached its import check.
 - The V1 viscous coupling of a vortex lattice with fixed control points no
   longer refuses a wing airfoil table with a falling lift curve. The
   coupling takes the lift law from the section polar, not from the section

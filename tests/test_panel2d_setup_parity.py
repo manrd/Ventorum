@@ -37,7 +37,7 @@ from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import influence as inf
 from ventorum.panel2d import solver as sv
 from ventorum.panel2d.solver import solve_inviscid
-from ventorum.panel2d.viscous import solve_viscous, solve_viscous_flapped
+from ventorum.panel2d.viscous import prepare_case, solve_viscous, solve_viscous_flapped
 
 ANGLES = [-4.0, 0.0, 4.0, 8.0]
 
@@ -368,6 +368,41 @@ def test_the_parity_does_not_depend_on_an_earlier_test():
         assert cp._free_air[key] is other
     with own_free_air_cache():
         assert changed.Cl != solve_viscous(coords, 4.0, 1e6).Cl
+
+
+def test_a_setup_outside_the_solver_keeps_the_bits_of_a_later_solve(monkeypatch):
+    """The free-air entry has the same bits from a setup outside the solver and from a solve.
+
+    Regression: ``prepare_case`` outside a solver factorized the matrix with all BLAS threads, and the
+    solvers factorize on one thread. The last bits of the two factors differ. The entry stays in the
+    cache of the process, so a later ``solve_viscous`` of the section gave another Cl (4e-15 here).
+    """
+    from ventorum.utils import parallel
+
+    ctl = parallel._blas_controller()
+    if ctl is None:
+        pytest.skip("threadpoolctl is not installed: the BLAS thread count cannot be set")
+    shape = AirfoilShape.naca("2412", n_points=161)
+    with own_free_air_cache():
+        fresh = _viscous_values(solve_viscous(shape, 4.0, 1e6))
+        (entry,) = cp._free_air.values()
+    threads = []
+    factor = scipy.linalg.lu_factor
+
+    def spy(matrix, *args, **kwargs):
+        threads.append(max(lib["num_threads"] for lib in ctl.info() if lib["user_api"] == "blas"))
+        return factor(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "lu_factor", spy)
+    with own_free_air_cache(), ctl.limit(limits=4, user_api="blas"):
+        prepare_case(shape, 4.0, 1e6, ncrit=9.0, xtr=(1.0, 1.0), height=None, height_reference="pivot",
+                     wake_length=1.0, n_wake=30)
+        (outside,) = cp._free_air.values()
+        assert threads == [1]
+        _assert_identical([*outside[0], outside[1]], [*entry[0], entry[1]])
+        _assert_identical(_viscous_values(solve_viscous(shape, 4.0, 1e6)), fresh)
+        (after,) = cp._free_air.values()
+        assert after is outside, "the solve must read the entry of the setup"
 
 
 @pytest.mark.slow

@@ -51,9 +51,17 @@ from typing import Any
 
 import numpy as np
 
-import ventorum as vt
-from ventorum import gpu
-from ventorum.utils.parallel import cpu_cores
+try:
+    import ventorum as vt
+    from ventorum import gpu
+    from ventorum.utils.parallel import cpu_cores
+except ImportError as exc:
+    if __name__ != "__main__":
+        raise
+    # A child process of the record or compare mode reports this text for its tree (see _child).
+    raise SystemExit(
+        f"error: ventorum cannot be imported: {exc}. Install the package, or set PYTHONPATH to its source tree."
+    ) from exc
 
 #: Root of the source tree that holds this script.
 REPO_ROOT = Path(__file__).resolve().parent.parent

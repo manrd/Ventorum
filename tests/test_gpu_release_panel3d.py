@@ -58,6 +58,9 @@ def _cuda_available() -> bool:
 def _clean_caches():
     lattice_cache.clear()
     panel_cache.clear_cache()
+    # The tests count the released bytes. An earlier test can leave other GPU data, for example the
+    # quadrature nodes of a harmonic wake solve or the panel handles of Tenuon.
+    gpu.release()
     yield
     gpu.release()
     lattice_cache.clear()

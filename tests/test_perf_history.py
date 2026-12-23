@@ -316,22 +316,56 @@ def test_compare_reports_unknown_workload_of_old_tree(monkeypatch):
     assert "unknown in tree A" in text
 
 
-def test_record_times_the_ventorum_of_its_own_tree(tmp_path, monkeypatch):
+#: Start code of a child process on a machine that has ventorum installed from another tree (this repository).
+_INSTALLED_FROM_ANOTHER_TREE = f"""\
+import sys
+
+sys.path.insert(0, {str(REPO_ROOT)!r})
+"""
+
+#: Start code of a child process on a machine without an installed ventorum.
+_NOT_INSTALLED = """\
+import sys
+
+
+class NoVentorum:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        if name == "ventorum":
+            raise ModuleNotFoundError("No module named 'ventorum'", name=name)
+        return None
+
+
+sys.meta_path.insert(0, NoVentorum)
+"""
+
+
+@pytest.mark.parametrize(("start_code", "reason"), [
+    pytest.param(_INSTALLED_FROM_ANOTHER_TREE, "not from the tree", id="installed_from_another_tree"),
+    pytest.param(_NOT_INSTALLED, "cannot be imported", id="not_installed"),
+])
+def test_record_times_the_ventorum_of_its_own_tree(tmp_path, monkeypatch, start_code, reason):
     """Record mode stops when the timed ventorum is not the tree of the git commit.
 
     Regression test: record mode timed the first ``ventorum`` on the import
     path (often an editable install of another tree) and recorded the git
-    commit of the tree that holds the script.
+    commit of the tree that holds the script. On a machine without an
+    installed ``ventorum`` the child process has no package at all, and the
+    message must say so. The test runs both cases on every machine: the
+    PYTHONPATH of the child is the fake tree, so Python runs the start code
+    in ``sitecustomize.py`` before the script.
     """
     fake = tmp_path / "fake_tree"
     fake.mkdir()
+    (fake / "sitecustomize.py").write_text(start_code, encoding="utf-8")
     monkeypatch.setattr(ph, "REPO_ROOT", fake)
     history = tmp_path / "history.jsonl"
     with pytest.raises(SystemExit) as exc:
         ph.main(["--history", str(history), "--tiny"])
     message = str(exc.value)
     assert "ventorum" in message
-    assert "not from the tree" in message or "cannot be imported" in message
+    assert reason in message
+    assert "Traceback" not in message
     assert str(fake) in message
     assert not history.exists()
 

@@ -45,6 +45,7 @@ from ventorum.panel2d.influence import (
     linear_vortex_velocity_influence,
     source_panel_velocity_influence,
 )
+from ventorum.utils.parallel import blas_single_thread
 
 __all__ = ["CouplingSystem", "build_coupling_system", "wake_spacing", "WakeGroundError"]
 
@@ -79,6 +80,12 @@ def _free_air_matrices(b, layout):
     hit of values that the Tenuon kernels computed marks a Tenuon kernel
     run, so the dispatch record of the result names Tenuon. An entry with
     an invalid LU factor is removed and an error names the matrix.
+
+    The cache is for the whole process, and the last bits of an LU
+    factorization depend on the number of BLAS threads. The factorization
+    therefore runs on one BLAS thread, as in the solvers. A setup outside a
+    solver (:func:`ventorum.panel2d.viscous.prepare_case`) then leaves the
+    same entry, and a later solve keeps its bits.
     """
     backend = sv._matrix_backend(b)
     key = (b.shape, b.tobytes(), sv._layout_key(layout), backend)
@@ -98,7 +105,8 @@ def _free_air_matrices(b, layout):
             return hit
     runs = _ktn.tenuon_run_count()
     A = sv._cached_system_matrix(b, layout) if _FAST else sv.system_matrix(b, layout, ground=False)
-    lu = scipy.linalg.lu_factor(A)
+    with blas_single_thread():
+        lu = scipy.linalg.lu_factor(A)
     sv.check_lu_pivots(lu[0], lu[1], _describe_section(b), base=0)
     out = (lu, sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
