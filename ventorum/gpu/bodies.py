@@ -332,18 +332,17 @@ class BodyFlow:
             scale = (rho * self.speed.square())[:, None, None, None]
             momentum = (scale * tensor(_added_area(body, stations)) * flow) @ frame[:, 1:].T
             # Integrate r cross dP by parts. The interval mean is exact
-            # for cubic momentum, including a change in centre slope.
-            nose, base = momentum[:, 0, 0], momentum[:, -1, -1]
+            # for cubic momentum, including a change in centre slope. There
+            # is no momentum ahead of the nose, as in isolated_loads.
+            force = momentum[:, -1, -1]
             mean = (momentum[:, :, 0] + 4 * momentum[:, :, 1] + momentum[:, :, 2]) / 6
             dr = tensor(np.outer(np.diff(x), axes[:, 0]) + np.outer(np.diff(z), axes[:, 2]))
             # The finite length changes the couple about the middle of the
             # body and not the force, as in isolated_loads.
-            couple = (torch.linalg.cross(tensor(offsets[-1] - centre).expand_as(base), base)
-                      - torch.linalg.cross(tensor(offsets[0] - centre).expand_as(nose), nose)
+            couple = (torch.linalg.cross(tensor(offsets[-1] - centre).expand_as(force), force)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
             lateral, vertical = _couple_factors(body)
             couple = lateral * couple + (vertical - lateral) * (couple @ frame[:, 1])[:, None] * frame[:, 1]
-            force = base - nose
             middle = tensor(origin + centre) - self.ref
             moment = couple + torch.linalg.cross(middle.expand_as(force), force)
             if self.normal is not None:

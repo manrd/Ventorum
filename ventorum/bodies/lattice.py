@@ -303,8 +303,8 @@ class _SurfaceField:
                 fineness=body.fineness(), section=float(np.max(body.height) / np.max(body.width)),
                 junctions=junctions, clears=bool(outer.clears.any()),
                 shared=any(shared[k] for k in np.flatnonzero(outer.carries)),
-                beside=bool(body.position[1] or body.roll or body.yaw),
-                open_end=body.separation_x is not None or bool(np.any(body.area(body.x[[0, -1]]) > 0.0))))
+                beside=bool(body.position[1] or body.roll or body.yaw), blunt_nose=bool(body.area(body.x[0]) > 0.0),
+                open_end=body.separation_x is not None or bool(body.area(body.x[-1]) > 0.0)))
         self._facts[main] = facts
         return facts
 

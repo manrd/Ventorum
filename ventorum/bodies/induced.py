@@ -250,8 +250,7 @@ def _level(body: SlenderBody, points: np.ndarray) -> np.ndarray:
 def _fraction(body: SlenderBody, points: np.ndarray) -> np.ndarray:
     """Return the distance of local points [m] from the centre of their section, divided by the radius in this direction [-].
 
-    It is exactly one on the skin. It is smaller for a point on the face of
-    an open end.
+    It is exactly one on the skin. It is smaller for a point on an end face.
     """
     a, b, _, _, centre = _section(body, points[:, 0])
     s = np.hypot(points[:, 1] / a, (points[:, 2] - centre) / b)
@@ -338,7 +337,9 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
     ``rho V sum((W1 - x_P W0) w)``. The rule is the midpoint rule on
     cosine-spaced cells with an edge at each joint of the body. The slope of
     the area comes from the areas at the cell edges. An open end or
-    ``separation_x`` adds the end terms of the integration by parts. If the
+    ``separation_x`` adds the end terms of the integration by parts. A first
+    station with a size is a solid front face. There is no momentum of the
+    added mass ahead of it, so its term has the step of the area only. If the
     shape of the section changes along the body, the added mass has the
     square of the local width (for a vertical stream) and not the area, as in
     :func:`ventorum.bodies.isolated_loads`.
@@ -363,7 +364,7 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
     edges = first + 0.5 * (last - first) * (1.0 - np.cos(np.linspace(0.0, np.pi, cells + 1)))
     edges[-1] = last
     edges = np.union1d(edges, body.x[(body.x > first) & (body.x < last)])
-    # The two last stations carry the end terms. They are zero at a pointed end.
+    # The two last stations carry the terms of the front face and of the end. They are zero at a pointed end.
     x = np.concatenate((0.5 * (edges[1:] + edges[:-1]), [first, last]))
     area = body.area(x)
     # The displaced area and the added mass of the doublets. The width sets the added mass for a vertical stream
@@ -374,7 +375,7 @@ def axis_rule(body: SlenderBody, cells: int = AXIS_CELLS) -> tuple[np.ndarray, n
         ratio = np.max(body.height) / np.max(body.width)
         doublet += (kz - k1) * c * c * (ratio * (np.pi / 4 * width * width) - area)
         doublet += (ky - k1) * s * s * (np.pi / 4 * height * height / ratio - area)
-    w0 = np.concatenate(((1.0 + k1) * np.diff(body.area(edges)), doublet[-2:] * [1.0, -1.0]))
+    w0 = np.concatenate(((1.0 + k1) * np.diff(body.area(edges)), [(1.0 + k1) * area[-2], -doublet[-1]]))
     w1 = doublet * np.concatenate((np.diff(edges), np.zeros(2))) + x * w0
     return np.column_stack((x, np.zeros_like(x), _section(body, x)[4])), np.column_stack((w0, w1))
 
@@ -406,7 +407,7 @@ class OuterVortices:
         Leg chains and strips of the panels, as in :class:`SurfaceVortices`.
     skin : numpy.ndarray
         Points where the cut panels leave the body [m], on the left, then on
-        the right. They are on the skin or on the face of an open end.
+        the right. They are on the skin or on an end face.
     left, right : numpy.ndarray
         Panels [-] of the left and the right skin points.
     whole : numpy.ndarray
@@ -532,9 +533,9 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
     of the body axis has one side only. *mean_chord* is the mean chord [m] of
     these surfaces. If the line does not enter the body, P is in the plane of
     the body axis, the section there has no width and K is one. If the line
-    leaves through the face of an open end, K changes from the value at the
-    rim to one at the centre: the half width has the fraction of the section
-    radius of P as a factor.
+    leaves through an end face, K changes from the value at the rim to one at
+    the centre: the half width has the fraction of the section radius of P as
+    a factor.
     """
     lateral, upward = _lateral(body, up, line)
     span = np.maximum(_spans(lateral, upward), extent)
@@ -734,11 +735,12 @@ def _distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarr
     return np.linalg.norm(arm - t[..., None] * line, axis=2)
 
 
-def _open_ends(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Return the centre and the radii of each open end in local axes [m], shape (3,) each.
+def _end_faces(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return the centre and the radii of the front face and of the open end in local axes [m], shape (3,) each.
 
-    The radius along the axis is the geometric mean of the two radii of the
-    section. An end that is an edge has half its length as each radius.
+    A pointed end has no face. The radius along the axis is the geometric
+    mean of the two radii of the section. An end that is an edge has half its
+    length as each radius.
     """
     ends = body.x[[0, -1]]
     a, b, _, _, centre = _section(body, ends)
@@ -749,9 +751,9 @@ def _open_ends(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
 
 
 def _end_core(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> np.ndarray:
-    """Return the factors of the wash of k segments at the m stations with each open end as their core, shape (k, m)."""
+    """Return the factors of the wash of k segments at the m stations with each end face as their core, shape (k, m)."""
     factor = np.ones((len(start), len(outer.points)))
-    for centre, radii in _open_ends(outer.body):
+    for centre, radii in _end_faces(outer.body):
         close = np.flatnonzero(np.abs(outer.points[:, 0] - centre[0]) < radii[0])
         s = _distance(outer.points[close] / radii, start / radii, end / radii)
         factor[:, close] = np.minimum(factor[:, close], s * s)
@@ -767,10 +769,10 @@ def _core_factors(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> t
     this core where it runs inside the body: in the flow, the body moves the
     leg outward to its skin. Without the core, the load of a body with its
     nose inside the chord of a swept surface does not converge with the
-    spanwise mesh. An open end of the body has a load in the wash at its
-    centre, and a bound vortex can pass close behind this point. So the end
-    section is the core of each vortex behind an open end, at the stations
-    within one radius of the end.
+    spanwise mesh. An end face of the body has a load in the wash at its
+    centre, and a bound vortex can pass close to this point outside the body.
+    So the end section is the core of each vortex near an end face, at the
+    stations within one radius of the face.
     """
     body, x, parts = outer.body, outer.points[:, 0], len(outer.gain)
     a, b, _, _, centre = _section(body, x)
@@ -786,7 +788,7 @@ def _core_factors(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> t
     leg &= (low[:, 2] < np.max(centre + b)) & (high[:, 2] > np.min(centre - b))
 
     near = leg.copy()
-    for point, radii in _open_ends(body):
+    for point, radii in _end_faces(body):
         near[:parts] |= _distance(point[None] / radii, start[:parts] / radii, end[:parts] / radii)[:, 0] < 2.0
     index = np.flatnonzero(near)
     leg, start, end = leg[index], start[index], end[index]
@@ -848,14 +850,13 @@ def _through_face(outer: OuterVortices, around: np.ndarray) -> np.ndarray:
 
     *around* has the sums of the wrapped vortices (:func:`_wrapped`): force
     [m] and moment about the local origin [m^2]. A swept row can leave the
-    body through the face of an open end, at the fraction s < 1 of the
-    section radius. A vortex on this face can go out to the rim and then
-    around the body, or straight to the plane of the body axis. The part s^2
-    takes the first path and the part 1 - s^2 the second one. So the load has
-    no step when the row changes to a row through the skin (s = 1), or to a
-    row behind the end (s = 0). A vortex on the face has the end section as
-    its core and the force of the stream (1 + k1) V, as the covered strip has
-    its lift there.
+    body through an end face, at the fraction s < 1 of the section radius. A
+    vortex on this face can go out to the rim and then around the body, or
+    straight to the plane of the body axis. The part s^2 takes the first path
+    and the part 1 - s^2 the second one. So the load has no step when the row
+    changes to a row through the skin (s = 1), or to a row outside the end
+    (s = 0). A vortex on the face has the end section as its core and the
+    force of the stream (1 + k1) V, as the covered strip has its lift there.
     """
     body, m = outer.body, len(outer.left)
     s = _fraction(body, outer.skin)

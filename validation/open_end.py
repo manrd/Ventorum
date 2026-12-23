@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Compare the loads of round bodies with an open end with a boundary solution.
+"""Compare the loads of round bodies with an open end or a flat front face with a boundary solution.
 
 Run from the repository root::
 
@@ -8,9 +8,9 @@ Run from the repository root::
 :func:`ventorum.bodies.isolated_loads` uses slender-body theory for a body
 alone in the stream. At an open end, or at a separation station, the force
 is the slender limit, and the finite-length factor ``k2 - k1`` acts on the
-moment about the middle of the body. This script solves the potential flow
-about the same bodies without a slender-body assumption and compares the
-loads.
+moment about the middle of the body. A flat front face has no transverse
+momentum ahead of it. This script solves the potential flow about the same
+bodies without a slender-body assumption and compares the loads.
 
 The boundary solution has sources on the skin, with a constant density along
 each conical panel and the control point at its middle. This is the base
@@ -26,9 +26,12 @@ the value in the table.
 
 Dead water is behind the end. Its model is a cylinder with the section of the
 end and a length of 20 diameters. The solution has no viscosity and no wake.
+The flow also stays on the body behind the sharp rim of a front face. A real
+flow separates there.
+
 The first row of the table is a closed spheroid. Its moment has a closed form
 (H. Lamb, Hydrodynamics, 1932, article 114), so this row shows the error of
-the boundary solution.
+the boundary solution. The last rows are bodies with a front face.
 """
 
 from __future__ import annotations
@@ -55,19 +58,23 @@ DEAD_WATER = 20.0
 
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(6)
 
-#: Bodies with a largest diameter of 1 m: the shape and the length of the nose, the length of the
-#: cylinder, the length of the conical tail and its end diameter [m]. The last value is the
-#: separation station divided by the length of a body with a pointed end.
+#: Bodies with a largest diameter of 1 m: the shape of the nose, the diameter of its front face, the
+#: length of the nose, the length of the cylinder, the length of the conical tail and its end diameter
+#: [m]. The last value is the separation station divided by the length of a body with a pointed end.
+#: A front face of 1 m is the flat end of a cylinder.
 BODIES = (
-    ("cone", 3.0, 0.0, 0.0, 1.0, None),
-    ("ogive", 2.5, 1.5, 0.0, 1.0, None),
-    ("ogive", 2.5, 3.5, 0.0, 1.0, None),
-    ("elliptic", 1.0, 5.0, 0.0, 1.0, None),
-    ("elliptic", 1.5, 8.5, 0.0, 1.0, None),
-    ("ogive", 2.0, 4.0, 2.0, 0.6, None),
-    ("elliptic", 1.5, 3.5, 2.0, 0.5, None),
-    ("elliptic", 1.0, 4.0, 3.0, 0.0, 0.6),
-    ("elliptic", 1.0, 4.0, 3.0, 0.0, 0.8),
+    ("cone", 0.0, 3.0, 0.0, 0.0, 1.0, None),
+    ("ogive", 0.0, 2.5, 1.5, 0.0, 1.0, None),
+    ("ogive", 0.0, 2.5, 3.5, 0.0, 1.0, None),
+    ("elliptic", 0.0, 1.0, 5.0, 0.0, 1.0, None),
+    ("elliptic", 0.0, 1.5, 8.5, 0.0, 1.0, None),
+    ("ogive", 0.0, 2.0, 4.0, 2.0, 0.6, None),
+    ("elliptic", 0.0, 1.5, 3.5, 2.0, 0.5, None),
+    ("elliptic", 0.0, 1.0, 4.0, 3.0, 0.0, 0.6),
+    ("elliptic", 0.0, 1.0, 4.0, 3.0, 0.0, 0.8),
+    ("ogive", 0.3, 2.0, 4.0, 0.0, 1.0, None),
+    ("cone", 0.6, 1.0, 7.0, 0.0, 1.0, None),
+    ("cone", 1.0, 1.0, 5.0, 0.0, 1.0, None),
 )
 
 
@@ -93,7 +100,8 @@ def ring_velocity(x, r, xi, rho) -> tuple[np.ndarray, np.ndarray]:
     # The square of the distance is c - d cos(angle).
     c, d = (x - xi) ** 2 + r**2 + rho**2, 2.0 * r * rho
     near, far = (x - xi) ** 2 + (r - rho) ** 2, c + d
-    first, second = ellipkm1(near / far), ellipe(2.0 * d / far)
+    # The parameter of the second integral can be above one by round-off.
+    first, second = ellipkm1(near / far), ellipe(np.minimum(2.0 * d / far, 1.0))
     root = np.sqrt(far)
     # Integrals of cos(k angle) / distance and of cos(k angle) / distance^3.
     i0, j0 = 4.0 * first / root, 4.0 * second / (near * root)
@@ -178,13 +186,16 @@ def _cosine(start: float, end: float, n: int) -> np.ndarray:
     return start + 0.5 * (end - start) * (1.0 - np.cos(np.linspace(0.0, math.pi, n + 1)))
 
 
-def meridian(shape: str, nose: float, middle: float, tail: float, end: float, mesh: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return the nodes of a body with a largest diameter of 1 m.
+def meridian(shape: str, front: float, nose: float, middle: float, tail: float, end: float,
+             mesh: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the nodes of the skin of a body with a largest diameter of 1 m, without its front face.
 
     Parameters
     ----------
     shape : {"cone", "ogive", "elliptic"}
         Shape of the nose. The ogive is a circular arc with the slope zero at its base.
+    front : float
+        Diameter of the front face [m]. The nose grows from this diameter with the same shape.
     nose, middle, tail : float
         Lengths of the nose, of the cylinder and of the conical tail [m].
     end : float
@@ -207,6 +218,7 @@ def meridian(shape: str, nose: float, middle: float, tail: float, end: float, me
     else:
         r = 0.5 * np.sqrt((1.0 - u) * (1.0 + u))
     r[0] = 0.0
+    r = 0.5 * front + (1.0 - front) * r
     if middle:
         x = np.append(x, _cosine(nose, nose + middle, 4 * mesh)[1:])
         r = np.append(r, np.full(4 * mesh, 0.5))
@@ -215,6 +227,12 @@ def meridian(shape: str, nose: float, middle: float, tail: float, end: float, me
         x = np.append(x, nose + middle + tail * stations)
         r = np.append(r, 0.5 + 0.5 * (end - 1.0) * stations)
     return x, r
+
+
+def with_front_face(x: np.ndarray, r: np.ndarray, mesh: int) -> tuple[np.ndarray, np.ndarray]:
+    """Add a flat face between the axis and the first node. A pointed nose stays the same."""
+    radii = _cosine(0.0, r[0], 2 * mesh)[:-1] if r[0] > 0.0 else r[:0]
+    return np.concatenate((np.full(len(radii), x[0]), x)), np.concatenate((radii, r))
 
 
 def with_dead_water(x: np.ndarray, r: np.ndarray, mesh: int, length: float = DEAD_WATER) -> tuple[np.ndarray, np.ndarray]:
@@ -244,6 +262,7 @@ def boundary_loads(row: tuple, mesh: int = MESH, length: float = DEAD_WATER) -> 
             cut = station * x[-1]
             keep = x < cut - 1e-9
             x, r = np.append(x[keep], cut), np.append(r[keep], np.interp(cut, x, r))
+        x, r = with_front_face(x, r, count)
         return end_loads(*with_dead_water(x, r, count, length), len(x) - 1)
 
     return _extrapolated(load, mesh)
@@ -279,12 +298,15 @@ def compare(bodies: tuple = BODIES, mesh: int = MESH) -> list[dict]:
     closed = SlenderBody([-4.0, 0.0, 4.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], profile="spheroid")
     rows = [record("closed spheroid", closed, _extrapolated(spheroid, mesh), math.nan)]
     for row in bodies:
-        shape, nose, middle, tail, end, station = row
-        x, r = meridian(shape, nose, middle, tail, end, 2 * mesh)
+        shape, front, nose, middle, tail, end, station = row
+        x, r = meridian(*row[:-1], 2 * mesh)
         cut = None if station is None else station * x[-1]
-        parts = [f"{shape} nose {nose:g}"]
-        if middle:
-            parts.append(f"cylinder {middle:g}")
+        parts = [f"front face {front:g} D"] if front else []
+        if front < 1.0:
+            parts.append(f"{shape} nose {nose:g}")
+        cylinder = middle if front < 1.0 else nose + middle
+        if cylinder:
+            parts.append(f"cylinder {cylinder:g}")
         if tail:
             parts.append(f"conical tail {tail:g} to {end:g} D" if end else f"pointed tail {tail:g}")
         if cut is not None:

@@ -8,7 +8,8 @@ at the wing roots.
 
 Give the local nose-to-tail stations, full widths and full heights in m.
 The body has elliptic sections. A zero width and height at each end
-close the body.
+close the body. A first station with a size is a solid front face, and a
+last station with a size is an open end.
 
 ```python
 import numpy as np
@@ -193,9 +194,9 @@ including when it checks the final surface mesh.
   pressure of the stream, so there is no base drag. The lift is too large if
   the end is directly behind a short nose, and too small behind a tail that
   becomes thinner toward the end.
-- Give the nose a first station with zero width and zero height. A first
-  station with a size is an open end too, and the model has no front face.
-  So the lift of a body with a blunt nose is too small.
+- A first station with a size is a solid front face with attached flow
+  behind it. A real flow separates at a sharp rim, and the model does not
+  have this effect. See [blunt nose](../theory/bodies.md#blunt-nose).
 - The body is inviscid. The model does not predict afterbody separation,
   apply body wash to the wing or add an induced drag term for the body.
   The tail circulation can change the induced drag. Span efficiency

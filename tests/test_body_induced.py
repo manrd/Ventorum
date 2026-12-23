@@ -87,12 +87,16 @@ def test_uniform_upwash_gives_the_munk_moment():
 
 @pytest.mark.parametrize("roll", [0.0, 0.4])
 def test_uniform_upwash_on_sections_that_change_along_the_body(roll):
-    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area."""
+    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area.
+
+    A closed body has no force, also with a blunt front face.
+    """
     from ventorum.bodies import isolated_loads
 
     condition = vt.FlightCondition(alpha=1e-4)
-    for height in ([0.0, 1.0, 0.35, 0.0], [0.0, 0.35, 1.0, 0.0], [0.0, 0.6, 0.6, 0.0]):
-        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [0.0, 1.0, 0.8, 0.0], height, roll=roll)
+    for front, height in ((0.0, [0.0, 1.0, 0.35, 0.0]), (0.0, [0.0, 0.35, 1.0, 0.0]), (0.0, [0.0, 0.6, 0.6, 0.0]),
+                          (0.7, [0.4, 1.0, 0.35, 0.0]), (0.7, [0.0, 0.6, 0.6, 0.0]), (0.0, [0.5, 1.0, 1.0, 0.0])):
+        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [front, 1.0, 0.8, 0.0], height, roll=roll)
         weights = induced.axis_rule(body, 1000)[1]
         isolated = isolated_loads(body, condition, 1.0, 1.0, 1.0).moment[1]
         assert abs(weights[:, 0].sum()) < 1e-14
@@ -130,13 +134,46 @@ def test_fuselage_with_a_flat_or_a_thin_rear_below_a_wing(width, height):
     assert value == pytest.approx(reference, abs=0.03)
 
 
+@pytest.mark.slow
+def test_blunt_nose_below_a_wing():
+    """The moment in the field of a wing is within 0.015 per rad of the 3D panel solver.
+
+    The panel solver refuses a flat nose with a wing, so its body has a
+    short elliptic cap on the front face. With the momentum of the front face
+    as at an open end, the difference is 0.02.
+    """
+    angle = np.linspace(0.0, 0.5 * np.pi, 9)
+    x = np.concatenate(([0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0], 5.0 + 3.0 * np.sin(angle[1:]))) - 2.0
+    size = np.concatenate(([0.6, 0.8, 1.0, 1.0, 1.0, 1.0, 1.0], np.cos(angle[1:])))
+    size[-1] = 0.0
+    cap = np.concatenate((-2.0 - 0.15 * np.cos(angle[:-1]), x)), np.concatenate((0.6 * np.sin(angle[:-1]), size))
+    wing = vt.LiftingSurface(name="Wing", semi_span=3.0, position=np.array([0.0, 0.0, 1.0]),
+                             sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])
+    panel = vt.SolverSettings(solver_type="panel3d", n_panels=14, n_chord=16, panel_body_n_rings=20, panel_body_n_circ=24)
+
+    def slope(surfaces, body, settings, pick):
+        aircraft = vt.Aircraft(surfaces=surfaces, bodies=[body], S_ref=6.0, b_ref=6.0, c_ref=1.0,
+                               ref_point=np.array([0.25, 0.0, 0.0]))
+        low, high = (pick(vt.analyze(aircraft, vt.FlightCondition(alpha=a), settings)) for a in (-0.05, 0.05))
+        return np.array([high.CL - low.CL, high.Cm - low.Cm]) / 0.1
+
+    def pressure(result):
+        return next(load for load in result.details["component_loads"] if load.kind == "body")
+
+    capped = SlenderBody(cap[0], cap[1], cap[1])
+    reference = slope([wing], capped, panel, pressure) - slope([], capped, panel, pressure)
+    lift, moment = slope([wing], SlenderBody(x, size, size), _settings(), lambda result: result.details["body_induced_loads"][0])
+    assert lift == pytest.approx(reference[0], abs=0.005) and moment == pytest.approx(reference[1], abs=0.015)
+
+
 @pytest.mark.parametrize("profile", ["spheroid", "linear"])
 @pytest.mark.parametrize("end", [None, 1.5])
 def test_open_ends_match_the_momentum_flux(profile, end):
     """The end terms give the load of the two-term model on the part ahead of the base.
 
     Integrate the load per unit length for a quadratic upwash directly. The
-    square of the local width sets the added mass.
+    square of the local width sets the added mass. The linear body has a
+    solid front face: the momentum starts there in one step.
     """
     if profile == "spheroid":
         body = _spheroid(0.4, 0.5, 3.0, separation_x=end)
@@ -163,10 +200,29 @@ def test_open_ends_match_the_momentum_flux(profile, end):
         load = (kz - k1) * (change * w + added * slope) + (1.0 + k1) * body.area(x) * slope
         force += 0.5 * (b - a) * weight @ load
         moment -= 0.5 * (b - a) * weight @ (x * load)
+    start = (kz - k1) * np.max(body.height) / np.max(body.width) * np.pi / 4.0 * body.width[0]**2 * upwash(body.x[0])[0]
+    force, moment = force + start, moment - body.x[0] * start
     points, weights = induced.axis_rule(body, 2000)
     w = upwash(points[:, 0])[0]
     assert -weights[:, 0] @ w == pytest.approx(force, rel=1e-5)
     assert weights[:, 1] @ w == pytest.approx(moment, rel=1e-5)
+
+
+@pytest.mark.parametrize("front", [(0.6, 0.6), (0.5, 0.3), (0.6, 0.0), (0.0, 0.5)])
+@pytest.mark.parametrize("crosses, height", [(True, 0.1), (False, 0.9)])
+def test_blunt_front_is_the_limit_of_a_short_nose(front, crosses, height):
+    """A solid front face has no transverse momentum ahead of it, in the field of the vortices and of their images."""
+    lattice, gamma = _solve(_wing(height=height))
+    plane, loads = GroundPlane([0.0, 0.0, 1.0], -2.0), []
+    for step in (0.0, 1e-7):
+        x, sizes = [-3.0, -1.5, 2.0, 5.0], [[size, 1.0, 1.0, 0.4] for size in front]
+        if step:
+            x, sizes = [x[0] - step, *x], [[0.0, *size] for size in sizes]
+        outer = _outer(SlenderBody(x, *sizes, roll=0.2), lattice, [crosses])
+        rows = induced.direct_rows(outer), induced.image_rows(outer, plane)
+        loads.append([value @ gamma for row in rows for value in (row.force, row.moment)])
+    assert np.count_nonzero(loads[0]) == (2 if crosses else 4)
+    np.testing.assert_allclose(loads[0], loads[1], rtol=1e-6)
 
 
 # --- vortex field ------------------------------------------------------------
@@ -1150,6 +1206,10 @@ def test_notes_name_each_value_outside_the_comparison():
     assert outside(bodies=[_spheroid(0.5, 0.25, position=[0.0, 0.4, 0.0])]).startswith("a body beside the plane")
     assert outside(bodies=[_spheroid(0.5, 0.25, yaw=0.02)]).startswith("a body beside the plane")
     assert outside(bodies=[_spheroid(0.5, 0.25, separation_x=3.0)]) == "an open end or a separation station."
+    for front, end, expected in ((0.5, 0.0, "a blunt nose."), (0.0, 0.5, "an open end or a separation station."),
+                                 (0.5, 0.5, "a blunt nose; an open end or a separation station.")):
+        sizes = [front, 1.0, 1.0, end]
+        assert outside(bodies=[SlenderBody([-3.0, -1.0, 1.5, 4.0], sizes, sizes)]) == expected
     long_nose = SlenderBody([-7.0, 0.0, 1.0, 4.0], [0.0, 1.6, 1.6, 0.0], [0.0, 1.6, 1.6, 0.0])
     assert outside(bodies=[long_nose]) == "a long nose and a short tail at 'Wing' with a large body radius."
     pod = SlenderBody([0.5, 2.5, 7.0], [0.0, 0.9, 0.0], [0.0, 0.9, 0.0])

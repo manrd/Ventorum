@@ -2597,10 +2597,11 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
         One mapping per body: ``name``; ``fineness`` and ``section`` (height
         over width) [-]; ``beside`` (not on the plane of symmetry, or with
         roll or yaw), ``shared`` (another body on the same surface),
-        ``open_end`` (an open end or a separation station) and ``clears`` (a
-        surface clears the body) as bool; ``clearance`` [m] above the ground
-        or None; and ``junctions``, one mapping per surface that crosses the
-        body: ``surface`` (name), ``main`` (True for the main wing),
+        ``blunt_nose`` (a front face with an area), ``open_end`` (an open end
+        or a separation station) and ``clears`` (a surface clears the body)
+        as bool; ``clearance`` [m] above the ground or None; and
+        ``junctions``, one mapping per surface that crosses the body:
+        ``surface`` (name), ``main`` (True for the main wing),
         ``aspect`` (aspect ratio), ``radius`` and ``height`` [-], ``chord``
         [m], ``nose`` and ``tail`` (lengths from the middle of the chord
         [m]), ``ahead`` (part of the body length ahead of the quarter chord
@@ -2648,7 +2649,7 @@ def _body_field_notes(facts: Sequence[Mapping[str, Any]], *, lateral: bool = Fal
                     f"{_BODY_FIELD_PREFIX}: [{name}] is mostly ahead of {surface} at a ground clearance of {gap:.2g} "
                     "chords. There the pitching moment of this load can be about 40 % too small.")
         for key, label in (("beside", "a body beside the plane of symmetry, with roll or with yaw"),
-                           ("shared", "more than one body on one surface"),
+                           ("shared", "more than one body on one surface"), ("blunt_nose", "a blunt nose"),
                            ("open_end", "an open end or a separation station")):
             if body[key]:
                 items.append(label)

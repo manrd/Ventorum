@@ -147,7 +147,9 @@ def isolated_loads(
     The force is the flux of cross momentum through the end of the body, or
     through the separation station. The cross flow at an end far from the
     nose is two-dimensional, so the finite length does not change the force.
-    A closed body has no force. The finite length changes the couple about
+    A closed body has no force. A first station with a size is a solid front
+    face. There is no momentum ahead of it, so the momentum of this station
+    is a force on the face. The finite length changes the couple about
     the middle of the complete body. The factors of this couple in pitch and
     in yaw are exact for a closed ellipsoid (H. Lamb, Hydrodynamics, 1932,
     article 114). Both are k2 - k1 for a round body. The force then moves
@@ -155,7 +157,7 @@ def isolated_loads(
     (NACA Report 1048, equation 2) give the force per unit length.
     L. H. Jorgensen (NASA TR R-474, equation 2.1) writes it with k2 - k1 and
     then uses one. ``validation/open_end.py`` compares the load of bodies
-    with an open end with a boundary solution.
+    with an open end and with a front face with a boundary solution.
 
     Parameters
     ----------
@@ -213,11 +215,11 @@ def isolated_loads(
 
     # The integral of r cross dP is [r cross P] - integral(dr cross P).
     # P is cubic at most on each interval. Simpson integration is exact.
-    nose, base = momentum[0, 0], momentum[-1, -1]
-    force = base - nose
+    # P is zero ahead of the nose, also if the first station has a size.
+    force = momentum[-1, -1]
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
-    couple = np.cross(arms[-1] - middle, base) - np.cross(arms[0] - middle, nose) - np.cross(dr, mean).sum(axis=0)
+    couple = np.cross(arms[-1] - middle, force) - np.cross(dr, mean).sum(axis=0)
     # The separation station limits the integral. The complete body sets
     # the factors of the couple about its middle. The force has no factor.
     # Only the vertical momentum gives a couple about the local y axis.

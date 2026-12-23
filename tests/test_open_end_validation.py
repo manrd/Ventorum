@@ -1,4 +1,4 @@
-"""Check the boundary solution of validation/open_end.py and the loads of bodies with an open end against it."""
+"""Check the boundary solution of validation/open_end.py and the loads of bodies with an open end or a front face against it."""
 
 import math
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from validation import open_end
-from ventorum.bodies import lamb_factor
+from ventorum.bodies import SlenderBody, lamb_factor
 from ventorum.reference.analytic3d import prolate_spheroid_coefficients
 
 
@@ -51,6 +51,38 @@ def test_length_of_the_dead_water_has_no_effect():
     np.testing.assert_allclose(short, long, rtol=1e-3)
 
 
+@pytest.mark.parametrize("front, nose", [(0.5, 1.5), (1.0, 1.0)])
+def test_closed_body_with_a_front_face_has_no_lift(front, nose):
+    """The face and the skin together have no force in potential flow. The isolated load has the same moment."""
+    shape = ("ogive", front, nose, 3.5, 3.0, 0.0)
+
+    def load(mesh):
+        x, r = open_end.meridian(*shape, mesh)
+        x, r = open_end.with_front_face(x, r, mesh)
+        return open_end.end_loads(x, r, len(x) - 1)
+
+    force, moment = 2.0 * load(20) - load(10)
+    x, r = open_end.meridian(*shape, 20)
+    code = open_end._slender(SlenderBody(x, 2.0 * r, 2.0 * r))
+    assert abs(force) < 0.01 * 0.25 * np.pi and code[0] == 0.0
+    assert code[1] == pytest.approx(moment + 0.5 * x[-1] * force, rel=0.08)
+
+
+def test_front_face_gives_no_loss_of_lift():
+    """Behind a front face and a cylinder, the lift has the slender limit of the end, for each size of the face.
+
+    The moment is within 5 %. The flat end of a cylinder has the largest
+    error: its lift is not at the face, but a part of the diameter behind it.
+    """
+    rows = [row for row in open_end.BODIES if row[1] > 0.0]
+    assert [row[1] for row in rows] == [0.3, 0.6, 1.0]
+    for row, record, limit in zip(rows, open_end.compare(tuple(rows), mesh=6)[1:], (0.05, 0.05, 0.12), strict=True):
+        assert record["lift"] == pytest.approx(1.0, abs=0.02)
+        # The momentum at the front face, as at an open end, would reduce the lift by the ratio of the areas.
+        assert row[1] ** 2 > 4.0 * abs(record["lift"] - 1.0)
+        assert record["code"] == pytest.approx(record["moment"], rel=limit)
+
+
 def test_loads_of_bodies_with_an_open_end():
     """The lift is nearer to the slender limit than to k2 - k1 times this limit. The moment is within 10 %.
 
@@ -58,8 +90,9 @@ def test_loads_of_bodies_with_an_open_end():
     tail ahead of the end gives more lift. A cone with its base as the end
     gives less lift, and it has the largest error of the moment.
     """
-    closed, *rows = open_end.compare(mesh=6)
-    assert math.isnan(closed["lift"]) and closed["code"] == pytest.approx(closed["moment"], rel=2e-3)
+    closed, *every = open_end.compare(mesh=6)
+    rows = [row for row in every if "front face" not in row["name"]]
+    assert len(rows) == 9 and math.isnan(closed["lift"]) and closed["code"] == pytest.approx(closed["moment"], rel=2e-3)
     lift, code, moment = (np.array([row[key] for row in rows]) for key in ("lift", "code", "moment"))
     factor = np.array([lamb_factor(row["fineness"]) for row in rows])
     assert np.all(np.abs(lift - 1.0) < np.abs(lift - factor))
@@ -67,5 +100,5 @@ def test_loads_of_bodies_with_an_open_end():
     assert np.all(np.abs(lift[1:][~tail[1:]] - 1.0) < 0.02) and np.all((lift[tail] > 1.09) & (lift[tail] < 1.17))
     assert lift[0] == pytest.approx(0.85, abs=0.01)
     assert np.all(np.abs(code / moment - 1.0)[1:] < 0.1) and abs(code[0] / moment[0] - 1.0) < 0.2
-    text = open_end.table([closed, *rows])
-    assert text.count("\n") == len(rows) + 2 and "| closed spheroid | 8.0 | 0.915 | no lift |" in text
+    text = open_end.table([closed, *every])
+    assert text.count("\n") == len(every) + 2 and "| closed spheroid | 8.0 | 0.915 | no lift |" in text

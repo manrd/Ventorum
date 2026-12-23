@@ -965,6 +965,16 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- A slender body with a first station that has a size has a solid front
+  face. There is no transverse momentum ahead of it. Before, both body loads
+  of the lattice solvers (`isolated_loads` and the load in the field of the
+  lifting surfaces) took this station as an open end and subtracted its
+  momentum, so the lift was too small. The lift of the body alone now
+  depends on its end only, and a closed body with a blunt nose has no lift.
+  A boundary solution confirms it for three front faces
+  (`validation/open_end.py`, table in `docs/theory/bodies.md`). The CPU, the
+  GPU path and the gradients use this rule. A trust note names a blunt nose.
+  Bodies with a pointed nose keep every digit.
 - The isolated moment of a slender body with elliptic sections uses the
   exact factors of the ellipsoid with the length, the largest width and the
   largest height of the body, in pitch and in yaw. The load in the field of
