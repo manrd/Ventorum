@@ -1048,6 +1048,23 @@ def test_pylons_do_not_change_the_notes():
     assert notes[0] == notes[1] and "more than one body" not in " ".join(notes[0])
 
 
+def test_aspect_ratio_of_a_wing_of_several_surfaces():
+    """Two half wings, the panels of a wing with a break and the winglets count as one wing."""
+    half, gap = _wing(is_symmetric=False), _wing(2.7, is_symmetric=False, position=np.array([0.0, 0.3, 0.0]))
+    tip = _wing(1.5, name="Outer", is_symmetric=False, position=np.array([0.0, 1.5, 0.0]), sections=[
+        vt.WingSection(y_frac=y, chord=c) for y, c in ((0.0, 1.0), (1.0, 0.5))])
+    winglet = _upright("Winglet", 0.5, 1.0, [0.0, 3.0, 0.0])
+    for surfaces, expected in (([_wing()], 6.0), ([half, half.mirrored()], 6.0), ([gap, gap.mirrored()], 6.0),
+                               ([_wing(1.5), tip, tip.mirrored()], 6.0 / 0.875),
+                               ([_wing(), winglet, winglet.mirrored()], 6.0)):
+        lattice = make_solver("vlm").build(vt.Aircraft(surfaces=surfaces), _settings(8, 2), vt.FlightCondition())
+        body = _spheroid(0.5, 0.25)
+        crosses = [bool(np.min(np.abs(s.edge_le[:, 1])) < 0.5) for s in lattice.surfaces]
+        outer = _outer(body, lattice, crosses)
+        aspect = [induced.Junction(*side).aspect for k in np.flatnonzero(crosses) for side in outer.junction[k]]
+        np.testing.assert_allclose(aspect, expected, rtol=1e-9)
+
+
 def test_notes_of_clear_surfaces_sideslip_and_ground():
     notes, _ = _field_notes(_aircraft(0.75))
     assert len(notes) == 1 and "a surface that clears it" in notes[0]

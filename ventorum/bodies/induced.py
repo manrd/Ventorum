@@ -566,10 +566,10 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
 
     The surfaces of one join group are one surface: the outer panels of a
     wing with a break, or a winglet, use the gain and the moment station of
-    the part that crosses the body. This does not apply to the surfaces on a
-    vertical surface: the covered strips of a fin or a pylon have no lateral
-    width, so they do not carry the lift of the body. A tail plane on a fin
-    and a wing on a pylon clear the body.
+    the part that crosses the body. A vertical surface is an exception: the
+    covered strips of a fin or a pylon have no lateral width, so they do not
+    carry the lift of the body. The tail plane or the wing that it holds
+    clears the body.
 
     Parameters
     ----------
