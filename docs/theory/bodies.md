@@ -142,12 +142,8 @@ C_{n_\beta}=-\frac{2(k_2-k_1)\mathcal V}{S_{\rm ref}b_{\rm ref}} .
 $$
 
 The factor vanishes for a sphere and tends to unity in the slender limit.
-Allen and Perkins (1951, equation 2) give the linear potential cross force
-per unit length. Jorgensen (1977, equation 2.1) includes the factor
-$k_2-k_1$ in this local force. For every profile, multiply both
-$\mathbf F$ and $\mathbf M$ by the factor of the spheroid with the
-fineness $f$ of the body, at every choice of the effective base. The
-complete geometry sets the fineness.
+For every profile, use the factor of the spheroid with the fineness $f$ of
+the complete body.
 
 The factor is exact for a closed spheroid. For another closed body it is
 an estimate. The table gives the moment of round bodies in uniform flow
@@ -162,10 +158,44 @@ error of the panel method.
 
 An elliptic section changes the two added masses of a finite body by
 different amounts. The factor of the round body of equal area does not
-include this difference. For a body with an open end, the factor also
-decreases the force. This is the published form, but no test here compares
-it with a measurement. Below the fineness one the factor is negative: the
+include this difference. Below the fineness one the factor is negative: the
 moment of an oblate spheroid has the opposite sign.
+
+### Open ends
+
+At an open end the flow leaves the body at the rim, and dead water with a
+constant pressure is behind the end. So the end face gives no transverse
+force and no moment. `separation_x` sets the same condition at a station
+ahead of the tail. The force $\mathbf F$ is the flux of transverse momentum
+at this station. Far from the nose the cross flow at the station is the
+two-dimensional flow about the section, for each length of the body. So the
+force has the slender limit, without a factor.
+
+The finite length changes the couple. Let $\mathbf r_m$ be the arm from the
+reference point to the centre of the section at half the length of the
+complete body. Let $\mathbf M_m$ be the slender moment about this point.
+Then the moment about the reference point is
+
+$$
+\mathbf M=(k_2-k_1)\,\mathbf M_m+\mathbf r_m\times\mathbf F .
+$$
+
+A closed body has no force, so this point has no effect there. For a body
+with an open end, the middle of the body is a choice. It has no derivation.
+The same rule holds for an end that is an edge, such as a flat tail with a
+width and no height. Its force is that of a slender wing with this trailing
+edge (Jones 1946).
+
+A first station with a size is an open end too: the force is the flux at the
+end minus the flux at this station. That is not the flow about a solid
+front face, which has no transverse momentum ahead of the body. So start a
+body with a pointed nose.
+
+Allen and Perkins (1951, equation 2) give the linear potential cross force
+per unit length. Jorgensen (1977, equation 2.1) writes this force with the
+factor $k_2-k_1$, and then takes the value one.
+
+### Coefficients
 
 The output force and moment vectors use geometry axes. Project the force
 onto the [wind axes](conventions.md) to get lift and side force. Divide
@@ -257,8 +287,10 @@ M(x_P)=\rho V\int w\left[(1+k_2)\,S+(1+k_1)(x-x_P)\,S'\right]dx .
 $$
 
 An open end or `separation_x` adds the end terms of this integration. A
-constant upwash gives no force and the couple
-$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. Lagally's theorem
+constant upwash gives a closed body no force and the couple
+$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. At an open end this
+load keeps the factor $k_2-k_1$ on the force in a constant upwash, and the
+[isolated load](#open-ends) has the factor one. Lagally's theorem
 gives the same form, with the density $(1+k_1)S'$ of the sources and the
 density $(1+k_2)S$ of the doublets on the axis. So the form also holds for
 a vortex near the skin, where $w$ changes quickly along the body. Only the
@@ -602,8 +634,10 @@ Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
 Rates enter as a quasi-steady change of onset. The finite-length factor is
 exact for a complete spheroid in uniform flow. Its use for another
-profile, with rates, or with a prescribed separation station ahead of the
-tail is an approximation.
+profile, with rates, or for a body with an open end or a separation
+station is an approximation. The force at an open end needs a body behind
+the nose: directly behind a short nose, the slender limit gives too much
+lift.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing and interactions
 between bodies. The field of the lifting surfaces acts on the vertical

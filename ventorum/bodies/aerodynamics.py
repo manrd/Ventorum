@@ -110,6 +110,12 @@ def _mass_difference(fineness: float) -> float:
     return transverse / (2 - transverse) - axial / (2 - axial)
 
 
+def _middle(body: SlenderBody) -> np.ndarray:
+    """Return the centre of the section at half the length of the complete body in local axes [m]."""
+    x = 0.5 * (body.x[0] + body.x[-1])
+    return np.array([x, 0.0, 0.0 if body.centerline_z is None else np.interp(x, body.x, body.centerline_z)])
+
+
 def isolated_loads(
     body: SlenderBody,
     condition: FlightCondition,
@@ -124,11 +130,17 @@ def isolated_loads(
     The body is alone in the stream: :mod:`ventorum.bodies.induced` gives
     the load in the field of the lifting surfaces.
     Integrate by parts to retain the exact endpoint terms at a blunt base.
-    Apply the finite-body factor to the potential cross force at every
-    station: the apparent-mass difference of the spheroid with the fineness
-    of the complete body. See H. J. Allen and E. W. Perkins (NACA Report
-    1048, equation 2) for the linear term and L. H. Jorgensen (NASA
-    TR R-474, equation 2.1) for the factor.
+
+    The force is the flux of cross momentum through the end of the body, or
+    through the separation station. The cross flow at an end far from the
+    nose is two-dimensional, so the finite length does not change the force.
+    A closed body has no force. The finite length changes the couple about
+    the middle of the complete body. This couple has the factor k2 - k1 of
+    the spheroid with the fineness of the complete body (H. Lamb,
+    Hydrodynamics, 1932, article 114). The force then moves from the middle
+    to the reference point. H. J. Allen and E. W. Perkins (NACA Report 1048,
+    equation 2) give the force per unit length. L. H. Jorgensen (NASA TR
+    R-474, equation 2.1) writes it with k2 - k1 and then uses one.
 
     Parameters
     ----------
@@ -160,6 +172,7 @@ def isolated_loads(
     z = np.zeros_like(x) if body.centerline_z is None else np.interp(x, body.x, body.centerline_z)
     dx, dz = np.diff(x), np.diff(z)
     arms = (origin - ref) + np.outer(x, axes[:, 0]) + np.outer(z, axes[:, 2])
+    middle = (origin - ref) + axes @ _middle(body)
     # Resolve the stream in the body frame. Keep the small angles in rad
     # so that the linear lift and moment slopes are independent of angle.
     u = freestream_direction(condition.alpha, condition.beta) @ axes
@@ -189,12 +202,10 @@ def isolated_loads(
     force = base - nose
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
-    moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
-    # The separation station limits the integral. The complete body
-    # sets the constant factor for both the force and its moment.
-    factor = _mass_difference(body.fineness())
-    force *= factor
-    moment *= factor
+    couple = np.cross(arms[-1] - middle, base) - np.cross(arms[0] - middle, nose) - np.cross(dr, mean).sum(axis=0)
+    # The separation station limits the integral. The complete body sets
+    # the factor of the couple about its middle. The force has no factor.
+    moment = _mass_difference(body.fineness()) * couple + np.cross(middle, force)
 
     return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
 

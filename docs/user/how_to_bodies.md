@@ -76,8 +76,12 @@ input order:
   ground effect. The solver uses the Munk moment with Multhopp's
   elliptic-section weighting and the finite-length factor of the body
   fineness. In free air a closed, straight body in uniform flow can have a
-  moment with zero net lift and side force. A finite base can give both
-  forces.
+  moment with zero net lift and side force. A body with an open end, or with
+  `separation_x`, has both forces: the slender-body force of the section at
+  this station, without the finite-length factor. Its moment is the couple
+  about the middle of the body, with the factor, plus the moment of this
+  force about the reference point
+  (see [open ends](../theory/bodies.md#open-ends)).
 - `body_induced_loads`: the load of the body in the field of the lifting
   surfaces. The upwash ahead of the wing and the downwash behind it change
   the incidence of the nose and of the tail, and the pressure field of the
@@ -183,6 +187,14 @@ including when it checks the final surface mesh.
   `Cm`.
 - The side force, the rolling moment and the yawing moment of a body do not
   contain the field of the surfaces.
+- Give a body an open end, or set `separation_x`, only where the flow leaves
+  the body. The model does not predict this station. The end face has the
+  pressure of the stream, so there is no base drag. The lift is too large if
+  the end is directly behind a short nose, and too small behind a tail that
+  becomes thinner toward the end.
+- Give the nose a first station with zero width and zero height. A first
+  station with a size is an open end too, and the model has no front face.
+  So the lift of a body with a blunt nose is too small.
 - The body is inviscid. The model does not predict afterbody separation,
   apply body wash to the wing or add an induced drag term for the body.
   The tail circulation can change the induced drag. Span efficiency

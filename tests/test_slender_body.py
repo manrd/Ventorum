@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.aero.system import freestream_direction, rotation_velocity
 from ventorum.bodies import (
     SlenderBody,
     check_body_clearance,
@@ -23,7 +24,7 @@ def _loads(body, *, ref=None, **condition):
 
 
 def _factor(body):
-    """Return the finite-length factor k2 - k1 [-]. All profiles use it, so each slender limit below has it."""
+    """Return the finite-length factor k2 - k1 [-] of a round body. It acts on the couple about the middle of the body."""
     return lamb_factor(body.fineness())
 
 
@@ -128,47 +129,97 @@ def test_pitched_cone_force_in_wind_axes():
     result = _loads(body, alpha=alpha, beta=beta)
     # Resolve the two transverse loads from the cone frame to wind axes.
     incidence = alpha + pitch
-    scale = 2 * np.pi * 0.25 / 13 * _factor(body)
+    scale = 2 * np.pi * 0.25 / 13
     assert result.CL == pytest.approx(scale * incidence * np.cos(incidence), rel=1e-12)
     side = incidence * np.sin(incidence) * np.sin(beta) - beta * np.cos(beta)
     assert result.CY == pytest.approx(scale * side, rel=1e-12)
 
 
 def test_cone_and_cut_off_afterbody():
+    """The lift at an open end is the slender limit. The finite length changes the couple about the middle only."""
     body = SlenderBody(x=[0, 6], width=[0, 1], height=[0, 1], position=[2, 0, 0])
     alpha, beta = 0.04, 0.03
     result = _loads(body, alpha=alpha, beta=beta, ref=[2, 0, 0])
     fc = vt.FlightCondition(alpha=alpha, beta=beta)
     scale = 0.5 * fc.rho * fc.V_inf**2 * 13
     _, cy, cz = result.force / scale
-    assert cz == pytest.approx(2 * np.pi * 0.25 * 0.04 / 13 * _factor(body), rel=1e-12)
-    assert cy == pytest.approx(-2 * np.pi * 0.25 * 0.03 / 13 * _factor(body), rel=1e-12)
+    assert cz == pytest.approx(2 * np.pi * 0.25 * 0.04 / 13, rel=1e-12)
+    assert cy == pytest.approx(-2 * np.pi * 0.25 * 0.03 / 13, rel=1e-12)
     assert result.CL == pytest.approx(cz * np.cos(alpha), rel=1e-12)
     assert result.CY == pytest.approx(cy * np.cos(beta) + cz * np.sin(alpha) * np.sin(beta), rel=1e-12)
-    assert -1.5 * result.Cm / cz == pytest.approx(2 * 6 / 3, rel=1e-12)
-    assert -9 * result.Cn / cy == pytest.approx(2 * 6 / 3, rel=1e-12)
-    aft = _loads(body, alpha=0.04, ref=[6, 0, 0])
+    # The slender centre of pressure is 2 L / 3 aft of the apex. This is 1 m aft of the middle of the body.
+    centre = 3 + _factor(body)
+    assert -1.5 * result.Cm / cz == pytest.approx(centre, rel=1e-12)
+    assert -9 * result.Cn / cy == pytest.approx(centre, rel=1e-12)
+    aft = _loads(body, alpha=0.04, ref=[2 + centre, 0, 0])
     assert abs(aft.Cm) < 1e-14
     closed = SlenderBody(x=[0, 6, 9], width=[0, 1, 0], height=[0, 1, 0])
     assert _loads(closed, alpha=0.04).CL == 0.0
     closed.separation_x = 3
     cut = _loads(closed, alpha=0.04)
-    # Each body has the factor of its own complete length.
-    assert cut.CL / _factor(closed) == pytest.approx(result.CL / _factor(body) / 4, rel=1e-12)
-    assert -1.5 * cut.Cm / (cut.force[2] / scale) == pytest.approx(2, rel=1e-12)
+    # The area at the separation station gives the lift. The slender centre of pressure is 2 m aft of
+    # the apex, 2.5 m ahead of the middle of the complete body. The complete length sets the factor.
+    assert cut.CL == pytest.approx(result.CL / 4, rel=1e-12)
+    assert -1.5 * cut.Cm / (cut.force[2] / scale) == pytest.approx(4.5 - 2.5 * _factor(closed), rel=1e-12)
     assert closed.base_area() == 0.0
 
 
+@pytest.mark.parametrize("attitude", [{}, dict(roll=0.3, pitch=0.02, yaw=-0.03, position=[0.4, 1, 0.2], mirror_y=True)])
+def test_force_of_an_open_end_moves_to_the_reference_point(attitude):
+    """The moment is the couple about the middle of the body with the finite-length factor, plus the moment of the force.
+
+    Sum the slender load in small steps along a body with a bent centre
+    line, with body rates. The middle is the centre of the section at half
+    the length.
+    """
+    condition = vt.FlightCondition(alpha=0.05, beta=-0.03, p=0.1, q=0.2, r=-0.1)
+    body = SlenderBody([-1, 1, 5, 7], [0, 1, 1, 0.5], [0, 1, 1, 0.5], centerline_z=[0, 0, 0.2, 0.1], **attitude)
+    origin, axes = body._frame()
+    middle, reference = origin + axes @ [3, 0, 0.1], np.array([0.5, -0.4, 0.3])
+    stream = freestream_direction(condition.alpha, condition.beta) @ axes
+    force, couple, before = np.zeros(3), np.zeros(3), np.zeros(3)
+    for k, slope in enumerate(np.diff(body.centerline_z) / np.diff(body.x)):
+        x = np.linspace(body.x[k], body.x[k + 1], 4001)
+        points = origin + np.outer(x, axes[:, 0]) + np.outer(np.interp(x, body.x, body.centerline_z), axes[:, 2])
+        flow = np.array([np.arcsin(stream[1]), np.arctan2(stream[2], stream[0]) - slope])
+        flow = flow + rotation_velocity(condition, points - reference) @ axes[:, 1:] / condition.V_inf
+        momentum = condition.rho * condition.V_inf**2 * (body.area(x)[:, None] * flow) @ axes[:, 1:].T
+        # The first step is the change of the slope at the joint.
+        steps = np.diff(momentum, axis=0, prepend=before[None])
+        arms = np.vstack((points[:1], (points[1:] + points[:-1]) / 2)) - middle
+        force, couple, before = force + steps.sum(axis=0), couple + np.cross(arms, steps).sum(axis=0), momentum[-1]
+    result = isolated_loads(body, condition, S_ref=13, b_ref=9, c_ref=1.5, ref_point=reference)
+    np.testing.assert_allclose(result.force, force, rtol=1e-10)
+    expected = _factor(body) * couple + np.cross(middle - reference, force)
+    np.testing.assert_allclose(result.moment, expected, rtol=0, atol=1e-7 * np.max(np.abs(couple)))
+
+
+def test_end_of_a_body_can_be_an_edge():
+    """A flat tail has a force without a section area. It is the limit of a thin open end."""
+    alpha, beta = 0.04, 0.03
+    loads = []
+    for height in (0, 1e-9, 1e-6):
+        body = SlenderBody([0, 2, 6, 8], [0, 1, 1, 0.6], [0, 1, 1, height])
+        loads.append(_loads(body, alpha=alpha, beta=beta, ref=[1, 0, 0]))
+        assert body.base_area() == pytest.approx(np.pi / 4 * 0.6 * height, rel=1e-12)
+    # The lift of a slender wing with the trailing-edge span 0.6 m (R. T. Jones, NACA Report 835).
+    assert loads[0].CL == pytest.approx(2 * np.pi * 0.3**2 * alpha * np.cos(alpha) / 13, rel=1e-12)
+    for key in ("CL", "CY", "Cm", "Cn"):
+        assert getattr(loads[1], key) == pytest.approx(getattr(loads[0], key), rel=1e-8)
+        assert getattr(loads[2], key) == pytest.approx(getattr(loads[0], key), rel=1e-5)
+
+
 def test_truncated_spheroid_uses_effective_base_and_partial_volume():
-    # The equator is the effective base. The volume ahead of it is 2 a S_b / 3.
+    # The equator is the effective base. The volume ahead of it is 2 a S_b / 3 = 2 S_b. The middle of the
+    # body is at the equator, so the slender couple about it is 2 m times the lift.
     body = SlenderBody(x=[0, 3, 6], width=[0, 1, 0], height=[0, 1, 0], profile="spheroid", separation_x=3)
     fc = vt.FlightCondition(alpha=0.04, V_inf=25, rho=1.1)
     result = isolated_loads(body, fc, S_ref=7, b_ref=4, c_ref=2)
     axial, transverse, _ = prolate_spheroid_coefficients(3, 0.5)
     factor = transverse / (2 - transverse) - axial / (2 - axial)
-    lift = factor * fc.rho * fc.V_inf**2 * fc.alpha * np.pi / 4
+    lift = fc.rho * fc.V_inf**2 * fc.alpha * np.pi / 4
     np.testing.assert_allclose(result.force, [0, 0, lift], rtol=1e-12, atol=1e-14)
-    np.testing.assert_allclose(result.moment, [0, -lift, 0], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(result.moment, [0, (2 * factor - 3) * lift, 0], rtol=1e-12, atol=1e-14)
     assert body.base_area() == 0
 
 
@@ -176,7 +227,7 @@ def test_replaced_stations_with_effective_base():
     body = SlenderBody(x=[0, 4], width=[0, 1], height=[0, 1], separation_x=3.0)
     body.x = [0, 6]
     result = _loads(body, alpha=0.04)
-    assert result.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.04 * np.cos(0.04) / 13 * _factor(body), rel=1e-12)
+    assert result.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.04 * np.cos(0.04) / 13, rel=1e-12)
 
 
 def test_elliptic_added_mass_rates_and_camber():
@@ -184,14 +235,19 @@ def test_elliptic_added_mass_rates_and_camber():
     alpha, beta = 0.05, 0.03
     q, r, speed = 0.12, -0.04, 40
     result = _loads(body, alpha=alpha, beta=beta, q=q, r=r, V_inf=speed)
-    vertical, lateral = 2 * np.pi * np.array([0.6**2, 0.3**2]) / 13 * _factor(body)
+    vertical, lateral = 2 * np.pi * np.array([0.6**2, 0.3**2]) / 13
+    pitch = yaw = _factor(body)
     cz = vertical * (alpha - 0.01 + 6 * q / speed)
     cy = lateral * (-beta + 6 * r / speed)
     assert result.CL == pytest.approx(cz * np.cos(alpha), rel=1e-12)
     assert result.CY == pytest.approx(cy * np.cos(beta) + cz * np.sin(alpha) * np.sin(beta), rel=1e-12)
-    # For a cone A(x) varies as x^2. The first moment of d(x A) is 3 L^2 A_b / 4.
-    assert result.Cm == pytest.approx(-vertical * (4 * (alpha - 0.01) + 27 * q / speed) / 1.5, rel=1e-12)
-    assert result.Cn == pytest.approx(-lateral * (-4 * beta + 27 * r / speed) / 9, rel=1e-12)
+    # For a cone A(x) varies as x^2. Divided by the area of the base, the first moment of the slender load
+    # about the apex is 2 L / 3 = 4 m for a constant flow, and 3 L^2 / 4 = 27 m^2 for a rate about the apex.
+    # About the middle, 3 m aft of the apex, the moments are 4 - 3 = 1 m and 27 - 3 * 6 = 9 m^2.
+    assert result.Cm == pytest.approx(-(vertical * pitch * (alpha - 0.01 + 9 * q / speed) + 3 * cz) / 1.5, rel=1e-12)
+    assert result.Cn == pytest.approx(-(lateral * yaw * (-beta + 9 * r / speed) + 3 * cy) / 9, rel=1e-12)
+    # The centres of the sections are on a line with the slope 0.01 through the origin, also at the middle.
+    assert result.Cl == pytest.approx(-0.01 * result.Cn, rel=1e-12)
 
 
 def test_closed_elliptic_body_has_multhopp_moment_and_no_lift():
@@ -211,7 +267,7 @@ def test_body_attitude_and_mirrored_loads():
     np.testing.assert_allclose([a.CL, a.CY, a.Cl, a.Cm, a.Cn], [b.CL, -b.CY, -b.Cl, b.Cm, -b.Cn], rtol=1e-12, atol=1e-14)
     rolled = SlenderBody(x=[0, 4], width=[0, 1], height=[0, 0.5], roll=np.pi / 2)
     c = _loads(rolled, alpha=0.03)
-    assert c.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.03 * np.cos(0.03) / 13 * _factor(rolled), rel=1e-12)
+    assert c.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.03 * np.cos(0.03) / 13, rel=1e-12)
     assert abs(c.CY) < 1e-14
 
 

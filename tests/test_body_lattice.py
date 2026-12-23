@@ -221,6 +221,31 @@ def test_sweep_and_batch_match_single(method):
 
 
 @pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("shape", [dict(x=[-4, -1, 6, 7.5], width=[0, 0.4, 0.4, 0.2], height=[0, 0.6, 0.6, 0.3]),
+                                   dict(x=[-4, -1, 6, 9], width=[0, 0.4, 0.4, 0], height=[0, 0.6, 0.6, 0], separation_x=7.5)])
+def test_open_end_has_the_slender_lift_in_every_solve(method, shape):
+    """An open end and a separation station give the slender lift of the section there, with body rates too.
+
+    The wing passes through the body, so its field gives the body a couple
+    and no force. The fineness of the body has no effect on the lift.
+    """
+    st, body = _settings(method), SlenderBody(**shape)
+    ac = vt.Aircraft(bodies=[body], S_ref=15, c_ref=1.25, b_ref=11, ref_point=[1., 0., 0.])
+    clean = replace(ac, bodies=[])
+    rates = vt.FlightCondition(alpha=0.05, beta=0.02, q=0.3, r=0.2)
+    cases = [(*_paths(ac, st), vt.analyze(ac, rates, st), *_batch(ac, st, [rates])),
+             (*_paths(clean, st), vt.analyze(clean, rates, st), *_batch(clean, st, [rates]))]
+    for result, bare in zip(*cases, strict=True):
+        fc = result.condition
+        flow = np.array([-fc.beta + fc.r * 6.5 / fc.V_inf, fc.alpha + fc.q * 6.5 / fc.V_inf])
+        side, up = 2 * np.pi * np.array([0.15**2, 0.1**2]) * flow / 15
+        load, = result.details["body_loads"]
+        scale = 0.5 * fc.rho * fc.V_inf**2 * 15
+        np.testing.assert_allclose(load.force / scale, [0., side, up], rtol=1e-12, atol=1e-16)
+        assert result.totals.CL - bare.totals.CL == pytest.approx(up * np.cos(fc.alpha), rel=1e-10)
+
+
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("span, band", [(4., 0.06), (2., 0.10)])
 def test_carry_over(method, span, band):
     # Semi-span [m], chord 2 m. Compare both wings on the same reference area.

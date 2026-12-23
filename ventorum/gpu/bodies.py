@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from ventorum.aero.system import GroundPlane
-from ventorum.bodies.aerodynamics import _mass_difference
+from ventorum.bodies.aerodynamics import _mass_difference, _middle
 from ventorum.bodies.induced import OuterVortices, pitch_plane, straight_closure
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
@@ -323,6 +323,7 @@ class BodyFlow:
             z = np.interp(x, body.x, centres)
             offsets = np.outer(x, axes[:, 0]) + np.outer(z, axes[:, 2])
             arms = (tensor(origin) - self.ref) + tensor(offsets)
+            centre = axes @ _middle(body)
             onset = angles[:, None, :] + self._rotation(arms, frame) / self.speed[:, None, None]
             flow = torch.stack((onset[:, :-1], (onset[:, :-1] + onset[:, 1:]) / 2, onset[:, 1:]), dim=2)
             slope = np.diff(z) / np.diff(x)
@@ -335,12 +336,14 @@ class BodyFlow:
             nose, base = momentum[:, 0, 0], momentum[:, -1, -1]
             mean = (momentum[:, :, 0] + 4 * momentum[:, :, 1] + momentum[:, :, 2]) / 6
             dr = tensor(np.outer(np.diff(x), axes[:, 0]) + np.outer(np.diff(z), axes[:, 2]))
-            moment = (torch.linalg.cross(arms[-1].expand_as(base), base)
-                      - torch.linalg.cross(arms[0].expand_as(nose), nose)
+            # The finite length changes the couple about the middle of the
+            # body and not the force, as in isolated_loads.
+            couple = (torch.linalg.cross(tensor(offsets[-1] - centre).expand_as(base), base)
+                      - torch.linalg.cross(tensor(offsets[0] - centre).expand_as(nose), nose)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
-            factor = _mass_difference(body.fineness())
-            force = factor * (base - nose)
-            moment = factor * moment
+            force = base - nose
+            middle = tensor(origin + centre) - self.ref
+            moment = _mass_difference(body.fineness()) * couple + torch.linalg.cross(middle.expand_as(force), force)
             if self.normal is not None:
                 image_force, image_moment = self._image_loads(body, origin, axes, frame, angles, centres, rho)
                 force, moment = force + image_force, moment + image_moment
