@@ -589,7 +589,22 @@ def root_strip_table(meshes=(3, 4, 6, DEFAULT), taus=("0.1", "1/6", "0.2"),
                         f"| {mark(gap[0], 0.2, 3)} / {mark(gap[1], 0.2, 3)} | {r['CL_alpha']:.4f} | {r['x_np']:.4f} |"
                     )
                     print(lines[-1], file=sys.stderr, flush=True)
-    return "\n".join(lines), rows
+    return "\n".join([*lines, "", *_shift_lines(rows)]), rows
+
+
+def _shift_lines(rows: list[dict]) -> list[str]:
+    """Return the change of the neutral point from level 4 to level 6 for each wing, ratio and spacing (Markdown).
+
+    This is the check 7 of the acceptance table. A change of the automatic
+    rule between the two levels would add to it.
+    """
+    lines = ["| wing | r/s | spacing | change of the neutral point from level 4 to level 6 [m] |", "| --- | --- | --- | ---: |"]
+    x_np = {(r["shape"], r["tau"], r["spacing"], r["level"]): r["x_np"] for r in rows}
+    for shape, tau, spacing, level in x_np:
+        if level == 4 and (shape, tau, spacing, 6) in x_np:
+            shift = x_np[shape, tau, spacing, 6] - x_np[shape, tau, spacing, 4]
+            lines.append(f"| {shape} | {_name(tau)} | {spacing} | {shift:.4f}{' (over)' if abs(shift) > 0.01 else ''} |")
+    return lines
 
 
 def main(argv=None) -> int:

@@ -517,6 +517,24 @@ def test_jump_behind_a_swept_wing_with_many_strips_equals_the_root_wake_strength
     assert error["cosine"] > 0.015 and strength["cosine"] < 0.98 * strength[None]
 
 
+def test_neutral_point_of_a_swept_wing_converges_between_the_working_levels():
+    """The refinement from level 4 to level 6 has one spacing rule and moves the neutral point by at most 0.01 m.
+
+    The body radius is 0.2 of the semi-span, the largest ratio of an
+    analysis, where the root strip is narrowest. A change of the rule between
+    the two levels moves the neutral point by more than the refinement does.
+    """
+    surface = _highly_swept_wing(0.2, x_le=3.0, sweep_deg=30.0)
+    x_np = []
+    for k in (4, 6):
+        counts = dict(n_chord=4 * k, n_span=3 * k, n_rings=8 * k, n_circ=8 * k, half=True)
+        mesh = _mesh(surface, **counts)
+        np.testing.assert_array_equal(mesh.nodes, _mesh(surface, spacing="cosine", **counts).nodes)
+        low, high = _solver(mesh).solve_conditions([_condition(a) for a in (2.0, 6.0)])
+        x_np.append(4.0 - (high.Cm - low.Cm) / (high.CL - low.CL))
+    assert abs(x_np[1] - x_np[0]) < 0.01
+
+
 def test_swept_wing_ahead_of_the_widest_section_can_have_many_strips():
     """The wake of the wide root strip stays clear of a body that still grows a little behind the wing."""
     surface = _highly_swept_wing(1.0 / 6.0, x_le=2.0, sweep_deg=30.0)
@@ -833,6 +851,11 @@ def test_root_strip_table_marks_a_value_above_its_limit(monkeypatch):
     assert len(rows) == len(lines) == 6
     assert [line.count("(over)") for line in lines] == [1, 2, 2] * 2
     assert "| 50.0 | 0.500 | 2.00 / 1.51 (over) | 0.000 / -0.210 (over) |" in lines[1]
+    # The change of the neutral point needs the levels 4 and 6.
+    moved = [_made_up_row(level, 0.2, x_np=x) | {"shape": "A", "spacing": "automatic"}
+             for level, x in ((4, 3.5), (6, 3.511))]
+    assert script._shift_lines(moved)[-1] == "| A | 0.2 | automatic | 0.0110 (over) |"
+    assert len(script._shift_lines(moved[:1])) == 2
 
 
 def test_lift_of_the_body_alone_is_measured_on_stations_that_are_not_symmetric():

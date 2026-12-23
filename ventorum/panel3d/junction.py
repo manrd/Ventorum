@@ -130,12 +130,14 @@ JUNCTION_RING_GROWTH = 2.0
 #: [-] for which the automatic spacing keeps strips that are clustered at the
 #: root. Below it the exposed wing gets the half-cosine spacing. A mesh choice
 #: from the measurements of validation/panel3d_wing_body.py (option
-#: --root-strip-table): with this value the jump of the body doublet and the
-#: near-field drag of a swept wing are inside the limits of the acceptance table
-#: on the coarse levels, on the fine level and at the counts of a default
-#: analysis. The joined exposed wing, the reference of the drag check, needs the
+#: --root-strip-table) on wings with a sweep up to 45 deg. A smaller value leaves
+#: root strips for which the jump of the body doublet is outside the limit of the
+#: acceptance table. With a larger value the rule changes between the levels of
+#: this table at the largest body: the neutral point then moves by more than its
+#: limit between two levels, although it converges with each of the two rules.
+#: The joined exposed wing, the reference of the drag check, also needs the
 #: clustered strips at its centre kink on a coarse mesh.
-JUNCTION_ROOT_STRIP_LIMIT = 0.25
+JUNCTION_ROOT_STRIP_LIMIT = 0.2
 
 #: Largest height of the root section over the local body diameter [-]. At
 #: this limit the arc of the body above the section still spans 120 deg, so
