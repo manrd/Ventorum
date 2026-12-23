@@ -1,0 +1,394 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Tests of the 90 deg limit on the strip corrections of the one-variable coupling.
+
+A final state with a correction of 90 deg or more on a strip closes the strip
+equations, but the coupling reports it as not converged. The limit does not
+change the iteration: the tests compare each case with the same solve without
+the limit, to the bit.
+"""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, TabulatedAirfoil, WingSection
+from ventorum.core.trust import NONCONVERGENCE_PENALTY
+from ventorum.viscous import alpha_correction
+from ventorum.viscous.alpha_correction import solve_viscous
+
+MODELS = ("vlm", "llt", "panel3d")
+TOLERANCE = 1e-6
+NOT_CONVERGED = "The alpha-correction coupling did not converge"
+
+
+def _table(name: str, deg: np.ndarray, lift: np.ndarray) -> TabulatedAirfoil:
+    """Return a polar with the lift coefficients *lift* [-] at the angles *deg* [deg]."""
+    return TabulatedAirfoil(name=name, alpha=np.radians(deg), Cl_data=lift,
+                            Cd_data=0.01 + 0.5 * np.sin(np.radians(deg)) ** 2, Cm_data=np.zeros(len(deg)), Re=1e6)
+
+
+def _plateau(end: float) -> TabulatedAirfoil:
+    """Return a polar from -end to end [deg] with a constant lift of 0.9 past the stall."""
+    deg = np.arange(-end, end + 1.0, 2.0)
+    return _table("plateau", deg, np.clip(2.0 * np.pi * np.radians(deg), -0.9, 0.9))
+
+
+def _no_lift() -> TabulatedAirfoil:
+    """Return a polar from -180 to 180 deg without lift."""
+    return _table("no lift", np.array([-180.0, 0.0, 180.0]), np.zeros(3))
+
+
+def _drop(level: float) -> TabulatedAirfoil:
+    """Return a polar from -180 to 180 deg with the constant lift *level* [-] past a stall at 10 deg."""
+    deg = np.unique(np.r_[np.arange(-180.0, 181.0, 10.0), -14.0, 14.0])
+    lift = np.where(np.abs(deg) <= 10.0, 2.0 * np.pi * np.radians(deg), np.sign(deg) * level)
+    return _table("drop", deg, lift)
+
+
+def _flat_plate() -> TabulatedAirfoil:
+    """Return a polar from -180 to 180 deg: attached to 14 deg, then proportional to sin(2 alpha)."""
+    deg = np.arange(-180.0, 181.0, 2.0)
+    angle = np.radians(deg)
+    attached = 1.0 / (1.0 + np.exp(np.abs(deg) - 14.0))
+    return _table("flat plate", deg, attached * 6.0 * angle + (1.0 - attached) * 1.05 * np.sin(2.0 * angle))
+
+
+#: A case just below the limit for each model: polar and angle of attack [deg].
+#: The largest correction is 88.95 deg (vlm), 88.93 deg (llt) and 88.1 deg (panel3d).
+BELOW = {"vlm": (_plateau(20.0), 62.0), "llt": (_plateau(20.0), 62.0), "panel3d": (_no_lift(), 20.0)}
+#: Cases above the limit: the polar reads are outside the table.
+OUTSIDE = {"vlm": (_plateau(20.0), 66.0), "llt": (_plateau(20.0), 66.0), "panel3d": (_plateau(20.0), 58.0)}
+#: Cases above the limit: the polar reads are inside a table from -180 to 180 deg.
+INSIDE = {"vlm": (_plateau(180.0), 66.0), "llt": (_plateau(180.0), 66.0), "panel3d": (_no_lift(), 46.0)}
+
+
+def _case(model: str, twist: float = 0.0) -> tuple[LiftingSurface, SolverSettings]:
+    """Return a rectangular wing with the root twist [deg] and a small mesh."""
+    shape = "0012" if model == "panel3d" else None
+    wing = LiftingSurface(name="Wing", semi_span=4.0, sections=[
+        WingSection(y_frac=0.0, chord=1.0, twist=np.radians(twist), shape=shape),
+        WingSection(y_frac=1.0, chord=1.0, shape=shape),
+    ])
+    return wing, SolverSettings(n_panels=4, n_chord={"vlm": 4, "llt": 1, "panel3d": 10}[model])
+
+
+def _solve(model: str, polar: TabulatedAirfoil, alpha, *, twist: float = 0.0, h: float | None = None,
+           settings: dict | None = None, **options):
+    """Solve one angle [deg] or a list of angles without the runtime warnings."""
+    wing, mesh = _case(model, twist)
+    for name, value in (settings or {}).items():
+        setattr(mesh, name, value)
+    single = np.isscalar(alpha)
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(a), h=h) for a in np.atleast_1d(alpha)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return solve_viscous(wing, conditions[0] if single else conditions, mesh, polar, model=model,
+                             tol=TOLERANCE, **options)
+
+
+def _without_limit(monkeypatch, *args, **kwargs):
+    """Solve a case with the limit switched off."""
+    with monkeypatch.context() as patch:
+        patch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.inf)
+        return _solve(*args, **kwargs)
+
+
+def _largest(result) -> float:
+    """Return the largest absolute correction [deg]."""
+    return float(np.degrees(np.max(np.abs(result.details["delta"]))))
+
+
+def _assert_same_solution(result, reference) -> None:
+    """Check that two results have the same iteration and the same loads, to the bit."""
+    assert result.iterations == reference.iterations
+    assert result.residual_history == reference.residual_history
+    for name in ("CL", "CDi", "CDp", "CD_total", "CY", "Cl", "Cm", "Cn"):
+        assert getattr(result.totals, name) == getattr(reference.totals, name), name
+    for name in ("delta", "alpha_eff", "gamma", "cp", "post_stall_strips", "outside_table_strips"):
+        if name in reference.details:
+            np.testing.assert_array_equal(result.details[name], reference.details[name], err_msg=name)
+    for strip, other in zip(result.spanwise, reference.spanwise):
+        for name in ("Cl", "Cm_section", "Cd_profile", "alpha_eff"):
+            np.testing.assert_array_equal(getattr(strip, name), getattr(other, name), err_msg=name)
+
+
+def _assert_refused(result) -> None:
+    """Check the report of a state above the limit."""
+    size = np.abs(result.details["delta"])
+    count = int(np.count_nonzero(size >= 0.5 * np.pi))
+    assert count > 0
+    assert result.converged is False
+    # The strip equations are closed: only the limit refuses the state.
+    assert result.residual_history[-1] < TOLERANCE
+    notes = [note for note in result.details["notes"] if note.startswith(NOT_CONVERGED)]
+    assert len(notes) == 1
+    assert f"{count} of {size.size} strips have a correction of 90 deg or more" in notes[0]
+    assert f"(largest {np.degrees(size.max()):.1f} deg)" in notes[0]
+    # The rule of a solve that did not converge: a trust penalty, finite
+    # loads of the last iterate and no branch verdict.
+    assert notes[0] in result.totals.trust.warnings
+    assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
+    assert np.isfinite([result.totals.CL, result.totals.CD_total, result.totals.Cm]).all()
+    assert result.details["non_unique"] is False
+    assert "branches" not in result.details
+
+
+@pytest.mark.parametrize(("size", "refused"), [
+    (np.nextafter(0.5 * np.pi, 0.0), False), (0.5 * np.pi, True), (-0.5 * np.pi, True), (np.nan, False)])
+def test_the_limit_includes_90_deg_exactly(size, refused):
+    """A correction of exactly 90 deg is refused in both directions."""
+    state = {"converged": True}
+    inside = np.zeros(3, dtype=bool)
+    assert alpha_correction._refuse_large_correction(state, np.array([0.1, size, 0.2]), inside, inside) is refused
+    assert state["converged"] is not refused
+
+
+@pytest.mark.parametrize(("converged", "post", "outside", "kept"), [
+    (True, [0, 0, 0, 0], [0, 0, 1, 1], True),    # two held tip strips, half of the strips inside
+    (True, [0, 0, 0, 0], [0, 1, 1, 1], False),   # the table does not describe most of the wing
+    (True, [1, 0, 0, 0], [0, 0, 0, 1], False),   # another strip is past the stall
+    (True, [0, 0, 0, 0], [0, 0, 1, 0], False),   # the large correction is on a strip inside its table
+    (False, [0, 0, 0, 0], [0, 0, 1, 1], False),  # the strip equations are not closed
+])
+def test_only_held_strips_of_an_attached_wing_are_an_exception(converged, post, outside, kept):
+    """The limit keeps a closed attached state whose large corrections are only on held strips."""
+    state = {"converged": converged}
+    delta = np.array([0.0, 0.1, 0.2, -3.0])
+    refused = alpha_correction._refuse_large_correction(state, delta, np.array(post, bool), np.array(outside, bool))
+    assert refused is not kept
+    assert ("short_table" in state) is kept and ("large_correction" in state) is not kept
+    assert state["converged"] is kept
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_attached_wing_with_a_short_table_keeps_its_result(monkeypatch, model):
+    """An attached wing with held tip strips stays converged and gets the advice to extend the table.
+
+    The table starts at 0 deg and the wing is at 4 deg. The narrow tip strips
+    of the cosine mesh read below the table and need a correction above
+    90 deg. A table that starts at -10 deg needs only a small correction.
+    """
+    def polar(start):
+        deg = np.arange(start, 13.0)
+        return _table(f"from {start:g} deg", deg, 5.5 * np.radians(deg + 3.0))
+
+    settings = {"n_panels": 20}
+    result = _solve(model, polar(0.0), 4.0, settings=settings)
+    held = result.details["outside_table_strips"]
+    assert _largest(result) > 90.0 and held.any() and not result.details["post_stall_strips"].any()
+    assert result.converged and result.totals.trust.rating == "UNRELIABLE"
+    advice = [note for note in result.details["notes"] if "does not contain their angle" in note]
+    assert len(advice) == 1 and advice[0] in result.totals.trust.warnings
+    assert advice[0].startswith(f"{np.count_nonzero(np.abs(result.details['delta']) >= 0.5 * np.pi)} of {held.size} ")
+    reference = _without_limit(monkeypatch, model, polar(0.0), 4.0, settings=settings)
+    assert reference.converged
+    _assert_same_solution(result, reference)
+    full_table = _solve(model, polar(-10.0), 4.0, settings=settings)
+    assert _largest(full_table) < 10.0
+    assert not any("does not contain their angle" in note for note in full_table.details["notes"])
+
+
+@pytest.mark.parametrize("cases", [OUTSIDE, INSIDE], ids=["outside the table", "inside the table"])
+@pytest.mark.parametrize("model", MODELS)
+def test_state_above_the_limit_is_not_converged(monkeypatch, model, cases):
+    """A closed state with a correction of 90 deg or more is reported as not converged."""
+    polar, alpha = cases[model]
+    result = _solve(model, polar, alpha)
+    _assert_refused(result)
+    assert bool(np.any(result.details["outside_table_strips"])) is (cases is OUTSIDE)
+    reference = _without_limit(monkeypatch, model, polar, alpha)
+    assert reference.converged
+    _assert_same_solution(result, reference)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_state_below_the_limit_keeps_every_bit(monkeypatch, model):
+    """A state just below the limit does not change."""
+    polar, alpha = BELOW[model]
+    result = _solve(model, polar, alpha)
+    assert result.converged
+    assert 85.0 < _largest(result) < 90.0
+    reference = _without_limit(monkeypatch, model, polar, alpha)
+    _assert_same_solution(result, reference)
+    assert reference.converged
+    assert result.details["notes"] == reference.details["notes"]
+    assert result.totals.trust.score == reference.totals.trust.score
+    assert result.totals.trust.warnings == reference.totals.trust.warnings
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_correction_without_lift_is_the_tangent_of_the_incidence(model):
+    """A planar wing without lift needs the correction tan(alpha), so 90 deg is reached at 57.5 deg."""
+    angles = [5.0, 20.0, 57.0, 58.0]
+    results = _solve(model, _no_lift(), angles)
+    for alpha, result in zip(angles, results):
+        np.testing.assert_allclose(result.details["delta"], np.tan(np.radians(alpha)), rtol=1e-9)
+    assert [result.converged for result in results] == [True, True, True, False]
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_lattice_models_warn_about_the_refused_state(model):
+    """The runtime warning names the largest correction and the number of strips."""
+    polar, alpha = OUTSIDE[model]
+    wing, settings = _case(model)
+    with pytest.warns(RuntimeWarning, match=r"6 of 8 strips have a correction of 90 deg or more \(largest 107\.1 deg\)"):
+        solve_viscous(wing, FlightCondition(V_inf=30.0, alpha=np.radians(alpha)), settings, polar, model=model)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_state_that_misses_the_tolerance_also_names_the_corrections(model):
+    """The note of a state above the tolerance keeps its text and names the corrections."""
+    polar, alpha = OUTSIDE[model]
+    result = _solve(model, polar, alpha, max_iter=2)
+    size = np.abs(result.details["delta"])
+    count = int(np.count_nonzero(size >= 0.5 * np.pi))
+    assert not result.converged and result.residual_history[-1] > TOLERANCE and count > 0
+    notes = [note for note in result.details["notes"] if note.startswith(NOT_CONVERGED)]
+    assert len(notes) == 1
+    assert notes[0].startswith(f"{NOT_CONVERGED} in {result.iterations} iterations (largest strip Cl residual ")
+    assert f"{count} of {size.size} strips have a correction of 90 deg or more" in notes[0]
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_half_and_full_mesh_count_the_strips_of_the_full_span(model):
+    """The strip count does not depend on the symmetric half solve."""
+    polar, alpha = INSIDE[model]
+    half = _solve(model, polar, alpha)
+    full = _solve(model, polar, alpha, settings={"use_symmetry": False})
+    assert half.symmetry_used and not full.symmetry_used
+    for result in (half, full):
+        _assert_refused(result)
+    np.testing.assert_allclose(half.details["delta"], full.details["delta"], atol=1e-5)
+
+
+@pytest.mark.parametrize(("model", "polar", "alphas"), [
+    ("vlm", _plateau(20.0), (62.0, 66.0, 70.0)),
+    ("llt", _plateau(20.0), (62.0, 66.0, 70.0)),
+    ("panel3d", _no_lift(), (20.0, 46.0, 50.0)),
+])
+def test_refused_state_does_not_start_the_next_angle(monkeypatch, model, polar, alphas):
+    """The angle after a refused state starts from the last converged state.
+
+    This is the rule of every solve that did not converge. The sweep without
+    the refused angle thus gives the same bits.
+    """
+    first, refused, last = _solve(model, polar, list(alphas))
+    assert first.converged
+    _assert_refused(refused)
+    _, reference = _solve(model, polar, [alphas[0], alphas[2]])
+    _assert_same_solution(last, reference)
+    # Without the limit the refused state starts the next angle.
+    other = _without_limit(monkeypatch, model, polar, list(alphas))[2]
+    assert other.residual_history != last.residual_history
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_hysteresis_with_a_refused_top_starts_from_the_highest_converged_angle(model):
+    """A refused top result is not the start of the down branch and gives no second branch."""
+    polar = _plateau(20.0)
+    results = _solve(model, polar, [58.0, 62.0, 66.0], hysteresis=True)
+    assert [result.converged for result in results] == [True, True, False]
+    _assert_refused(results[-1])
+    for result in results:
+        entry = result.details["hysteresis"]
+        assert entry["start"] == "cold"
+        assert entry["differ"] is False
+        assert entry["other"]["converged"] == result.converged
+    _assert_refused(results[-1].details["hysteresis"]["other_result"])
+
+
+@pytest.mark.parametrize(("model", "polar", "alpha", "options"), [
+    ("vlm", _drop(-0.8), 40.0, {}),
+    ("llt", _drop(-0.8), 41.0, {}),
+    ("panel3d", _flat_plate(), 46.0, {"twist": 5.0, "h": 2.0, "settings": {"n_chord": 12}}),
+])
+def test_branch_above_the_limit_is_not_a_branch(monkeypatch, model, polar, alpha, options):
+    """Only a state below the limit is a branch. The primary state keeps its bits."""
+    reference = _without_limit(monkeypatch, model, polar, alpha, **options)
+    assert reference.converged and _largest(reference) < 85.0
+    branches = reference.details["branches"]
+    kept = [branch for branch in branches if _largest(branch) < 90.0]
+    assert len(kept) < len(branches)
+    result = _solve(model, polar, alpha, **options)
+    assert result.converged
+    _assert_same_solution(result, reference)
+    assert [branch.totals.CL for branch in result.details.get("branches", [result])] == [b.totals.CL for b in kept]
+    assert result.details["non_unique"] is (len(kept) > 1)
+
+
+@pytest.mark.parametrize(("model", "polar", "alpha"), [("vlm", _drop(-1.2), 40.0), ("panel3d", _drop(-0.6), 20.0)])
+def test_refused_primary_has_no_branch_verdict(monkeypatch, model, polar, alpha):
+    """A refused primary state has no branches, as every solve that did not converge."""
+    reference = _without_limit(monkeypatch, model, polar, alpha)
+    assert reference.converged and reference.details["non_unique"] and _largest(reference) >= 90.0
+    result = _solve(model, polar, alpha)
+    _assert_refused(result)
+    _assert_same_solution(result, reference)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("model", MODELS)
+def test_gpu_reports_the_refused_state(model, precision):
+    """The GPU paths refuse the same states and keep the state below the limit."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    device, previous = gpu.get_device(), gpu._precision  # the setting, which can be "auto"
+    results = {}
+    try:
+        for name in ("cpu", "gpu"):
+            gpu.set_device(name)
+            gpu.set_precision(precision if name == "gpu" else previous)
+            results[name] = [_solve(model, *cases[model]) for cases in (BELOW, OUTSIDE, INSIDE)]
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(previous)
+        gpu.release()
+    for host, result in zip(results["cpu"], results["gpu"]):
+        assert result.details["dispatch"]["device"] == "gpu"
+        assert result.details["dispatch"]["precision"] == precision
+        assert result.converged == host.converged
+        np.testing.assert_allclose(result.details["delta"], host.details["delta"], atol=1e-3)
+        if not host.converged:
+            _assert_refused(result)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_fixed_lift_mode_has_the_limit(model):
+    """The fixed-lift mode uses the solve of the one-variable mode, so it has the same limit."""
+    assert _solve(model, *BELOW[model], decambering="fixed_lift").converged
+    result = _solve(model, *INSIDE[model], decambering="fixed_lift")
+    _assert_refused(result)
+    default = _solve(model, *INSIDE[model])
+    np.testing.assert_array_equal(result.details["delta"], default.details["delta"])
+    assert result.residual_history == default.residual_history
+
+
+def test_moment_only_mode_has_no_correction_to_limit():
+    """The moment-only mode does not solve for a correction. The limit does not apply."""
+    result = _solve("panel3d", *OUTSIDE["panel3d"], decambering="moment_only")
+    assert result.converged
+    assert not np.any(result.details["delta"])
+    assert not any(note.startswith(NOT_CONVERGED) for note in result.details["notes"])
+
+
+@pytest.mark.parametrize(("model", "solver_type"), [("vlm", "vlm"), ("llt", "linear")])
+def test_gradients_refuse_a_state_above_the_limit(model, solver_type):
+    """The check of the gradients for a solve that did not converge refuses the state."""
+    wing, settings = _case(model)
+    settings.solver_type = solver_type
+    options = dict(outputs=("CL",), wrt=("alpha",), coupling="v1")
+    polar, alpha = _plateau(180.0), BELOW[model][1]
+    below = vt.gradients(wing, FlightCondition(V_inf=30.0, alpha=np.radians(alpha)), settings, polars=polar, **options)
+    assert np.isfinite(below.jacobian["CL"]["alpha"])
+    polar, alpha = INSIDE[model]
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(alpha))
+    for call in (vt.gradients, vt.check_gradients):
+        with pytest.warns(RuntimeWarning, match="strips have a correction of 90 deg or more"):
+            with pytest.raises(vt.GradientScopeError, match="The V1 coupling did not converge"):
+                call(wing, condition, settings, polars=polar, **options)

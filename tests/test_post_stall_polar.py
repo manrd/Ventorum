@@ -815,7 +815,10 @@ def test_lifting_line_keeps_converged_roots(monkeypatch, point, n, k):
         # The primary solve alone can change the start at a later angle.
         # Compare the two methods at the same perturbed incidence.
         bound = {"weissinger": {10: 5, 20: 6}, "quarter_chord": {10: 4, 20: 4}}
-        assert sum(not r.converged for r in results) <= bound[point][n]
+        # Count a state above the limit of the correction (90 deg) apart: its strip equations are solved.
+        limited = [any("to a usable state" in note for note in r.details["notes"]) for r in results]
+        assert sum(limited) <= (1 if (point, n) == ("quarter_chord", 10) else 0)
+        assert sum(not r.converged and not large for r, large in zip(results, limited)) <= bound[point][n]
         assert any(r.converged and r.details.get("recovery_runs") for r in results)
     for before, after in zip(original, results, strict=True):
         if after.details.get("recovery_runs"):

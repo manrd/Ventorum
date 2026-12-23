@@ -384,6 +384,22 @@ iterate. In both cases `converged` is false. Do not use the loads, even
 if the last residual is small. A converged primary solution can still
 carry an oscillation warning. Inspect its strip angles before you use it.
 
+`converged` is also false when a strip has a correction
+(`result.details["delta"]` [rad]) of 90 deg or more. The strip equations
+then have a small residual, but such a turn is not physical: a strip
+needs a correction of about its own incidence to lose all its lift. This
+occurs mainly when strips read outside the polar table past stall. An
+attached wing with a table that starts above the angles of the tip
+strips also needs such corrections at the tips. It keeps `converged`,
+because the lift of the wing changes little, but a note names the strips.
+Give a table that contains the angles of all strips
+(`result.details["alpha_eff"]` [rad]). The note of a refused state
+gives the largest correction and the number of strips. Do not use the
+loads. The state is not a branch and does not start the next angle of a
+sweep. The rule applies to the default and the fixed-lift modes of all
+three models. See the [limit of the
+correction](../theory/viscous_alpha_correction.md#limit-of-the-correction).
+
 Each of the three passes can use `max_iter` steps.
 `result.iterations` counts up to `3 * max_iter` steps, including each
 change of start. If the solver selects the continued root, it also
