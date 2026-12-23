@@ -717,6 +717,27 @@ def test_lifting_line_prefers_clean_continuation():
     assert result.iterations <= 3 * 150 + 36
 
 
+def test_restart_root_above_the_correction_limit_is_no_branch(monkeypatch):
+    """The 90 deg limit of the correction also applies to the restart root next to a continued root."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    def branches():
+        return _lifting_line("weissinger", [16, 19, 20], n=40, max_iter=150)[-1].details["branches"]
+
+    continued, restart, *others = [branch.totals.CL for branch in branches()]
+    recover = coupling._recover_llt
+
+    def turned(*args, **kwargs):
+        out = recover(*args, **kwargs)
+        if "alternative" in out:
+            root = out["alternative"][0]
+            root["delta"] = root["delta"] + np.pi
+        return out
+
+    monkeypatch.setattr(coupling, "_recover_llt", turned)
+    assert [branch.totals.CL for branch in branches()] == [continued, *others]
+
+
 def test_lifting_line_restart_continues_the_last_recovered_branch(restart_passes):
     """A repeated incidence needs only one tagged start. Follow each strip on this branch."""
     polar = _complete(_section())

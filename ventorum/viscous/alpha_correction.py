@@ -2825,7 +2825,60 @@ def _chord_position(
     return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
-def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarray, outside: np.ndarray,
+def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, alpha0: np.ndarray,
+                    circulation: np.ndarray | None = None) -> np.ndarray:
+    """Return True on each strip whose lift curve does not rise all the way to the angle of the strip.
+
+    The curve runs from the zero-lift angle of the polar to the angle of the
+    strip. The slope at the strip alone does not show a stall, because the
+    lift of a stalled section rises again (a flat plate: up to 45 deg). The
+    interpolation is monotone between two table points, so the points decide.
+    A strip that holds an end value is past a stall when the curve up to this
+    end is past one.
+
+    Parameters
+    ----------
+    polars : sequence
+        Polar of each solved strip.
+    alpha_v : np.ndarray
+        Section angle of each strip [rad].
+    m : np.ndarray
+        Section lift slope of each strip at ``alpha_v`` [1/rad]. It decides
+        for a polar without a table.
+    alpha0 : np.ndarray
+        Zero-lift angle of the wing section of each strip [rad]. The zero
+        lift of the polar next to it starts the curve. A table with reverse
+        flow has more than one zero.
+    circulation : np.ndarray or None
+        True on a strip that reads the circulation lift of its polar.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of the strips.
+    """
+    past = np.asarray(m, dtype=float) <= 0.0
+    for j, polar in enumerate(polars):
+        table = _polar_lift_table(polar, bool(circulation[j]) if circulation is not None else False)
+        if table is None:
+            continue
+        alpha, cl = table
+        zero = float(alpha0[j])
+        # Go to the zero lift of the polar next to the section angle. A table without it starts or ends there.
+        if np.interp(zero, alpha, cl) > 0.0:
+            points = np.flatnonzero((alpha < zero) & (cl <= 0.0))
+            start = alpha[points[-1]] if points.size else alpha[0]
+        else:
+            points = np.flatnonzero((alpha > zero) & (cl >= 0.0))
+            start = alpha[points[0]] if points.size else alpha[-1]
+        low, high = sorted((float(start), float(alpha_v[j])))
+        first = max(int(np.searchsorted(alpha, low, side="right")) - 1, 0)
+        last = int(np.searchsorted(alpha, high, side="left"))
+        past[j] = bool(np.any(np.diff(cl[first:last + 1]) <= 0.0))
+    return past
+
+
+def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarray, outside: np.ndarray,
                              width: np.ndarray, surfaces: Sequence[slice]) -> bool:
     """Report a one-variable state with a correction of 90 deg or more as not converged.
 
@@ -2853,8 +2906,10 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarra
         of the exception gets ``short_table`` with the first three values.
     delta : np.ndarray
         The corrections [rad] of all strips of the lattice.
-    post_stall, outside : np.ndarray
-        The masks of :func:`_strip_stall_state` for all strips.
+    past_stall : np.ndarray
+        The mask of :func:`_past_lift_peak` for all strips.
+    outside : np.ndarray
+        The outside-table mask of :func:`_strip_stall_state` for all strips.
     width : np.ndarray
         The width [m] of all strips.
     surfaces : sequence of slice
@@ -2873,7 +2928,7 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarra
     # The margin keeps a span share of exactly one half when the sums have round-off.
     described = all(np.average(~outside[s], weights=width[s]) >= _SHORT_TABLE_INSIDE - 1e-12
                     for s in surfaces if np.any(over[s]))
-    if sol["converged"] and not np.any(post_stall) and np.all(outside[over]) and described:
+    if sol["converged"] and not np.any(past_stall) and np.all(outside[over]) and described:
         sol["short_table"] = found
         return False
     sol["large_correction"] = {**found, "closed": bool(sol["converged"])}
@@ -3324,10 +3379,11 @@ def _solve_condition(
 
     def refused(sol: dict) -> bool:
         # The limit of the one-variable mode applies to a final state only.
-        if two_variable:
+        if two_variable or not np.any(np.abs(sol["delta"]) >= _CORRECTION_LIMIT):
             return False
-        post, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
-        return _refuse_large_correction(sol, full(sol["delta"]), full(post, dtype=bool), full(outside, dtype=bool),
+        _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], alpha0, use_circ)
+        return _refuse_large_correction(sol, full(sol["delta"]), full(past, dtype=bool), full(outside, dtype=bool),
                                         lattice.width, [s.strips for s in lattice.surfaces])
 
     if model == "llt" and not primary["converged"]:
@@ -5237,8 +5293,12 @@ class _PanelCoupling:
 
         def refused(sol: dict) -> bool:
             # The correction limit applies to a final state only.
-            post, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"])
-            return _refuse_large_correction(sol, self.full(sol["x"][:ns]), self.full(post), self.full(outside),
+            delta = sol["x"][:ns]
+            if not np.any(np.abs(delta) >= _CORRECTION_LIMIT):
+                return False
+            _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"])
+            past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], zero)
+            return _refuse_large_correction(sol, self.full(delta), self.full(past), self.full(outside),
                                             self.width, [s.strips for s in self.lattice.surfaces])
 
         refused(primary)

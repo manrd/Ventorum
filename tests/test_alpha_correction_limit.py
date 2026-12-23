@@ -20,6 +20,7 @@ from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
     LiftingSurface,
+    LinearAirfoil,
     SolverSettings,
     TabulatedAirfoil,
     WingSection,
@@ -69,6 +70,13 @@ def _stalling(start: float) -> TabulatedAirfoil:
     """Return a polar from *start* to 30 deg: zero lift at -3 deg, the lift maximum at 12 deg, then a constant lift."""
     deg = np.arange(start, 31.0)
     return _table(f"from {start:g} deg", deg, np.where(deg <= 12.0, 5.5 * np.radians(deg + 3.0), 0.9))
+
+
+def _cut(polar: TabulatedAirfoil, start: float, end: float) -> TabulatedAirfoil:
+    """Return the part of a polar from *start* to *end* [deg]."""
+    deg = np.degrees(polar.alpha)
+    use = (deg > start - 1e-6) & (deg < end + 1e-6)
+    return _table(f"{polar.name}, {start:g} to {end:g} deg", deg[use], polar.Cl_data[use])
 
 
 #: A case just below the limit for each model: polar and angle of attack [deg].
@@ -239,6 +247,103 @@ def test_the_verdict_for_a_short_table_does_not_depend_on_the_strip_count(model,
     held = result.details["outside_table_strips"]
     assert np.mean(held) > 0.5 and np.average(held, weights=result.details["lattice"].width) < 0.45
     assert _largest(result) > 90.0 and result.converged
+
+
+@pytest.mark.parametrize(("polar", "angle", "past"), [
+    (_flat_plate(), 10.0, False),
+    (_flat_plate(), 15.0, True),                        # on the falling part
+    (_flat_plate(), 30.0, True),                        # the lift rises again after the stall
+    (_flat_plate(), 100.0, True),
+    (_flat_plate(), 170.0, True),                       # reverse flow: a rising lift from the zero at 180 deg
+    (_flat_plate(), -10.0, False),
+    (_flat_plate(), -30.0, True),
+    (_cut(_flat_plate(), 4.0, 60.0), 8.0, False),       # the table starts above the zero-lift angle
+    (_cut(_flat_plate(), 4.0, 60.0), 30.0, True),
+    (_cut(_flat_plate(), 4.0, 60.0), 70.0, True),       # the end value past the stall
+    (_cut(_flat_plate(), 4.0, 10.0), 70.0, False),      # the end value of a table that stops before the stall
+    (_cut(_flat_plate(), 8.0, 60.0), -100.0, False),    # the lift minimum of this table is the dip after the stall
+    (_cut(_flat_plate(), -60.0, -8.0), 100.0, False),
+    (_cut(_flat_plate(), -20.0, 10.0), -100.0, True),   # the end value past the negative stall
+    (_cut(_flat_plate(), 4.0, 180.0), 8.0, False),      # the only zero of this table is in reverse flow
+    (_cut(_flat_plate(), -180.0, -4.0), -8.0, False),
+    (_cut(_flat_plate(), -180.0, -4.0), -30.0, True),
+    (_stalling(0.0), 20.0, True),                       # a constant lift past the maximum
+    (_stalling(0.0), 11.0, False),
+    (LinearAirfoil(), 70.0, False),                     # no table: the slope decides
+])
+def test_a_strip_is_past_the_stall_when_the_lift_falls_before_its_angle(polar, angle, past):
+    """The lift curve from the zero-lift angle to the angle of the strip decides, not only the local slope."""
+    angles = np.radians([angle])
+    slope = np.atleast_1d(polar.Cl_slope(angles)) if isinstance(polar, TabulatedAirfoil) else np.array([polar.a0])
+    np.testing.assert_array_equal(alpha_correction._past_lift_peak([polar], angles, slope, np.zeros(1)), [past])
+
+
+@pytest.mark.parametrize(("start", "end", "angle"), [(-180.0, 180.0, 5.0), (-30.0, -2.0, -5.0), (-6.0, 30.0, 5.0)])
+def test_the_zero_lift_angle_of_the_polar_starts_the_lift_curve(start, end, angle):
+    """The zero lift of the polar counts, not the zero-lift angle of the wing section.
+
+    With a large flap angle the zero-lift angle of thin-airfoil theory can be past
+    the negative stall of the polar.
+    """
+    polar, slope, section = _cut(_flat_plate(), start, end), np.ones(1), np.radians([-25.0])
+    np.testing.assert_array_equal(alpha_correction._past_lift_peak([polar], np.radians([angle]), slope, section), [False])
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_a_strip_on_the_rising_lift_after_the_stall_is_no_exception(monkeypatch, model):
+    """A post-stall state is refused, also when its strips have a positive section slope.
+
+    Regression: the lift of a flat plate rises again up to 45 deg. The strips on
+    this part counted as attached, so the wing at 35 deg kept its result.
+    """
+    case = (model, _cut(_flat_plate(), 4.0, 60.0), 35.0)
+    settings = {"n_panels": 12}
+    result = _solve(*case, settings=settings)
+    held = result.details["outside_table_strips"]
+    # Only the first condition of the exception does not hold.
+    assert held.sum() == 2 and not result.details["post_stall_strips"].any()
+    assert np.all(np.abs(result.details["delta"][~held]) < 0.5 * np.pi)
+    _assert_refused(result)
+    _assert_same_solution(result, _without_limit(monkeypatch, *case, settings=settings))
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_a_lift_dip_after_the_stall_does_not_refuse_an_attached_wing(model):
+    """A strip below the start of the table is not past a negative stall.
+
+    Regression: the lift minimum of a table that starts at 8 deg is the dip after
+    the stall. The held tip strips are below its angle, so they counted as stalled.
+    """
+    result = _solve(model, _cut(_flat_plate(), 8.0, 60.0), 12.0, settings={"n_panels": 10})
+    held = result.details["outside_table_strips"]
+    assert held.sum() == 6 and _largest(result) > 90.0
+    assert np.degrees(result.details["alpha_eff"][~held]).max() < 11.0
+    assert result.converged
+
+
+@pytest.mark.parametrize(("start", "alpha", "kept"), [(4.0, 8.0, True), (6.0, 14.0, False)],
+                         ids=["attached", "one stalled strip on each side"])
+def test_the_panel_coupling_has_the_conditions_of_the_exception(monkeypatch, start, alpha, kept):
+    """The 3D panel model keeps an attached wing with held tip strips, but not a wing with a stalled strip.
+
+    The held strips of these small cases need a correction of 8 deg, so the test lowers the limit to 6 deg.
+    """
+    monkeypatch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.radians(6.0))
+    result = _solve("panel3d", _cut(_flat_plate(), start, 60.0), alpha)
+    size = np.degrees(np.abs(result.details["delta"]))
+    held = result.details["outside_table_strips"]
+    assert held.sum() == 2 and size[held].min() > 6.0 > size[~held].max()
+    assert result.converged is kept
+
+
+def test_a_state_below_the_limit_does_not_need_the_masks(monkeypatch):
+    """The solve reads the lift curves of the strips only for a state above the limit."""
+    def fail(*args):
+        pytest.fail("No correction is above the limit.")
+
+    monkeypatch.setattr(alpha_correction, "_past_lift_peak", fail)
+    for model in MODELS:
+        assert _solve(model, *BELOW[model]).converged
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])
