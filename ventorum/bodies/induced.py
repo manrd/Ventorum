@@ -768,14 +768,14 @@ def _end_faces(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
     """Return the centre and the radii of the front face and of the open end in local axes [m], shape (3,) each.
 
     A pointed end has no face. The radius along the axis is the geometric
-    mean of the two radii of the section. An end that is an edge has half its
-    length as each radius.
+    mean of the two radii of the section. No radius is less than the
+    difference of the two radii of the section: a flat end tends to an edge,
+    which has half its length as each radius.
     """
     ends = body.x[[0, -1]]
     a, b, _, _, centre = _section(body, ends)
-    centres, radii = np.column_stack((ends, np.zeros(2), centre)), np.column_stack((np.sqrt(a * b), a, b))
-    edge = radii[:, 0] == 0.0
-    radii[edge] = np.maximum(a, b)[edge, None]
+    centres = np.column_stack((ends, np.zeros(2), centre))
+    radii = np.maximum(np.column_stack((np.sqrt(a * b), a, b)), np.abs(a - b)[:, None])
     return [(centres[k], radii[k]) for k in np.flatnonzero(radii[:, 0])]
 
 
@@ -842,6 +842,13 @@ def _wrapped(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
     Kutta-Joukowski force comes from the surface stream (1 + k1) V along the
     skin. The force is normal to the skin, so its line of action is inclined.
 
+    At an end that is an edge, or nearly an edge, the skin comes down to the
+    axis. There a wrapped vortex passes through the centre of the end, where
+    the wash gives a load, and its field is singular. So it has a core, as
+    the other vortices near an end face. The radius of the core is the half
+    width of the end minus its half height: it is the half width for an edge
+    and zero for a round end.
+
     Returns
     -------
     wash : numpy.ndarray
@@ -867,6 +874,14 @@ def _wrapped(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
     xi = outer.points[:, 0] - skin[:, :1]
     d2 = (xi[..., None] ** 2 + (y * y)[:, None] + (outer.points[:, 2, None] - (centre + z)[:, None]) ** 2)
     wash = -xi / (4.0 * np.pi) * np.sum(lateral[:, None] / (d2 * np.sqrt(d2)), axis=2)
+    ends = body.x[[0, -1]]
+    wide, tall = _section(body, ends)[:2]
+    # The least distance from the axis is at the crown or at the keel. The nodes of the rule do not reach this point.
+    crown = np.minimum(np.min(y * y + z * z, axis=1), (s * a[:, 0]) ** 2 + (c * b[:, 0]) ** 2)
+    for end, radius in zip(ends, np.hypot(c * wide, s * tall) - np.hypot(s * wide, c * tall)):
+        if radius > 0.0:
+            near = np.abs(outer.points[:, 0] - end) < radius
+            wash[:, near] *= np.minimum((xi[:, near] ** 2 + crown[:, None]) / radius**2, 1.0)
     stream = (1.0 + inertia_factors(body)[0]) / (1.0 + (da * cos) ** 2 + (db * sin) ** 2)
     axial = (da * b * cos * cos + db * a * sin * sin) * step
     force = np.sum(stream * lateral, axis=1)

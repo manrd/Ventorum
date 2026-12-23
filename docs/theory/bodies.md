@@ -494,8 +494,13 @@ the flow the body moves this vortex outward to its skin. If the body has an
 open end or a blunt nose, a bound vortex can pass close to the centre of this
 end face, where the end terms use the upwash. These vortices have the section
 as a core: at the fraction $s<1$ of the section radius, the upwash has the
-factor $s^2$, as in a vortex with a constant vorticity. So the load is finite for each place
-of the surface, and it converges with the spanwise mesh.
+factor $s^2$, as in a vortex with a constant vorticity. At an end that is an
+edge, such as a flat tail, a vortex around the body comes down to the axis
+too. The radius of its core is the half width of this end minus its half
+height, so a round end needs no core. The core of the other vortices at an
+end face has at least this radius: a thin end tends to an edge. So the load
+is finite for each place of the surface, and it converges with the spanwise
+mesh.
 
 A swept row can leave the body through an end face. Let $s<1$ be the distance
 of this point from the centre of the face, divided by the radius of the

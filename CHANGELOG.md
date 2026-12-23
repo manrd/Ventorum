@@ -1124,6 +1124,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The load of a slender body in the field of a tail plane is steady if the
+  body ends in a horizontal edge (a flat tail) or in a thin section and the
+  tail plane is close to this end. Before, the vortex around the body passed
+  through the centre of the edge, where its field is singular, and `Cm` had
+  peaks: its slope changed by up to 0.6 per rad when the tail plane moved by
+  2 mm. Behind a thin end the load was too large, without a limit for a
+  height that tends to zero. The core of the vortices near an end now has at
+  least the difference of the two radii of the end as its radius. Ends with a
+  ratio of height to width between 0.5 and 2 keep every digit.
 - `ventorum-tune` runs also while a manual Tenuon selection is refused (the
   setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
   Tenuon absent or after a failed parity check). Before, the tuner stopped

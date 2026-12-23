@@ -462,6 +462,39 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
     assert np.ptp(loads) < 0.03, loads
 
 
+@pytest.mark.parametrize("height", [0.0, 0.005, 0.06])
+@pytest.mark.parametrize("sweep, row", [(0.0, 1), (0.0, 4), (30.0, 3)])
+def test_tail_plane_at_a_flat_tail_gives_a_steady_load(height, sweep, row):
+    """The fuselage ends in a horizontal edge, or nearly in an edge, and a row of the tail plane is close ahead of it.
+
+    The vortex around the body comes down to the axis there. Before, the
+    slope of the moment changed by up to 0.6 per rad within 2 mm.
+    """
+    x, width = np.array([-2.0, -1.0, 1.0, 5.0]), np.array([0.0, 1.0, 1.0, 0.6])
+    body, settings, loads = SlenderBody(x, width, [0.0, 1.0, 1.0, height]), _settings(12, 6), []
+    lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[_swept_tail(False, 0.0, 0.8, np.radians(sweep))]), settings,
+                                       vt.FlightCondition())
+    # The end of the root vortex of this chordwise row at the rim of the body, which is 0.3 m from the axis.
+    place = lattice.a[(lattice.a[:, 1] == 0.0), 0][row] + 0.3 * np.tan(np.radians(sweep))
+    for distance in (0.03, 0.02, 0.01, 0.006, 0.003, 0.002, 1e-3, 1e-4, 1e-6, 1e-9):
+        surfaces = [_wing(4.0), _swept_tail(False, 5.0 - distance - place, 0.8, np.radians(sweep))]
+        result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), settings)
+        loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
+    assert np.ptp(loads) < 0.03, loads
+
+
+def test_tail_plane_behind_a_thin_end():
+    """The load tends to that of an edge when the end becomes thin. Before, it grew without a limit."""
+    x, width, loads = [-2.0, -1.0, 1.0, 5.0], [0.0, 1.0, 1.0, 0.6], []
+    surfaces = [_wing(4.0), _swept_tail(False, 5.0, 0.8, 0.0)]
+    for height in (0.0, 1e-6, 1e-3, 0.01, 0.05, 0.1, 0.2, 0.3, 0.6):
+        body = SlenderBody(x, width, [0.0, 1.0, 1.0, height])
+        result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), _settings(12, 6))
+        loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
+    assert loads[1] == pytest.approx(loads[0], abs=1e-3) and np.ptp(loads) < 0.25, loads
+    assert np.max(np.abs(np.diff(loads))) < 0.12, loads
+
+
 @pytest.mark.parametrize("nose", [False, True])
 @pytest.mark.parametrize("end, sweep, dihedral", [("blunt end", 30.0, 0.0), ("blunt end", 5.0, 0.0), ("blunt end", -25.0, 0.0),
                                                   ("blunt end", 30.0, 0.35), ("flat tail", 30.0, 0.0), ("flat tail", -25.0, 0.0)])
