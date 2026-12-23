@@ -889,7 +889,9 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
 
     The body panels of ``ac.bodies`` (the default body mesh of
     :func:`ventorum.panel3d.body_mesh.mesh_body`) are included in both
-    counts.
+    counts. A wing on a body has one closed mesh with its own rings at the
+    root chord (:mod:`ventorum.panel3d.junction`), and its count comes from
+    that mesh.
 
     Parameters
     ----------
@@ -909,9 +911,23 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
         symmetry (solves the half mesh) only when every surface is
         symmetric, every body has the plane of symmetry y = 0 and the
         sideslip is zero.
+
+    Raises
+    ------
+    InputError
+        If a surface touches a body outside the envelope of
+        :func:`ventorum.panel3d.junction.check_junction`.
     """
+    from ventorum.bodies import check_body_support
     from ventorum.panel3d.body_mesh import mesh_body
 
+    if ac.surfaces and check_body_support(ac, "panel3d") is not None:
+        from ventorum.panel3d.junction import _half_panel_count
+
+        surface = ac.surfaces[0]
+        half = _half_panel_count(surface, ac.bodies[0], int(n_chord),
+                                 int(surface.n_panels if surface.n_panels is not None else n_span))
+        return half, half if abs(float(beta_deg)) <= 1e-12 else 2 * half
     total_half_panels = sum(
         (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord)
         for s in ac.surfaces

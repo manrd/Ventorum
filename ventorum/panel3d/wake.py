@@ -12,6 +12,26 @@ force along the body x axis, not along the free stream: it has a relative
 term of order sin^2(alpha) (an estimate: about 1 % of CDi at alpha 6 deg
 and 7 % at 15 deg).
 
+Root wake of a wing on a body
+-----------------------------
+In a wing-body mesh the wake strip next to the body cannot follow the wake
+direction from the root trailing edge: the body closes behind the wing, and
+the strip would leave a gap, or pass through the body. Its inboard edge lies
+on the panel edges of the body side (the jump line ``cut_edges`` of the mesh)
+from the trailing edge to the tail, and then on the body axis (Maskew 1987,
+section 3.5: the line where the wing wake butts up to the fuselage side is a
+rigid wake line). So the wake closes on the body surface, the left and right
+strips meet on the axis behind the tail, and no free vortex starts at the
+junction. The strip keeps one doublet strength (no other root condition). Its
+end in the Trefftz plane is on the axis, at the trailing-edge station of the
+other strip ends, so that the ends of neighbour strips stay one trace node.
+
+In the Trefftz plane this strip covers the root strip of the exposed wing and
+half of the body. The far-field sums take the wash of the two parts separately
+(:func:`_trace_strips`): the control point of the strip on the wing part, as on
+each other strip, and ``BODY_TRACE_POINTS`` Gauss points on the body part. One
+point for the whole strip makes the induced drag of a coarse mesh too low.
+
 Published sources
 -----------------
 * Morino, L. and Kuo, C. C., 1974, Subsonic potential aerodynamics for
@@ -19,7 +39,8 @@ Published sources
   pp. 191-197.
 * Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd ed.,
   Cambridge University Press, section 9.4 and chapter 12.
-* Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023.
+* Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023, sections
+  3.1.4 and 3.5 (wake lines; the rigid wake line on the fuselage side).
 
 Conventions
 -----------
@@ -37,6 +58,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from ventorum.core.errors import InputError
+
 __all__ = [
     "DEFAULT_WAKE_CHORDS",
     "PanelWake",
@@ -47,6 +70,24 @@ __all__ = [
 
 #: Default wake length in multiples of the largest streamwise chord [-].
 DEFAULT_WAKE_CHORDS = 50.0
+
+#: Part of the panel size [-] by which the crossing check pulls the panels of a
+#: root wake strip from the body surface that they touch by construction. Any
+#: small value works: the gap must be larger than the contact tolerance of the
+#: check (1e-9 of the mesh size) and small against a panel.
+_RELEASE_FRACTION = 1e-3
+
+#: Gauss points [-] of the Trefftz-plane wash over the part of a root wake strip
+#: inside the body. The circulation of the strip is constant and no vortex lies
+#: in this part, so the wash is smooth and a few points give its integral. A
+#: finer mesh does not make this part smaller: one point would keep its error.
+BODY_TRACE_POINTS = 4
+
+#: Sine of the angle [-] at the tail between the body axis plane and the root
+#: wake strip above which a triangle closes the strip at the tail disk. Below
+#: it the strip is flat for the panel mesh: the trailing-edge node of a
+#: cambered section is within about 1e-5 chord of the axis plane.
+_FLAT_STRIP_SINE = 1e-3
 
 
 @dataclass(slots=True)
@@ -76,7 +117,13 @@ class PanelWake:
     cp_frac : numpy.ndarray or None, default=None
         Span evaluation fraction in [0, 1] along ``p_left -> p_right`` for
         each strip with shape (Nw_strips,) [-]. When None, Trefftz
-        evaluation falls back to the geometric midpoint 0.5.
+        evaluation falls back to the geometric midpoint 0.5. For a root strip
+        on a body the fraction belongs to the part between the body side and
+        the outboard end.
+    body_side : numpy.ndarray or None, default=None
+        Trailing-edge point [m] of each root strip on the body side, where the
+        trace leaves the body, with shape (Nw_strips, 3). NaN for the other
+        strips. None for a wake without a root strip on a body.
     """
 
     panels: np.ndarray
@@ -87,6 +134,153 @@ class PanelWake:
     p_right: np.ndarray
     wake_edges: np.ndarray
     cp_frac: np.ndarray | None = None
+    body_side: np.ndarray | None = None
+
+
+def _trace_strips(wake: PanelWake) -> tuple[PanelWake, np.ndarray | None]:
+    """Return the strips of the far-field sums, with each root strip on a body cut at the body side.
+
+    A root strip becomes its wing part (same index, same control point) and
+    ``BODY_TRACE_POINTS`` parts inside the body at the end of the arrays. The
+    parts inside the body are the intervals of the Gauss-Legendre rule: the
+    length of a part is the weight of its point. All parts have the strength of
+    the strip, so no vortex is added.
+
+    Parameters
+    ----------
+    wake : PanelWake
+        Wake of a mesh.
+
+    Returns
+    -------
+    tuple
+        Wake with the strip arrays of the far-field sums (the wake panels do
+        not change), and the index of the wake strip of each one, shape
+        (Nt,). A wake without a root strip on a body is returned as it is,
+        with None.
+    """
+    if wake.body_side is None:
+        return wake, None
+    side = np.asarray(wake.body_side, dtype=float)
+    root = np.flatnonzero(np.isfinite(side[:, 0]))
+    point, weight = np.polynomial.legendre.leggauss(BODY_TRACE_POINTS)
+    cut = np.concatenate([[0.0], np.cumsum(0.5 * weight)[:-1], [1.0]])
+    fraction = (0.5 * (point + 1.0) - cut[:-1]) / np.diff(cut)
+    left = np.array(wake.p_left, dtype=float, copy=True)
+    right = np.array(wake.p_right, dtype=float, copy=True)
+    cp = np.full(len(left), 0.5) if wake.cp_frac is None else np.asarray(wake.cp_frac, dtype=float)
+    lefts, rights = [left], [right]
+    for k in root:
+        # The inboard end of a root strip is on the body axis, in the plane y = 0.
+        ends = left if abs(left[k, 1]) < abs(right[k, 1]) else right
+        a, b = (left[k].copy(), side[k]) if ends is left else (side[k], right[k].copy())
+        points = a + cut[:, None] * (b - a)
+        points[0], points[-1] = a, b
+        ends[k] = side[k]
+        lefts.append(points[:-1])
+        rights.append(points[1:])
+    owner = np.concatenate([np.arange(len(left)), np.repeat(root, BODY_TRACE_POINTS)])
+    return replace(
+        wake, wake_up=wake.wake_up[owner], wake_lo=wake.wake_lo[owner],
+        strip_panel_indices=[wake.strip_panel_indices[k] for k in owner],
+        p_left=np.concatenate(lefts), p_right=np.concatenate(rights), wake_edges=wake.wake_edges[owner],
+        cp_frac=np.concatenate([cp, np.tile(fraction, len(root))]), body_side=None,
+    ), owner
+
+
+def _jump_line_nodes(cut_edges: np.ndarray | None) -> dict[int, np.ndarray]:
+    """Return the nodes of each jump line of a mesh by its first node (the trailing-edge node).
+
+    *cut_edges* holds node a and node b of each edge, with b downstream of a.
+    """
+    if cut_edges is None:
+        return {}
+    cut = np.asarray(cut_edges, dtype=int).reshape(-1, 2)
+    after = dict(cut.tolist())
+    lines = {}
+    for start in np.setdiff1d(cut[:, 0], cut[:, 1]).tolist():
+        line = [start]
+        while line[-1] in after:
+            line.append(after[line[-1]])
+        lines[start] = np.asarray(line, dtype=int)
+    return lines
+
+
+def _root_strip(line: np.ndarray, outer: np.ndarray, direction: np.ndarray, length: float, n_wake: int):
+    """Return the panels of a root wake strip that lies against the body side.
+
+    Parameters
+    ----------
+    line : numpy.ndarray
+        Points of the jump line [m], shape (Nl, 3): the root trailing-edge
+        node, the side nodes of the body, and the point on the axis at the
+        end of the body.
+    outer : numpy.ndarray
+        Outboard trailing-edge node of the strip [m].
+    direction : numpy.ndarray
+        Unit wake direction [-].
+    length : float
+        Wake length [m] from the trailing edge along *direction*.
+    n_wake : int
+        Panels of the strip behind the body [-].
+
+    Returns
+    -------
+    tuple
+        Panel corners [m], each (inboard, inboard, outboard, outboard) in
+        stream order with a triangle as (a, b, c, c), and the inboard end of
+        the strip in the Trefftz plane [m]: the axis point at the station of
+        the root trailing edge.
+
+    Raises
+    ------
+    InputError
+        If the wake ends before the end of the body.
+    """
+    along = (line - line[0]) @ direction
+    if not along[-1] < length:
+        raise InputError(
+            f"The wake length {length:g} m ends on the body: the wake of the wing root follows the body to its "
+            f"tail, {along[-1]:g} m behind the trailing edge. Use a longer wake (panel_wake_length)."
+        )
+    # Outboard points: the trailing-edge node, then the stations of the body nodes
+    # (never ahead of that node, on a trailing edge that is swept back).
+    ahead = float((outer - line[0]) @ direction)
+    far = outer + np.maximum(along - ahead, 0.0)[:, None] * direction
+    far[0] = outer
+    panels = [[line[j], line[j + 1], far[j + 1], far[j]] for j in range(len(line) - 2)]
+    side, axis, out = line[-2], line[-1], far[-1]
+    # The last side node, the axis point and the outboard point are on one line when the
+    # strip is flat. Else a triangle closes the sheet at the end of the body.
+    area = np.linalg.norm(np.cross(axis - side, out - side))
+    if area > _FLAT_STRIP_SINE * np.linalg.norm(axis - side) * np.linalg.norm(out - side):
+        panels.append([side, axis, out, out])
+    inner_end = axis + (length - along[-1]) * direction
+    outer_end = outer + length * direction
+    t = np.linspace(0.0, 1.0, n_wake + 1)[:, None]
+    inboard, outboard = axis + t * (inner_end - axis), out + t * (outer_end - out)
+    panels.extend([inboard[m], inboard[m + 1], outboard[m + 1], outboard[m]] for m in range(n_wake))
+    return panels, axis - along[-1] * direction
+
+
+def _released_wake(wake: PanelWake, cut_edges: np.ndarray) -> PanelWake:
+    """Return a wake whose root strips do not touch the body side, for the crossing check.
+
+    The inboard edge of a root strip lies on body panel edges, which the
+    check would report as a contact. Each panel of these strips shrinks about
+    its centre by ``_RELEASE_FRACTION``. A closing triangle in the plane of
+    the tail disk also moves downstream by that part of its size. A strip that
+    passes through the body or through another surface is still found.
+    """
+    starts = list(_jump_line_nodes(cut_edges))
+    root = np.flatnonzero(np.isin(wake.wake_edges[:, 2:], starts).any(axis=1))
+    panels = np.array(wake.panels, dtype=float, copy=True)
+    ids = np.concatenate([np.asarray(wake.strip_panel_indices[k], dtype=int) for k in root])
+    centre = panels[ids].mean(axis=1, keepdims=True)
+    panels[ids] += _RELEASE_FRACTION * (centre - panels[ids])
+    upright = ids[np.ptp(panels[ids, :, 0], axis=1) == 0.0]
+    panels[upright, :, 0] += _RELEASE_FRACTION * np.ptp(panels[upright, :, 1], axis=1)[:, None]
+    return replace(wake, panels=panels)
 
 
 def _wake_triangles(wake: PanelWake) -> PanelWake:
@@ -437,6 +631,7 @@ def build_wake(
     wake_dir: np.ndarray | None = None,
     component: np.ndarray | None = None,
     cp_frac: np.ndarray | None = None,
+    cut_edges: np.ndarray | None = None,
 ) -> PanelWake:
     """Build flat wake panels shed along a given direction from trailing edges.
 
@@ -469,11 +664,24 @@ def build_wake(
         reversing to ``1 - cp_frac`` whenever ``pa`` and ``pb`` swap to
         order ``p_left`` and ``p_right``. When None, Trefftz evaluation
         uses 0.5.
+    cut_edges : numpy.ndarray or None, optional
+        Jump lines of a wing-body mesh with shape (Nc, 2) (see
+        :class:`ventorum.panel3d.mesh.PanelMesh`). The strip whose
+        trailing-edge node starts a line follows it to the axis at the end of
+        the body, with one panel per edge of the line and *n_wake* panels
+        behind the body. Its trace runs from the axis to the outboard node,
+        with the evaluation point on the part outside the body (see
+        :func:`_trace_strips`). The other strips do not change.
 
     Returns
     -------
     PanelWake
         Precomputed wake panels and strip connectivity.
+
+    Raises
+    ------
+    InputError
+        If the wake ends before the end of a jump line.
     """
     if n_wake < 1:
         raise ValueError(f"n_wake must be at least 1, got {n_wake}.")
@@ -531,6 +739,8 @@ def build_wake(
     wake_lo = np.empty(n_strips, dtype=int)
     cp_out = np.empty(n_strips, dtype=float) if cp_in is not None else None
 
+    lines = _jump_line_nodes(cut_edges)
+    body_side = np.full((n_strips, 3), np.nan) if lines else None
     panel_counter = 0
     for k in range(n_strips):
         up_idx, lo_idx, na, nb = w_edges[k]
@@ -540,6 +750,25 @@ def build_wake(
         pa = np.asarray(nodes[na], dtype=float)
         pb = np.asarray(nodes[nb], dtype=float)
         n_up = normals[up_idx]
+
+        line = lines.get(int(na), lines.get(int(nb)))
+        if line is not None:
+            outer = pb if int(na) in lines else pa
+            quads, inner = _root_strip(np.asarray(nodes, dtype=float)[line], outer, x_hat, wake_len, n_wake)
+            for q1, q2, q3, q4 in quads:
+                if np.dot(np.cross(q3 - q1, q4 - q2), n_up) < 0.0:
+                    q2, q3, q4 = (q3, q2, q2) if np.array_equal(q3, q4) else (q4, q3, q2)
+                wake_panels_list.append([q1, q2, q3, q4])
+            strip_indices.append(list(range(panel_counter, panel_counter + len(quads))))
+            panel_counter += len(quads)
+            left_first = inner[1] < outer[1]
+            p_left_list.append(inner if left_first else outer)
+            p_right_list.append(outer if left_first else inner)
+            body_side[k] = nodes[line[0]]
+            if cp_out is not None:
+                # The same order rule as below, for the part from the body side to the outboard node.
+                cp_out[k] = cp_in[k] if (int(na) in lines) == left_first else 1.0 - cp_in[k]
+            continue
 
         # Order endpoints so that p_left has smaller y coordinate
         if pa[1] < pb[1]:
@@ -583,4 +812,5 @@ def build_wake(
         p_right=np.array(p_right_list, dtype=float),
         wake_edges=w_edges,
         cp_frac=cp_out,
+        body_side=body_side,
     )

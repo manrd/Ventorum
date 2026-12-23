@@ -191,8 +191,8 @@ including when it checks the final surface mesh.
   [parasite drag](../theory/parasite_drag.md) separately.
 - Fourier, viscous and unsteady analyses raise `ValidityError` for aircraft
   with bodies. Agent tools report `invalid_method` for this error. The 3D
-  panel method accepts bodies alone and bodies clear of every lifting
-  surface and refuses a wing-body junction; see
+  panel method accepts bodies alone, bodies clear of every lifting
+  surface, and one mid wing that crosses one body of revolution; see
   [Slender bodies](how_to_panel3d.md#slender-bodies). That page gives the
   body mesh count settings (`panel_body_n_rings` and `panel_body_n_circ`),
   the body trust rules (graded body mesh, blunt end, ground effect and

@@ -483,7 +483,9 @@ def _check_no_steady_rates(condition: FlightCondition, caller: str) -> None:
 def _check_unsteady_bodies(geometry: Aircraft | LiftingSurface) -> None:
     """Refuse slender bodies before an unsteady solve or work estimate."""
     if isinstance(geometry, Aircraft) and geometry.bodies:
-        raise ValidityError("The unsteady solvers do not support slender bodies.")
+        raise ValidityError(
+            "The unsteady solvers do not support slender bodies. Use the steady analysis (analyze), or remove the bodies."
+        )
 
 
 def _check_incompressible_mach(condition: FlightCondition) -> None:

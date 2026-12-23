@@ -136,7 +136,7 @@ from ventorum.panel3d.kutta import (
     solve_pressure_kutta,
     strip_influence_matrix,
 )
-from ventorum.panel3d.mesh import PanelMesh
+from ventorum.panel3d.mesh import PanelMesh, _junction_refusal
 from ventorum.panel3d.post import (
     _condition_arrays,
     _force_coefficients_batch,
@@ -159,6 +159,8 @@ from ventorum.panel3d.post import (
 from ventorum.panel3d.wake import (
     DEFAULT_WAKE_CHORDS,
     PanelWake,
+    _released_wake,
+    _trace_strips,
     build_wake,
     check_wake_crossing,
     largest_streamwise_chord,
@@ -530,6 +532,26 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     return k / k_norm, off
 
 
+def _check_junction_condition(condition: FlightCondition, in_ground: bool) -> None:
+    """Refuse a flight condition for which the loads of a wing-body mesh are not checked.
+
+    The checks of the junction are for symmetric flow in free air. In ground
+    effect the wake follows the free stream, and the path of the root wake
+    along a body is checked for the body-axis wake only.
+
+    Raises
+    ------
+    ValidityError
+        In ground effect, with sideslip or with a body rate.
+    """
+    if in_ground:
+        raise _junction_refusal("Ground effect")
+    if float(condition.beta) != 0.0:
+        raise _junction_refusal("Sideslip")
+    if has_rates(condition):
+        raise _junction_refusal("A body rate")
+
+
 def transposed_lu_solve(lu_info, rhs):
     """Solve ``A^T x = rhs`` with stored LU factors of ``A`` (no new factorization).
 
@@ -756,7 +778,7 @@ class PanelSolver:
         self.wake: PanelWake = (
             self._build_wake(
                 mesh.nodes, self.standardized_panels, mesh.wake_edges, self.normals,
-                getattr(mesh, "wake_cp_frac", None), None,
+                getattr(mesh, "wake_cp_frac", None), None, mesh.cut_edges,
             )
             if _reuse_full_from is None else _reuse_full_from._full_wake
         )
@@ -782,6 +804,7 @@ class PanelSolver:
                 self._full_geom.normal,
                 getattr(self._full_mesh, "wake_cp_frac", None),
                 None,
+                self._full_mesh.cut_edges,
             )
             self.gradient_stencil_stats = {}
             self._grad_op = build_surface_gradient_operator(
@@ -793,6 +816,7 @@ class PanelSolver:
                 self._full_mesh.wake_edges,
                 kinds=self._full_mesh.kind,
                 stats=self.gradient_stencil_stats,
+                cut_edges=self._full_mesh.cut_edges,
             )
         else:
             # The parent already prepared these full-mesh pieces.
@@ -1149,14 +1173,15 @@ class PanelSolver:
             self._drop_factors(cfg)
             self._configurations_evicted += 1
 
-    def _build_wake(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir) -> PanelWake:
+    def _build_wake(self, nodes, panels, wake_edges, normals, cp_frac, wake_dir, cut_edges=None) -> PanelWake:
         """Build one wake with the wake length and panel count of the solver.
 
         The caller gives ``cp_frac`` (the Trefftz control-point span fraction
         of each wake strip, or None) of the mesh that owns ``wake_edges``.
         The solver does not find it from the identity of the edge array, so a
         copy of the edges keeps its fractions. :func:`build_wake` checks the
-        length of ``cp_frac`` against the strip count.
+        length of ``cp_frac`` against the strip count. ``cut_edges`` (the jump
+        lines of a wing-body mesh, or None) sets the path of the root strips.
         """
         return build_wake(
             nodes,
@@ -1167,6 +1192,7 @@ class PanelSolver:
             n_wake=self.n_wake,
             wake_dir=wake_dir,
             cp_frac=cp_frac,
+            cut_edges=cut_edges,
         )
 
     def _factorize(self, mat_a):
@@ -1677,6 +1703,8 @@ class PanelSolver:
     def _config_key(self, condition: FlightCondition, ground) -> tuple:
         """Return the configuration key and its data for one condition."""
         gp = self._ground_of(condition, ground)
+        if self.mesh.cut_edges is not None:
+            _check_junction_condition(condition, gp is not None)
         if gp is None:
             return ("free",), None, None
         normal, offset = gp
@@ -1707,6 +1735,12 @@ class PanelSolver:
         wing at the height of the front wing, 2 m behind it, gave CL of
         about -2.5 at alpha 4 deg instead of about 0.54.
 
+        The root wake of a wing on a body lies against the body side by
+        construction. The check uses these strips slightly away from the
+        surface (see :func:`ventorum.panel3d.wake._released_wake`), so it
+        finds a wake that enters the body, for example of a body that grows
+        behind the wing.
+
         Parameters
         ----------
         full_wake : PanelWake
@@ -1717,15 +1751,23 @@ class PanelSolver:
         ValidityError
             If a wake sheet touches or crosses another component.
         """
+        cut_edges = self._full_mesh.cut_edges
         crossing = check_wake_crossing(
             self._full_mesh.nodes,
             self._standardized_full_panels,
             self._full_mesh.component,
-            full_wake,
+            full_wake if cut_edges is None else _released_wake(full_wake, cut_edges),
         )
         if not crossing["crossing_pairs"]:
             return
         src, dst, n_edges = crossing["crossing_pairs"][0]
+        if cut_edges is not None:
+            raise ValidityError(
+                f"The wake of the wing enters the body behind the trailing edge ({n_edges} body or wake edges touch "
+                "or cross the other surface). The wake is rigid and follows the body x axis, so the body must not "
+                "be wider behind the wing than the first wake strip leaves free. Move the wing aft, or use fewer, "
+                "wider spanwise panels at the root."
+            )
         raise ValidityError(
             f"The wake of 3D panel component {src} touches or passes through component {dst} "
             f"({n_edges} body or wake edges touch or cross the other surface; the "
@@ -2582,9 +2624,11 @@ class PanelSolver:
         The arms depend on the reference point [m]. The configuration keeps
         a copy of the point that the arms belong to and computes the arms
         again when the point of the solver is not equal to that copy (an
-        edit in place or a new array).
+        edit in place or a new array). The strips are those of
+        :func:`ventorum.panel3d.wake._trace_strips`: the wake strips, with
+        the root strips of a wing on a body cut at the body side.
         """
-        wake = cfg.full_wake
+        wake, _ = _trace_strips(cfg.full_wake)
         if len(wake.wake_up) and cfg.trefftz_factors is None:
             cfg.trefftz_factors = _trefftz_factors(wake, cfg.wake_dir, cfg.ground)
         ref_point = np.asarray(self.ref_point, dtype=np.float64).reshape(3)
@@ -2602,13 +2646,13 @@ class PanelSolver:
         of :func:`ventorum.panel3d.post._trefftz_drag_and_yaw` (speed in
         m/s, density in kg/m^3, S_ref in m^2).
         """
-        wake = cfg.full_wake
+        wake, owner = _trace_strips(cfg.full_wake)
         self._trefftz_geometry(cfg)
-        n_strips = len(wake.wake_up)
         if wake_gamma is None:
             gamma = mu_full[wake.wake_up] - mu_full[wake.wake_lo]
         else:
-            gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)
+            gamma = np.asarray(wake_gamma, dtype=float).reshape(len(cfg.full_wake.wake_up))
+            gamma = gamma if owner is None else gamma[owner]
         v_inf, rho = float(condition.V_inf), float(condition.rho)
         _, speed, _, lift, drag = _condition_arrays([condition])
         if v_inf <= 1.0e-12 or self.S_ref <= 1.0e-12:
@@ -2730,7 +2774,7 @@ class PanelSolver:
         """
         _, speed, rho, lift, drag = _condition_arrays(conditions)
         n = len(self.centroids)
-        wake = cfg.full_wake
+        wake, _ = _trace_strips(cfg.full_wake)
         self._trefftz_geometry(cfg)
         if self.backend == "gpu":
             import torch

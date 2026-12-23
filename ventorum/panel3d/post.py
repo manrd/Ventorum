@@ -76,7 +76,7 @@ import scipy.spatial
 from ventorum.aero.system import freestream_direction, lift_direction
 from ventorum.core.datatypes import FlightCondition
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
-from ventorum.panel3d.wake import PanelWake
+from ventorum.panel3d.wake import PanelWake, _trace_strips
 
 __all__ = [
     "ComponentLoads",
@@ -942,6 +942,7 @@ def build_surface_gradient_operator(
     kinds: np.ndarray | None = None,
     fold_angle_deg: float = FOLD_ANGLE_DEG,
     stats: dict | None = None,
+    cut_edges: np.ndarray | None = None,
 ) -> scipy.sparse.csr_matrix:
     """Build the sparse operator of the tangential surface gradient.
 
@@ -950,10 +951,13 @@ def build_surface_gradient_operator(
     1. Node groups. At each corner node ``v`` of panel ``i`` the group is
        the set of panels around ``v`` that panel ``i`` reaches through
        edges at ``v`` that are not cut. Wake shedding edges are cut, and
-       so are sharp edges, where a doublet value on the other side does
-       not belong to the tangent plane of the panel. With panel *kinds*
-       (more than one kind in the mesh), a sharp edge is an edge between
-       panels of different kinds: the wing builder gives the flat tip caps,
+       so are the jump lines of *cut_edges*, where a wake sheet lies
+       against the surface and the doublet jumps (Maskew 1987, sections
+       3.1.3 and 3.4), and the sharp edges, where a doublet value on the
+       other side does not belong to the tangent plane of the panel. With
+       panel *kinds* (more than one kind in the mesh), a sharp edge is an
+       edge between panels of different kinds (this includes the line where
+       a wing meets a body): the wing builder gives the flat tip caps,
        the trailing-edge base panels and the control side closures their
        own kinds, and they meet the surface at about 90 deg. The folds
        between surface panels (for example at a coarse leading edge, where
@@ -1037,6 +1041,10 @@ def build_surface_gradient_operator(
           tip caps, which keep one direction by design, are not counted.
         * "n_node_fallback": node value lists that keep the inverse-distance
           weights (rank below 3).
+    cut_edges : numpy.ndarray or None, optional
+        Jump lines of the doublet with shape (Nc, 2): the two nodes of each
+        panel edge that the gradient must not cross (``cut_edges`` of the
+        panel mesh). A panel at such an edge is a border panel.
 
     Returns
     -------
@@ -1045,7 +1053,7 @@ def build_surface_gradient_operator(
     """
     return _gradient_operator_arrays(
         nodes, panels, centroids, normals, areas, wake_edges, kinds, fold_angle_deg, shepard=False,
-        stats=stats, swept_nose=True,
+        stats=stats, swept_nose=True, cut_edges=cut_edges,
     )
 
 
@@ -1115,6 +1123,7 @@ def _gradient_operator_arrays(
     shepard: bool,
     stats: dict | None = None,
     swept_nose: bool = False,
+    cut_edges: np.ndarray | None = None,
 ) -> scipy.sparse.csr_matrix:
     """Build the surface gradient operator with array operations.
 
@@ -1147,6 +1156,7 @@ def _gradient_operator_arrays(
         if wake_edges is None
         else np.asarray(wake_edges, dtype=np.int64).reshape(-1, 4)
     )
+    jump = np.sort(np.asarray([] if cut_edges is None else cut_edges, dtype=np.int64).reshape(-1, 2), axis=1)
     counts = {"fold_rule": False, "n_fold_edges": 0, "n_ls_reduced": 0, "n_node_fallback": 0}
     if stats is not None:
         stats.update(counts)
@@ -1167,7 +1177,7 @@ def _gradient_operator_arrays(
     e_pan = c_pan[is_edge]
     e_lo = np.minimum(c_node[is_edge], c_next[is_edge])
     e_hi = np.maximum(c_node[is_edge], c_next[is_edge])
-    n_code = np.int64(int(max(pan.max(), w_rows[:, 2:].max(initial=0))) + 1)
+    n_code = np.int64(int(max(pan.max(), w_rows[:, 2:].max(initial=0), jump.max(initial=0))) + 1)
     keys, e_key = np.unique(e_lo * n_code + e_hi, return_inverse=True)
     e_key = e_key.reshape(-1).astype(np.int64, copy=False)
     n_key = keys.size
@@ -1183,8 +1193,8 @@ def _gradient_operator_arrays(
     pair_key = k_key[pair_a]
     n_distinct = np.bincount(np.unique(e_key * n_p64 + e_pan) // n_p64, minlength=n_key)
 
-    # Cut keys: wake shedding edges, and sharp edges (kinds differ, or a
-    # fold larger than fold_angle_deg without kinds).
+    # Cut keys: wake shedding edges, jump lines, and sharp edges (kinds differ,
+    # or a fold larger than fold_angle_deg without kinds).
     w_lo = np.minimum(w_rows[:, 2], w_rows[:, 3])
     w_hi = np.maximum(w_rows[:, 2], w_rows[:, 3])
     is_wake_key = np.isin(keys, w_lo * n_code + w_hi)
@@ -1197,7 +1207,7 @@ def _gradient_operator_arrays(
     if not use_kinds:
         counts["fold_rule"] = True
         counts["n_fold_edges"] = int(np.count_nonzero(sharp_key & ~is_wake_key))
-    cut = is_wake_key | sharp_key
+    cut = is_wake_key | sharp_key | np.isin(keys, jump[:, 0] * n_code + jump[:, 1])
     ok_key = ~cut & (n_distinct >= 2)
 
     # Corner incidences (node v, panel p) and their multiplicity.
@@ -1361,6 +1371,7 @@ def _build_surface_gradient_operator_reference(
     kinds: np.ndarray | None = None,
     fold_angle_deg: float = FOLD_ANGLE_DEG,
     shepard: bool = False,
+    cut_edges: np.ndarray | None = None,
 ) -> scipy.sparse.csr_matrix:
     """Build the surface gradient operator with Python loops (reference).
 
@@ -1395,6 +1406,9 @@ def _build_surface_gradient_operator_reference(
     shepard : bool, optional
         True builds the previous operator (inverse-distance node values and
         Green-Gauss). Default False.
+    cut_edges : numpy.ndarray or None, optional
+        Jump lines of the doublet with shape (Nc, 2): node a and node b of
+        each edge that the gradient must not cross.
 
     Returns
     -------
@@ -1442,6 +1456,8 @@ def _build_surface_gradient_operator_reference(
     use_kinds = kind_arr is not None and kind_arr.shape[0] == n_p and np.unique(kind_arr).size > 1
     cos_fold = float(np.cos(np.radians(fold_angle_deg)))
     cut_set: set[tuple[int, int]] = set(wake_set)
+    if cut_edges is not None:
+        cut_set.update((min(a, b), max(a, b)) for a, b in np.asarray(cut_edges, dtype=int).reshape(-1, 2).tolist())
     for key, ps in edge_panels.items():
         if key in cut_set or len(ps) < 2:
             continue
@@ -2374,6 +2390,11 @@ def compute_trefftz_induced_drag(
     circulation and the same core radius as their source node) add their
     normal wash (method of images).
 
+    The root strip of a wing on a body has two parts: the control point of
+    the strip gives the wash of the part on the wing, and Gauss points give
+    the wash of the part inside the body
+    (:func:`ventorum.panel3d.wake._trace_strips`).
+
     Parameters
     ----------
     wake : PanelWake
@@ -2493,6 +2514,9 @@ def _trefftz_drag_and_yaw(
     n_strips = len(wake.wake_up)
     if n_strips == 0 or V_inf <= 1.0e-12 or S_ref <= 1.0e-12:
         return 0.0, (None if yaw is None else 0.0)
+    wake, owner = _trace_strips(wake)
+    if owner is not None and wake_gamma is not None:
+        wake_gamma = np.asarray(wake_gamma, dtype=float).reshape(n_strips)[owner]
     gamma_w, w_n, seg_len = _trefftz_strip_wash(wake, mu, wake_dir, ground, wake_gamma)
     # Induced drag: D_i = -0.5 * rho * sum(Gamma_s * w_n,s * l_s)
     strip = gamma_w * w_n * seg_len

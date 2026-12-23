@@ -4155,7 +4155,9 @@ def solve_viscous(
     a free-air polar for its surface in the polar dict.
     """
     if isinstance(aircraft, Aircraft) and aircraft.bodies:
-        raise ValidityError("The viscous solver does not support slender bodies.")
+        raise ValidityError(
+            "The viscous solver does not support slender bodies. Use the inviscid analysis (analyze), or remove the bodies."
+        )
     if coupling == "v2_strip_ibl":
         warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
                       RuntimeWarning, stacklevel=2)
@@ -4754,8 +4756,10 @@ class _PanelCoupling:
         import scipy.sparse
 
         from ventorum.airfoil import airfoil
+        from ventorum.panel3d.mesh import _refuse_jump_lines
         from ventorum.solvers.panel3d import SECTION_REFERENCE_PANELS, _build_geometry, _panel_section_lines
 
+        _refuse_jump_lines(solver.mesh, "The viscous coupling")
         # The lattice supplies only section/polar metadata, never aerodynamic
         # loads or section slopes. Its strips have the same reporting stations.
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as

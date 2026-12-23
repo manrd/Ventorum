@@ -61,6 +61,15 @@
   code does not separate the correct states from the defects. `--groups`
   and `--configs` select a part of the cases.
 
+* **Wing on a body in the 3D panel solver**:
+  `python validation/panel3d_wing_body.py --analysis` measures the
+  acceptance table of the wing-body mesh through `ventorum.analyze`, on two
+  bodies and at the default panel counts (see `docs/theory/panel3d.md`).
+  `--write` also writes the tables of that page to
+  `docs/_panel3d_wing_body.inc`. Without an option the script solves the
+  mesh directly, also with a body that an analysis refuses. The exit code
+  is 1 when a check of the table fails.
+
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
   log for the phase-gate record (see `docs/contributing/index.md`). The

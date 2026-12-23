@@ -447,6 +447,55 @@ def _cap_stations(body: SlenderBody, x_tip: float, x_near: float) -> list[float]
     return out
 
 
+def _ring_stations(body: SlenderBody, n_rings: int, n_circ: int, spacing: str) -> tuple[np.ndarray, int, int]:
+    """Return all ring stations [m] of a body mesh, with the closure rings of its pointed ends.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition.
+    n_rings : int
+        Base intervals of the axial station distribution [-].
+    n_circ : int
+        Circumferential panels of a full ring [-].
+    spacing : str
+        "cosine" or "uniform".
+
+    Returns
+    -------
+    tuple
+        Local ring stations [m], increasing, and the number of closure rings
+        [-] at the nose and at the tail (zero at a blunt end).
+
+    Raises
+    ------
+    InputError
+        If a section between the ends collapses to a line.
+    """
+    stations, nose_pointed, tail_pointed = _axial_stations(body, n_rings, spacing)
+    a_sec, b_sec, _ = _section_axes(body, stations)
+    bad = np.flatnonzero((a_sec == 0.0) | (b_sec == 0.0))
+    if bad.size:
+        j = int(bad[0])
+        raise InputError(
+            f"Body {body.name!r}: the section at x = {stations[j]:g} m collapses to a "
+            "line (one zero semi-axis), so the ring is degenerate."
+        )
+    stations = _refine_tip_bands(body, stations, n_circ)
+    first, last = float(stations[0]), float(stations[-1])
+    caps = []
+    if nose_pointed:
+        caps.extend(_cap_stations(body, float(body.x[0]), stations[0]))
+    if tail_pointed:
+        caps.extend(_cap_stations(body, float(body.x[-1]), stations[-1]))
+    if caps:
+        stations = _merge_near_stations(
+            np.concatenate([stations, np.asarray(caps, dtype=float)]),
+            _STATION_MERGE_REL * (float(body.x[-1]) - float(body.x[0])),
+        )
+    return stations, int(np.count_nonzero(stations < first)), int(np.count_nonzero(stations > last))
+
+
 def _half_supported(body: SlenderBody) -> bool:
     """Return True when the plane of symmetry of the body is y = 0."""
     return (
@@ -465,6 +514,7 @@ def mesh_body(
     spacing: str = "cosine",
     half: bool = False,
     n_base: int | None = None,
+    _stations: np.ndarray | None = None,
 ) -> PanelMesh:
     """Build a closed quadrilateral mesh of one slender body.
 
@@ -514,6 +564,9 @@ def mesh_body(
     the body shape, not by a pole fan (see the module notes). The enclosed
     volume converges to :meth:`ventorum.bodies.SlenderBody.volume` from
     inside the body, because the flat panels lie inside the curved surface.
+    The private argument *_stations* gives all local ring stations [m] (with
+    the closure rings) in place of the station rule: the body alone on the
+    ring stations of a wing-body mesh.
     """
     validate_body(body)
     n_rings = int(n_rings)
@@ -536,26 +589,11 @@ def mesh_body(
     if n_base < 2:
         raise ValueError(f"n_base must be at least 2, got {n_base}.")
 
-    stations, nose_pointed, tail_pointed = _axial_stations(body, n_rings, spacing)
-    a_sec, b_sec, z_sec = _section_axes(body, stations)
-    bad = np.flatnonzero((a_sec == 0.0) | (b_sec == 0.0))
-    if bad.size:
-        j = int(bad[0])
-        raise InputError(
-            f"Body {body.name!r}: the section at x = {stations[j]:g} m collapses to a "
-            "line (one zero semi-axis), so the ring is degenerate."
-        )
-    stations = _refine_tip_bands(body, stations, n_circ)
-    caps = []
-    if nose_pointed:
-        caps.extend(_cap_stations(body, float(body.x[0]), stations[0]))
-    if tail_pointed:
-        caps.extend(_cap_stations(body, float(body.x[-1]), stations[-1]))
-    if caps:
-        stations = _merge_near_stations(
-            np.concatenate([stations, np.asarray(caps, dtype=float)]),
-            _STATION_MERGE_REL * (float(body.x[-1]) - float(body.x[0])),
-        )
+    if _stations is None:
+        stations, _, _ = _ring_stations(body, n_rings, n_circ, spacing)
+    else:
+        stations = np.asarray(_stations, dtype=float)
+    nose_pointed, tail_pointed = _pointed_ends(body)
     a_sec, b_sec, z_sec = _section_axes(body, stations)
 
     origin, axes = body._frame()
