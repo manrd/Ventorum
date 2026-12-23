@@ -154,7 +154,8 @@ def isolated_loads(
     from the middle to the reference point. H. J. Allen and E. W. Perkins
     (NACA Report 1048, equation 2) give the force per unit length.
     L. H. Jorgensen (NASA TR R-474, equation 2.1) writes it with k2 - k1 and
-    then uses one.
+    then uses one. ``validation/open_end.py`` compares the load of bodies
+    with an open end with a boundary solution.
 
     Parameters
     ----------

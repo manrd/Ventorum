@@ -521,6 +521,13 @@ def _body_section_factor() -> str:
     return "\n".join(rows)
 
 
+def _body_open_end() -> str:
+    """Compare the isolated loads of round bodies with an open end with the boundary solution."""
+    from validation.open_end import compare, table
+
+    return table(compare())
+
+
 def _body_field_sections() -> dict[str, str]:
     """Return the comparison of the body load in the field of a wing with the panel model."""
     from validation.body_field import compare, compare_clear, load_layouts, sections
@@ -702,6 +709,7 @@ def measurements() -> dict[str, str]:
         "body-trust-rules": _body_trust_rules(),
         "body-length-factor": _body_length_factor(),
         "body-section-factor": _body_section_factor(),
+        "body-open-end": _body_open_end(),
         **_body_field_sections(),
         **_wing_body_example(),
         "tenuon-mixed-solve": _tenuon_mixed_solve(),

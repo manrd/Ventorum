@@ -35,6 +35,7 @@ DOCS = ROOT / "docs"
     ("theory/trust_score", "body-trust-rules"),
     ("theory/bodies", "body-length-factor"),
     ("theory/bodies", "body-section-factor"),
+    ("theory/bodies", "body-open-end"),
     ("theory/bodies", "body-field"),
     ("theory/bodies", "body-field-ground"),
     ("theory/bodies", "body-field-clear"),

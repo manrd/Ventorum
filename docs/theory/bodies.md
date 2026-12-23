@@ -225,6 +225,25 @@ Allen and Perkins (1951, equation 2) give the linear potential cross force
 per unit length. Jorgensen (1977, equation 2.1) writes this force with the
 factor $k_2-k_1$, and then takes the value one.
 
+`validation/open_end.py` compares this rule with a boundary solution for
+round bodies, which has no slender-body assumption. The solution has sources
+on the skin (Hess and Martin 1974, the base method). A long cylinder with the
+section of the end is the model of the dead water. The table gives the lift
+of the solution divided by the slender limit $2QS_B\alpha$. The moments are
+the slopes of the moment coefficient about the middle of the body, with the
+largest section area and the length of the body. The first row is a closed
+spheroid, so its difference is the error of the solution.
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-open-end:start -->
+:end-before: <!-- body-open-end:end -->
+:::
+
+The lift is nearer to the slender limit than to $k_2-k_1$ times this limit
+for each body. It is close to the slender limit if a cylinder is ahead of the
+end. A tail that becomes thinner toward the end gives more lift. A cone with
+its base as the end gives less lift, and its moment has the largest error.
+
 ### Coefficients
 
 The output force and moment vectors use geometry axes. Project the force
@@ -762,10 +781,12 @@ loads = [
 
 `tests/test_bodies.py` checks the geometry, copies, JSON, clearance and
 body-free results. `tests/test_slender_body.py` compares the loads with
-the closed forms, including the independent spheroid coefficients in
-`ventorum.reference.analytic3d`. It also checks the factor limits, the
-cylinder upwash and wall images. These tests check the equations. They
-do not establish accuracy against experiments.
+the closed forms, including the ellipsoid coefficients in
+`ventorum.reference.analytic3d`. It also checks the factor limits, the open
+ends, elliptic sections against the 3D panel method, the cylinder upwash
+and wall images. `tests/test_open_end_validation.py` checks the boundary
+solution of the open ends. These tests check the equations. They do not
+establish accuracy against experiments.
 
 ## References
 
@@ -776,6 +797,7 @@ do not establish accuracy against experiments.
 - J. R. Spreiter (1950). *The Aerodynamic Forces on Slender Plane- and Cruciform-Wing and Body Combinations*. [NACA Report 962](https://ntrs.nasa.gov/citations/19930092025).
 - H. J. Allen and E. W. Perkins (1951). *A Study of Effects of Viscosity on Flow Over Slender Inclined Bodies of Revolution*. [NACA Report 1048](https://ntrs.nasa.gov/citations/19930090962).
 - L. H. Jorgensen (1977). *Prediction of Static Aerodynamic Characteristics for Slender Bodies Alone and with Lifting Surfaces to Very High Angles of Attack*. [NASA TR R-474](https://ntrs.nasa.gov/api/citations/19770026166/downloads/19770026166.pdf#page=16).
+- J. L. Hess and R. P. Martin (1974). *Improved Solution for Potential Flow about Arbitrary Axisymmetric Bodies by the Use of a Higher-Order Surface Source Method. Part 1: Theory and Results*. [NASA CR-134694](https://ntrs.nasa.gov/citations/19740025678).
 - W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. [NACA Report 1307](https://ntrs.nasa.gov/citations/19930091008).
 - J. N. Newman (1965). *The Force and Moment on a Slender Body of Revolution Moving Near a Wall*. DTMB Report 2127.
 - R. M. Fortson III (1974). [*Interaction Forces Between Ships*](https://upload.wikimedia.org/wikipedia/commons/0/07/Interaction_forces_between_ships._%28IA_interactionforce00fort%29.pdf). MIT, sections 2.1 and 2.2. Includes the equations of W. E. Cummins (1953).
