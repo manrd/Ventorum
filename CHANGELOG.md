@@ -1268,6 +1268,12 @@ a minor version can change a public interface.
   estimate comes from the lift limit of the rule and from the half thickness in
   the gap. `validation/thick_wing_ground.py` shows the part of its cases that the
   band covers, and it stops below 95 %. The loads and the ratings do not change.
+- An unsteady run of the lattice (`time_response`, `indicial_response`,
+  `free_flight`) with section polars at the strip height has the thick-wing
+  ground rule and the ground warning of its coupled steady state. Such polars
+  hold the thickness effect, so the rule does not apply. Before, the run had the
+  rule of the steady solve without the polars, and its rating was too low. The
+  rule stays with free-air polars. The loads do not change.
 - A trust score of exactly a rating limit gets the rating of the manual. The
   penalties 0.20 and 0.40 (for example a strong ground effect and a saw-tooth
   in the circulation) give the score 0.40, the lowest LOW score. Before, the

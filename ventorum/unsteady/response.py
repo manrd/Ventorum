@@ -282,6 +282,26 @@ def _history_section_inputs(resp, lattice, condition):
     return dict(alpha_eff=alpha, airfoils=lattice.airfoils)
 
 
+def _mean_state_trust(base: SolverResult, resp: Any) -> TrustScore | None:
+    """Return the steady trust that an unsteady run of the lattice starts from.
+
+    This is the trust of the steady solve *base* without the section polars.
+    When strips of the march *resp* read their polar at their height above the
+    ground, the ground text and the thick-wing ground rule are those of the
+    coupled steady state (:func:`ventorum.core.trust._coupled_ground_trust`).
+    """
+    trust = base.totals.trust
+    if trust is None or resp.viscous_height is None or not np.any(resp.viscous_height):
+        return trust
+    from ventorum.core.trust import _coupled_ground_trust
+    from ventorum.solvers.lattice_base import _ground_chord, _thick_wing_input
+
+    totals, lattice = base.totals, base.details["lattice"]
+    h_over_c = base.details["h_min"] / _ground_chord(lattice)
+    thick = _thick_wing_input(lattice, base.details["ground"], h_over_c, totals, base.b_ref, resp.viscous_height)
+    return _coupled_ground_trust(trust, h_over_c, thick, resp.viscous_height, totals.CL, totals.CDi, totals.CD_total)
+
+
 def _add_viscous_notes(
     trust: TrustScore | None, trust_notes: list[str], notes: list[str], base_totals: Any = None,
     peak_local_mach: float = 0.0,
@@ -910,7 +930,7 @@ def _build_time_response_result(
     dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
     dx_te_ratio = dx_te / resp.dx_w
     trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
+        _mean_state_trust(base, resp),
         n_chord=resp.n_chord,
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),
@@ -1770,7 +1790,7 @@ def indicial_response(
     dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
     dx_te_ratio = dx_te / resp_pert.dx_w
     trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
+        _mean_state_trust(base, resp_pert),
         n_chord=resp_pert.n_chord,
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),

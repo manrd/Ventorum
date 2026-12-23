@@ -426,6 +426,9 @@ _GROUND_POLAR_LIMIT = (
     "Three-dimensional viscous flow in the gap is not modelled."
 )
 
+#: End of each ground proximity text of a lattice with polars at the strip height [-].
+_GROUND_POLAR_END = "Three-dimensional viscous flow in the gap is not modelled."
+
 #: The same text when only some of the strips read their polar at their height [-].
 _MIXED_GROUND_POLAR_LIMIT = (
     "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
@@ -4312,6 +4315,66 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
         warnings=warnings, recommendations=recommendations,
     )
+
+
+def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict | None, uses_height: Sequence[bool],
+                          CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Return the trust of a steady lattice result with the ground rules of its viscous coupling.
+
+    An unsteady run of the lattice with section polars starts from the trust of
+    the steady solve without them. Polars at the strip height hold the 2D
+    thickness and viscous effects of the gap. The ground text and the
+    thick-wing rule are then those of the coupled steady state. All other
+    rules stay.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the steady solve near the ground, without the polars.
+    h_over_c : float
+        Clearance ratio of the ground proximity rule [-].
+    thick_wing : dict or None
+        Result of :func:`ventorum.core._thick_wing.case` for the strips whose
+        polar does not hold the height, or None.
+    uses_height : sequence of bool
+        True for each strip whose section polar is at the strip height.
+    CL, CDi : float
+        Lift and induced-drag coefficients of the steady solve [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The changed copy.
+    """
+    thick = _thick_wing.outcome("viscous_vlm", h_over_c, thick_wing)
+    factors = {name: value for name, value in trust.factors.items() if name != "thick_wing_ground"}
+    if thick is not None:
+        factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
+    warnings = []
+    for text in trust.warnings:
+        if text.startswith(("Strong ground effect", "Extreme ground proximity")):
+            text = f"{text.partition(').')[0]}). {_thin_wing_ground_limit(uses_height, thick is not None)}"
+        elif text.startswith(_thick_wing.LABEL):
+            text = None if thick is None else thick[1]
+        if text is not None:
+            warnings.append(text)
+    if "thick_wing_ground" not in trust.factors:
+        return dataclasses.replace(trust, factors=factors, warnings=warnings, recommendations=list(trust.recommendations))
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(1.0 - factors.get("error_model", 0.0), cap)
+    rating = _rating_from_score(score)
+    # The rules of the lattice that leave the score unchanged.
+    if any("The VLM rating is UNRELIABLE" in text for text in warnings):
+        rating = "UNRELIABLE"
+    elif rating == "HIGH" and any(note in warnings for note in (_WAKE_FOLD_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE)):
+        rating = "MODERATE"
+    effect = 0.0 if thick is None else thick[2]
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, effect)
+    return dataclasses.replace(trust, score=score, rating=rating, factors=factors, warnings=warnings,
+                               recommendations=list(trust.recommendations), uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld, _lift_effect=effect)
 
 
 def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,

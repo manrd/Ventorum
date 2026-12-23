@@ -222,8 +222,10 @@ With a viscous coupling, the polars decide:
 - Free-air section polars do not hold these effects. The rule stays.
 - The strip boundary layers on the 3D panels (V2) are at the height of the wing,
   but the pressure comes from the panel solve. The rule stays.
-- An unsteady run with section polars has the rating of its steady mean state
-  without the coupling. The rule stays.
+- An unsteady run of the lattice with section polars starts from the rating of its
+  steady mean state without the coupling. The thick-wing rule and the ground
+  warning are those of the coupled steady state: section polars at the strip height
+  on the main wing remove the rule, and free-air section polars do not.
 
 A viscous coupling does not remove the error of the 3D panel method, and it has
 the same height limits and ratings. Two effects of the boundary layer change the

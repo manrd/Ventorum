@@ -428,11 +428,90 @@ def test_time_response_keeps_the_rule_of_its_mean_state(solver):
         _check(result.base, on, result.trust)
 
 
-def test_unsteady_coupling_keeps_the_rule_of_its_uncorrected_mean_state():
-    """The rating of an unsteady run with section polars is that of the steady solve without them."""
-    result = vt.time_response(_wing("0012"), _condition(0.25), _settings("vlm"), n_steps=2, polars=GROUND)
+def test_unsteady_coupling_with_free_air_polars_keeps_the_rule_of_its_mean_state():
+    """Free-air polars do not hold the effect. The rating is that of the steady solve without them."""
+    result = vt.time_response(_wing("0012"), _condition(0.25), _settings("vlm"), n_steps=2, polars=FREE)
     note, = _notes(_check(result.base, True, result.trust))
     assert note.startswith(f"Uncorrected steady reference. {LABEL}")
+    assert result.trust.uncertainty_CL == result.base.totals.trust.uncertainty_CL > 0.1
+
+
+def _free_flight(aircraft, condition, settings, polars):
+    """Return a short flight with the coupling [kg, kg m^2, s]."""
+    return vt.free_flight(aircraft, condition, settings, mass=50.0, inertia=np.diag([20.0, 20.0, 40.0]), n_steps=2,
+                          polars=polars)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("run", [
+    lambda *args: vt.time_response(*args[:3], n_steps=2, polars=args[3]),
+    lambda *args: vt.indicial_response(*args[:3], kind="alpha", s_end=0.5, polars=args[3]),
+    _free_flight,
+], ids=["time response", "indicial response", "free flight"])
+def test_unsteady_coupling_with_ground_polars_has_the_rule_of_its_coupled_steady_state(run, device):
+    """Polars at the strip height hold the thickness effect: no rule, and the ground text of the coupling.
+
+    Regression: the run took the rule of the steady solve without the polars, so its rating was LOW.
+    """
+    if device == "gpu" and not vt.gpu.available():
+        pytest.skip(vt.gpu.unavailable_reason())
+    condition, settings = _condition(0.25), _settings("vlm")
+    steady = _coupled(GROUND, 0.25, "vlm")
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device(device)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = run(_wing("0012"), condition, settings, GROUND)
+    finally:
+        vt.gpu.set_device(previous)
+    # The base result has no polars, so it keeps the rule.
+    base = _check(result.base, True)
+    trust = _check(result.base, False, result.trust)
+    assert trust.factors["ground_proximity"] == steady.totals.trust.factors["ground_proximity"] == 0.20
+    text, = [w for w in trust.warnings if "Strong ground effect" in w]
+    assert text == _proximity(steady)
+    assert _rank(trust) > _rank(base) and trust.score > base.score
+    # The other rules are those of the base, and the loads do not change.
+    factors = dict(base.factors)
+    factors.pop("thick_wing_ground")
+    assert {name: trust.factors[name] for name in factors} == factors
+    # The band has no thickness effect any more.
+    assert trust.uncertainty_CL == tr.uncertainty_bands(result.base.totals.CL, 0.01, 0.01, trust.score)[0]
+
+
+def test_unsteady_coupling_with_ground_polars_on_the_tail_only_keeps_the_rule():
+    """The polars of the main wing decide, as in the coupled steady state."""
+    tail = _surface("0012", semi=1.0, chord=0.5, name="Tail", position=np.array([3.0, 0.0, 0.6]))
+    aircraft = vt.Aircraft(surfaces=[_surface("0012"), tail])
+    aircraft.compute_reference_values()
+    for polars, on in (({"Wing": GROUND, "Tail": FREE}, False), ({"Wing": FREE, "Tail": GROUND}, True)):
+        steady = _coupled(polars, 0.25, "vlm", aircraft)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = vt.time_response(aircraft, _condition(0.25), _settings("vlm"), n_steps=2, polars=polars)
+        _check(steady, on)
+        trust = _check(result.base, on, result.trust)
+        text, = [w for w in trust.warnings if "Strong ground effect" in w]
+        assert text == _proximity(steady)
+        assert [n.startswith("Uncorrected steady reference. ") for n in _notes(trust)] == [True] * on
+
+
+@pytest.mark.parametrize("extra, rating", [
+    ({}, "MODERATE"), (dict(condition_number=1e12), "UNRELIABLE"), (dict(te_clearance=0.05), "MODERATE"),
+    (dict(converged=False), "UNRELIABLE")])
+def test_the_ground_rules_of_the_coupling_equal_an_evaluation_with_the_polars(extra, rating):
+    """The changed trust is the trust of the same case with the flags of the polars."""
+    case = dict(AR=8.0, CL=0.2, CDi=0.005, solver_type="vlm", h_over_c=0.2, n_chord=64, n_panels=64, **extra)
+    base = tr._evaluate_aerodynamic_trust_case(**case, thick_wing=_thick(0.2))
+    for flags, thick in (([True, True], None), ([True, False], _thick(0.2, 0.3, 0.2)), ([True, False], _thick(0.2, 0.1))):
+        expected = tr._evaluate_aerodynamic_trust_case(**case, thick_wing=thick, uses_height=flags)
+        got = tr._coupled_ground_trust(base, 0.2, thick, flags, 0.2, 0.005, None)
+        # The note of the coupling adds the text on the free-air polars.
+        expected.warnings = [w + FREE_POLAR_TEXT if LABEL in w else w for w in expected.warnings]
+        assert got.to_dict() == expected.to_dict()
+        assert got.uncertainty_CL == expected.uncertainty_CL
+        assert got.rating == ("LOW" if rating == "MODERATE" and _notes(got) else rating)
 
 
 def test_dynamic_derivatives_keep_the_rule_of_the_mean_state():

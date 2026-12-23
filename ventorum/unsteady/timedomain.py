@@ -949,6 +949,9 @@ class _TimeDomainResponse:
         Polar angles [rad] of the accepted steps.
     viscous_airfoils : list or None
         Resolved strip polars of the first step.
+    viscous_height : numpy.ndarray or None
+        True for each strip whose polar of the first step is at the height of
+        the strip above the ground.
     """
 
     time: np.ndarray
@@ -1003,6 +1006,7 @@ class _TimeDomainResponse:
     viscous_notes: list[str] = field(default_factory=list)
     viscous_alpha: np.ndarray | None = None
     viscous_airfoils: list[Any] | None = None
+    viscous_height: np.ndarray | None = None
 
 
 def _eval_gust(
@@ -3347,6 +3351,7 @@ class _TimeDomainStepper:
         self._viscous = None
         self.viscous_alpha = None
         self.viscous_airfoils = None
+        self.viscous_height = None
         if polars is not None or dynamic_stall is not None:
             from ventorum.unsteady.dynamic_stall import _StripCoupling, _validate_model
 
@@ -6055,4 +6060,5 @@ def _solve_time_rings(
         viscous_notes=stepper.viscous_notes(n_steps_int),
         viscous_alpha=stepper.viscous_alpha,
         viscous_airfoils=stepper.viscous_airfoils,
+        viscous_height=stepper.viscous_height,
     )

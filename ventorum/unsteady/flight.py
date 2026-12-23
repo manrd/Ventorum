@@ -69,6 +69,7 @@ from ventorum.unsteady.response import (
     _device_execution_notes,
     _history_section_inputs,
     _initial_wake_note,
+    _mean_state_trust,
     _pack_1d,
     _pack_nd,
     _pack_panel_fields,
@@ -585,7 +586,7 @@ def _build_free_flight_result(
         te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
         dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
         trust, trust_notes = _build_unsteady_trust(
-            base.totals.trust,
+            _mean_state_trust(base, resp),
             n_chord=resp.n_chord,
             dx_te_ratio=dx_te / resp.dx_w,
             k_values=np.array([0.0], dtype=np.float64),

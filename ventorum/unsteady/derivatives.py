@@ -102,7 +102,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import _rating_from_score, isa_speed_of_sound
+from ventorum.core.trust import _GROUND_POLAR_END, _rating_from_score, isa_speed_of_sound
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.unsteady.harmonic import _HarmonicResponse, _HarmonicRingSystem, _ey_cross
 
@@ -750,7 +750,8 @@ def _build_unsteady_trust(
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
     if viscous and trust_copy is not None:
         label = "Uncorrected steady reference. "
-        trust_copy.warnings = [label + msg for msg in trust_copy.warnings]
+        # The ground text of polars at the strip height describes the coupled state.
+        trust_copy.warnings = [msg if msg.endswith(_GROUND_POLAR_END) else label + msg for msg in trust_copy.warnings]
         trust_copy.recommendations = [label + msg for msg in trust_copy.recommendations]
 
     if int(n_chord) < MIN_UNSTEADY_N_CHORD:
