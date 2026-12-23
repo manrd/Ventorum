@@ -2752,8 +2752,9 @@ def mesh_aircraft(
     meshed with :func:`ventorum.panel3d.body_mesh.mesh_body` and the default
     body counts. With bodies and no lifting surfaces the result is the body
     mesh (or the combined mesh of the bodies): a body alone is a released
-    case. A lifting surface that touches or enters a body is refused: the
-    wing-body junction is not part of this builder.
+    case. A lifting surface that touches or enters a body is refused: one
+    mid wing on one body of revolution has its own builder
+    (:func:`ventorum.panel3d.junction.mesh_wing_body`).
 
     Parameters
     ----------
@@ -2932,7 +2933,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
                 f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
                 f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
                 f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-                "The wing-body junction is not supported yet; move the surface away from the body."
+                "Each component is a separate closed surface here: move the surface away from the body. One mid wing "
+                "that crosses one body of revolution has its own mesh (ventorum.panel3d.junction.mesh_wing_body)."
             )
         if second < n_surf <= first:
             surf = aircraft.surfaces[second]
@@ -2941,7 +2943,8 @@ def _refuse_body_surface_contact(mesh: PanelMesh, aircraft) -> dict:
                 f"Body {body.name!r} and surface {surf.name!r} touch or intersect: {count} panel(s) "
                 f"of {surf.name!r} are inside {body.name!r} or closer than the contact gap "
                 f"(smallest gap {gap:.6g} m, {ratio:.3g} of the local panel size). "
-                "The wing-body junction is not supported yet; move the surface away from the body."
+                "Each component is a separate closed surface here: move the surface away from the body. One mid wing "
+                "that crosses one body of revolution has its own mesh (ventorum.panel3d.junction.mesh_wing_body)."
             )
         if first >= n_surf and second >= n_surf:
             body_a = aircraft.bodies[first - n_surf]

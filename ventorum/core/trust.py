@@ -553,10 +553,10 @@ PANEL3D_BODY_NO_WAKE_NOTE = (
     "from the lifting-surface wake only."
 )
 
-#: Trust note of a 3D panel solve with slender bodies: the body carry-over is not modelled [-].
+#: Trust note of a 3D panel solve with slender bodies clear of the wing: no carry-over at a junction [-].
 PANEL3D_BODY_CARRYOVER_NOTE = (
-    "Body carry-over at a junction is not modelled: a body in a 3D panel solve must be clear of "
-    "every lifting surface, and the panels of the body carry pressure loads only."
+    "Each body is clear of every lifting surface, so the result has no carry-over at a junction. The panels "
+    "of the body carry pressure loads only."
 )
 
 #: Trust notes of a 3D panel result with a wing on a body, in one closed mesh
@@ -567,7 +567,8 @@ PANEL3D_BODY_CARRYOVER_NOTE = (
 #: change of the lift behind the largest span).
 _PANEL3D_JUNCTION_WAKE_NOTE = (
     "The wake of the wing root lies along the body side to the tail and then on the body axis. The Trefftz "
-    "induced drag of the configuration includes the width of the body with the strength of the root strip."
+    "induced drag of the configuration includes the width of the body with the strength of the root strip. The "
+    "cross flow of the body loads this wake, so CD_pressure converges to a value below CDi."
 )
 _PANEL3D_JUNCTION_LIFT_NOTE = (
     "The wing and the body are one closed surface, so the lift that each one induces on the other is part of the "
@@ -578,11 +579,12 @@ _PANEL3D_JUNCTION_LIFT_NOTE = (
 )
 
 #: Range of the shapes and angles that the checks of a wing on a body cover in
-#: the 3D panel solver (the shapes of validation/panel3d_wing_body.py, and random
-#: shapes between these ends): fineness [-] of the body (length over largest
-#: diameter), sweep [deg] of the leading edge of the exposed wing, and largest
-#: magnitude of the angle of attack [deg]. A result outside this range gets a note
-#: without a penalty, because its loads are not checked.
+#: the 3D panel solver: fineness [-] of the body (length over largest diameter),
+#: sweep [deg] of the leading edge of the exposed wing, and largest magnitude of
+#: the angle of attack [deg]. The shapes of validation/panel3d_wing_body.py are
+#: inside this range, and tests/test_panel3d_wing_body_analysis.py solves its
+#: ends. A result outside this range gets a note without a penalty, because its
+#: loads are not checked.
 _PANEL3D_JUNCTION_FINENESS = (4.0, 14.0)
 _PANEL3D_JUNCTION_SWEEP_DEG = (-20.0, 45.0)
 _PANEL3D_JUNCTION_ALPHA_DEG = 8.0

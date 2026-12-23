@@ -82,6 +82,12 @@ def test_full_mesh_gives_the_half_mesh_loads_and_strips():
         np.testing.assert_allclose(getattr(full.spanwise[0], name), getattr(half.spanwise[0], name), atol=1e-9)
     for a, b in zip(full.details["component_loads"], half.details["component_loads"]):
         np.testing.assert_allclose(a.force, b.force, atol=1e-7)
+    full, half = (r.details["mesh_stats"] for r in (full, half))
+    for name in ("CZ_surface", "CZ_wake", "CD_wake", "root_strip_ratio", "radius_ratio", "fineness", "sweep_deg"):
+        np.testing.assert_allclose(full["junction"][name], half["junction"][name], rtol=1e-8)
+    for name in ("n_panels", "n_panels_alone", "n_rings", "n_circ"):
+        assert full["body_meshes"][0][name] == half["body_meshes"][0][name]
+    assert full["body_meshes"][0]["volume_error"] == pytest.approx(half["body_meshes"][0]["volume_error"], abs=1e-12)
 
 
 def test_component_loads_and_strip_loads_add_up():
@@ -547,6 +553,39 @@ def test_acceptance_values_of_the_analysis_are_those_of_the_direct_solve(name, m
     assert max(abs(v) for v in row["strip_sum"]) < 1e-12
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("tau", [0.1, 0.2])
+@pytest.mark.parametrize("end", [0, 1], ids=["forward sweep", "aft sweep"])
+@pytest.mark.parametrize("body", [0, 1], ids=["short body", "long body"])
+def test_ends_of_the_range_of_the_checks_are_inside_the_limits(body, end, tau):
+    """At the ends of the range of the trust note the loads and the sharper checks are inside the limits of the table.
+
+    The checks 2a, 2b, 3, 6a, 6b and 8 are for the shapes of the table: a jump
+    from panel values, a drag without the load on the wake, a pressure of one
+    panel and two signs that depend on the layout.
+    """
+    from validation import panel3d_wing_body as script
+    from ventorum.core import trust
+
+    length = 2.0 * _RADIUS * trust._PANEL3D_JUNCTION_FINENESS[body]
+    sweep = trust._PANEL3D_JUNCTION_SWEEP_DEG[end]
+
+    class End(script.Shape):
+        """A spheroid of another length [m]."""
+
+        def body(self):
+            return _body(x=[0.0, 0.5 * length, length])
+
+    shape = End("end of the range", 0.5 * length - (0.9 if end else 0.3), taper=0.6, sweep=sweep)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(script, "X_LE_AHEAD", 1.0)
+        row = script.measure(4, tau, shape=shape)
+    failed = {c["item"] for c in script.acceptance([row]) if c["ok"] is False}
+    assert failed <= {"2a", "2b", "3", "6a", "6b", "8a", "8b"}
+    checks = script.additional_checks([row])[0]
+    assert checks["jump_first"] < 0.04 and checks["jump_aft"] < 0.015 and checks["balance"] < 0.2
+
+
 def test_default_counts_of_the_script_are_those_of_a_default_analysis(monkeypatch):
     """The mesh name "default" gives no panel count to the analysis, and the mesh is the one of the script."""
     from validation import panel3d_wing_body as script
@@ -615,3 +654,146 @@ def test_table_of_the_analysis_refuses_an_incomplete_or_a_refused_case(capsys):
         with pytest.raises(SystemExit):
             script.main(arguments)
         assert text in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# Agent tools and documents
+# --------------------------------------------------------------------------
+
+def _specification(semi_span: float = 3.0, **surface) -> dict:
+    """Return the aircraft of an agent tool: a straight wing on a spheroid of radius 0.5 m."""
+    section = {"chord_m": 1.0, "shape": "NACA 0012"}
+    wing = {"name": "Wing", "semi_span_m": semi_span, "position_m": [3.5, 0.0, 0.0],
+            "sections": [{"y_frac": 0.0, **section}, {"y_frac": 1.0, **section}]}
+    body = {"name": "Fuselage", "x_m": [0.0, 4.0, 8.0], "width_m": [0.0, 1.0, 0.0], "height_m": [0.0, 1.0, 0.0],
+            "profile": "spheroid"}
+    return {"surfaces": [wing | surface], "bodies": [body]}
+
+
+def test_panel_tool_solves_a_wing_on_a_body_and_counts_its_panels():
+    """The tool gives the loads of the analysis, and its estimate counts the panels of the wing-body mesh."""
+    from ventorum.agent.schemas import build_aircraft_from_spec
+    from ventorum.agent.tools import _panel_counts
+    from ventorum.core import trust
+
+    specification = _specification()
+    answer = vt.call_tool("ventorum_panel_analysis", {
+        "aircraft": specification, "flight_condition": {"V_inf_m_s": 30.0, "alpha_deg": 4.0}, "n_chord": 8, "n_span": 6})
+    assert answer["status"] == "success", answer
+    assert [(row["name"], row["kind"]) for row in answer["component_loads"]] == [("Wing", "surface"), ("Fuselage", "body")]
+    warnings = answer["trust"]["warnings"]
+    assert trust._PANEL3D_JUNCTION_LIFT_NOTE in warnings and trust.PANEL3D_BODY_CARRYOVER_NOTE not in warnings
+    aircraft = build_aircraft_from_spec(aircraft=specification)
+    result = _analyze(aircraft, panel_body_n_rings=None, panel_body_n_circ=None)
+    assert sum(row["CL"] for row in answer["component_loads"]) == pytest.approx(result.totals.CL, abs=2e-6)
+    solved = len(result.details["mesh"].panels)
+    assert _panel_counts(aircraft, 6, 8, 0.0) == (solved, solved)
+    # A surface with its own count keeps it.
+    aircraft.surfaces[0].n_panels = 5
+    assert _panel_counts(aircraft, 6, 8, 0.0)[1] == solved - 2 * 8
+
+
+def test_agent_tools_refuse_a_wing_on_a_body_outside_the_envelope_with_the_reason():
+    """The reason comes before the limits on the mesh and on the work, which it does not depend on."""
+    condition = {"V_inf_m_s": 30.0, "alpha_deg": 4.0}
+    for changes, text in (
+        (dict(aircraft=_specification(2.0)), "at most 0.2 of the semi-span"),
+        (dict(aircraft=_specification(2.0), n_chord=200, n_span=400), "at most 0.2 of the semi-span"),
+        (dict(flight_condition=condition | {"h_m": 2.0}), "Ground effect is not checked"),
+        (dict(flight_condition=condition | {"beta_deg": 2.0}), "Sideslip is not checked"),
+    ):
+        arguments = dict(aircraft=_specification(), flight_condition=condition, n_chord=8, n_span=6) | changes
+        answer = vt.call_tool("ventorum_panel_analysis", arguments)
+        assert answer["status"] == "error" and text in answer["error"]["message"], answer
+        assert "solver_type='vlm'" in answer["error"]["message"]
+
+
+def test_panel_error_bars_of_a_wing_on_a_body_count_the_meshes_that_they_solve():
+    """The mesh study of the tool refines the wing on the body, and its work estimate has the solved panel counts."""
+    from ventorum.agent import tools
+
+    seen, check = [], tools._check_panel_work
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tools, "_check_panel_work", lambda *a, **k: seen.append(k["detail"]) or check(*a, **k))
+        answer = vt.call_tool("ventorum_error_bars", {
+            "aircraft": _specification(), "flight_condition": {"V_inf_m_s": 30.0, "alpha_deg": 4.0}, "method": "panel3d",
+            "panel_settings": {"n_chord": 6, "n_panels": 4}})
+    assert answer["status"] == "success", answer
+    counts = [int(v) for v in re.findall(r"\d+", seen[0].split("meshes of ")[1].split(" solved")[0])]
+    for (n_span, n_chord), count in zip(answer["meshes"], counts):
+        result = _analyze(n_panels=n_span, n_chord=n_chord, panel_body_n_rings=None, panel_body_n_circ=None)
+        assert len(result.details["mesh"].panels) == count
+    assert answer["error_bars"]["bars"]["CL"]["value"] > 0.0
+
+
+def test_agent_texts_name_the_wing_on_a_body_and_its_limits():
+    """Each tool that takes bodies for the 3D panel method says which junction it solves."""
+    from ventorum.agent import get_tool_schemas
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    panel = schemas["ventorum_panel_analysis"]
+    bars = schemas["ventorum_error_bars"]["parameters"]["properties"]["aircraft"]["properties"]["bodies"]
+    for text in (panel["description"], panel["parameters"]["properties"]["aircraft"]["properties"]["bodies"]["description"],
+                 bars["description"]):
+        assert "mid wing" in text and "body of revolution" in text and "0.2 of the semi-span" in text
+        assert "a junction is refused" not in text and "refused as a wing-body junction" not in text
+
+
+def _document(name: str) -> str:
+    """Return the text of a page of the documents."""
+    from validation import panel3d_wing_body as script
+
+    return (script.INCLUDE.parent / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("key", ["wing-body-acceptance", "wing-body-default", "wing-body-convergence"])
+def test_theory_page_includes_the_tables_of_the_validation_script(key):
+    """The page takes its tables from the file that the script writes."""
+    directive = (f":::{{include}} ../_panel3d_wing_body.inc\n:start-after: <!-- {key}:start -->\n"
+                 f":end-before: <!-- {key}:end -->\n:::")
+    assert _document("theory/panel3d.md").count(directive) == 1
+    tables = _document("_panel3d_wing_body.inc")
+    assert tables.startswith("<!-- Generated by validation/panel3d_wing_body.py. -->")
+    assert tables.count(f"<!-- {key}:start -->") == tables.count(f"<!-- {key}:end -->") == 1
+
+
+def test_committed_tables_have_every_check_and_agree_with_the_code():
+    """Every check passes, and one case at level 3 gives the values of the table again."""
+    from test_panel3d_junction import _made_up_row
+
+    from validation import panel3d_wing_body as script
+
+    tables = _document("_panel3d_wing_body.inc")
+    section = tables.split("<!-- wing-body-acceptance:start -->")[1].split("<!-- wing-body-acceptance:end -->")[0]
+    items = [line.split("|")[1].strip() for line in section.splitlines() if line.startswith("|")][2:]
+    assert items == [c["item"] for c in script.acceptance([_made_up_row(4, 1.0 / 6.0)])]
+    assert "Every measured check passes." in section and "FAIL" not in tables and "(over)" not in tables
+    assert section.count("| pass |") == len(items) - 1 and section.count("| not measured |") == 1
+    default = tables.split("<!-- wing-body-default:start -->")[1].split("<!-- wing-body-default:end -->")[0]
+    assert default.count("| swept wing |") == default.count("| pass |") == 3
+    row = script.measure(3, 0.2, shape=script.CYLINDER, analysis=True)
+    group = tables.split("Straight wing on a cylinder:")[1]
+    for name, key, tolerance in (("neutral point [m]", "x_np", 2e-4), ("body moment [1/rad]", "body_moment", 2e-3),
+                                 ("lift slope [1/rad]", "CL_alpha", 2e-3)):
+        line, = [q for q in group.splitlines() if q.startswith(f"| 0.2 | {name} | 3 / 4 / 6 |")]
+        assert float(line.split("|")[4].split("/")[0]) == pytest.approx(row[key], abs=tolerance)
+
+
+def test_documents_say_that_the_analysis_solves_a_wing_on_a_body():
+    """No page says that the junction is refused or not modelled for every configuration, and the ranges are right."""
+    from ventorum.core import trust
+    from ventorum.panel3d.junction import JUNCTION_RATIO_LIMIT
+
+    theory = _document("theory/panel3d.md")
+    assert ("a body fineness from {:g} to {:g}, a leading-edge sweep from {:g} to {:g} deg and an angle of attack up to "
+            "{:g} deg").format(*trust._PANEL3D_JUNCTION_FINENESS, *trust._PANEL3D_JUNCTION_SWEEP_DEG,
+                               trust._PANEL3D_JUNCTION_ALPHA_DEG) in theory
+    for name in ("user/how_to_panel3d.md", "agent/index.md"):
+        assert f"{JUNCTION_RATIO_LIMIT:g} of the semi-span" in _document(name)
+    for name in ("theory/panel3d.md", "user/how_to_panel3d.md", "user/how_to_bodies.md", "agent/index.md"):
+        text = " ".join(_document(name).split())
+        for old in ("does not use this mesh yet", "does not model the junction", "refuses a wing-body junction",
+                    "is refused as a wing-body junction", "a junction is refused",
+                    "carry-over at a junction is not modelled"):
+            assert old not in text, (name, old)
+        assert "mid wing" in text, name

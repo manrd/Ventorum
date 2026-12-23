@@ -501,7 +501,7 @@ The two-dimensional gap model of Drela (1989), used by Ventorum-2D, avoids this 
 
 ## Body Surface Mesh
 
-`ventorum.panel3d.body_mesh.mesh_body` turns a `ventorum.bodies.SlenderBody` into a closed quadrilateral mesh for the panel solver. The solver treats the body panels as ordinary source-doublet panels: a closed body carries no wake edge and no Kutta condition, so the internal Dirichlet condition alone determines its doublets. The public `panel3d` solver path accepts bodies under the release rule: bodies alone and bodies clear of every lifting surface are solved, and a lifting surface that touches or enters a body is refused as a wing-body junction by `check_body_support` with the names of both components. `combine_panel_meshes` refuses a mix of half and full meshes, and `mesh_aircraft` refuses two bodies that touch or overlap for the same near-singular-matrix reason as a wing-body contact.
+`ventorum.panel3d.body_mesh.mesh_body` turns a `ventorum.bodies.SlenderBody` into a closed quadrilateral mesh for the panel solver. The solver treats the body panels as ordinary source-doublet panels: a closed body carries no wake edge and no Kutta condition, so the internal Dirichlet condition alone determines its doublets. The public `panel3d` solver path accepts bodies alone, bodies clear of every lifting surface, and one mid wing that crosses one body of revolution (see [Wing-Body Junction](#wing-body-junction)). `check_body_support` refuses each other lifting surface that touches or enters a body, with the names of both components and the reasons. `combine_panel_meshes` refuses a mix of half and full meshes, and `mesh_aircraft` refuses two bodies that touch or overlap for the same near-singular-matrix reason as a wing-body contact.
 
 ### The body surface
 
@@ -522,7 +522,7 @@ A pointed end (zero width and height at the end station) is closed by a sequence
 
 ### Half mesh and merge
 
-A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. The 3D panel solver uses the half mesh only when every surface is symmetric, no antisymmetric control is deflected, the flow is symmetric about $y = 0$ and every body has its plane of symmetry at $y = 0$; otherwise it builds the full mesh with the bodies. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. `mesh_aircraft` with bodies and no lifting surfaces returns the body mesh. A lifting surface that touches or enters a body is refused with the names of both. A separate builder makes the closed mesh of a wing and a body (see [Wing-Body Junction](#wing-body-junction)).
+A body whose plane of symmetry is $y = 0$ (position $y$ zero, zero roll and yaw, no mirror) can be meshed as its right half, open at $y = 0$, and the solver mirrors it. A body off the centreline, rolled, yawed or mirrored uses the full mesh. The 3D panel solver uses the half mesh only when every surface is symmetric, no antisymmetric control is deflected, the flow is symmetric about $y = 0$ and every body has its plane of symmetry at $y = 0$; otherwise it builds the full mesh with the bodies. `mesh_aircraft` appends the body meshes after the wing meshes: the wing nodes, panels and strip indices do not change, and the body panels get their own component index and the strip index -1. `mesh_aircraft` with bodies and no lifting surfaces returns the body mesh. `mesh_aircraft` refuses a lifting surface that touches or enters a body, with the names of both. A separate builder makes the closed mesh of a wing and a body (see [Wing-Body Junction](#wing-body-junction)), and the 3D panel solver uses it when the wing crosses the body.
 
 ### Bodies in the 3D panel solve
 
@@ -533,13 +533,12 @@ closed lifting surface. The pressure integral then gives the force [N],
 the moment [N m] about the reference point and the six pressure
 coefficients of each component (`details["component_loads"]`, a list with
 one `ComponentLoads` entry per surface and per body, in component order):
-the component forces and moments add up to the totals. The bodies carry
-pressure loads only and have no wake in this release, so the Trefftz-plane
-induced drag comes from the lifting-surface wake only and a body alone has
-$CD_i = 0$. The result carries trust notes that state the missing body
-wake and that body carry-over at a junction is not modelled. A body clear
-of every lifting surface has no junction, so no carry-over term is
-missing for it; a wing-body junction is refused before the solve.
+the component forces and moments add up to the totals. A body that is
+clear of every lifting surface carries pressure loads only and has no wake,
+so the Trefftz-plane induced drag comes from the lifting-surface wake only
+and a body alone has $CD_i = 0$. The result carries trust notes that state
+this. A mid wing that crosses a body has one closed mesh with it, and its root
+wake lies along the body: see [Wing-Body Junction](#wing-body-junction).
 
 The solver reads the body mesh counts from
 `SolverSettings.panel_body_n_rings` (axial base intervals [-]) and
@@ -738,7 +737,20 @@ Sources: Hess and Smith (1967) for quadrilateral panels on closed bodies; Lamb (
 
 ## Wing-Body Junction
 
-A wing that passes through a body needs a mesh in which the two components are one closed surface. `ventorum.panel3d.junction.mesh_wing_body` builds this mesh for one body of revolution with pointed ends and one symmetric mid wing without root twist and root dihedral (`check_junction` gives the full list), and `PanelSolver` solves it in free air. The 3D panel solver of `vt.analyze` does not use this mesh yet: it refuses a lifting surface that touches a body.
+A wing that passes through a body needs a mesh in which the two components are one closed surface. `ventorum.panel3d.junction.mesh_wing_body` builds this mesh, and the 3D panel solver uses it when a wing crosses a body.
+
+### What an analysis accepts
+
+`vt.analyze` with the 3D panel solver accepts one lifting surface that crosses one body, in steady symmetric flow in free air. `ventorum.panel3d.junction.check_junction` checks the geometry:
+
+- The body is a body of revolution with pointed ends, its axis is along $x$ in the plane $y = 0$, and the wing chord lies inside its length.
+- The surface is a symmetric mid wing. Its root chord line is on the body axis, and it has no incidence or twist at the root, no root dihedral and no deflected control. The section at the body side is not higher than half of the local body diameter.
+- The largest body radius is at most `JUNCTION_RATIO_LIMIT` times the semi-span of the wing. The wing meets the body only at its root.
+- The number of panels around the body (`panel_body_n_circ`) is a multiple of 4.
+
+Each other contact of a lifting surface and a body is refused with its reasons, also with a second surface or a second body. Sideslip, body rates, ground effect, the relaxed wake, the viscous couplings, the gradients and the unsteady solvers are refused too, because the loads of this mesh are not checked for them. For sideslip, body rates, ground effect and gradients use the vortex lattice, which has a slender-body model (see [Slender bodies](bodies.md)).
+
+The strips of the result are those of the exposed wing: the first strip starts at the body side. The body and the wing have their own component loads. The body panel cap counts the body alone at the same counts, because the rings at the root chord depend on the wing mesh. The total cap counts all solved panels.
 
 ### One closed surface
 
@@ -756,7 +768,7 @@ with $r$ the body radius [m] and $y$, $z$ measured from the body axis [m]. The w
 
 The spanwise strips of the exposed wing are those of a wing with the span of the exposed part. The automatic spacing of a swept wing puts narrow strips at the root, because the two halves of a wing alone meet there at a kink. On a body the two halves do not meet, and the kink is absent. The doublet of the body is constant on each panel, so a root strip that is much narrower than the body panel beside it gets a wrong strength: the jump of the body doublet behind the wing differs from the strength of the root wake, the lift is too low and the neutral point is too far forward. More strips alone make this worse.
 
-So the automatic spacing keeps the clustered strips only while the root strip is at least `JUNCTION_ROOT_STRIP_LIMIT` times as wide as the body panel beside it. This is the case on a coarse mesh. Below the limit the exposed wing has the half-cosine stations, which are wide at the root. A spacing rule that the caller gives is used as it is. The half-cosine stations also give a narrow root strip when there are very many of them. Then use more panels around the body: a body panel about as wide as the root strip is a good choice. `validation/panel3d_wing_body.py --root-strip-table` measures the effect for a straight and a swept wing.
+So the automatic spacing keeps the clustered strips only while the root strip is at least `JUNCTION_ROOT_STRIP_LIMIT` times as wide as the body panel beside it. This is the case on a coarse mesh. Below the limit the exposed wing has the half-cosine stations, which are wide at the root. A spacing rule that the caller gives is used as it is. A result with a narrower root strip has a trust note. The half-cosine stations also give a narrow root strip when there are very many of them. Then use more panels around the body: a body panel about as wide as the root strip is a good choice. A change of the rule between two meshes of a convergence study moves the neutral point more than the refinement does, so give the spacing in such a study. `validation/panel3d_wing_body.py --root-strip-table` measures the effect for a straight and a swept wing.
 
 ### Jump line of the surface gradient
 
@@ -792,13 +804,42 @@ $$
 D_{near} = X \cos\alpha + Z_{near} \sin\alpha = D_T \cos\alpha - (Z_{far} - Z_{near}) \sin\alpha .
 $$
 
-So the surface pressures of a wing on a closing body give less drag than the Trefftz plane, also on a fine mesh, when the wake carries a part of the lift. `validation/panel3d_wing_body.py` measures the two drags and this balance.
+So the surface pressures of a wing on a closing body give less drag than the Trefftz plane, also on a fine mesh, when the wake carries a part of the lift. `validation/panel3d_wing_body.py` measures the two drags and this balance. The trust score compares the two drags on each mesh. For a wing on a body it first adds the part of the wake, $D_T - D_{near} = (Z_{far} - Z_{near}) \sin\alpha + D_T (1 - \cos\alpha)$, to the drag of the surface pressures. The entry `junction` of `details["mesh_stats"]` has this load.
 
 ### Reference and limits
 
-The slender-body factors of Pitts, Nielsen and Kaattari (1957) give the lift of the wing and the body, without the nose lift, over the lift of the two exposed halves joined without the body: $K_{W(B)} + K_{B(W)} = (1 + r/s)^2$, with $s$ the semi-span of the wing [m]. They assume that the lift does not change behind the largest span. A body that closes behind the wing beside a wake of constant strength has more lift there, so these factors are a lower reference for it. The part of the body in this lift is a diagnostic only, because the factors put it on the wing root chord. The neutral point and the body moment converge slower with the mesh than the lift.
+The slender-body factors of Pitts, Nielsen and Kaattari (1957) give the lift of the wing and the body, without the nose lift, over the lift of the two exposed halves joined without the body: $K_{W(B)} + K_{B(W)} = (1 + r/s)^2$, with $s$ the semi-span of the wing [m]. They assume that the lift does not change behind the largest span. A body that closes behind the wing beside a wake of constant strength has more lift there, so these factors are a lower reference for it. The part of the body in this lift is a diagnostic only, because the factors put it on the wing root chord. The factors are not an error measure for each planform. The neutral point and the body moment converge slower with the mesh than the lift.
 
-The relaxed wake, ground effect, the unsteady march, the viscous couplings and the adjoint are not checked for a wing on a body, and they refuse it. The validation script solves $r/s$ from 0.1 to 0.3 in symmetric flow at angles of attack from 0 to 8 deg, and it prints the value, the limit and the result of each check. All checks pass for $r/s$ of 0.1, 1/6 and 0.2. Two checks fail at $r/s = 0.3$: the jump of the panel doublets behind the wing beyond one chord (check 2b, on the coarsest level of this check) and the near-field drag against that of the joined exposed wing (check 6a, on the two coarse levels). The first compares panel values, which are half a panel from the line; the jump at the line itself agrees better. The second leaves out the load on the rigid wake, which grows with the body; with this load the two drags agree better. The script prints both values. Read this table before you use the loads of such a mesh. The model has no boundary layer: a real junction has a corner flow, and a real afterbody can separate.
+The model has no boundary layer: a real junction has a corner flow, and a real afterbody can separate. The checks cover a body fineness from 4 to 14, a leading-edge sweep from -20 to 45 deg and an angle of attack up to 8 deg. A result outside this range has a trust note. At the ends of this range the lift, the jump at the side line and the drag with the load on the wake stay inside the limits of the next table. The checks of the panel values can be above their limits there, for example the jump on a long body (2b), the near-field drag without the load on the wake with forward sweep (6a) and the axial force of a short body (6b). With many chordwise panels the pressure of a single small body panel next to the leading edge of the root can be too low. Its load is very small, but do not take the lowest body pressure from such a mesh.
+
+### Measured errors
+
+`validation/panel3d_wing_body.py` solves the configuration, the joined exposed wing and the body alone in symmetric flow at angles of attack from 0 to 8 deg, and it compares the value of each check with its limit. A level $k$ has $8k$ body rings and $8k$ panels around the body, $4k$ chordwise panels per side and $3k$ strips per exposed half wing. With the option `--analysis` the loads are those of `vt.analyze`, for a rectangular wing on a spheroid and on a cylinder with an elliptic nose and tail, at $r/s$ of 0.1, 1/6 and 0.2. In the table, tau is $r/s$ and PNK is the reference $K_{W(B)} + K_{B(W)}$:
+
+:::{include} ../_panel3d_wing_body.inc
+:start-after: <!-- wing-body-acceptance:start -->
+:end-before: <!-- wing-body-acceptance:end -->
+:::
+
+The check 6a is close to its limit on the coarsest level. It leaves out the load on the wake.
+
+A swept wing on the spheroid with the default panel counts of an analysis (many more strips than a level has beside the same body mesh):
+
+:::{include} ../_panel3d_wing_body.inc
+:start-after: <!-- wing-body-default:start -->
+:end-before: <!-- wing-body-default:end -->
+:::
+
+The next tables give the change with the mesh. The observed order, the extrapolated value and the index follow Celik et al. (2008). The lift slope is that of the configuration on a fixed reference area, and the body moment is the slope that the wing adds on the body, about the quarter chord of the root:
+
+:::{include} ../_panel3d_wing_body.inc
+:start-after: <!-- wing-body-convergence:start -->
+:end-before: <!-- wing-body-convergence:end -->
+:::
+
+### A larger body
+
+The mesh builder and `PanelSolver` have no limit on $r/s$, so the script can also measure $r/s = 0.3$ (without `--analysis`). Two checks fail there, and an analysis refuses such a body: the jump of the panel doublets behind the wing beyond one chord (check 2b, on the coarsest level of this check) and the near-field drag against that of the joined exposed wing (check 6a, on the two coarse levels). The first compares panel values, which are half a panel from the line; the jump at the line itself agrees better. The second leaves out the load on the rigid wake, which grows with the body; with this load the two drags agree better. The script prints both values. Read its table before you use the loads of such a mesh.
 
 ## Six Unit-Onset Superposition
 
@@ -1414,3 +1455,4 @@ The solve returns a standard `SolverResult`:
 17. Diebler, C. and Smith, M., 2002, [A Ground-Based Research Vehicle for Base Studies at Subsonic Speeds](https://ntrs.nasa.gov/citations/20030003914), NASA/TM-2002-210737 (Hoerner's base drag relations and their range).
 18. Sigurdson, L. W., 1986, [The Structure and Control of a Turbulent Reattaching Flow](https://doi.org/10.7907/prfm-x404), PhD thesis, California Institute of Technology (the separation bubble behind the sharp-edged blunt face of a circular cylinder in axial flow).
 19. Pitts, W. C., Nielsen, J. N. and Kaattari, G. E., 1957, [Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds](https://ntrs.nasa.gov/citations/19930091008), NACA Report 1307 (slender-body lift factors of a wing on a body).
+20. Celik, I. B., Ghia, U., Roache, P. J., Freitas, C. J., Coleman, H. and Raad, P. E., 2008, [Procedure for estimation and reporting of uncertainty due to discretization in CFD applications](https://doi.org/10.1115/1.2960953), Journal of Fluids Engineering, Vol. 130, No. 7, 078001 (observed order, extrapolated value and convergence index).

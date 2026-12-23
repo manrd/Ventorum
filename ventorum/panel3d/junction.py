@@ -394,6 +394,13 @@ def _radius_ratio(surface, body: SlenderBody) -> float:
     return 0.5 * max(float(np.max(body.width)), float(np.max(body.height))) / tip
 
 
+def _section_coords(surface) -> list[np.ndarray]:
+    """Return the unit-chord coordinates [-] of the sections. A section without a shape is a NACA 0012."""
+    from ventorum.airfoil import airfoil
+
+    return [np.asarray(airfoil("0012" if s.shape is None else s.shape).coords) for s in surface.sections]
+
+
 def check_junction(aircraft) -> tuple[int, int] | None:
     """Find the wing-body junction of an aircraft and check its envelope.
 
@@ -419,8 +426,6 @@ def check_junction(aircraft) -> tuple[int, int] | None:
     pairs = _touching_pairs(aircraft)
     if not pairs:
         return None
-    from ventorum.airfoil import airfoil
-
     i, j = pairs[0]
     surface, body = aircraft.surfaces[i], aircraft.bodies[j]
     reasons = []
@@ -428,8 +433,7 @@ def check_junction(aircraft) -> tuple[int, int] | None:
         reasons.append(f"a junction needs exactly one lifting surface (the aircraft has {len(aircraft.surfaces)})")
     if len(aircraft.bodies) != 1:
         reasons.append(f"a junction needs exactly one body (the aircraft has {len(aircraft.bodies)})")
-    coords = [np.asarray(airfoil("0012" if sec.shape is None else sec.shape).coords) for sec in surface.sections]
-    reasons.extend(_geometry_reasons(surface, coords, body))
+    reasons.extend(_geometry_reasons(surface, _section_coords(surface), body))
     ratio = _radius_ratio(surface, body)
     if ratio > JUNCTION_RATIO_LIMIT * (1.0 + 1e-9):
         reasons.append(
@@ -752,6 +756,19 @@ def _build_wing_body(
         "root_strip_ratio": float(eta_e[1] - eta_e[0]) * float(surface.semi_span) / body_panel,
         "body_volume": 2.0 * _closed_volume(mesh.nodes[np.concatenate([body_panels, cover])], middle),
     }
+
+
+def _half_panel_count(surface, body: SlenderBody, n_chord: int, n_span: int) -> int:
+    """Return the number of panels [-] of the half mesh of an analysis with the default body counts.
+
+    The rings at the root chord depend on the wing and on the body, so the
+    function builds the mesh. It does not solve it.
+    """
+    half, _ = _build_wing_body(
+        surface, _section_coords(surface), body, n_chord, n_span, "cosine", None, BODY_N_RINGS, BODY_N_CIRC, "cosine",
+        JUNCTION_RING_GROWTH,
+    )
+    return int(len(half.panels))
 
 
 def _junction_data(surface, body: SlenderBody, data: dict) -> dict:
