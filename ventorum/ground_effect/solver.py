@@ -26,9 +26,10 @@ Solver limits
 * Lifting-line solvers (``"linear"``, ``"nonlinear"``): one horseshoe per
   strip cannot follow the chordwise variation of the image flow. They are
   refused below h_min/c = 1. Up to h_min/c = 2 a note compares their lift
-  increment with the vortex lattice: the linear solver agrees, and the
-  nonlinear solver gives a larger increment
-  (``validation/lifting_line_ground.py``).
+  increment with the vortex lattice for sections without camber: the linear
+  solver agrees, and the nonlinear solver gives a larger increment
+  (``validation/lifting_line_ground.py``). With camber, the difference can
+  be larger.
 * The Fourier solver has no ground effect.
 """
 

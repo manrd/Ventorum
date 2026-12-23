@@ -1108,7 +1108,8 @@ a minor version can change a public interface.
   the lift increment compared with the vortex lattice. The measurement shows
   that the linear solver agrees with the lattice and that the nonlinear
   solver gives a larger increment. The note now gives the measured
-  difference of each solver. It also says that a lifting line keeps the
+  difference of each solver for sections without camber. With camber, the
+  difference can be larger. The note also says that a lifting line keeps the
   section lift at the quarter chord. Use the vortex lattice for the pitching
   moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix

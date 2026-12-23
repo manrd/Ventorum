@@ -41,6 +41,8 @@ def test_note_states_the_measured_difference(solver):
     assert f"AR {low:g} to {high:g}" in note
     low, high = min(measurement.ALPHA_VALUES_DEG), max(measurement.ALPHA_VALUES_DEG)
     assert f"alpha {low:g} to {high:g} deg" in note
+    assert "on unswept wings without camber (" in note
+    assert note.endswith("With camber, the difference can be larger.")
 
 
 def test_no_note_at_the_warning_height_and_for_the_lattice():
@@ -68,6 +70,27 @@ def test_measured_difference_on_two_wings():
     for ar in (4.0, 8.0):
         assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 4.0, 1.0]
         assert by_case[ar, 8.0, 1.0] > 1.5 * by_case[ar, 8.0, 2.0]
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_camber_makes_the_difference_larger():
+    """The stated values hold for sections without camber: with camber, both lifting lines differ more."""
+    alpha = math.radians(4.0)
+    h = 1.0 + 1e-9 + 0.75 * math.sin(alpha)
+
+    def differences(alpha_l0_deg):
+        aircraft = measurement.make_aircraft(8.0, 1.0)
+        for section in aircraft.surfaces[0].sections:
+            section.airfoil = vt.LinearAirfoil(alpha_L0=math.radians(alpha_l0_deg))
+        free, near = ({solver: measurement._solve(aircraft, solver, alpha, height, (16, 4)).totals.CL
+                       for solver in ("vlm", *measurement.SOLVERS)} for height in (None, h))
+        gain = {solver: 100.0 * (near[solver] - free[solver]) / free["vlm"] for solver in free}
+        return [gain[solver] - gain["vlm"] for solver in measurement.SOLVERS]
+
+    stated = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT
+    (linear, nonlinear), (cambered_linear, cambered_nonlinear) = differences(0.0), differences(-4.0)
+    assert abs(linear) <= stated["linear"] < 0.5 * cambered_linear
+    assert 1.5 * nonlinear < cambered_nonlinear
 
 
 def test_lifting_lines_keep_the_section_lift_at_the_quarter_chord():
@@ -145,6 +168,7 @@ def test_module_text_does_not_state_the_old_claim():
     assert "under-predict" not in text
     assert "validation/lifting_line_ground.py" in text
     assert "refused below h_min/c = 1" in text
+    assert "without camber" in text
 
 
 @pytest.mark.slow

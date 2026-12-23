@@ -220,13 +220,20 @@ line gives the larger increment.
 :end-before: <!-- lifting-line-ground:end -->
 :::
 
-The linear solver agrees with the vortex lattice, also in the verification case
-[V7](../verification_report.md). The nonlinear solver gives a larger increment. The
-excess increases with the lift coefficient and decreases with the height. Its
-cause is the section lift in equation {eq}`eq-llt-nonlinear`, which uses the
-free-stream speed. The ground images decrease the streamwise speed at the bound
-vortex. The lattice and the linear solver include this decrease in the circulation
-and in the force. The section lift of the nonlinear solver does not include it.
+For sections without camber, the linear solver agrees with the vortex lattice, also
+in the verification case [V7](../verification_report.md). The nonlinear solver gives
+a larger increment. The excess increases with the lift coefficient and decreases with
+the height. Its cause is the section lift in equation {eq}`eq-llt-nonlinear`, which
+uses the free-stream speed. The ground images decrease the streamwise speed at the
+bound vortex. The lattice and the linear solver include this decrease in the
+circulation and in the force. The section lift of the nonlinear solver does not
+include it.
+
+With camber, the difference of both solvers from the lattice can be larger than in
+the table. The linear solver then leaves out the decrease of the speed in one term:
+equation {eq}`eq-llt-linear` multiplies the zero-lift angle $\alpha_{L0}$ by the
+free-stream speed. One vortex per strip also puts the lift of the camber at the
+quarter chord. A mean line in the lattice distributes this lift along the chord.
 
 A lifting line keeps the section lift at the quarter chord. Near the ground the
 lattice moves the lift aft. A lifting line does not model this shift, at any

@@ -140,7 +140,9 @@ LLT_GE_WARN_H_OVER_C = 2.0
 #: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
 #: solver and the largest excess of the nonlinear solver. The section lift of
 #: the nonlinear solver uses the free-stream speed, so it leaves out the lower
-#: streamwise speed that the ground images cause.
+#: streamwise speed that the ground images cause. The values hold for sections
+#: without camber. With camber, the linear solver leaves out the lower speed
+#: in the term of the zero-lift angle, and both differences can be larger.
 #: validation/lifting_line_ground.py measures and checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
 
@@ -156,13 +158,14 @@ def _lifting_line_ground_note(solver: str, clearance: float) -> str:
     *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
     clearance over the largest physical chord [-].
     """
-    cases = "on unswept wings (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    cases = "on unswept wings without camber (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
+    limit = " With camber, the difference can be larger."
     claims = {
         "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
-                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}."),
+                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}.{limit}"),
         "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
                       f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
-                      "increases with CL and decreases with the height."),
+                      f"increases with CL and decreases with the height.{limit}"),
     }
     return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
             "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
