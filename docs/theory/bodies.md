@@ -127,9 +127,9 @@ F_z=2Q S_B\alpha,\qquad
 M_y=2Q\alpha\left[\mathcal V_B-(x_B-x_{\rm ref})S_B\right].
 $$
 
-A cone has $\mathcal V_B=S_B L/3$. Its centre of pressure is $2L/3$
-aft of the apex. A closed body has $S_B=0$, so the moment is independent
-of the reference point in uniform flow.
+A cone has $\mathcal V_B=S_B L/3$. In this limit its centre of pressure is
+$2L/3$ aft of the apex. A closed body has $S_B=0$, so the moment is
+independent of the reference point in uniform flow.
 
 For a complete prolate spheroid use Lamb's axial and transverse integrals
 $\alpha_0,\beta_0$. Define $k_1=\alpha_0/(2-\alpha_0)$ and
@@ -142,8 +142,8 @@ C_{n_\beta}=-\frac{2(k_2-k_1)\mathcal V}{S_{\rm ref}b_{\rm ref}} .
 $$
 
 The factor vanishes for a sphere and tends to unity in the slender limit.
-For every profile, use the factor of the spheroid with the fineness $f$ of
-the complete body.
+A round body of any profile uses the factor of the spheroid with the
+fineness $f$ of the complete body.
 
 The factor is exact for a closed spheroid. For another closed body it is
 an estimate. The table gives the moment of round bodies in uniform flow
@@ -196,8 +196,8 @@ constant pressure is behind the end. So the end face gives no transverse
 force and no moment. `separation_x` sets the same condition at a station
 ahead of the tail. The force $\mathbf F$ is the flux of transverse momentum
 at this station. Far from the nose the cross flow at the station is the
-two-dimensional flow about the section, for each length of the body. So the
-force has the slender limit, without a factor.
+two-dimensional flow about the section, also if the body is not slender. So
+the force has the slender limit, without a factor.
 
 The finite length changes the couple. Let $\mathbf r_m$ be the arm from the
 reference point to the centre of the section at half the length of the
@@ -211,10 +211,10 @@ $$
 $$
 
 A closed body has no force, so this point has no effect there. For a body
-with an open end, the middle of the body is a choice. It has no derivation.
-The same rule holds for an end that is an edge, such as a flat tail with a
-width and no height. Its force is that of a slender wing with this trailing
-edge (Jones 1946).
+with an open end, the middle of the body is a choice. It has no derivation:
+the comparison below tests it. The same rule holds for an end that is an
+edge, such as a flat tail with a width and no height. Its force is that of a
+slender wing with this trailing edge (Jones 1946).
 
 A first station with a size is an open end too: the force is the flux at the
 end minus the flux at this station. That is not the flow about a solid
