@@ -463,10 +463,20 @@ def _check_strip_equations(result, polar):
 
 
 def _check_failed_restart(result):
-    """An unresolved strip problem cannot supply loads or a branch verdict."""
+    """An unresolved strip problem cannot supply loads or a branch verdict.
+
+    A sweep can also have a closed state with a correction of 90 deg or more,
+    which the coupling refuses without a restart. The last bits of the angle
+    decide if the sweep gets there.
+    """
     assert not result.converged
     data = result.details
     assert not data["non_unique"] and "branches" not in data
+    if "recovery_runs" not in data:
+        assert np.max(np.abs(data["delta"])) >= np.pi / 2
+        assert any("have a correction of 90 deg or more" in note for note in data["notes"])
+        assert result.totals.trust.rating == "UNRELIABLE"
+        return
     assert data["recovery_runs"] == len(data["recovery_residual_histories"]) > 0
     history = data.get("primary_residual_history", result.residual_history)
     assert data["primary_iterations"] == len(history) - 1
