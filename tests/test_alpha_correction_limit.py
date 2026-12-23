@@ -394,9 +394,19 @@ def test_a_kept_state_names_the_held_strips_and_the_unusable_drag(monkeypatch, m
     notes = [note for note in result.details["notes"] if "does not contain their angle" in note]
     assert len(notes) == 1 and notes[0] in result.totals.trust.warnings
     assert notes[0].startswith(f"{count} of {size.size} strips hold the end value of a polar table")
-    assert f"a correction of up to {size.max():.1f} deg" in notes[0]
-    assert "The induced drag and the total drag of this result are not usable." in notes[0]
-    assert "Give a polar table that contains the angles of all strips." in notes[0]
+    assert f"(largest {size.max():.1f} deg)" in notes[0]
+    assert "The induced drag and the total drag of this result are not usable" in notes[0]
+    assert "Extend the polar table past the zero-lift angle" in notes[0]
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+@pytest.mark.parametrize("alpha", [2.0, 8.0])
+def test_a_table_from_the_zero_lift_angle_holds_no_strip(model, alpha):
+    """The advice of the note: the lift goes to zero at a tip, so the tip strips are near the zero-lift angle."""
+    result = _solve(model, _stalling(-3.0), alpha, settings={"n_panels": 40})
+    assert result.converged and not result.details["outside_table_strips"].any()
+    assert -3.0 < np.degrees(result.details["alpha_eff"].min()) < -2.5
+    assert _largest(result) < 10.0
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -596,6 +606,32 @@ def test_gpu_reports_the_refused_state(model, precision):
         np.testing.assert_allclose(result.details["delta"], host.details["delta"], atol=1e-3)
         if not host.converged:
             _assert_refused(result)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("model", MODELS)
+def test_gpu_keeps_and_rates_an_attached_wing_with_a_short_table(monkeypatch, model, precision):
+    """The GPU paths keep the same state as the CPU, with the same rating and the note."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    case, settings = _short_table_case(monkeypatch, model)
+    host = _solve(*case, settings=settings)
+    device, previous = gpu.get_device(), gpu._precision  # the setting, which can be "auto"
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        result = _solve(*case, settings=settings)
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(previous)
+        gpu.release()
+    assert result.details["dispatch"]["device"] == "gpu" and result.details["dispatch"]["precision"] == precision
+    assert host.converged and result.converged
+    np.testing.assert_array_equal(result.details["outside_table_strips"], host.details["outside_table_strips"])
+    np.testing.assert_allclose(result.details["delta"], host.details["delta"], rtol=1e-3, atol=1e-3)
+    assert result.totals.trust.rating == host.totals.trust.rating == "UNRELIABLE"
+    assert any("does not contain their angle" in note for note in result.details["notes"])
 
 
 @pytest.mark.parametrize("model", MODELS)

@@ -2941,9 +2941,9 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
 def _short_table_note(found: dict) -> str:
     """Return the note of a state that :func:`_refuse_large_correction` keeps (*found* is its ``short_table``)."""
     return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
-            f"angle. They need a correction of up to {np.degrees(found['largest']):.1f} deg, so their local loads are not "
-            "physical. The induced drag and the total drag of this result are not usable. "
-            "Give a polar table that contains the angles of all strips.")
+            f"angle and need a correction of 90 deg or more (largest {np.degrees(found['largest']):.1f} deg). Their local "
+            "loads are not physical. The induced drag and the total drag of this result are not usable, and its lift is "
+            "approximate. Extend the polar table past the zero-lift angle, so that it contains the angles of all strips.")
 
 
 def _decambering_turn(delta: np.ndarray) -> np.ndarray:

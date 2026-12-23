@@ -403,8 +403,10 @@ note names the strips. Do not use the induced drag and the total drag of
 such a result: the held lift at the tips can multiply the induced drag. In
 the vortex lattice and the lifting line, the lift changes little when the
 held part of the span is small. In the 3D panel model the lift can change
-much more, also when the corrections stay below 90 deg. Give a table that
-contains the angles of all strips (`result.details["alpha_eff"]` [rad]).
+much more, also when the corrections stay below 90 deg. Extend the table
+until it contains the angles of all strips. The lift goes to zero at a tip,
+so the table must contain the zero-lift angle of the section. (The angles
+`result.details["alpha_eff"]` of the held strips do not show this range.)
 A sweep through the maximum lift can lose its peak when the table is a
 little too short: there, some strips are past the stall and the state is
 refused. Extend the table.

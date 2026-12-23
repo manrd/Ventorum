@@ -701,7 +701,7 @@ a minor version can change a public interface.
   keeps its result and `converged=True`. The trust score now rates it
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
-  give a table that contains the angles of all strips.
+  extend the table past the zero-lift angle.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a

@@ -366,7 +366,8 @@ result are thus not usable. In the vortex lattice and the lifting line, the
 lift of the complete wing changes little when the held part of the span is
 small. In the 3D panel model the lift can change much more, also when the
 corrections stay below 90 deg and the limit does not apply. Give a table that
-contains the angles of all strips.
+contains the angles of all strips. The lift goes to zero at a tip, so the
+table must contain the zero-lift angle of the section.
 
 ## Two-variable decambering
 
