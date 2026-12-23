@@ -39,15 +39,36 @@ def test_tuning_guidance_gives_no_fixed_duration_or_speed_ratio():
     assert "3 times faster" not in tools.tune_machine.__doc__
 
 
-def test_float32_guidance_distinguishes_larger_lattices_and_sweeps(monkeypatch):
+def test_float32_guidance_gives_the_test_tolerance_and_one_measured_statement(monkeypatch):
+    """Ten texts give the tolerance of the GPU tests; the measured difference is in the text that a script writes."""
+    from test_gpu_pipeline import TOL
+    from validation import gpu_float32_difference as measurement
+
+    assert measurement.TEST_TOLERANCE == TOL["float32"]
+    limit = f"{TOL['float32']:.0e}".replace("e-0", "e-")
     monkeypatch.setattr(tuner, "tune_machine", lambda **kwargs: {"settings": {}, "tuning_seconds": 0.0})
     summary = tools.tune_machine(save=False)["executive_summary"]
-    for text in (_page("user/how_to_gpu"), _page("user/how_to_tune"), _page("user/parallel"),
+    guide = _page("user/how_to_gpu")
+    for text in (guide, _page("user/how_to_tune"), _page("user/parallel"),
                  _page("design/index"), _page("agent/index"), gpu.__doc__, tuner.__doc__,
                  _TUNE["description"], tools.tune_machine.__doc__, summary):
-        text = " ".join(text.split())
-        assert "1e-7 to 1e-6 for small lattices" in text
-        assert "2e-5 on larger lattices and sweeps" in text and "parity tolerance" in text
+        text = " ".join(text.replace("``", "").split())
+        assert "1e-7 to 1e-6" not in text
+        assert f"within the parity tolerance of the GPU tests, {limit} relative" in text
+    assert "<!-- float32-difference:start -->" in guide.split("## Select the precision")[1].split("\n## ")[0]
+    for page in ("user/how_to_tune", "user/parallel", "design/index", "agent/index"):
+        assert "how_to_gpu.md#select-the-precision" in _page(page)
+    # The statement names its cases.
+    block = _page_block("float32-difference")
+    for words in ("vortex lattice", "nonlinear lifting line", "panels", "strips", "deg", "free air", "ground effect",
+                  "CL, CDi and Cm", "validation/gpu_float32_difference.py"):
+        assert words in block, words
+
+
+def _page_block(section):
+    """Return the text of one section that ``validation/document_numbers.py`` writes."""
+    text = (_DOCS / "_measured.inc").read_text(encoding="utf-8")
+    return text.split(f"<!-- {section}:start -->")[1].split(f"<!-- {section}:end -->")[0]
 
 
 def test_design_describes_the_current_panel_profile():

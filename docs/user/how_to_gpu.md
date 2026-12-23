@@ -174,7 +174,12 @@ gpu.set_precision("auto")      # default: the profile precision, else float32
 The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the precision is the value that the tuner stored in the machine profile (key `gpu`, `precision`). When the profile has no valid value (`float32` or `float64`), the precision is float32. A profile tuned with `VENTORUM_GPU_PRECISION=float64` therefore makes `"auto"` float64.
 
 * `float64` gives the results of the CPU solvers to round-off (the order of the sums differs).
-* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, the GPU results agree with the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative.
+
+:::{include} ../_measured.inc
+:start-after: <!-- float32-difference:start -->
+:end-before: <!-- float32-difference:end -->
+:::
 
 The float64 throughput differs much between GPU generations. A consumer GPU (for example a GeForce) calculates float64 at a small fraction of its float32 rate, so a float64 solve there can be many times slower than the same solve in float32. A data-centre GPU runs float64 at half its float32 rate. Use `float32` for speed and `float64` when you need the CPU results to round-off.
 

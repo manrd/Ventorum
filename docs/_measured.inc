@@ -82,6 +82,10 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 On the half mesh of a tapered NACA 0012 wing with 396 unknowns (alpha 4 deg, V_inf = 30 m/s), the float64 mixed solve on the GPU and the CPU numpy reference differ in CL, CDi and Cm by less than 1e-12 relative in free air and by less than 1e-11 relative in ground effect at h = 0.5 m, with at most 2 refinement steps (measured with `validation/panel3d_tenuon_solve.py`; the exact values depend on the GPU).
 <!-- tenuon-mixed-solve:end -->
 
+<!-- float32-difference:start -->
+For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi and Cm by less than 1e-6 relative on small lattices (128 panels of the vortex lattice, 32 strips of the linear and nonlinear lifting lines, one angle of 4 deg) and by less than 1e-6 relative on larger lattices (1280 panels, 160 strips, one angle and a sweep of 8 angles from -2 to 12 deg), in free air and in ground effect with the reference point at h = 2.0 m. A difference is relative to the largest value of the coefficient in the case: a coefficient near zero can differ more relative to its own value (measured with `validation/gpu_float32_difference.py`; the exact values depend on the GPU).
+<!-- float32-difference:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

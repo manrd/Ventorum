@@ -46,9 +46,9 @@ for independent Ventorum-2D viscous sequences (``panel2d_batch``). A quick
 run keeps the defaults for these steps.
 
 It also records the GPUs that it finds. Tuning changes the speed. With
-float32, relative differences can reach 1e-7 to 1e-6 for small lattices,
-up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
-the GPU tests).
+float32, the GPU results agree with the float64 results of the CPU within the
+parity tolerance of the GPU tests, 2e-5 relative (the GPU guide gives the
+measured differences and their cases).
 
 The design (fingerprint, stored profile, safe defaults) follows the original
 Ventorum tuner (ventorum.legacy.hardware).

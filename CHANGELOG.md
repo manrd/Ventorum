@@ -222,6 +222,11 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- The statement about the float32 results of the GPU comes from a script now
+  (`validation/gpu_float32_difference.py`) and names the cases that it was
+  measured on. It replaces "1e-7 to 1e-6 for small lattices", which was not
+  exact. The other pages, the tuner and the agent tool give the tolerance of
+  the GPU tests and point to the statement in the GPU guide.
 - Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
 - Show how to check both compiled kernel modules in `ventorum.aero` after installation.
 - Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.

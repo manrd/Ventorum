@@ -5,9 +5,10 @@ Add ``--check`` to report stale output without changing the files.
 The examples stop before plotting. The script runs no tuner, timing
 comparison or external solver.
 
-One section needs a GPU: the agreement of the mixed-precision Tenuon solve.
-The script measures it on a machine with a CUDA build of Tenuon and keeps
-the stored text on every other machine.
+Two sections need a GPU: the agreement of the mixed-precision Tenuon solve
+(with a CUDA build of Tenuon) and the difference of the float32 results of the
+GPU. The script keeps the stored text of a section that the machine cannot
+measure.
 """
 
 from __future__ import annotations
@@ -512,6 +513,55 @@ def _power_of_ten_above(value: float) -> str:
     return f"1e{math.ceil(math.log10(2.0 * value))}"
 
 
+def _stored_section(key: str, reason: str, stored: str | None) -> str:
+    """Return the text of the section *key* in *stored*, the content of the include file (None reads it).
+
+    *reason* says why this machine cannot measure the section.
+    """
+    if stored is None:
+        include = ROOT / "docs" / "_measured.inc"
+        stored = include.read_text(encoding="utf-8") if include.exists() else ""
+    start, end = f"<!-- {key}:start -->\n", f"\n<!-- {key}:end -->"
+    if stored.count(start) != 1 or stored.count(end) != 1:
+        raise ValueError(f"The include file has no stored {key} section. Run this script on a machine that can measure "
+                         f"it ({reason})")
+    return stored.split(start)[1].split(end)[0]
+
+
+def _float32_difference(stored: str | None = None) -> str:
+    """Return the statement about the float32 results of the GPU [-] with the cases that it comes from.
+
+    On a machine without a usable GPU, return the text of this section in
+    *stored*, the content of the include file (None reads it).
+    """
+    from validation import gpu_float32_difference as measurement
+
+    reason = measurement.unavailable_reason()
+    if reason is not None:
+        return _stored_section("float32-difference", reason, stored)
+    rows = measurement.measure()
+
+    def group(name: str) -> tuple[str, int, int]:
+        """Return the bound [-], the panels of the vortex lattice and the strips of the lifting lines of one group."""
+        own = [row for row in rows if row["group"] == name]
+        counts = {row["solver"]: row["panels"] for row in own}
+        return (_power_of_ten_above(max(row[key] for row in own for key in measurement.COEFFICIENTS)),
+                counts["vlm"], counts["linear"])
+
+    (small, small_panels, small_strips), (large, large_panels, large_strips) = group("small"), group("large")
+    (angle,), sweep = measurement.GROUPS["large"]["angles"]
+    return (
+        f"For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi "
+        f"and Cm by less than {small} relative on small lattices ({small_panels} panels of the vortex lattice, {small_strips} "
+        f"strips of the linear and nonlinear lifting lines, one angle of {angle:g} deg) and by less than {large} relative on "
+        f"larger lattices ({large_panels} panels, {large_strips} strips, one angle and a sweep of {len(sweep)} angles from "
+        f"{sweep[0]:g} to {sweep[-1]:g} deg), in free air and in ground effect with the reference point at h = "
+        f"{measurement.HEIGHT_M:.1f} m. A difference is relative to the largest value of the coefficient in the case: a "
+        "coefficient near zero can differ more relative to its own value (measured with "
+        "`validation/gpu_float32_difference.py`; the exact values depend on the GPU)."
+    )
+
+
 def _tenuon_mixed_solve(stored: str | None = None) -> str:
     """Return the agreement sentence [-] of the mixed-precision Tenuon solve.
 
@@ -522,14 +572,7 @@ def _tenuon_mixed_solve(stored: str | None = None) -> str:
 
     reason = measurement.unavailable_reason()
     if reason is not None:
-        if stored is None:
-            include = ROOT / "docs" / "_measured.inc"
-            stored = include.read_text(encoding="utf-8") if include.exists() else ""
-        start, end = "<!-- tenuon-mixed-solve:start -->\n", "\n<!-- tenuon-mixed-solve:end -->"
-        if stored.count(start) != 1 or stored.count(end) != 1:
-            raise ValueError("The include file has no stored tenuon-mixed-solve section. Run this script on a machine "
-                             f"with a CUDA build of Tenuon ({reason})")
-        return stored.split(start)[1].split(end)[0]
+        return _stored_section("tenuon-mixed-solve", reason, stored)
     free, ground = measurement.measure()
     if any(row["solver"] != "tenuon_mixed" or row["refinement_fallback"] for row in (free, ground)):
         raise ValueError("The mixed-precision mode did not run, or its float64 LU fallback ran.")
@@ -620,6 +663,7 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "tenuon-mixed-solve": _tenuon_mixed_solve(),
+        "float32-difference": _float32_difference(),
         "ground-spread": _ground_spread(),
         "lifting-line-ground": _lifting_line_ground(),
     }

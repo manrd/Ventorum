@@ -31,9 +31,9 @@ Selection
   vortex kernel backend follows ``VENTORUM_TORCH_DEVICE``.
 * :func:`set_precision` (or ``VENTORUM_GPU_PRECISION``): ``"float64"`` gives
   the results of the CPU solvers to round-off; ``"float32"`` is faster on
-  most GPUs. Relative differences are about 1e-7 to 1e-6 for small lattices,
-  up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
-  the GPU tests). ``"auto"`` is the precision that the
+  most GPUs. Its results agree with the float64 results of the CPU within the
+  parity tolerance of the GPU tests, 2e-5 relative; the GPU guide gives the
+  measured differences and their cases. ``"auto"`` is the precision that the
   tuner stored in the machine profile (key ``"gpu"``, ``"precision"``: the
   precision of the tuning run), or ``"float32"`` when the profile has no
   valid value (see :func:`get_precision`).

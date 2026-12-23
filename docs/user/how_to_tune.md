@@ -74,7 +74,7 @@ The fingerprint includes the GPU name. After a GPU change, the old profile no lo
 
 ## Effect on results
 
-Tuning can change the device and the speed. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+Tuning can change the device and the speed. With float32, the GPU results agree with the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative; [Select the precision](how_to_gpu.md#select-the-precision) gives the measured differences and their cases.
 
 Run `ventorum-tune show` to check the stored file. A running process keeps the profile it loaded, even if another process writes a new one. Restart the process to load the new file. Set `VENTORUM_DISABLE_AUTOTUNE=1` to ignore the profile.
 

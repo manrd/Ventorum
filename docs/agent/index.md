@@ -167,7 +167,7 @@ The profile status (`none`, `valid`, `other machine`, `old schema` or `disabled`
 
 `ventorum_tune_machine` takes two booleans, `quick` and `save`. Both default to true. A quick run is shorter and corresponds to `ventorum-tune --quick`. Set `quick` to false for a full run. A full run takes many minutes (more than ten on the reference machine). When `save` is true, the tool writes the profile and returns only the file name in `profile_path`.
 
-Tuning blocks the agent server and is outside the work budget. The tool returns `invalid_input` if `VENTORUM_DISABLE_AUTOTUNE` disables tuning or another tool call is in progress. Other calls in the same process receive `invalid_input` while tuning runs. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+Tuning blocks the agent server and is outside the work budget. The tool returns `invalid_input` if `VENTORUM_DISABLE_AUTOTUNE` disables tuning or another tool call is in progress. Other calls in the same process receive `invalid_input` while tuning runs. With float32, the GPU results agree with the float64 results of the CPU within the parity tolerance of the GPU tests, 2e-5 relative; [Select the precision](../user/how_to_gpu.md#select-the-precision) gives the measured differences and their cases.
 
 ## Control surfaces
 
