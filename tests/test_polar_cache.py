@@ -97,7 +97,8 @@ def test_a_process_gives_one_warning_for_each_folder_and_kind_of_failure(denied,
     assert "Could not replace" in other and str(tmp_path / "other") in other
 
 
-def test_cache_folder_that_cannot_be_made_gives_a_warning_and_the_polar(denied, monkeypatch):
+@pytest.mark.parametrize("access_rule", [False, True], ids=["below a file", "in a folder that denies it"])
+def test_cache_folder_that_cannot_be_made_gives_a_warning_and_the_polar(tmp_path, monkeypatch, request, access_rule):
     """The default sources work when the system refuses the cache folder, for example in a read-only home folder.
 
     Regression: the constructor of the cache raised the error, so these calls gave no polar.
@@ -105,16 +106,28 @@ def test_cache_folder_that_cannot_be_made_gives_a_warning_and_the_polar(denied, 
     from ventorum.aero.polar_source import XfoilPolarSource
     from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 
-    monkeypatch.setenv("VENTORUM_CACHE", str(denied / "new"))
+    if access_rule:
+        parent = request.getfixturevalue("denied")
+        try:
+            (parent / "probe").mkdir()
+        except PermissionError:
+            pass
+        else:
+            (parent / "probe").rmdir()
+            pytest.skip("this account can make a folder there (the restore privilege of an administrator session)")
+    else:
+        parent = tmp_path / "file"
+        parent.write_text("")
+    monkeypatch.setenv("VENTORUM_CACHE", str(parent / "new"))
     cache = PolarCache()
-    assert cache.directory == denied / "new" / "polars"
+    assert cache.directory == parent / "new" / "polars" and not cache.directory.exists()
     assert cache.get({"key": 1}) is None and cache.clear() == 0
     XfoilPolarSource()
     want = Ventorum2DPolarSource(cache=False, n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
     with pytest.warns(UserWarning, match="Could not write polar cache entry"):
         got = Ventorum2DPolarSource(n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
     np.testing.assert_array_equal(got.Cl_data, want.Cl_data)
-    assert _entries(denied) == []
+    assert not cache.directory.exists()
 
 
 def test_polar_source_returns_the_polar_when_the_folder_denies_writes(denied, opened):
