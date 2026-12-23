@@ -523,6 +523,161 @@ def test_other_analyses_of_the_panel_solver_stay_refused_in_ground_effect():
 
 
 # --------------------------------------------------------------------------
+# Acceptance table (validation/panel3d_wing_body_ground.py)
+# --------------------------------------------------------------------------
+
+def _made_up_row(level: int = 4, tau: float = 0.1, clearance: float = 0.4, **changes) -> dict:
+    """Return a made-up result of one case that is inside every limit. The lists are at 2, 4, 6 and 8 deg."""
+    row = {
+        "shape": "straight wing", "level": level, "tau": tau, "clearance": clearance, "n_panels": 100, "height": 0.9,
+        "far_error": 1e-6, "through": 1e-15, "edges": {"open": 0, "non_manifold": 0, "conflicts": 0},
+        "entries_across": 0, "smallest_clearance": [0.4] * 5, "jump_first": 0.02, "jump_aft": 0.005,
+        "cp_min_body": -1.0, "cp_min_root": -4.0, "linearity": 0.992, "linearity_joined": 0.992, "deviation": 0.002,
+        "near": [1.1] * 4, "near_joined": [1.1] * 4, "balance": [1.1] * 4, "balance_joined": [1.1] * 4,
+        "body_axial": [-0.1] * 4, "strip_sum": [1e-6] * 4, "CL": [-0.02, 0.2, 0.4, 0.6, 0.8],
+        "CL_joined": [-0.01, 0.2, 0.4, 0.6, 0.8], "gain": 1.1, "gain_joined": 1.08, "alone_CL": -0.01, "alone_CD": 1e-5,
+        "x_np": 3.6, "x_h": 3.4, "x_np_joined": 3.7, "x_h_joined": 3.8,
+    }
+    assert set(changes) <= set(row)
+    return row | changes
+
+
+def _made_up_moments(value: float = 0.1492) -> list[dict]:
+    """Return two made-up moments beside their stored values [1/rad]: a small and a large one."""
+    return [{"ratio": 0.1, "ahead": 0.6, "height": 1.0, "clearance": 0.5, "value": value, "stored": 0.1492},
+            {"ratio": 0.1, "ahead": 0.6, "height": 1.0, "clearance": 0.5, "value": 0.5, "stored": 0.5}]
+
+
+def _made_up_gains(script, power: float = 1.8) -> list[dict]:
+    """Return made-up lift gains whose difference is a power of the body radius ratio."""
+    return [{"ratio": r, "height": h, "level": 4, "slope": [1.1 + r**power, 1.1], "lift": [1.1, 1.1]}
+            for r in script.SMALL_BODIES for h in script.GAIN_HEIGHTS]
+
+
+def _at(angle: int, value: float, other: float) -> list[float]:
+    """Return a list over 2, 4, 6 and 8 deg with *value* at one angle [deg]."""
+    return [value if a == angle else other for a in (2, 4, 6, 8)]
+
+
+#: Each check of the table: its item, a change just inside the limit and one just outside.
+_GROUND_LIMITS = {
+    "far above the ground": ("A", {"far_error": 0.99e-4}, {"far_error": 1.01e-4}),
+    "flow through the ground": ("B", {"through": 0.99e-10}, {"through": 1.01e-10}),
+    "entry across the line": ("1", {}, {"entries_across": 1}),
+    "jump at the first panel": ("2a", {"jump_first": 0.0399}, {"jump_first": 0.0401}),
+    "jump beyond one chord": ("2b", {"jump_aft": 0.0149}, {"jump_aft": 0.0151}),
+    "suction of the body": ("3", {"cp_min_body": -4.0}, {"cp_min_body": -4.01}),
+    "linear lift": ("4a", {"linearity": 0.9939}, {"linearity": 0.9899}),
+    "deviation from a line": ("4b", {"deviation": 0.0049}, {"deviation": 0.0051}),
+    "drag at 4 deg": ("6a", {"near": _at(4, 0.901, 1.1)}, {"near": _at(4, 0.899, 1.1)}),
+    "drag at 8 deg": ("6a", {"near": _at(8, 1.299, 1.1)}, {"near": _at(8, 1.301, 1.1)}),
+    "axial force": ("6b", {"body_axial": _at(4, 0.399, 0.0)}, {"body_axial": _at(8, -0.401, 0.0)}),
+    "strip sum": ("6c", {"strip_sum": _at(2, -0.99e-4, 0.0)}, {"strip_sum": _at(6, 1.01e-4, 0.0)}),
+    "neutral point": ("7", {"x_np": 3.6099}, {"x_np": 3.5899}),
+    "height centre": ("C", {"x_h": 3.3901}, {"x_h": 3.4101}),
+    "open edge": ("9", {}, {"edges": {"open": 1, "non_manifold": 0, "conflicts": 0}}),
+    "drag of the body alone": ("10", {"alone_CD": -0.99e-4}, {"alone_CD": 1.0e-4}),
+}
+
+
+@pytest.mark.parametrize("case", list(_GROUND_LIMITS))
+def test_each_check_of_the_ground_table_fails_outside_its_limit(case, tmp_path, capsys, monkeypatch):
+    """A value just inside the limit passes, and one just outside fails this check, the table and the exit code."""
+    import json
+
+    from validation import panel3d_wing_body_ground as script
+
+    monkeypatch.setattr(script, "measure", None)
+    item, inside, outside = _GROUND_LIMITS[case]
+    names = [shape.name for shape in script.SHAPES.values()]
+    for change, failed in ((inside, set()), (outside, {item})):
+        rows = [_made_up_row(level, clearance=clearance, **(change if (level, clearance, name) == (4, 0.4, names[1]) else {}))
+                | {"shape": name} for name in names for level in (4, 6) for clearance in script.CLEARANCES]
+        file = tmp_path / f"rows{len(failed)}.json"
+        file.write_text(json.dumps({"rows": rows, "moments": _made_up_moments(), "gains": _made_up_gains(script)}))
+        code = script.main(["--levels", "4", "6", "--taus", "0.1", "--data", str(file)])
+        lines = [line for line in capsys.readouterr().out.splitlines() if line.endswith("| FAIL |")]
+        assert code == int(bool(failed))
+        assert {line.split("|")[1].strip() for line in lines} == failed
+        assert sum(line.count("(over)") for line in lines) == len(failed)
+
+
+def test_ground_table_checks_the_moment_and_the_lift_gain():
+    """The moment has a relative and an absolute limit. The gain must fall faster than the size of the body."""
+    from validation import panel3d_wing_body_ground as script
+
+    rows = [_made_up_row()]
+
+    def failed(moments, gains) -> list[str]:
+        return [c["item"] for c in script.acceptance(rows, moments, gains) if c["ok"] is False]
+
+    gains = _made_up_gains(script)
+    assert failed(_made_up_moments(0.1591), gains) == [] and failed(_made_up_moments(0.1593), gains) == ["D"]
+    large = _made_up_moments()
+    large[1]["value"] = 0.5249
+    assert failed(large, gains) == []
+    large[1]["value"] = 0.5251
+    assert failed(large, gains) == ["D"]
+    assert failed(_made_up_moments(), _made_up_gains(script, power=0.9)) == ["E"]
+    checks = {c["item"]: c["ok"] for c in script.acceptance(rows)}
+    # One level has no change of the centres, and a table without the two sets has no check of them.
+    assert checks["7"] is None and checks["C"] is None and not {"D", "E"} & set(checks)
+    assert all(ok for item, ok in checks.items() if item not in ("7", "C"))
+
+
+def test_balance_table_has_the_largest_difference_of_each_level():
+    """The table compares the two drags at 4 and 8 deg, with the wake along the free stream and along the body axis."""
+    from validation import panel3d_wing_body_ground as script
+
+    rows = [_made_up_row(3, near=_at(8, 1.05, 1.1), balance=_at(4, 1.35, 1.1)), _made_up_row(4, near=_at(6, 9.0, 1.1))]
+    lines = script.balance_table(rows).splitlines()[2:]
+    assert lines == ["| 3 | 0.050 | 0.250 |", "| 4 | 0.000 | 0.000 |"]
+
+
+def test_ground_script_measures_one_coarse_case():
+    """One solve of the script has the values of the solver, and the checks that hold at each level pass."""
+    from validation import panel3d_wing_body as free
+    from validation import panel3d_wing_body_ground as script
+
+    rows = script.measure(2, 0.2, free.STRAIGHT)
+    assert [r["clearance"] for r in rows] == list(script.CLEARANCES)
+    assert set(rows[0]) == set(_made_up_row())
+    checks = {c["item"]: c for c in script.acceptance(rows)}
+    assert {item for item, c in checks.items() if c["ok"]} == {"B", "1", "3", "6c", "9"}
+    assert not [c for c in checks.values() if c["ok"] is False]
+    # The height is that of the axis: half a chord above the clearance of the body.
+    solver = script.solvers(2, 0.2, free.STRAIGHT)["body"]
+    assert rows[2]["CL"][2] == pytest.approx(solver.solve(_condition(4.0, h=0.9)).CL, rel=1e-7)
+    assert rows[2]["smallest_clearance"][0] == pytest.approx(0.4, abs=0.01)
+    assert rows[2]["smallest_clearance"][4] < 0.2
+    # The gain of the lift is larger with the body, and near the ground a wing alone has a force down at zero incidence.
+    assert rows[2]["gain"] > rows[2]["gain_joined"] > 1.05 and rows[2]["CL"][0] < rows[2]["CL_joined"][0] < 0.0
+
+
+def test_moment_on_the_body_near_the_ground_agrees_with_the_stored_panel_values():
+    """The two layouts nearest to the ground are inside 5 % or 0.01 per rad of the values of another mesh."""
+    from validation import panel3d_wing_body_ground as script
+
+    moments = script.induced_moments()
+    assert len(moments) == 8 and {round(m["ratio"], 6) for m in moments} == {round(1.0 / 6.0, 6)}
+    assert {m["clearance"] for m in moments} == {0.25, 0.5, 1.0, 2.5} and {m["stored"] > 0.0 for m in moments} == {True, False}
+    for m in moments:
+        assert abs(m["value"] - m["stored"]) < max(0.05 * abs(m["stored"]), 0.01), m
+
+
+@pytest.mark.slow
+def test_height_centre_of_a_small_body_changes_with_the_mesh_as_the_theory_page_says():
+    """Between two levels the height centre moves by more than 0.01 m, and the neutral point by less."""
+    from validation import panel3d_wing_body as free
+    from validation import panel3d_wing_body_ground as script
+
+    low, high = (script.centres(script.solvers(level, 0.1, free.STRAIGHT)["body"], 0.9) for level in (4, 6))
+    assert abs(high[0] - low[0]) < script.CENTRE_LIMIT < abs(high[1] - low[1]) < 2.0 * script.CENTRE_LIMIT
+    # The height centre is far ahead of the neutral point.
+    assert high[1] < high[0] - 0.15
+
+
+# --------------------------------------------------------------------------
 # GPU parity
 # --------------------------------------------------------------------------
 

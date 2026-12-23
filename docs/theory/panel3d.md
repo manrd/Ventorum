@@ -748,7 +748,7 @@ A wing that passes through a body needs a mesh in which the two components are o
 - The largest body radius is at most `JUNCTION_RATIO_LIMIT` times the semi-span of the wing. The wing meets the body only at its root.
 - The number of panels around the body (`panel_body_n_circ`) is a multiple of 4.
 
-Each other contact of a lifting surface and a body is refused with its reasons, also with a second surface or a second body. Sideslip, body rates, ground effect, the relaxed wake, the viscous couplings, the gradients and the unsteady solvers are refused too, because the loads of this mesh are not checked for them. For sideslip, body rates, ground effect and gradients use the vortex lattice, which has a slender-body model (see [Slender bodies](bodies.md)).
+Each other contact of a lifting surface and a body is refused with its reasons, also with a second surface or a second body. Sideslip, body rates, the relaxed wake, the viscous couplings, the gradients and the unsteady solvers are refused too, because the loads of this mesh are not checked for them. Ground effect is refused because one of its checks is outside the limit (see [Level ground below a wing on a body](#level-ground-below-a-wing-on-a-body)). For sideslip, body rates, ground effect and gradients use the vortex lattice, which has a slender-body model (see [Slender bodies](bodies.md)).
 
 The strips of the result are those of the exposed wing: the first strip starts at the body side. The body and the wing have their own component loads. The body panel cap counts the body alone at the same counts, because the rings at the root chord depend on the wing mesh. The total cap counts all solved panels.
 
@@ -840,6 +840,33 @@ The next tables give the change with the mesh. The observed order, the extrapola
 ### A larger body
 
 The mesh builder and `PanelSolver` have no limit on $r/s$, so the script can also measure a larger body (without `--analysis`). Two checks fail at $r/s = 0.3$, and an analysis refuses such a body: the jump of the panel doublets behind the wing beyond one chord (check 2b, on the coarsest level of this check) and the near-field drag against that of the joined exposed wing (check 6a, on the two coarse levels). The first compares panel values, which are half a panel from the line; the jump at the line itself agrees better. The second leaves out the load on the rigid wake, which grows with the body; with this load the two drags agree better. The script prints both values. Read its table before you use the loads of such a mesh.
+
+### Level ground below a wing on a body
+
+`PanelSolver` solves this mesh above a level ground plane, with the images of the section [Ground Effect by Method of Images](#ground-effect-by-method-of-images). A level plane has no bank and lies below the aircraft. A body or a wing that touches the plane raises `GroundStrikeError`. An analysis still refuses ground effect for a wing on a body, because one check is outside its limit (see the end of this section).
+
+**Path of the root wake.** Near the ground the strips run along the free stream, parallel to the ground. The body has an incidence to this direction. The root strip lies on the panel edges of the side line to the tail, as in free air. Then it leaves the point on the axis at the tail along the free stream. Its outboard edge is the straight edge of the next strip. These two edges are not in one plane, so the faces beside the body are triangles. A quadrilateral would be projected on its mean plane and would leave gaps on both edges.
+
+The potential of a sheet of constant strength is that of a vortex ring along its border (Katz and Plotkin 2001, section 10.4.3). So the faces between the two edges do not change the solution, as long as no face enters the body. A face from the tail disk to the outboard point at the same distance along the free stream would pass through the end of an inclined body. So each node of the side line is joined to the outboard point at its own station $x$, and the point on the axis to a point farther downstream.
+
+In the Trefftz plane the root strip starts at the trace of the tail. At a positive angle of attack this trace is nearer to the ground than that of the trailing edge. The part of the trace inside the body holds no vortex in symmetric flow, and the flow in this plane has no sources. So the flux through this part depends only on its two ends.
+
+**Load on this wake.** Let $\varepsilon$ be the angle from the wake direction to the free stream. The vortex lines have no force along the wake direction. By symmetry the images do not change the force along the ground, except through the Trefftz drag $D_T$, which includes them. So the balance of the section [Load on the rigid wake](#load-on-the-rigid-wake) keeps its form with $\varepsilon$ in place of $\alpha$:
+
+$$
+D_{near} = D_T \cos\varepsilon - \left(\rho V \cos\varepsilon \sum_s \Gamma_s\, \Delta y_s - Z_{near}\right) \sin\varepsilon,
+$$
+
+with $Z_{near}$ the force of the surface pressures normal to the wake direction [N]. In free air the wake lies along $x$ and $\varepsilon = \alpha$. The height of a condition gives a plane along the free stream, so $\varepsilon = 0$ and $D_{near} = D_T$: the drag of the surface pressures tends to the Trefftz drag when the mesh becomes finer, as for a wing alone. With an explicit plane that is parallel to the body axis the wake lies along this axis, and $\varepsilon = \alpha$ again.
+
+**Measured errors.** `validation/panel3d_wing_body_ground.py` takes the bodies, the levels and the limits of the free-air table to three clearances of the body from the ground. Some checks need another form near the ground:
+
+- The lift is not linear, also for a wing alone. The thickness of the wing and of the body causes a force to the ground at zero incidence, and the body turns to the ground with the angle of attack. The checks of the linear lift thus use a plane that is parallel to the body axis and the part of the lift that is odd in the angle of attack.
+- The body alone has a force to the ground. Its force along the free stream must be zero.
+
+The script also compares the loads far above the ground with free air, the velocity through the ground with zero, the moment that the wing induces on the body with the panel values of `validation/body_field_panel.json`, and the gain of the lift from the ground with that of the joined exposed wing for a body that becomes smaller. A separate table compares the two drags for a plane that is parallel to the body axis, with the load on the wake. There the difference on the coarsest level can be above the limit of the check 6a, and it becomes small on the finer levels.
+
+One check of its table is outside the limit: the height centre, $x_{ref} - c\,(\partial C_m / \partial h) / (\partial C_L / \partial h)$. At small clearances it moves by more than 0.01 m from level 4 to level 6, most for a small ratio of the body radius to the semi-span. The moment of the body changes with the height, so this centre is far ahead of that of the wing alone, and the wing mesh of level 4 is coarse for a wing of large span. The neutral point and all other checks are inside their limits. Read the tables before you use the loads of `PanelSolver` near the ground, and solve two meshes when you need the height derivative of the moment.
 
 ## Six Unit-Onset Superposition
 

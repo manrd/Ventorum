@@ -78,6 +78,9 @@
   `docs/_panel3d_wing_body.inc`. Without an option the script solves the
   mesh directly, also with a body that an analysis refuses. The exit code
   is 1 when a check of the table fails.
+  `python validation/panel3d_wing_body_ground.py` measures the same mesh
+  above a level ground plane at three clearances. `--data FILE` keeps the
+  finished cases.
 
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
