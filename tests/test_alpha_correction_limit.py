@@ -632,3 +632,24 @@ def test_gradients_refuse_a_state_above_the_limit(model, solver_type):
         with pytest.warns(RuntimeWarning, match="strips have a correction of 90 deg or more"):
             with pytest.raises(vt.GradientScopeError, match="The V1 coupling did not converge"):
                 call(wing, condition, settings, polars=polar, **options)
+
+
+@pytest.mark.parametrize(("model", "solver_type"), [("vlm", "vlm"), ("llt", "linear")])
+def test_gradients_of_a_kept_state_are_those_of_its_result(model, solver_type):
+    """A wing with a short table gives gradients. They agree with central differences of the kept result.
+
+    The held strips do not change their lift with the angle, so the lift slope is
+    below the one of the complete table.
+    """
+    wing, settings = _case(model)
+    settings.solver_type, settings.n_panels = solver_type, 20
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    options = dict(outputs=("CL", "CDi"), wrt=("alpha",), coupling="v1", tol=1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        report = vt.check_gradients(wing, condition, settings, polars=_stalling(2.0), **options)
+        complete = vt.gradients(wing, condition, settings, polars=_stalling(-12.0), **options)
+        kept = vt.gradients(wing, condition, settings, polars=_stalling(2.0), **options)
+    assert report["pass"], report["reasons"]
+    assert any(note.startswith("Table end: ") for note in kept.notes)
+    assert 0.0 < float(kept.jacobian["CL"]["alpha"]) < float(complete.jacobian["CL"]["alpha"])

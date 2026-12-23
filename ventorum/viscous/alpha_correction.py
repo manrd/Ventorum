@@ -275,11 +275,12 @@ _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
-#: Smallest absolute correction [rad] on a strip that a converged
-#: one-variable solution cannot have (90 deg). A strip needs a correction of
-#: about its own incidence to lose all its lift, so a state with a larger turn
-#: closes the strip equations without a physical meaning. A code limit, not
-#: from a source. The turn of the two-variable mode has the same limit value.
+#: Smallest absolute correction [rad] on a strip that the one-variable mode
+#: refuses (90 deg). A strip needs a correction of about its own incidence to
+#: lose all its lift, so a state with a larger turn closes the strip equations
+#: without a physical meaning. An attached wing with a polar table that is too
+#: short keeps its result (see :func:`_refuse_large_correction`). A code limit,
+#: not from a source. The turn of the two-variable mode has the same limit value.
 _CORRECTION_LIMIT = 0.5 * np.pi
 
 #: Smallest part of the span [-] of a surface that must read inside its polar
@@ -2891,10 +2892,11 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
     gives that lift where the lift of the wing goes to zero. The rule keeps
     such a state when no strip is past a stall, every strip above the limit
     holds an end value, and each surface with a strip above the limit reads
-    inside its table on at least ``_SHORT_TABLE_INSIDE`` of its span. The span
-    does not depend on the mesh, and a surface inside its table does not
-    count for another surface. The trust score rates a kept state UNRELIABLE:
-    its induced drag and its total drag are not usable.
+    inside its table on at least ``_SHORT_TABLE_INSIDE`` of its span. A strip
+    counts with its width, because a mesh can have many narrow strips at the
+    tips. A surface inside its table does not count for another surface. The
+    trust score rates a kept state UNRELIABLE: its induced drag and its total
+    drag are not usable.
 
     Parameters
     ----------
@@ -4114,8 +4116,9 @@ def solve_viscous(
         of 90 deg or more on a strip has ``converged`` False: such a turn
         is not physical. The note of the result gives the largest
         correction and the number of strips. An attached wing whose tip
-        strips read outside a short table keeps ``converged`` and gets a
-        note.
+        strips read outside a table that is too short keeps ``converged``
+        with the rating UNRELIABLE. Its induced drag and its total drag
+        are not usable. A note says to extend the table.
         With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
@@ -4253,8 +4256,9 @@ def solve_viscous(
     -----
     A sweep runs from the angle nearest to zero upward and from there
     downward. A primary solve uses the last converged primary corrections.
-    A state with a correction of 90 deg or more is not converged, so it is
-    not a start, a branch or the top of a hysteresis pass.
+    A state that the coupling refuses for a correction of 90 deg or more is
+    not converged, so it is not a start, a branch or the top of a hysteresis
+    pass. An attached wing with a table that is too short is not refused.
     After a post-stall failure the lifting line first tries Newton
     from the polar crossings nearest zero lift. If necessary, it then
     uses stall tags to select a target crossing at each step (Wu,

@@ -684,11 +684,9 @@ a minor version can change a public interface.
   mainly with polar reads outside the table, and the result had
   `converged=True`. A strip needs a correction of about its own incidence to
   lose all its lift, so the turn is not physical. The change applies to
-  post-stall states and to a wing with most of its strips outside the table.
-  An attached wing whose tip strips read outside a table that is too short
-  keeps its result: a new note names these strips and says to give a table
-  that contains the angles of all strips. The note gives the largest correction and the number of strips. The
-  result follows the rule of each solve that did not converge: the trust
+  post-stall states and to a wing with more than one half of its span outside
+  the table. The note gives the largest correction and the number of strips.
+  The result follows the rule of each solve that did not converge: the trust
   penalty, no branch search, no start for the next angle of a sweep or of a
   hysteresis pass, and no gradient. A solution of the branch search above the
   limit is no longer a branch, so `non_unique`, `branches` and the trust of a
@@ -696,6 +694,11 @@ a minor version can change a public interface.
   one condition stay the same, and a state below 90 deg on all strips is
   bit-identical. In a sweep, the angle after a refused state starts from the
   last converged state, so its result can change.
+  An attached wing whose tip strips read outside a table that is too short
+  keeps its result and `converged=True`. The trust score now rates it
+  UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
+  says that the induced drag and the total drag are not usable, and says to
+  give a table that contains the angles of all strips.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a

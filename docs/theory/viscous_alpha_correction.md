@@ -316,25 +316,14 @@ Outside its table a polar holds its end value, so a strip can have the
 same target lift at any angle. Inside a table from $-180$ to $180$ deg,
 the same lift occurs at more than one angle.
 
-Such a turn is not only a post-stall problem. The local lift of a wing
-goes to zero at the tip. When the table starts above the angle of the tip
-strips, these strips must hold the end lift of the table, and only a
-large correction can give it. The correction grows when the strips at the
-tip become narrower. The lift of the complete wing changes little, so the
-rule keeps such a state when no strip is past a stall, every strip above
-the limit holds an end value, and at least half of the strips read inside
-their table. The result then has a note that names the held strips, and
-the trust score rates them (polar coverage). Give a table that contains
-the angles of all strips. The share of one half is a code setting.
-
 In the one-variable mode, a final state with
 
 $$\left|\delta_j\right|\ge\frac{\pi}{2}$$
 
-on one or more strips is reported as not converged, except for the
-attached wing with a short table above. The note gives the
-largest absolute correction, the number of strips at or above 90 deg
-and the residual. The rule reads the final state only. It does not
+on one or more strips is reported as not converged, except for an
+attached wing with a polar table that is too short (see below). The note
+gives the largest absolute correction, the number of strips at or above
+90 deg and the residual. The rule reads the final state only. It does not
 change the iteration or the loads, and a state below the limit does not
 change. The result follows the
 [policy of a coupling that does not converge](#post-stall-branches-and-honesty):
@@ -351,6 +340,33 @@ does not describe a strip at these angles.
 The `"fixed_lift"` mode uses the same solve, so it has the same limit.
 The `"moment_only"` mode has no correction. The two-variable mode has a
 different rule for a large turn (see its limits below).
+
+**Exception: a polar table that is too short.** Such a turn is not only a
+post-stall problem. The local lift of a wing goes to zero at the tip. When
+the table starts above the angle of the tip strips, these strips must hold
+the end lift of the table, and only a large correction can give it. The
+correction grows when the strips at the tip become narrower. The rule keeps
+such a state when three conditions hold.
+
+- No strip is past a stall. A strip is past a stall when the lift curve of
+  its polar does not rise all the way from the zero-lift angle to the angle
+  of the strip. The slope at the strip is not sufficient, because the lift of
+  a stalled section rises again at higher angles.
+- Every strip above the limit holds an end value of its table.
+- Each surface with a strip above the limit reads inside its table on at
+  least one half of its span. A strip counts with its width, because a mesh
+  can have many narrow strips at the tips. A tail inside its table does not
+  count for the wing. The share of one half is a code setting.
+
+The result keeps `converged`. Its trust rating is UNRELIABLE (the factor
+`short_polar_table` of the [trust score](trust_score.md#rules)), and a note
+names the held strips. The held lift ends in a strong tip vortex, which can
+multiply the induced drag. The induced drag and the total drag of such a
+result are thus not usable. In the vortex lattice and the lifting line, the
+lift of the complete wing changes little when the held part of the span is
+small. In the 3D panel model the lift can change much more, also when the
+corrections stay below 90 deg and the limit does not apply. Give a table that
+contains the angles of all strips.
 
 ## Two-variable decambering
 
@@ -525,7 +541,8 @@ nonlinear vortex lift on a swept wing.
 Ventorum checks the maximum absolute change of angle on the chord,
 $|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
 trust warning. The one-variable mode reports such a state as
-[not converged](#limit-of-the-correction).
+[not converged](#limit-of-the-correction), except for an attached wing with
+a polar table that is too short.
 If a trial leaves the principal range of signed angles
 ($-\pi$ to $\pi$), the solver limits this trial and all later trials of
 this solve to the forward half-plane. On each strip that exceeds 90 deg,
@@ -1068,9 +1085,9 @@ residual. The result has the following data.
 - the trust penalty of a solver that did not converge (`evaluate_aerodynamic_trust` with `converged=False`), with its warning in the trust report;
 - no branch search and no branch verdict.
 
-A one-variable state above the [limit of the correction](#limit-of-the-correction)
-has the same data. Its residual is below the tolerance, and its warning
-and note also give the largest correction and the number of strips.
+A one-variable state that the [limit of the correction](#limit-of-the-correction)
+refuses has the same data. Its residual is below the tolerance, and its
+warning and note also give the largest correction and the number of strips.
 
 The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall; if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
 

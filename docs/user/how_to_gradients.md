@@ -393,13 +393,23 @@ solution branch, so its derivative is not defined by the unseeded adjoint. Set
 `gradient_vjp` or `check_gradients`; the private state hook of `solve_viscous`
 refuses hysteresis and a nonzero seed with `ValueError`.
 
-The call refuses a coupling that did not converge (also a state with a correction of
-90 deg or more on a strip), a converged state at a fold of
+The call refuses a coupling that did not converge (also a state that the coupling
+refuses for a correction of 90 deg or more on a strip), a converged state at a fold of
 the decambering loop (a singular Jacobian), and a strip that reads a polar interval
-with an UNRELIABLE two-solution flag (the derivative is not defined there). Read the
-notes: they record the post-stall strips (the branch may not be unique), the strips
-at a table end (one-sided gradient), bridged polar gaps, extended live polars, more
-than one converged branch, two-solution flagged intervals of a lower level, an
+with an UNRELIABLE two-solution flag (the derivative is not defined there).
+
+An attached wing with a polar table that is too short keeps its result with the
+rating UNRELIABLE (see the [limit of the
+correction](../theory/viscous_alpha_correction.md#limit-of-the-correction)), and the
+call returns its gradients. They are the derivatives of that result, not of the wing
+with a complete table. The lift of a strip at the table end does not change with its
+angle, so the lift slope of the wing is too small. Do not use the derivatives of the
+induced drag and of the total drag. Give a polar table that contains the angles of all
+strips.
+
+Read the notes: they record the post-stall strips (the branch may not be unique), the
+strips at a table end (one-sided gradient), bridged polar gaps, extended live polars,
+more than one converged branch, two-solution flagged intervals of a lower level, an
 ill-conditioned Jacobian and the frozen polar selection. `check_gradients` takes the
 same keywords; use a tight coupling `tol` (for example 1e-12) so that the finite
 differences are not noisy.
