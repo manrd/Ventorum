@@ -60,10 +60,12 @@ if TYPE_CHECKING:
 #: Height limits h_min/c_max [-]: below the first the rating is at most
 #: MODERATE, below the second it is at most LOW.
 HEIGHTS = (0.45, 0.30)
-#: Cap penalties [-] of the two height ranges. The larger of this penalty and
-#: the ground proximity penalty counts, so the ground penalty never falls when
-#: the wing goes down.
-PENALTIES = (0.20, 0.40)
+#: Cap penalties [-] of the two height ranges (cap scores 0.80 and 0.60). The
+#: larger of this penalty and the ground proximity penalty counts, so the
+#: ground penalty never falls when the wing goes down. The small reduction keeps
+#: a sum with the penalties of other rules at or below its exact value. Without
+#: it, round-off can turn the lowest LOW score (0.40) into UNRELIABLE.
+PENALTIES = (0.20 - 1e-14, 0.40 - 1e-14)
 #: Smallest mean streamwise thickness ratio t/c [-] of the main wing.
 MIN_THICKNESS = 0.06
 #: Factor K [-] of the lift limit.

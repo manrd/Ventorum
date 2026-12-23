@@ -91,6 +91,22 @@ def test_rule_stops_at_the_lift_limit(solver, h_over_c):
     assert not _notes(_trust(solver, h_over_c, float("nan")))
 
 
+@pytest.mark.parametrize("solver", PANELS)
+@pytest.mark.parametrize("h_over_c, CD_nearfield, other, before", [(0.35, 0.02, 0.40, 0.60), (0.2, 0.0062, 0.20, 0.60)])
+def test_round_off_does_not_lower_the_rating_at_a_score_limit(solver, h_over_c, CD_nearfield, other, before):
+    """The penalties of the rules add. With the drag comparison of the panels the sum is 0.60 at both heights.
+
+    The score is 0.40 then, the lowest LOW score. Round-off in the sum must
+    not give UNRELIABLE. At low lift the drag comparison often has a penalty.
+    """
+    drag = dict(CD_nearfield=CD_nearfield)
+    plain, trust = _plain(solver, h_over_c, **drag), _trust(solver, h_over_c, **drag)
+    assert (plain.factors["mesh_resolution"], plain.rating) == (other, "LOW")
+    assert plain.score == pytest.approx(before, abs=1e-12)
+    assert trust.score == pytest.approx(0.40, abs=1e-12)
+    assert trust.rating == "LOW"
+
+
 @pytest.mark.parametrize("solver", ["vlm", "panel3d"])
 def test_score_is_monotone_in_height_and_lift(solver):
     """No jump up when the wing goes down at one lift, and none when the lift falls at one height."""
