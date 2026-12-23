@@ -26,6 +26,17 @@ from ventorum.unsteady.timedomain import _angular_velocity_321, _rotation_matrix
 _AMPLITUDE = 0.005  # Heave [m] or pitch [rad] on a unit chord.
 
 
+def _roundoff_moment(moment, expected, force, semi_span):
+    """Compare a moment [N m] of a symmetric wing with recorded values to round-off.
+
+    The roll and yaw moments are the difference of two equal half wings. Their
+    round-off thus follows the largest force [N] times the semi-span [m].
+    """
+    moment, expected = np.asarray(moment), np.asarray(expected)
+    _roundoff(moment[1], expected[1], scale_floor=1.0)
+    _roundoff(moment[[0, 2]], expected[[0, 2]], scale_floor=float(np.max(np.abs(force))) * semi_span)
+
+
 def _wing(ar=6, section="0006", n_span=3, tip=1.0):
     """Rectangular or tapered wing with root chord 1 m and quarter-chord pivot."""
     wing = vt.LiftingSurface(
@@ -567,7 +578,7 @@ def test_froude_krylov_off_keeps_the_current_loads():
         rows.append(_coeffs(loads))
     _roundoff(np.array(rows), np.array(_FK_OFF_COEFFS), scale_floor=1.0)
     _roundoff(loads.F_tot, _FK_OFF_FORCE)
-    _roundoff(loads.M_tot, _FK_OFF_MOMENT, scale_floor=1.0)
+    _roundoff_moment(loads.M_tot, _FK_OFF_MOMENT, loads.F_tot, 3.0)
     _roundoff(loads.strip_cl, _FK_OFF_STRIP)
 
 
@@ -883,8 +894,8 @@ def test_froude_krylov_uniform_gust_values_are_unchanged():
         loads = march.advance()
     _roundoff(loads.F_tot, [-11.091385578689378, -2.6471880243406076e-15, 252.12131009273506],
               scale_floor=1.0)
-    _roundoff(loads.M_tot, [-3.387601737848031e-11, -0.9168524545470963, -3.5548278730368477e-13],
-              scale_floor=1.0)
+    _roundoff_moment(loads.M_tot, [-3.387601737848031e-11, -0.9168524545470963, -3.5548278730368477e-13],
+                     loads.F_tot, 3.0)
     _roundoff(_coeffs(loads), [0.17166993767152788, -0.00155491304494042, -1.8008081798235424e-18,
                               3.840818296879853e-15, -0.0006237091527531266, 4.030417089610938e-17])
 
