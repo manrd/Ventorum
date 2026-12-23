@@ -4,7 +4,8 @@
 A final state with a correction of 90 deg or more on a strip closes the strip
 equations, but the coupling reports it as not converged. The limit does not
 change the iteration: the tests compare each case with the same solve without
-the limit, to the bit.
+the limit, to the bit. An attached wing with a polar table that is too short is
+an exception: it keeps its result with the rating UNRELIABLE.
 """
 
 from __future__ import annotations
@@ -212,7 +213,7 @@ def test_the_share_of_held_strips_is_the_span_of_each_surface(outside, width, su
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_a_tail_does_not_keep_a_wing_outside_its_table(monkeypatch, model):
+def test_a_tail_does_not_keep_a_wing_outside_its_table(model):
     """A wing whose strips are all outside the table is refused, also when a tail reads inside its table.
 
     Regression: the strips of all surfaces counted together. The tail has as many
