@@ -824,6 +824,13 @@ a minor version can change a public interface.
   table that is too short, its note and its UNRELIABLE rating also apply. The
   iteration does not change, and a state below 90 deg on all strips is
   bit-identical.
+- `validation/run_validation.py` has the option `--panels N` for the panels per
+  semi-span of all cases (default 40, as before). Each case section of the
+  report now ends with the trust notes of the solver, each note once. When a
+  solver refuses each angle of the sweep that finds a lift coefficient, the
+  report gives the error of the solver. Before, it said "not reached (nan to
+  nan)" for each solver but `panel3d`. The runner ignores a `README.md` in the
+  folder, as `load_database` does.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a

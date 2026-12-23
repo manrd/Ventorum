@@ -614,6 +614,22 @@ def load_case(path: str | Path) -> ReferenceCase:
     )
 
 
+def case_files(folder: str | Path) -> list[Path]:
+    """Return the case files (``*.md``) of a folder in file order, without a ``README.md`` (upper or lower case).
+
+    Parameters
+    ----------
+    folder : str or Path
+        Folder with the case files.
+
+    Returns
+    -------
+    list[Path]
+        The paths of the files.
+    """
+    return [path for path in sorted(Path(folder).glob("*.md")) if path.name.lower() != "readme.md"]
+
+
 def load_database(folder: str | Path) -> list[ReferenceCase]:
     """Load all reference cases (``*.md``) of a folder, in file order.
 
@@ -635,4 +651,4 @@ def load_database(folder: str | Path) -> list[ReferenceCase]:
     ReferenceError
         If any file cannot be used. The message names the file and the field.
     """
-    return [load_case(p) for p in sorted(Path(folder).glob("*.md")) if p.name.lower() != "readme.md"]
+    return [load_case(path) for path in case_files(folder)]
