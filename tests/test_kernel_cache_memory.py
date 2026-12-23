@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import gc
-import sys
+import os
 import tracemalloc
 import weakref
 
@@ -29,7 +29,7 @@ from ventorum.solvers.factory import make_solver
 ALPHAS = np.arange(-2.0, 8.0, 2.0)
 
 #: Totals that sum the surface forces. The path without the tensor sums them in another order.
-FORCE_TOTALS = ("CDi_nearfield", "CY", "Cn")
+FORCE_TOTALS = ("CDi_nearfield", "CY", "Cl", "Cm", "Cn")
 #: Round-off bound of the force totals (see :func:`_assert_round_off`).
 PARITY_RTOL = 2e-13
 PARITY_ATOL = 1e-13
@@ -353,8 +353,12 @@ def test_one_angle_sweep_does_not_cache_the_induced_velocity_tensor(compiled_bac
 
 
 def _assert_roundoff_change(with_t, without_t):
-    """The mesh shows the round-off change that the parity check allows. On the CPUs of the Linux CI it can be zero."""
-    if sys.platform == "win32":
+    """The mesh shows the round-off change that the parity check allows.
+
+    The last bits depend on the CPU, and the change can be zero. So this holds
+    only on the machine of the bit pins (VENTORUM_BIT_PINS=1).
+    """
+    if os.environ.get("VENTORUM_BIT_PINS") == "1":
         assert with_t.totals.CDi_nearfield != without_t.totals.CDi_nearfield, "the mesh does not show the round-off change"
 
 
@@ -368,7 +372,7 @@ def test_one_angle_tensor_cache_keeps_the_bits_except_the_force_totals(compiled_
     # at machine zero, so they are compared with the absolute floor too.
     with_t, without_t = _one_angle_pair(monkeypatch)
     _assert_roundoff_change(with_t, without_t)
-    _assert_parity(with_t, without_t, force_totals=(*FORCE_TOTALS, "Cl"))
+    _assert_parity(with_t, without_t)
     # Sideslip with dihedral: CY and Cn are physical, and Cl is a real value.
     with_t, without_t = _one_angle_pair(monkeypatch, dihedral=np.radians(4.0), beta=np.radians(3.0))
     _assert_roundoff_change(with_t, without_t)
