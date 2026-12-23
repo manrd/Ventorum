@@ -256,6 +256,67 @@ def test_cache_key_holds_package_version_and_solver_revision(tmp_path, fake_solv
     assert len(module.solver_fingerprint()) > 0
 
 
+def _switch_kernels(monkeypatch, backend, available=True):
+    """Set the state of the kernel backend switch as if Tenuon is (or is not) available. No Tenuon kernel runs."""
+    from ventorum.aero import vortex
+    from ventorum.panel2d import kernels_tenuon
+    from ventorum.utils import tenuon
+
+    monkeypatch.setattr(kernels_tenuon, "_ENABLED", None)
+    monkeypatch.setattr(vortex, "_kernel_backend", backend)
+    monkeypatch.setattr(vortex, "_tenuon_manual_ready", lambda: available)
+    monkeypatch.setattr(tenuon, "available", lambda: available)
+
+
+@pytest.mark.parametrize(("backend", "available"), [("auto", True), ("numpy", True), ("tenuon", False)])
+@pytest.mark.parametrize(("section", "options", "key"), [
+    ("naca 0012", {}, "18f736535dc89d592e66d0e9914c46634fc904e7d8eaa0a26921324f3823aa12"),
+    ("naca 2412", {"height": 0.7, "flap": (0.75, 0.5, 10.0)},
+     "66a78cdead9f5f17f85deeb7ffee0531152485bff72029bede571c9dd08ceaa5"),
+])
+def test_default_kernels_keep_the_pinned_cache_key(tmp_path, fake_solver, monkeypatch, section, options, key,
+                                                   backend, available):
+    """The cache files of the default 2D kernels stay valid: their key has no backend entry.
+
+    The keys are the values from before the backend entry. The 2D solver does not use Tenuon when it is not
+    selected, and it does not use it when it is selected but not available.
+    """
+    import ventorum
+    import ventorum.aero.polar_source_v2d as module
+    import ventorum.panel2d as panel2d
+
+    monkeypatch.setattr(ventorum, "__version__", "1.0.0")
+    monkeypatch.setattr(panel2d, "SOLVER_REVISION", "pinned")
+    monkeypatch.setattr(module, "solver_fingerprint", lambda: "pinned")
+    _switch_kernels(monkeypatch, backend, available)
+    Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80).polar(section, 1e6, [0.0, 4.0], **options)
+    assert [path.stem for path in tmp_path.glob("*.json")] == [key]
+
+
+def test_each_2d_kernel_backend_has_its_own_cache_entry(tmp_path, fake_solver, monkeypatch):
+    """Regression: after a switch to or from Tenuon the source read the polar of the other kernels.
+
+    The two backends agree to round-off only, so the run did not repeat bit for bit.
+    """
+    payloads = []
+    real = PolarCache.key
+
+    def recorded(payload):
+        payloads.append(dict(payload))
+        return real(payload)
+
+    monkeypatch.setattr(PolarCache, "key", staticmethod(recorded))
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    for backend, solves in (("auto", 1), ("tenuon", 2), ("auto", 2), ("tenuon", 2)):
+        _switch_kernels(monkeypatch, backend)
+        source.polar("naca 0012", 1e6, [0.0, 4.0])
+        assert len(fake_solver) == solves, backend
+    default, selected = payloads[0], payloads[-1]
+    assert "kernel_backend" not in default
+    assert selected == {**default, "kernel_backend": "tenuon"}
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
 def test_height_and_flap_pass_through(fake_solver):
     source = Ventorum2DPolarSource(cache=False, n_panels=100)
     source.polar("naca 0012", 1e6, [2.0], height=0.4, flap=(0.7, 0.25, 8.0))

@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import threading
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
@@ -86,6 +86,37 @@ def _polar_from_dict(data: dict[str, Any]) -> TabulatedAirfoil:
             else np.asarray(data["two_solution_rating"], dtype=object)
         ),
     )
+
+
+def _open_temporary(folder: Path) -> tuple[int, Path]:
+    """Create a new temporary file in *folder* with one attempt.
+
+    The name holds the process, the thread and a random part, so no other
+    writer uses it. ``tempfile.mkstemp`` does not fit here: on Windows it
+    takes a refused write for a name that exists, and it tries again,
+    practically without end. The name is shorter than the name of a cache
+    entry, because Windows limits the length of a path.
+
+    Parameters
+    ----------
+    folder : Path
+        Cache folder.
+
+    Returns
+    -------
+    int
+        Descriptor of the open file.
+    Path
+        Path of the file.
+
+    Raises
+    ------
+    OSError
+        If the system refuses the file, for example in a folder that denies
+        writes.
+    """
+    path = folder / f"{os.getpid():x}-{threading.get_ident():x}-{os.urandom(4).hex()}.tmp"
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
 
 
 class PolarCache:
@@ -170,32 +201,33 @@ class PolarCache:
         Returns
         -------
         Path
-            The intended cache path. A failed atomic replace emits a warning;
-            the solved polar remains usable and the prior entry stays intact.
+            The intended cache path. A failed write or a failed atomic
+            replace emits a warning after one attempt (for example a folder
+            that denies writes, or a full disk). The cache only saves time:
+            the solved polar remains usable, the prior entry stays intact,
+            and no temporary file stays.
         """
         path = self.path_for(payload)
         text = json.dumps(_polar_to_dict(polar), indent=2)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self._directory, prefix=path.stem + ".", suffix=".tmp"
-        )
+        tmp_name = None
+        action = "write"
         try:
+            fd, tmp_name = _open_temporary(self._directory)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
-            try:
-                os.replace(tmp_name, path)
-            except OSError as error:
-                warnings.warn(f"Could not replace polar cache entry: {error}",
-                              UserWarning, stacklevel=2)
+            action = "replace"
+            os.replace(tmp_name, path)
+        except BaseException as error:
+            if tmp_name is not None:
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            if not isinstance(error, OSError):
+                raise
+            # The text has no temporary name, so Python shows it once per folder.
+            warnings.warn(f"Could not {action} polar cache entry in {self._directory}: {error.strerror or error}. "
+                          "The polar is not saved, and the next run solves it again.", UserWarning, stacklevel=2)
         return path
 
     def clear(self) -> int:
