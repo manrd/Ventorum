@@ -359,13 +359,15 @@ depends on the plane. The geometry cache keeps the rows, so sweeps and
 batches do not calculate them again. The integrals use 60 cosine-spaced
 cells and one more cell edge at each joint of the body.
 
-Some vortices come close to the axis, where their field is singular. If the
-nose of the body is inside the chord, a leg that starts ahead of the nose
-runs inside the body. If the body has an open end, a bound vortex can pass
-close behind the centre of the end, where the end terms use the upwash.
-These vortices have the section as a core: at the fraction $s<1$ of the
-section radius, the upwash has the factor $s^2$, as in a vortex with a
-constant vorticity. So the load is finite for each place of the surface.
+Some vortices come close to the axis, where their field is singular. A
+straight leg of the lattice can run inside the body where the body becomes
+wider aft of the surface, or if the nose of the body is inside the chord. In
+the flow the body moves this vortex outward to its skin. If the body has an
+open end, a bound vortex can pass close behind the centre of the end, where
+the end terms use the upwash. These vortices have the section as a core: at
+the fraction $s<1$ of the section radius, the upwash has the factor $s^2$, as
+in a vortex with a constant vorticity. So the load is finite for each place
+of the surface, and it converges with the spanwise mesh.
 
 ### Comparison with a panel model of the junction
 

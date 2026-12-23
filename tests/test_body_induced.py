@@ -331,7 +331,7 @@ def test_tail_through_the_end_of_the_fuselage(end, fin):
                 assert result.totals.trust.rating != "UNRELIABLE"
 
 
-@pytest.mark.parametrize("sweep, nose", [(0.0, False), (20.0, False), (-20.0, False), (0.0, True)])
+@pytest.mark.parametrize("sweep, nose", [(0.0, False), (20.0, False), (-20.0, False), (0.0, True), (-20.0, True)])
 @pytest.mark.parametrize("width", [0.3, 0.6])
 def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
     """The load changes little when a bound vortex of a tail or a canard passes close to the centre of an end face.
@@ -352,6 +352,21 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
         result = vt.analyze(_aircraft(surfaces=surfaces, bodies=[body]), vt.FlightCondition(alpha=0.05), settings)
         loads.append(result.details["body_induced_loads"][0].Cm / 0.05)
     assert np.ptp(loads) < 0.03, loads
+
+
+@pytest.mark.parametrize("sweep", [25.0, 0.0, -20.0, -35.0])
+@pytest.mark.parametrize("distance", [0.2, 0.5])
+def test_canard_at_the_nose_converges_with_the_spanwise_mesh(distance, sweep):
+    """The nose of a slender body is inside the chord of a swept canard.
+
+    Legs that start beside the thin nose run deep inside the body. They need
+    the core also in a chordwise row that crosses the skin.
+    """
+    body, loads = _fuselage("point", nose=True), []
+    for n_panels in (8, 16, 32, 64):
+        lattice, gamma = _solve(_swept_tail(False, -5.25 + distance, 0.8, np.radians(sweep)), _settings(n_panels, 6))
+        loads.append(_complete(_outer(body, lattice, [True]), gamma))
+    assert np.ptp(loads) < 0.04 * abs(np.mean(loads)), loads
 
 
 @pytest.mark.parametrize("width", [0.3, 0.6])
@@ -507,10 +522,7 @@ def test_body_end_inside_the_chord(nose):
 
 
 def test_only_the_legs_inside_the_body_are_calculated_again(monkeypatch):
-    """One kernel call gives the field of all vortices. A leg of a free row inside the body needs one more call.
-
-    The legs of the rows that cross the skin have no core.
-    """
+    """One kernel call gives the field of all vortices. A leg inside the body needs one more call."""
     calls, original = [], induced._wash_sums
     monkeypatch.setattr(induced, "_wash_sums", lambda *args: calls.append(len(args[3])) or original(*args))
     tail = _wing(1.2, 0.6, 0.75, name="Tail")
@@ -525,7 +537,7 @@ def test_only_the_legs_inside_the_body_are_calculated_again(monkeypatch):
     wing = _wing(sections=[vt.WingSection(y_frac=y, chord=1.0, shape="2412") for y in (0.0, 1.0)])
     lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[wing]), _settings(12, 8), vt.FlightCondition())
     outer = _outer(SlenderBody([0.4, 1.4, 5.0], [0.0, 0.5, 0.0], [0.0, 0.5, 0.0]), lattice, [True])
-    assert outer.chain.any() and 0 < outer.cored.sum() < 2 * lattice.n_panels
+    assert outer.chain.any()
     rows = induced.direct_rows(outer)
     inside = np.abs(np.stack((lattice.a[:, 1], lattice.b[:, 1]))) < 0.25
     assert 1 < len(calls) <= 1 + inside.sum() + 2 * lattice.n_strips

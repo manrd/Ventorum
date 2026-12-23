@@ -389,11 +389,6 @@ class OuterVortices:
         Panels [-] of the left and the right skin points.
     whole : numpy.ndarray
         True for a panel without a covered part, shape (n,).
-    cored : numpy.ndarray
-        True for a left or a right leg that can run inside the body, shape
-        (2, n): the legs of a row that does not cross the skin, and the legs
-        that start ahead of the nose or behind the tail. The section is the
-        core of such a leg.
     clears : numpy.ndarray
         True for a panel of a surface that clears the body, shape (n,).
     gain, station : numpy.ndarray
@@ -428,7 +423,6 @@ class OuterVortices:
     left: np.ndarray
     right: np.ndarray
     whole: np.ndarray
-    cored: np.ndarray
     clears: np.ndarray
     gain: np.ndarray
     station: np.ndarray
@@ -650,8 +644,6 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     rows = int(vortices.row.max()) + 1
     key = surface * rows + vortices.row
     free = np.bincount(key, ~whole, n_surfaces * rows) == 0.0
-    node, margin = np.stack((a[:, 0], b[:, 0])), 1e-9 * body.length
-    beyond = (node <= body.x[0] + margin) | (node >= body.x[-1] - margin)
     points, weights = axis_rule(body, cells)
     return OuterVortices(
         body=body, points=points, weights=weights, up=up,
@@ -659,7 +651,6 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         end=np.concatenate((stop, b[right], a, b_node, aft[1][bent])),
         wake=(vortices.wake - origin) @ axes, bent=bent, chain=vortices.chain, strip=vortices.strip,
         skin=skin, left=left, right=right, whole=whole, clears=clears[surface],
-        cored=free[key] | beyond,
         gain=np.concatenate((gains[surface, side], gains[surface[right], _RIGHT])),
         station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), carried=carried,
         junction=junction, partial=crosses & free.reshape(n_surfaces, rows).any(axis=1),
@@ -697,14 +688,11 @@ def _part_sums(outer: OuterVortices, points, up, ahead, core: bool) -> np.ndarra
     start = np.concatenate((outer.start, outer.wake))
     end = np.concatenate((outer.end, outer.wake + _RAY_LENGTH * outer.body.length * ahead))
     sums = _wash_sums(points, up, outer.weights, start, end)
+    if core:
+        for j, factor in zip(*_core_factors(outer, start, end)):
+            sums[j] = _wash_sums(points, up, outer.weights * factor[:, None], start[j:j + 1], end[j:j + 1])[0]
     split = len(outer.start)
     legs, total = _legs(outer, sums[parts:split], sums[split:]), sums[:parts]
-    if core:
-        cored = sums.copy()
-        for j, factor in zip(*_core_factors(outer, start, end)):
-            cored[j] = _wash_sums(points, up, outer.weights * factor[:, None], start[j:j + 1], end[j:j + 1])[0]
-        legs = np.where(outer.cored[..., None], _legs(outer, cored[parts:split], cored[split:]), legs)
-        total = cored[:parts]
     kept = outer.whole.copy()
     kept[outer.left] = True
     total[:n] += np.where(kept[:, None], legs[0], 0.0) + np.where(outer.whole[:, None], legs[1], 0.0)
@@ -725,16 +713,22 @@ def _core_factors(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> t
 
     A vortex close to the axis has the section of the body as its core: at
     the fraction s < 1 of the section radius, its wash has the factor s^2, as
-    in a vortex with a constant vorticity. There are two kinds. The legs
-    ``outer.cored`` have this core where they run inside the body. An open
-    end of the body has a load in the wash at its centre, and a bound vortex
-    can pass close behind this point. So the end section is the core of each
-    vortex behind an open end, at the stations within one radius of the end.
+    in a vortex with a constant vorticity. There are two kinds. Each leg has
+    this core where it runs inside the body: in the flow, the body moves the
+    leg outward to its skin. Without the core, the load of a body with its
+    nose inside the chord of a swept surface does not converge with the
+    spanwise mesh. An open end of the body has a load in the wash at its
+    centre, and a bound vortex can pass close behind this point. So the end
+    section is the core of each vortex behind an open end, at the stations
+    within one radius of the end.
     """
     body, x, parts = outer.body, outer.points[:, 0], len(outer.gain)
     a, b, _, _, centre = _section(body, x)
-    # The own segments of the cored legs, the segments that continue these legs, and their rays.
-    own = outer.cored if outer.chain is None else chain_prefix(outer.cored.astype(int), outer.chain, axis=1) > 0
+    # The own segments of the kept legs, the segments that continue these legs, and their rays.
+    own = np.stack((outer.whole, outer.whole))
+    own[_LEFT, outer.left] = own[_RIGHT, outer.right] = True
+    if outer.chain is not None:
+        own = chain_prefix(own.astype(int), outer.chain, axis=1) > 0
     rays = [np.bincount(outer.strip, side, len(outer.wake) // 2) > 0.0 for side in own]
     leg = np.concatenate((np.zeros(parts, dtype=bool), own.ravel(), own.ravel()[outer.bent], *rays))
     low, high = np.minimum(start, end), np.maximum(start, end)
