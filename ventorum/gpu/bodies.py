@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from ventorum.aero.system import GroundPlane
-from ventorum.bodies.aerodynamics import _mass_difference, _middle
+from ventorum.bodies.aerodynamics import _couple_factors, _middle
 from ventorum.bodies.induced import OuterVortices, pitch_plane, straight_closure
 from ventorum.bodies.lattice import _quadrature
 from ventorum.gpu.kernels_torch import BLOCK_BYTES, PAIR_BYTES, pair_budget
@@ -341,9 +341,11 @@ class BodyFlow:
             couple = (torch.linalg.cross(tensor(offsets[-1] - centre).expand_as(base), base)
                       - torch.linalg.cross(tensor(offsets[0] - centre).expand_as(nose), nose)
                       - torch.linalg.cross(dr.expand_as(mean), mean).sum(1))
+            lateral, vertical = _couple_factors(body)
+            couple = lateral * couple + (vertical - lateral) * (couple @ frame[:, 1])[:, None] * frame[:, 1]
             force = base - nose
             middle = tensor(origin + centre) - self.ref
-            moment = _mass_difference(body.fineness()) * couple + torch.linalg.cross(middle.expand_as(force), force)
+            moment = couple + torch.linalg.cross(middle.expand_as(force), force)
             if self.normal is not None:
                 image_force, image_moment = self._image_loads(body, origin, axes, frame, angles, centres, rho)
                 force, moment = force + image_force, moment + image_moment

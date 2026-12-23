@@ -88,6 +88,15 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 | 6.00, 0.00, 2.50 | 8.50 | 0.913 | 0.923 | +1.1 % |
 <!-- body-length-factor:end -->
 
+<!-- body-section-factor:start -->
+| Height at the nose and at the tail [widths] | Pitch, panel method | Pitch, factor | Difference | Yaw, panel method | Yaw, factor | Difference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.6, 0.6 | 0.927 | 0.947 | +2.1 % | 0.910 | 0.930 | +2.2 % |
+| 1.6, 1.6 | 0.825 | 0.858 | +4.0 % | 0.860 | 0.890 | +3.4 % |
+| 1, 0.4 | 0.951 | 0.915 | -3.7 % | 0.834 | 0.915 | +9.7 % |
+| 0.4, 1 | 0.879 | 0.915 | +4.1 % | 0.918 | 0.915 | -0.3 % |
+<!-- body-section-factor:end -->
+
 <!-- body-field:start -->
 | Layouts | Number | Inside the limit | Rms error [1/rad] | Mean error [1/rad] | Largest error / limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -127,8 +136,8 @@ For a body with more than 60 % of its length ahead of the quarter chord and a cl
 ```text
 Configuration       CL         CY         Cm         Cn        CDi
 Wing and tail    0.29939    0.00016   -0.03584    0.00002    0.00576
-With fuselage    0.28695    0.00015   -0.01258   -0.00120    0.00530
-Fuselage alone gives Cm = 0.00780 and Cn = -0.00122.
+With fuselage    0.28695    0.00015   -0.01262   -0.00121    0.00530
+Fuselage alone gives Cm = 0.00775 and Cn = -0.00122.
 The field of the wing and tail gives the fuselage Cm = -0.00472 and CL = 0.00003.
 Change in local lift at the right tail tip strip = -0.6633 N/m.
 ```

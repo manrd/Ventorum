@@ -16,7 +16,7 @@ from ventorum.bodies import (
     line_velocity,
 )
 from ventorum.core.errors import GroundStrikeError, InputError
-from ventorum.reference.analytic3d import prolate_spheroid_coefficients
+from ventorum.reference.analytic3d import ellipsoid_coefficients, prolate_spheroid_coefficients
 
 
 def _loads(body, *, ref=None, **condition):
@@ -26,6 +26,16 @@ def _loads(body, *, ref=None, **condition):
 def _factor(body):
     """Return the finite-length factor k2 - k1 [-] of a round body. It acts on the couple about the middle of the body."""
     return lamb_factor(body.fineness())
+
+
+def _elliptic_factors(body):
+    """Return the couple of an ellipsoid divided by its slender limit, in pitch and in yaw [-].
+
+    The ellipsoid has the length and the largest width and height of the body.
+    """
+    a, b, c = body.length / 2, body.width.max() / 2, body.height.max() / 2
+    k1, ky, kz = (k / (2 - k) for k in ellipsoid_coefficients(a, b, c))
+    return (kz - k1) * c / b, (ky - k1) * b / c
 
 
 @pytest.mark.parametrize("f", [4, 6, 8, 12, 20])
@@ -86,6 +96,53 @@ def test_linear_profile_tends_to_the_spheroid():
         a, b = (_loads(replace(body, **changes), alpha=0.04, beta=0.02, q=0.1) for body in (spheroid, linear))
         for key in ("CL", "CY", "Cm", "Cn"):
             assert getattr(b, key) == pytest.approx(getattr(a, key), rel=1e-3, abs=1e-12)
+
+
+def _ellipsoid(length, width, height, **changes):
+    """Return an ellipsoid [m] with straight lines between 61 stations."""
+    angle = np.linspace(0, np.pi, 61)
+    size = np.sin(angle)
+    size[[0, -1]] = 0
+    return SlenderBody(-length / 2 * np.cos(angle), width * size, height * size, **changes)
+
+
+@pytest.mark.parametrize("width, height", [(1.0, 1.0), (1.0, 0.6), (1.5, 2.25), (2.0, 0.8), (0.3, 1.8)])
+def test_ellipsoid_moments_are_exact(width, height):
+    """The pitching and the yawing moment have the closed form of H. Lamb (1932), article 114."""
+    k1, ky, kz = (k / (2 - k) for k in ellipsoid_coefficients(4, width / 2, height / 2))
+    for body in (_ellipsoid(8, width, height), _ellipsoid(8, height, width, roll=np.pi / 2)):
+        pitch, yaw = _loads(body, alpha=0.04, ref=[1, 2, 3]), _loads(body, alpha=0, beta=0.03, ref=[1, 2, 3])
+        assert not pitch.force.any() and not yaw.force.any()
+        volume = body.volume()
+        assert volume == pytest.approx(np.pi / 6 * 8 * width * height, rel=1e-3)
+        assert pitch.Cm == pytest.approx(2 * (kz - k1) * volume * 0.04 / (13 * 1.5), rel=1e-12)
+        assert yaw.Cn == pytest.approx(-2 * (ky - k1) * volume * 0.03 / (13 * 9), rel=1e-12)
+
+
+@pytest.mark.parametrize("height, tail", [(0.6, 0.6), (1.0, 0.4), (0.4, 1.0)])
+def test_elliptic_sections_against_the_panel_method(height, tail):
+    """A body with a constant or a changing section shape: both moments are within 10 % of the 3D panel solver.
+
+    The width is 1 m, and the height changes from the nose to the tail. The
+    square of the width sets the moment in pitch, and the square of the
+    height the moment in yaw. The section area does not: with a changing
+    shape, a moment from the area is more than 25 % wrong.
+    """
+    angle = np.linspace(0, np.pi / 2, 9)
+    x = np.concatenate((2 - 2 * np.cos(angle), [3, 4, 5], 6 + 2 * np.sin(angle)))
+    size = np.concatenate((np.sin(angle), np.ones(3), np.cos(angle)))
+    size[-1] = 0
+    body = SlenderBody(x, size, size * np.interp(x, [2, 6], [height, tail]))
+    aircraft = vt.Aircraft(surfaces=[], bodies=[body], S_ref=13, b_ref=9, c_ref=1.5)
+    settings = vt.SolverSettings(solver_type="panel3d", panel_body_n_rings=12, panel_body_n_circ=32, use_symmetry=False)
+    condition = dict(alpha=0.02, beta=0.02)
+    panel, actual = vt.analyze(aircraft, vt.FlightCondition(**condition), settings).totals, _loads(body, **condition)
+    limit = 0.03 if height == tail else 0.1
+    assert actual.Cm == pytest.approx(panel.Cm, rel=limit) and actual.Cn == pytest.approx(panel.Cn, rel=limit)
+    k1, ky, kz = (k / (2 - k) for k in ellipsoid_coefficients(4, 0.5, max(height, tail) / 2))
+    area = 2 * body.volume() * 0.02 / 13 * np.array([(kz - k1) / 1.5, (k1 - ky) / 9])
+    if height != tail:
+        assert np.all(np.abs(area / [panel.Cm, panel.Cn] - 1) > 0.25)
 
 
 def test_factor_changes_sign_for_a_body_that_is_wider_than_long():
@@ -236,7 +293,7 @@ def test_elliptic_added_mass_rates_and_camber():
     q, r, speed = 0.12, -0.04, 40
     result = _loads(body, alpha=alpha, beta=beta, q=q, r=r, V_inf=speed)
     vertical, lateral = 2 * np.pi * np.array([0.6**2, 0.3**2]) / 13
-    pitch = yaw = _factor(body)
+    pitch, yaw = _elliptic_factors(body)
     cz = vertical * (alpha - 0.01 + 6 * q / speed)
     cy = lateral * (-beta + 6 * r / speed)
     assert result.CL == pytest.approx(cz * np.cos(alpha), rel=1e-12)
@@ -254,9 +311,10 @@ def test_closed_elliptic_body_has_multhopp_moment_and_no_lift():
     body = SlenderBody(x=[0, 2, 7, 9], width=[0, 1, 1, 0], height=[0, 0.5, 0.5, 0])
     result = _loads(body, alpha=0.05, beta=0.05)
     assert result.CL == result.CY == 0
-    integral = (5 + 4 / 3) * _factor(body)  # Integral of the square of the width [m^3], with the factor.
-    assert result.Cm == pytest.approx(np.pi * integral * 0.05 / (2 * 13 * 1.5), rel=1e-12)
-    assert result.Cn == pytest.approx(-np.pi * integral * 0.25 * 0.05 / (2 * 13 * 9), rel=1e-12)
+    integral = 5 + 4 / 3  # Integral of the square of the width [m^3].
+    pitch, yaw = _elliptic_factors(body)
+    assert result.Cm == pytest.approx(np.pi * integral * pitch * 0.05 / (2 * 13 * 1.5), rel=1e-12)
+    assert result.Cn == pytest.approx(-np.pi * integral * 0.25 * yaw * 0.05 / (2 * 13 * 9), rel=1e-12)
 
 
 def test_body_attitude_and_mirrored_loads():

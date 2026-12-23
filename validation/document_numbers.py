@@ -495,6 +495,32 @@ def _body_length_factor() -> str:
     return "\n".join(rows)
 
 
+def _body_section_factor() -> str:
+    """Compare the factors [-] of the isolated body moments of elliptic sections with the 3D panel method."""
+    from ventorum.bodies import isolated_loads
+
+    angle = math.radians(1.0)
+    settings = vt.SolverSettings(solver_type="panel3d", panel_body_n_rings=12, panel_body_n_circ=32)
+    rows = ["| Height at the nose and at the tail [widths] | Pitch, panel method | Pitch, factor | Difference "
+            "| Yaw, panel method | Yaw, factor | Difference |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for nose, tail in ((0.6, 0.6), (1.6, 1.6), (1.0, 0.4), (0.4, 1.0)):
+        body = _rounded_body(0.5, 2.0, 4.0, 2.0, intervals=8)
+        body.height = body.width * np.interp(body.x, [2.0, 6.0], [nose, tail])
+        aircraft = vt.Aircraft(surfaces=[], bodies=[body], S_ref=1.0, b_ref=1.0, c_ref=1.0)
+        cells = []
+        for size, name, condition in ((body.width, "Cm", vt.FlightCondition(alpha=angle)),
+                                      (body.height, "Cn", vt.FlightCondition(alpha=0.0, beta=angle))):
+            # The slender limit is pi/2 times the integral of the square of a piecewise linear width or height.
+            square = np.diff(body.x) @ (size[1:]**2 + size[1:] * size[:-1] + size[:-1]**2) / 3.0
+            slender = 0.5 * math.pi * square * angle
+            panel = abs(getattr(vt.analyze(aircraft, condition, settings).totals, name)) / slender
+            factor = abs(getattr(isolated_loads(body, condition, 1.0, 1.0, 1.0), name)) / slender
+            cells.append(f"{panel:.3f} | {factor:.3f} | {100 * (factor / panel - 1):+.1f} %")
+        rows.append(f"| {nose:g}, {tail:g} | {' | '.join(cells)} |")
+    return "\n".join(rows)
+
+
 def _body_field_sections() -> dict[str, str]:
     """Return the comparison of the body load in the field of a wing with the panel model."""
     from validation.body_field import compare, compare_clear, load_layouts, sections
@@ -675,6 +701,7 @@ def measurements() -> dict[str, str]:
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
         "body-length-factor": _body_length_factor(),
+        "body-section-factor": _body_section_factor(),
         **_body_field_sections(),
         **_wing_body_example(),
         "tenuon-mixed-solve": _tenuon_mixed_solve(),

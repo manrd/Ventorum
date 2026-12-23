@@ -74,12 +74,13 @@ input order:
 
 - `body_loads`: the body alone in the stream, with its ground image in
   ground effect. The solver uses the Munk moment with Multhopp's
-  elliptic-section weighting and the finite-length factor of the body
-  fineness. In free air a closed, straight body in uniform flow can have a
+  elliptic-section weighting and the finite-length factors of the ellipsoid
+  with the length, the largest width and the largest height of the body.
+  In free air a closed, straight body in uniform flow can have a
   moment with zero net lift and side force. A body with an open end, or with
   `separation_x`, has both forces: the slender-body force of the section at
-  this station, without the finite-length factor. Its moment is the couple
-  about the middle of the body, with the factor, plus the moment of this
+  this station, without a finite-length factor. Its moment is the couple
+  about the middle of the body, with the factors, plus the moment of this
   force about the reference point
   (see [open ends](../theory/bodies.md#open-ends)).
 - `body_induced_loads`: the load of the body in the field of the lifting

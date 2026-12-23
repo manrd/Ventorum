@@ -156,10 +156,38 @@ error of the panel method.
 :end-before: <!-- body-length-factor:end -->
 :::
 
-An elliptic section changes the two added masses of a finite body by
-different amounts. The factor of the round body of equal area does not
-include this difference. Below the fineness one the factor is negative: the
-moment of an oblate spheroid has the opposite sign.
+Below the fineness one the factor is negative: the moment of an oblate
+spheroid has the opposite sign.
+
+#### Elliptic sections
+
+An ellipsoid with the semi-axes $L/2$, $a$ and $b$ has the transverse
+factor $k_y$ for a stream along its width and $k_z$ for a stream along its
+height (Lamb, article 114). Its couple in pitch is
+$2Q\alpha(k_z-k_1)\mathcal V$. The slender couple is
+$2Q\alpha\int A_z\,dx=2Q\alpha\,(a/b)\,\mathcal V$. The ratio of the two is
+the factor of the couple in pitch. The same ratio gives the factor in yaw:
+
+$$
+\kappa_z=(k_z-k_1)\,\frac ba,\qquad
+\kappa_y=(k_y-k_1)\,\frac ab .
+$$
+
+A body with elliptic sections uses the ellipsoid with its length, its
+largest width and its largest height. The slender couple keeps the square
+of the local width in pitch and of the local height in yaw. So the moment
+is exact for a closed ellipsoid. It also has the correct slender limit when
+the shape of the section changes along the body. Both factors of a round
+body are $k_2-k_1$.
+
+The table compares the factors with the 3D panel method, as above. The
+bodies are eight widths long, with an elliptic nose and an elliptic tail of
+two widths each. The height changes from the nose to the tail:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-section-factor:start -->
+:end-before: <!-- body-section-factor:end -->
+:::
 
 ### Open ends
 
@@ -174,10 +202,12 @@ force has the slender limit, without a factor.
 The finite length changes the couple. Let $\mathbf r_m$ be the arm from the
 reference point to the centre of the section at half the length of the
 complete body. Let $\mathbf M_m$ be the slender moment about this point.
-Then the moment about the reference point is
+Multiply its component about the local $y$ axis by $\kappa_z$ and the two
+other components by $\kappa_y$. With this product $\mathbf M_m'$, the moment
+about the reference point is
 
 $$
-\mathbf M=(k_2-k_1)\,\mathbf M_m+\mathbf r_m\times\mathbf F .
+\mathbf M=\mathbf M_m'+\mathbf r_m\times\mathbf F .
 $$
 
 A closed body has no force, so this point has no effect there. For a body
@@ -288,9 +318,12 @@ $$
 
 An open end or `separation_x` adds the end terms of this integration. A
 constant upwash gives a closed body no force and the couple
-$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. At an open end this
-load keeps the factor $k_2-k_1$ on the force in a constant upwash, and the
-[isolated load](#open-ends) has the factor one. Lagally's theorem
+$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. There are two
+differences from the isolated load. At an open end this load keeps the
+factor $k_2-k_1$ on the force in a constant upwash, and the
+[isolated load](#open-ends) has the factor one. And this load uses the area
+$S$ with one factor for the complete body, also when the shape of the
+section changes along the body. Lagally's theorem
 gives the same form, with the density $(1+k_1)S'$ of the sources and the
 density $(1+k_2)S$ of the doublets on the axis. So the form also holds for
 a vortex near the skin, where $w$ changes quickly along the body. Only the
@@ -632,8 +665,8 @@ the skin clears the plane at both ends of the search interval.
 
 Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
-Rates enter as a quasi-steady change of onset. The finite-length factor is
-exact for a complete spheroid in uniform flow. Its use for another
+Rates enter as a quasi-steady change of onset. The finite-length factors are
+exact for a complete ellipsoid in uniform flow. Their use for another
 profile, with rates, or for a body with an open end or a separation
 station is an approximation. The force at an open end needs a body behind
 the nose: directly behind a short nose, the slender limit gives too much

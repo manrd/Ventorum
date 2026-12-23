@@ -837,6 +837,14 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- The isolated moment of a slender body with elliptic sections uses the
+  exact factors of the ellipsoid with the length, the largest width and the
+  largest height of the body, in pitch and in yaw. The load in the field of
+  the lifting surfaces already used this ellipsoid. Before, both moments had
+  the factor of the round body with the same section area. A round body
+  keeps every digit. The square of the local width still sets the moment in
+  pitch, and the square of the local height the moment in yaw. A table in
+  `docs/theory/bodies.md` compares the factors with the 3D panel method.
 - Hinge moments of controls on surfaces clear of a slender body, such as a T-tail elevator, include the body wash, as the solve does.
 - The document number check builds the yaw span table from one panel setup per mesh, and the README benchmark uses quarter-chord points in its classical lifting-line cases, as the verification does.
 - The 2D viscous Newton iteration reuses evaluated closure terms and needs about half the Python calls per polar, with bit-identical results.

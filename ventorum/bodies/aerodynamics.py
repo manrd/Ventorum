@@ -101,13 +101,26 @@ def lamb_factor(fineness: float) -> float:
     f = _finite_value("fineness", fineness)
     if f < 1:
         raise InputError("The fineness of a prolate spheroid must be at least one.")
-    return _mass_difference(f)
-
-
-def _mass_difference(fineness: float) -> float:
-    """Return k2 - k1 [-] of a spheroid. It is negative below the fineness one (an oblate spheroid)."""
-    axial, transverse, _ = ellipsoid_coefficients(fineness, 1.0, 1.0)
+    axial, transverse, _ = ellipsoid_coefficients(f, 1.0, 1.0)
     return transverse / (2 - transverse) - axial / (2 - axial)
+
+
+def _couple_factors(body: SlenderBody) -> tuple[float, float]:
+    """Return the finite-length factors [-] of the couple of the lateral and of the vertical cross flow.
+
+    Each factor is the couple of an ellipsoid divided by its slender limit
+    (H. Lamb, Hydrodynamics, 1932, article 114). The ellipsoid has the
+    length, the largest width and the largest height of the complete body,
+    as for the load in the field of the lifting surfaces. Both factors of a
+    round body are k2 - k1. The first factor is negative for a body that is
+    wider than long, and the second one for a body that is higher than long.
+    """
+    width, height = np.max(body.width), np.max(body.height)
+    # The scale does not change the integrals. This one gives a round body each digit of lamb_factor.
+    size = np.sqrt(width * height)
+    k1, ky, kz = (value / (2 - value) for value in
+                  ellipsoid_coefficients(body.length / size, width / size, height / size))
+    return float((ky - k1) * (width / height)), float((kz - k1) * (height / width))
 
 
 def _middle(body: SlenderBody) -> np.ndarray:
@@ -135,12 +148,13 @@ def isolated_loads(
     through the separation station. The cross flow at an end far from the
     nose is two-dimensional, so the finite length does not change the force.
     A closed body has no force. The finite length changes the couple about
-    the middle of the complete body. This couple has the factor k2 - k1 of
-    the spheroid with the fineness of the complete body (H. Lamb,
-    Hydrodynamics, 1932, article 114). The force then moves from the middle
-    to the reference point. H. J. Allen and E. W. Perkins (NACA Report 1048,
-    equation 2) give the force per unit length. L. H. Jorgensen (NASA TR
-    R-474, equation 2.1) writes it with k2 - k1 and then uses one.
+    the middle of the complete body. The factors of this couple in pitch and
+    in yaw are exact for a closed ellipsoid (H. Lamb, Hydrodynamics, 1932,
+    article 114). Both are k2 - k1 for a round body. The force then moves
+    from the middle to the reference point. H. J. Allen and E. W. Perkins
+    (NACA Report 1048, equation 2) give the force per unit length.
+    L. H. Jorgensen (NASA TR R-474, equation 2.1) writes it with k2 - k1 and
+    then uses one.
 
     Parameters
     ----------
@@ -204,8 +218,11 @@ def isolated_loads(
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
     couple = np.cross(arms[-1] - middle, base) - np.cross(arms[0] - middle, nose) - np.cross(dr, mean).sum(axis=0)
     # The separation station limits the integral. The complete body sets
-    # the factor of the couple about its middle. The force has no factor.
-    moment = _mass_difference(body.fineness()) * couple + np.cross(middle, force)
+    # the factors of the couple about its middle. The force has no factor.
+    # Only the vertical momentum gives a couple about the local y axis.
+    lateral, vertical = _couple_factors(body)
+    couple = lateral * couple + (vertical - lateral) * (couple @ axes[:, 1]) * axes[:, 1]
+    moment = couple + np.cross(middle, force)
 
     return _body_loads(force, moment, condition, S_ref, b_ref, c_ref)
 

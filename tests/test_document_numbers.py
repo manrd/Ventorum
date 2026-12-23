@@ -34,6 +34,7 @@ DOCS = ROOT / "docs"
     ("theory/panel3d", "body-trust-rules"),
     ("theory/trust_score", "body-trust-rules"),
     ("theory/bodies", "body-length-factor"),
+    ("theory/bodies", "body-section-factor"),
     ("theory/bodies", "body-field"),
     ("theory/bodies", "body-field-ground"),
     ("theory/bodies", "body-field-clear"),
