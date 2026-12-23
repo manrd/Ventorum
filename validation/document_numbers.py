@@ -759,6 +759,32 @@ def _v1_line_ground_polar() -> str:
     )
 
 
+def _lifting_line_irodov() -> str:
+    """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
+
+    A lifting line with a margin that is not larger than that of the lattice
+    raises ``RuntimeError``: the text of the manual is then not correct.
+    """
+    from validation import lifting_line_ground as measurement
+
+    rows = measurement.irodov_margins()
+    low, high = measurement.margin_excess(rows)
+    if low <= 0.0:
+        raise RuntimeError(f"The margin of a lifting line is not larger than that of the lattice: {low:+.3f}.")
+    strips, panels = measurement.MARGIN_MESH
+    sweep = max(sweep_deg for _, sweep_deg, _ in measurement.MARGIN_WINGS)
+    tail = max(distance or 0.0 for *_, distance in measurement.MARGIN_WINGS)
+    return (
+        f"{measurement.margin_table(rows)}\n\n"
+        f"The table gives the margin at {measurement.MARGIN_ALPHA_DEG:g} deg about the root quarter chord. The wings "
+        f"have a chord of 1 m, no taper and an aspect ratio of {measurement.MARGIN_AR:g}. The swept wing has "
+        f"{sweep:g} deg of sweep. The tail has a chord of {measurement.TAIL_CHORD:g} m and an aspect ratio of "
+        f"{measurement.TAIL_AR:g}, {tail:g} m aft of the wing and in its plane. The mesh has {strips} strips per "
+        f"semi-span, with {panels} chordwise panels in the lattice. In these cases, the margin of a lifting line is "
+        f"{low:.2f} to {high:.2f} larger than the margin of the lattice."
+    )
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     return {
@@ -782,6 +808,7 @@ def measurements() -> dict[str, str]:
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-irodov": _lifting_line_irodov(),
     }
 
 

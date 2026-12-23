@@ -86,6 +86,34 @@ The criterion applies to the derivatives about the centre of gravity: the pitch 
 
 The bank derivatives $C_{l\phi}$, $C_{n\phi}$ and $C_{Y\phi}$ use the same rule. With `height_ref` = `min` the lowest point of a banked wing is a tip, so the reference point rises with $|\phi|$, and the bank columns of the grid are at constant height of the lowest point. Over the fit window the height of the reference point then changes by a large fraction of the clearance, and one local slope $\partial F / \partial h$ is not sufficient. The sweep uses the chain rule in its integral form along the height grid at constant $\phi$: each case moves to the height $h_\text{ref}(\phi_0)$ that the reference point has in the same grid row at the bank angle $\phi_0$ nearest to 0. The move is a piecewise-linear interpolation of $F = C_l, C_n, C_Y$ in $h_\text{ref}$, and a linear extrapolation from the end segment outside the grid. A failed case (a strike) stays out of the fit. The correction needs at least two heights. With one height, when the reference point changes its height with $\phi$ by at most `MAX_UNCORRECTED_PIVOT_MOVE_RATIO` (0.01) of the clearance, the sweep gives the plain bank fits and a warning; the error of the plain fit is then small. With a larger change, the bank derivatives are NaN and the result note gives the reason. A warning tells when the move is an extrapolation of more than `MAX_GRID_H_STEP_RATIO` of the clearance; for `height_ref` = `min`, add heights below the lowest height of the grid. With `height_ref` = `ref` the columns are already at constant height of the reference point. With `qc` and `te` on a symmetric wing the reference point changes its height with $\phi$ only a little, so the correction is small. `test_sweep_bank_derivatives_at_constant_pivot_height` in `tests/test_ground_effect.py` checks that the `ref`, `min` and `te` sweeps agree with each other and with `height_derivatives` at the same state.
 
+### Lifting lines: the missing shift of the lift
+
+The numerical lifting lines (`linear` and `nonlinear`) keep the lift of each
+section at its quarter chord. Near the ground, the velocity of the image
+vortices changes along the chord, and the lift of a wing moves aft. One bound
+vortex per strip cannot follow this change. The shift is missing at every
+height, also above the height where the lifting lines give their ground note.
+
+- For a wing alone with a straight, unswept quarter-chord line, $x_\alpha$ and
+  $x_h$ of a lifting line are at the quarter chord. The margin is always zero.
+- With sweep, the change of the span load moves $x_h$. The shift on each section
+  is still missing.
+- A tail moves $x_h$, because the lift of each surface changes in a different way
+  with the height. The shift on each surface is still missing.
+
+The script `validation/lifting_line_ground.py` compares the Irodov margin of the
+solvers.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-irodov:start -->
+:end-before: <!-- lifting-line-irodov:end -->
+:::
+
+The margin of a lifting line is thus not on the safe side. Each lifting-line
+result with $C_{mh}$, $x_h$ or the margin rates these quantities UNRELIABLE (see
+[Height stability of the lifting lines](trust_score.md#height-stability-of-the-lifting-lines)).
+Use the vortex lattice for them.
+
 ### Static checks at trim
 
 First verify straight, level, unbanked flight with balanced forces and
@@ -185,6 +213,7 @@ with $\varepsilon$ the machine epsilon of the solve precision (float32 also for 
 
 - At small gaps and low lift, a real thick section gains less lift than the thin wing of the model. It can also lose lift (suction under the wing) or choke the flow. The thin-wing model cannot show these effects (see [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)). The trust score lowers the rating below fixed values of $h_\text{min}/c$ (see [Trust score](trust_score.md)). A thick wing at low lift gets a lower rating, also with the 3D panel method (see [Thick wing near the ground](trust_score.md#thick-wing-near-the-ground)).
 - The lifting-line solvers are refused near the ground (see [Numerical lifting line](numerical_lifting_line.md)). The classical lifting line has no ground effect.
+- The lifting-line solvers give no usable height stability at any height (see [Lifting lines: the missing shift of the lift](#lifting-lines-the-missing-shift-of-the-lift)).
 - The body rates $p$, $q$, $r$ are quasi-steady, at constant height of the reference point (see [Rotation rates](rotation_rates.md)). A heave rate (a vertical velocity, which tilts the free stream against the ground) and unsteady effects are not modelled; `height_derivatives` has no heave-rate column.
 - The finite differences of the sweep derivatives depend on the grid of the sweep; the end points of the height grid are first order. `height_derivatives` uses central differences with fixed steps at one state.
 - The Irodov margin depends on the moment reference point; it is meaningful only about the centre of gravity.

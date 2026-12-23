@@ -85,6 +85,11 @@ direction = vt.gradient_vjp(
 print(f"d(sum of strip forces)/dalpha = {direction['alpha']}")
 ```
 
+With a lifting line in ground effect, the derivative of `"Cm"` with respect to `"h"`
+has the rating UNRELIABLE, because the solver does not model the shift of the lift
+with the height. `gradients` states the rating in `notes`, and `gradient_vjp` gives a
+`RuntimeWarning`. Use the vortex lattice for this derivative.
+
 ## Planform parameters
 
 `wrt="planform"` gives gradients with respect to the planform parameters of

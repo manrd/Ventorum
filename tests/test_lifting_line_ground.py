@@ -86,6 +86,38 @@ def test_lifting_lines_keep_the_section_lift_at_the_quarter_chord():
     assert min(lattice) > 3.0
 
 
+def test_margin_of_the_lifting_lines_is_not_on_the_safe_side():
+    """The Irodov margin of a lifting line is larger than that of the lattice, also above the height of the note."""
+    rows = measurement.irodov_margins(gaps=(1.2, 2.5), mesh=(8, 4))
+    assert [(row["name"], row["gap"]) for row in rows] == [
+        (name, gap) for name, *_ in measurement.MARGIN_WINGS for gap in (1.2, 2.5)]
+    low, high = measurement.margin_excess(rows)
+    assert low == min(row[solver] - row["vlm"] for row in rows for solver in measurement.SOLVERS)
+    assert 0.01 < low < high < 0.5
+    for row in rows[:2]:  # the straight wing alone
+        assert row["vlm"] < -0.03
+        assert max(abs(row[solver]) for solver in measurement.SOLVERS) < 1e-9
+    swept = rows[2]
+    assert swept["vlm"] < 0.0 < min(swept[solver] for solver in measurement.SOLVERS)
+    table = measurement.margin_table(rows)
+    assert table.count("\n") == len(rows) + 1
+    assert "-0.000" not in table
+
+
+def test_margin_text_needs_the_stated_trend(monkeypatch):
+    """The text of the manual is refused when a lifting line gives the smaller margin."""
+    from validation import document_numbers
+
+    rows = [{"name": "Wing", "gap": 1.5, "vlm": -0.05, "linear": 0.0, "nonlinear": 0.01}]
+    monkeypatch.setattr(measurement, "irodov_margins", lambda: rows)
+    text = document_numbers._lifting_line_irodov()
+    assert "| Wing | 1.5 | -0.050 | 0.000 | 0.010 |" in text
+    assert "0.05 to 0.06 larger" in text
+    rows[0]["linear"] = -0.06
+    with pytest.raises(RuntimeError, match="margin"):
+        document_numbers._lifting_line_irodov()
+
+
 def test_measurement_keeps_the_device_setting():
     """The script solves on the CPU and restores the device."""
     previous = vt.gpu.get_device()

@@ -78,6 +78,7 @@ from ventorum.sensitivity.adjoint import (
     _backend_notes,
     _backward_error,
     _gradient_device,
+    _height_notes,
     _pack_jacobian,
     _production_values,
     _refuse_asymmetric_seed,
@@ -300,6 +301,7 @@ def viscous_gradients(
         decambering, int(max_iter), float(tol), float(relaxation),
     )
     jacobian, notes = _viscous_pass(prep, state, wrt, outputs)
+    notes.extend(_height_notes(prep, outputs, wrt))
     return GradientResult(
         values=_viscous_values(prep, outputs),
         jacobian=jacobian,

@@ -1993,7 +1993,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "drag_rating_lowest for the aerodynamic rows and the lowest overall rating "
                        "including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
                        "and stepped_trust_min (null when no stepped case has lower trust than its base); "
-                       "irodov.notes names each lower-trust step. Two heights closer than "
+                       "irodov.notes names each lower-trust step. The solvers 'linear' and 'nonlinear' do "
+                       "not model the shift of the lift with the height: their Irodov rows are rated "
+                       "UNRELIABLE, and the summary does not include this rating. Use 'vlm' for the margin. "
+                       "Two heights closer than "
                        "1e-6 * c_ref are refused. Fourier solver and wake_alignment 'body' are not allowed.",
         "parameters": {
             "type": "object",
@@ -2034,7 +2037,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "in ground effect at constant height, and the tool also computes the Irodov "
                        "height-pitch margin (irodov, 9 more solves): near the ground the pitch verdict is "
                        "the Irodov margin, because the static margin alone is not the static stability "
-                       "criterion. Every detail level gives the trust rating and the warnings.",
+                       "criterion. The solvers 'linear' and 'nonlinear' do not model the shift of the lift "
+                       "with the height: their Irodov margin is rated UNRELIABLE. Use 'vlm' for it. "
+                       "Every detail level gives the trust rating and the warnings.",
         "parameters": {
             "type": "object",
             "properties": {

@@ -771,7 +771,9 @@ camber line carries it. The compressibility correction
 (`mach > 0`) is supported for the vortex lattice in free air; ground effect and the
 lifting lines refuse it, and the `"mach"` input needs a Mach number in the condition. In
 ground effect `h` is the height of the moment reference point, and the ground plane and
-its images follow the inputs; a ground strike raises as in `analyze`.
+its images follow the inputs; a ground strike raises as in `analyze`. The derivative
+of `"Cm"` with respect to `"h"` of a lifting line has the rating UNRELIABLE (see
+[Height stability of the lifting lines](trust_score.md#height-stability-of-the-lifting-lines)).
 
 The forward check and the backward-error check below describe the inviscid gradients.
 The V1 viscous coupling path has its own checks: the forward output difference (limits
