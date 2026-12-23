@@ -565,16 +565,12 @@ def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
 
 def _level_key(aircraft: Aircraft, settings: SolverSettings, n_level: int) -> tuple:
     """Key of the mesh that a level gives (two levels with the same key give the same mesh)."""
-    from ventorum.geometry.lattice import resolve_spacing
+    from ventorum.geometry.lattice import _aircraft_spacings
     from ventorum.solvers.factory import resolve_solver_type
 
     canonical = resolve_solver_type(settings.solver_type)
     collocation = "vlm" if canonical == "vlm" else "llt"
-    spacings = tuple(
-        resolve_spacing(s.spacing if s.spacing is not None else settings.spacing, s, collocation)
-        for s in aircraft.surfaces
-    )
-    return (int(n_level), spacings)
+    return (int(n_level), tuple(_aircraft_spacings(aircraft, settings, collocation).names))
 
 
 def _mesh_stats(

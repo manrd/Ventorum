@@ -725,7 +725,7 @@ def check_gradients(
         collocation = "vlm" if canonical == "vlm" else "llt"
         base_geom = PF.build_planform(ac, st, collocation)
         mirror_auto = set(base_geom.mirror_ref_auto)
-        base_snap = {n: (list(tr.snap_sec), tr.n_sp, tr.spacing)
+        base_snap = {n: (list(tr.snap_sec), tr.n_sp, _spacing_choice(tr.spacing))
                      for n, tr in base_geom.surfaces.items()}
         for tgt in _planform_targets(ac2, c_ref):
             if tgt.get("skip"):
@@ -1064,6 +1064,11 @@ def _planform_targets(ac: Any, c_ref: float) -> list:
     return out
 
 
+def _spacing_choice(name: str) -> str:
+    """Return the spacing rule of a name without the angles of a matched joint, which follow the spans."""
+    return name.partition("(")[0]
+
+
 def _planform_topology_jumps(ac: Any, st: Any, collocation: str, base_geom: Any,
                              base_snap: dict, tgt: dict) -> bool:
     """Return True when the mesh stations jump within the difference step.
@@ -1091,7 +1096,7 @@ def _planform_topology_jumps(ac: Any, st: Any, collocation: str, base_geom: Any,
         for name, (snap, n_sp, spacing) in base_snap.items():
             tr = geom.surfaces[name]
             if (list(tr.snap_sec) != list(snap) or tr.n_sp != n_sp
-                    or tr.spacing != spacing):
+                    or _spacing_choice(tr.spacing) != spacing):
                 return True
     return False
 

@@ -33,16 +33,16 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 <!-- span-convergence:end -->
 
 <!-- joint-widths:start -->
-| spacing of the middle part | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |
+| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |
 | --- | --- | --- | --- | --- | --- |
-| `auto` | 8 | 10.2 | -1.93 % | -5.96 % | -2.57 % |
-| `auto` | 16 | 20.4 | -3.83 % | -19.42 % | -4.12 % |
-| `auto` | 32 | 40.7 | -4.68 % | -18.77 % | -5.01 % |
-| `auto` | 80 | 101.9 | -4.29 % | -12.99 % | -4.59 % |
-| `uniform` | 8 | 1.6 | -0.21 % | +0.54 % | -0.24 % |
-| `uniform` | 16 | 1.6 | -0.11 % | +0.26 % | -0.13 % |
-| `uniform` | 32 | 1.6 | -0.06 % | +0.13 % | -0.07 % |
-| `uniform` | 80 | 1.6 | -0.03 % | +0.05 % | -0.03 % |
+| `half-cosine` | 8 | 10.2 | -1.933 % | -5.961 % | -2.566 % |
+| `half-cosine` | 16 | 20.4 | -3.830 % | -19.424 % | -4.115 % |
+| `half-cosine` | 32 | 40.7 | -4.677 % | -18.775 % | -5.006 % |
+| `half-cosine` | 80 | 101.9 | -4.290 % | -12.992 % | -4.591 % |
+| `auto` | 8 | 1.0 | +0.065 % | -0.170 % | +0.069 % |
+| `auto` | 16 | 1.0 | +0.016 % | -0.039 % | +0.017 % |
+| `auto` | 32 | 1.0 | +0.004 % | -0.010 % | +0.004 % |
+| `auto` | 80 | 1.0 | +0.001 % | -0.001 % | +0.001 % |
 <!-- joint-widths:end -->
 
 <!-- panel2d-reynolds:start -->

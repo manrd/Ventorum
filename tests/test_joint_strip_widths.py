@@ -1,12 +1,14 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Mesh warning of surfaces that meet with strips of very different width.
 
-The automatic spacing makes narrow strips at each tip, also where another
+The half-cosine spacing makes narrow strips at each tip, also where another
 surface starts there. The wide first strip of the other surface then meets a
 strip that is up to about 100 times narrower. The leg of each strip has the
 core radius of its own strip, so the two legs at the common edge do not cancel
 at the control points of the narrow strips, and the lift is too low. The
 lattice gives a mesh warning, and each solver puts it into its trust notes.
+The automatic spacing gives the strips at a joint one width
+(``tests/test_joint_spacing.py``), so these cases set the spacing.
 """
 
 from __future__ import annotations
@@ -43,14 +45,14 @@ def _one_wing(**kw):
     return _aircraft(_surface("wing", SEMI_SPAN, **kw))
 
 
-def _three_parts(inner_span=1.5, **inner):
-    outer = _surface("outer", SEMI_SPAN - inner_span, y=inner_span, symmetric=False)
-    return _aircraft(_surface("inner", inner_span, **inner), outer, outer.mirrored())
+def _three_parts(inner="half-cosine", outer="half-cosine"):
+    part = _surface("outer", 1.5, y=1.5, symmetric=False, spacing=outer)
+    return _aircraft(_surface("inner", 1.5, spacing=inner), part, part.mirrored())
 
 
 def _t_tail():
-    fin = _surface("fin", 1.5, symmetric=False, dihedral=math.radians(90.0))
-    return _aircraft(fin, _surface("tail", 1.5, z=1.5))
+    fin = _surface("fin", 1.5, symmetric=False, dihedral=math.radians(90.0), spacing="half-cosine")
+    return _aircraft(fin, _surface("tail", 1.5, z=1.5, spacing="half-cosine"))
 
 
 def _solve(aircraft, solver="vlm", n_panels=16, **kw):
@@ -68,7 +70,7 @@ def _notes(result):
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
-def test_the_default_spacing_of_a_wing_in_parts_gives_the_note(solver):
+def test_narrow_strips_at_the_joint_give_the_note(solver):
     """One note names the two surfaces, the two widths and their ratio. It is also a run-time warning."""
     with pytest.warns(RuntimeWarning, match=NOTE):
         result = _solve(_three_parts(), solver)
@@ -99,7 +101,7 @@ def test_the_fin_of_a_t_tail_meets_the_root_edge_of_the_tail():
 
 def test_surfaces_with_similar_strips_give_no_note():
     half = _surface("half", SEMI_SPAN, symmetric=False)
-    cases = [_one_wing(), _three_parts(spacing="uniform"), _aircraft(half, half.mirrored())]
+    cases = [_one_wing(), _three_parts("uniform"), _three_parts("auto", "auto"), _aircraft(half, half.mirrored())]
     for aircraft in cases:
         assert not _notes(_quiet(aircraft))
 
@@ -152,7 +154,7 @@ def test_the_statements_of_the_note():
         parts = _quiet(_three_parts(), n_panels=count).totals
         assert -0.06 < parts.CL / one.CL - 1.0 < -0.03
         assert parts.CDi / parts.CL**2 < 0.9 * factor
-        even = _quiet(_three_parts(spacing="uniform"), n_panels=count).totals
+        even = _quiet(_three_parts("uniform"), n_panels=count).totals
         assert even.CL == pytest.approx(one.CL, rel=2e-3)
         assert even.CDi / even.CL**2 == pytest.approx(factor, rel=5e-3)
 

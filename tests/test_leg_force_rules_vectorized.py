@@ -127,13 +127,17 @@ def test_vectorized_join_search_matches_scalar_loop(case, n_chord):
 
 
 def _winglet_with_gap(gap: float):
-    """Build a wing and its two winglets shifted outward in y by *gap* [m]."""
+    """Build a wing and its two winglets shifted outward in y by *gap* [m].
+
+    The spacing sets the strip widths at the joint, and so the join tolerance.
+    """
     winglet = {"name": "WL", "ref_point_m": [0.3, 0.0, 0.0], "surfaces": [
         {"name": "wing", "span_m": 10.0, "chord_m": 1.0},
         {"name": "winglet", "semi_span_m": 0.8, "chord_m": 1.0, "dihedral_deg": 90.0, "symmetric": False,
          "mirror": True, "position_m": [0.0, 5.0 + gap, 0.0]}]}
     return build_lattice(build_aircraft_from_spec(aircraft=winglet),
-                         vt.SolverSettings(n_panels=12, n_chord=1, use_symmetry=False), n_chord=1, collocation="vlm")
+                         vt.SolverSettings(n_panels=12, n_chord=1, use_symmetry=False, spacing="half-cosine"),
+                         n_chord=1, collocation="vlm")
 
 
 def test_join_measure_uses_the_full_join_tolerance():

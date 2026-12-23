@@ -19,10 +19,13 @@ has no such artifact, and ``"auto"`` uses it for planar wings.
 The rules are ``"auto"`` (the default, see
 :func:`ventorum.geometry.lattice.resolve_spacing`), ``"cosine"``,
 ``"half-cosine"``, ``"root-cosine"``, ``"uniform"`` and ``"power"``.
+Where the ends of surfaces meet, ``"auto"`` uses a part of the cosine map
+(:func:`_arc_spacing`) that gives the strips at the joint one width.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -176,6 +179,85 @@ def power_spacing(
     if not np.all(np.diff(y_frac_edges) > 0.0):
         raise ValueError(f"power={power!r} [-] collapses the n_panels={n_panels} grid.")
     return y_frac_edges, y_frac_mids
+
+
+def _arc_name(start: float, end: float) -> str:
+    """Return the internal spacing name of a part of the cosine map between two angles [rad].
+
+    The name goes through the functions that take a spacing name. The input
+    checks refuse it, so a user cannot give it. See :func:`_arc_spacing`.
+    """
+    return "uniform" if end - start < 1e-6 else f"arc({float(start)!r},{float(end)!r})"
+
+
+def _arc_angles(method: str) -> tuple[float, float] | None:
+    """Return the two angles [rad] of a name of :func:`_arc_name`, or None for another spacing name."""
+    if not method.startswith("arc("):
+        return None
+    start, end = method[4:-1].split(",")
+    return float(start), float(end)
+
+
+def _arc_spacing(n_panels: int, start: Any, end: Any, xp: Any = np) -> tuple:
+    """Return the edges and control stations [-] of a part of the cosine map between two angles [rad].
+
+    The span fraction at the parameter ``t`` is ``(sin(q) - sin(start)) /
+    (sin(end) - sin(start))`` with ``q = start + t (end - start)``. An angle
+    of -pi/2 at the root or pi/2 at the tip gives the narrow strips of the
+    cosine rules there, and an angle of zero gives none. So the family
+    contains ``"cosine"`` (-pi/2, pi/2), ``"half-cosine"`` (0, pi/2),
+    ``"root-cosine"`` (-pi/2, 0) and, in the limit of equal angles,
+    ``"uniform"``. The products below have no difference of two sines, so
+    a small range of angles keeps its digits. Use numpy or torch for *xp*.
+    """
+    half = 0.5 * (end - start)
+    t = np.linspace(0.0, 1.0, n_panels + 1), _param_mids(n_panels)
+    if xp is not np:
+        t = tuple(half.new_tensor(v) for v in t)
+    scale = xp.cos(start + half) * xp.sin(half)
+    return tuple(xp.cos(start + half * v) * xp.sin(half * v) / scale for v in t)
+
+
+def _end_strip_fraction(n_panels: int, near: float, far: float) -> float:
+    """Return the width of the end strip of :func:`_arc_spacing` as a fraction of the span [-].
+
+    *near* and *far* are the clustering angles [rad] at this end and at the
+    other end, from 0 (no narrow strips) to pi/2 (cosine).
+    """
+    half = 0.5 * (near + far)
+    if half == 0.0:
+        return 1.0 / n_panels
+    return (math.cos(near - half / n_panels) * math.sin(half / n_panels)
+            / (math.cos(near - half) * math.sin(half)))
+
+
+def _end_strip_slopes(n_panels: int, near: float, far: float) -> tuple[float, float]:
+    """Return the derivatives of :func:`_end_strip_fraction` with respect to *near* and *far* [1/rad]."""
+    half = 0.5 * (near + far)
+    if half < 1e-6:
+        return 0.0, 0.0  # Even strips: the width has a maximum there.
+    cut = half / n_panels
+    both = 0.5 * (1.0 / (n_panels * math.tan(cut)) - 1.0 / math.tan(half))
+    first, last = math.tan(near - cut), math.tan(near - half)
+    width = _end_strip_fraction(n_panels, near, far)
+    return (width * (both - first * (1.0 - 0.5 / n_panels) + 0.5 * last),
+            width * (both + 0.5 * first / n_panels - 0.5 * last))
+
+
+def _end_strip_angle(n_panels: int, fraction: float, far: float) -> float:
+    """Return the clustering angle [rad] that gives the end strip the width *fraction* [-] of the span.
+
+    The width falls when the angle increases. A width outside the range of
+    the family gives the nearest limit, 0 or pi/2.
+    """
+    from scipy.optimize import brentq
+
+    if _end_strip_fraction(n_panels, 0.0, far) <= fraction:
+        return 0.0
+    if _end_strip_fraction(n_panels, 0.5 * math.pi, far) >= fraction:
+        return 0.5 * math.pi
+    return brentq(lambda angle: _end_strip_fraction(n_panels, angle, far) - fraction,
+                  0.0, 0.5 * math.pi, xtol=1e-15, rtol=8.9e-16)
 
 
 def determine_optimal_spacing(
@@ -369,6 +451,10 @@ def get_spacing(
         return uniform_spacing(n_panels)
     if m in ("power", "stretched"):
         return power_spacing(n_panels, power=1.4, clustering="tip")
+    arc = _arc_angles(m)
+    if arc is not None:
+        _check_count("n_panels", n_panels)
+        return _arc_spacing(n_panels, *arc)
     raise ValueError(
         f"Unknown spacing method: {method!r}. Options: 'auto', 'cosine', 'half-cosine', 'root-cosine', 'uniform', 'power'."
     )

@@ -219,7 +219,7 @@ def build_case(
         If a surface cannot be mapped exactly (names the surface and
         the field).
     """
-    from ventorum.geometry.lattice import resolve_spacing, surface_edge_geometry
+    from ventorum.geometry.lattice import _aircraft_spacings, resolve_spacing, surface_edge_geometry
 
     settings = settings or SolverSettings()
     ac = aircraft.clone()
@@ -249,6 +249,7 @@ def build_case(
     ]
 
     components = _component_indices(list(ac.surfaces))
+    matched = _aircraft_spacings(ac, settings, "vlm").names
     n_surfaces = 0
     n_strips = 0
     n_vortices = 0
@@ -302,6 +303,9 @@ def build_case(
         )
         if spacing_key not in SPACING_MAP:
             raise ValueError(f"[{name}] spacing={spacing_key!r} has no AVL mapping.")
+        if matched[s_idx] != spacing_key:
+            notes.append(f"[{name}] Ventorum gives the strips at a joint of surfaces one width. "
+                         f"The AVL mesh keeps the {spacing_key} spacing of this surface.")
         if spacing_key == "power":
             notes.append(f"[{name}] Ventorum 'power' spacing mapped to AVL -2.0.")
         s_space = SPACING_MAP[spacing_key]

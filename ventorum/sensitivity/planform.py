@@ -9,7 +9,10 @@ through this port (reverse mode), not by finite differences.
 The mesh topology stays fixed: the panel count, the spacing choice, the section-break
 and control-break assignment of each snapped edge, the section order and the mirror
 structure do not change. The spanwise stations move with the parameters (a snapped
-edge tracks the span fraction of its section); their count does not change.
+edge tracks the span fraction of its section); their count does not change. Where
+surfaces meet at their ends, the automatic spacing gives their strips one width
+(:func:`ventorum.geometry.lattice._aircraft_spacings`), so the stations of one surface
+also move with the span of the other one. The end that sets this width stays the same.
 
 References
 ----------
@@ -139,6 +142,9 @@ class PlanformGeometry:
         spacing edge at the base point.
     notes : list of str
         Result notes about the planform topology.
+    joints : _JointSpacing or None
+        Spacing angles of the surfaces that meet at their ends
+        (:func:`ventorum.geometry.lattice._aircraft_spacings`).
     """
 
     surfaces: dict = field(default_factory=dict)
@@ -150,6 +156,7 @@ class PlanformGeometry:
     mirror_ref_auto: list = field(default_factory=list)
     coincident: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    joints: Any = None
 
 
 @dataclass
@@ -204,7 +211,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
     """
     from ventorum.geometry.deformation import undeformed_nodes
     from ventorum.geometry.discretization import compute_surface_n_panels
-    from ventorum.geometry.lattice import _root_on_plane, _surface_mesh_eta, resolve_spacing, root_axis_pairs
+    from ventorum.geometry.lattice import _aircraft_spacings, _root_on_plane, _surface_mesh_eta, root_axis_pairs
 
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation {collocation!r}; use 'vlm' or 'llt'.")
@@ -233,7 +240,8 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
             "A change of one copy alone breaks the mirror pair, so the production reference "
             "values change and the production output jumps: finite differences of one copy "
             "do not converge to this gradient. Set explicit reference values to remove the jump.")
-    for surf, paired in zip(aircraft.surfaces, root_axis_pairs(aircraft)):
+    geom.joints = _aircraft_spacings(aircraft, settings, collocation)
+    for surf, paired, spacing in zip(aircraft.surfaces, root_axis_pairs(aircraft), geom.joints.names):
         tr = SurfaceTrace()
         tr.name = surf.name
         tr.is_symmetric = bool(surf.is_symmetric)
@@ -245,10 +253,8 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
         else:
             n_sp = surf.n_panels if surf.n_panels is not None else settings.n_panels
         tr.n_sp = int(n_sp)
-        spacing = resolve_spacing(
-            surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
         tr.spacing = str(spacing)
-        eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi)
+        eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi, spacing=spacing)
         smooth = collocation == "vlm" and settings.n_chord != 1
         edges, mids, snap, snap_moved, tr.fixed = _eta_trace(surf, tr.n_sp, tr.spacing, smooth)
         if edges.shape != eta_e.shape or float(np.max(np.abs(edges - eta_e))) != 0.0:
@@ -412,12 +418,103 @@ def _surface_params_torch(tr: SurfaceTrace, device: Any, dtype: Any,
     return p
 
 
-def _eta_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> Any:
-    """Return the torch edge stations of one surface (snapped edges track y_frac)."""
+def _joint_angles_torch(geom: PlanformGeometry, params: dict) -> dict:
+    """Return the two spacing angles [rad] of each surface with a matched joint, as torch functions.
+
+    The angles solve the width conditions of
+    :func:`ventorum.geometry.lattice._match_strips`: at each joint the width
+    of an end is the width of the narrowest end [m]. The value is the solved
+    one. The derivative comes from the residual of these conditions at the
+    current spans and the frozen inverse of its matrix (implicit function
+    theorem). An end without narrow strips and an end at the limit pi/2 keep
+    their angle.
+    """
+    import torch
+
+    from ventorum.geometry.discretization import _end_strip_fraction, _end_strip_slopes
+
+    state = geom.joints
+    if state is None or not state.groups:
+        return {}
+    free = [end for group in state.groups for end in group
+            if state.angles[end[0]] is not None and 0.0 < state.angles[end[0]][end[1]] < 0.5 * np.pi]
+    if not free:
+        return {}
+
+    def fraction(end: tuple) -> float:
+        i, e = end
+        if state.angles[i] is None:
+            return state.fixed[end]
+        return _end_strip_fraction(state.counts[i], state.angles[i][e], state.angles[i][1 - e])
+
+    def rate(end: tuple) -> Any:
+        i, e = end
+        tr, p = geom.surfaces[geom.order[i]], params[geom.order[i]]
+        if not tr.has_z:
+            return p["semi_span"]
+        a, b = (0, 1) if e == 0 else (-2, -1)
+        sec = p["sec"]
+        rise = (sec[b]["z_le"] - sec[a]["z_le"]) / (sec[b]["y_frac"] - sec[a]["y_frac"])
+        return torch.sqrt(p["semi_span"] ** 2 + rise ** 2)
+
+    matrix = np.zeros((len(free), len(free)))
+    residual = []
+    for row, end in enumerate(free):
+        group = next(g for g in state.groups if end in g)
+        narrow = min((e for e in group if e not in free), key=lambda e: state.rates[e] * fraction(e), default=None)
+        if narrow is None:
+            return {}
+        for sign, (i, e) in ((1.0, end), (-1.0, narrow)):
+            if state.angles[i] is None:
+                continue
+            near, far = _end_strip_slopes(state.counts[i], state.angles[i][e], state.angles[i][1 - e])
+            for key, slope in (((i, e), near), ((i, 1 - e), far)):
+                if key in free:
+                    matrix[row, free.index(key)] += sign * state.rates[i, e] * slope
+        residual.append(rate(end) * fraction(end) - rate(narrow) * fraction(narrow))
+    residual = torch.stack(residual)
+    step = -torch.linalg.solve(residual.new_tensor(matrix), residual)
+    step = step - step.detach()
+    out = {}
+    for i in {i for i, _ in free}:
+        angles = [residual.new_tensor(a) for a in state.angles[i]]
+        for e in (0, 1):
+            if (i, e) in free:
+                angles[e] = angles[e] + step[free.index((i, e))]
+        out[geom.order[i]] = (-angles[0], angles[1])
+    return out
+
+
+def _arc_shift(tr: SurfaceTrace, arc: tuple) -> tuple:
+    """Return the changes of the edges and of the control stations [-] with the spacing angles (zero in value).
+
+    An edge that the builder moved to a section or a control limit does not
+    follow the spacing. The control station next to it is a mean of edges:
+    its flag is False.
+    """
+    import torch
+
+    from ventorum.geometry.discretization import _arc_angles, _arc_spacing
+
+    parts = _arc_spacing(tr.n_sp, *arc, xp=torch)
+    plain = _arc_spacing(tr.n_sp, *_arc_angles(tr.spacing))
+    kept = [np.abs(base - value) < 1e-12 for base, value in zip((tr.eta_base, tr.mid_base), plain)]
+    keep_edges = kept[0] & np.array([s is None for s in tr.snap_sec])
+    edges = (parts[0] - parts[0].detach()) * parts[0].new_tensor(keep_edges.astype(float))
+    return edges, parts[1] - parts[1].detach(), kept[1]
+
+
+def _eta_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any, arc: tuple | None = None) -> Any:
+    """Return the torch edge stations of one surface (snapped edges track y_frac).
+
+    *arc* holds the spacing angles [rad] of a surface with a matched joint.
+    """
     import torch
 
     eta = torch.as_tensor(np.ascontiguousarray(tr.eta_base), dtype=dtype,
                           device=torch.device(device)).clone()
+    if arc is not None and tr.fixed is None:
+        eta = eta + _arc_shift(tr, arc)[0]
     if any(s is not None for s in tr.snap_sec):
         yf_base = torch.as_tensor(np.array([sb["y_frac"] for sb in tr.sec_base]),
                                   dtype=dtype, device=torch.device(device))
@@ -428,14 +525,14 @@ def _eta_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> Any:
                 step = torch.zeros_like(eta)
                 step[i] = shift[sec_idx]
                 eta = eta + step
-        if tr.fixed is not None:
-            from ventorum.geometry.lattice import _smooth_stations
+    if tr.fixed is not None and (arc is not None or any(s is not None for s in tr.snap_sec)):
+        from ventorum.geometry.lattice import _smooth_stations
 
-            eta, _ = _smooth_stations(eta, tr.fixed, tr.spacing, torch)
+        eta, _ = _smooth_stations(eta, tr.fixed, tr.spacing, torch, arc)
     return eta
 
 
-def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tuple:
+def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any, arc: tuple | None = None) -> tuple:
     """Return (le, te, eta) of the defining half of one surface (torch port).
 
     Parameters
@@ -448,6 +545,9 @@ def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tupl
         Torch device.
     dtype : torch.dtype
         Torch dtype.
+    arc : tuple or None
+        Spacing angles [rad] of a surface with a matched joint
+        (:func:`_joint_angles_torch`).
 
     Returns
     -------
@@ -458,7 +558,7 @@ def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tupl
 
     require_torch()
     dev = torch.device(device)
-    eta = _eta_torch(tr, p, device, dtype)
+    eta = _eta_torch(tr, p, device, dtype, arc)
     fr = torch.stack([d["y_frac"] for d in p["sec"]])
     b = p["semi_span"]
     sweep = p["sweep_le"]
@@ -541,19 +641,20 @@ def planform_tensors(geom: PlanformGeometry, device: Any, dtype: Any,
     require_torch()
     out = PlanformTensors()
     for name in geom.order:
-        tr = geom.surfaces[name]
-        p = _surface_params_torch(tr, device, dtype, differentiable)
-        out.params[name] = p
-        le, te, eta = edge_nodes_torch(tr, p, device, dtype)
+        out.params[name] = _surface_params_torch(geom.surfaces[name], device, dtype, differentiable)
+    arcs = _joint_angles_torch(geom, out.params)
+    for name in geom.order:
+        tr, p, arc = geom.surfaces[name], out.params[name], arcs.get(name)
+        le, te, eta = edge_nodes_torch(tr, p, device, dtype, arc)
         out.nodes[name] = {"le": le, "te": te, "eta": eta}
         means_sec = means_at[1] if means_at is not None and means_at[0] == name else None
-        out.strips[name] = _strip_tensors_with_consts(tr, p, eta, device, dtype, means_sec)
+        out.strips[name] = _strip_tensors_with_consts(tr, p, eta, device, dtype, means_sec, arc)
     out.refs = _auto_refs_torch(geom, out.params, device, dtype)
     return out
 
 
-def _strip_tensors_with_consts(tr: SurfaceTrace, p: dict, eta: Any,
-                               device: Any, dtype: Any, means_sec: int | None = None) -> dict:
+def _strip_tensors_with_consts(tr: SurfaceTrace, p: dict, eta: Any, device: Any, dtype: Any,
+                               means_sec: int | None = None, arc: tuple | None = None) -> dict:
     """Return the defining-half strip tensors with frozen non-planform properties.
 
     The control station of a strip next to a moved snapped edge is the mean
@@ -570,6 +671,9 @@ def _strip_tensors_with_consts(tr: SurfaceTrace, p: dict, eta: Any,
     n_r = tr.n_sp
     base = torch.as_tensor(np.ascontiguousarray(tr.mid_base), dtype=dtype, device=dev)
     means = 0.5 * (eta[:-1] + eta[1:])
+    if arc is not None and tr.fixed is None:
+        _, shift, plain = _arc_shift(tr, arc)
+        base = base + torch.where(torch.as_tensor(plain, device=dev), shift, means - means.detach())
     use_means = [False] * n_r
     for i, sec_idx in enumerate(tr.snap_sec):
         if sec_idx is None:
@@ -580,10 +684,10 @@ def _strip_tensors_with_consts(tr: SurfaceTrace, p: dict, eta: Any,
                     use_means[k] = True
     mask = torch.as_tensor(np.array(use_means, dtype=bool), device=dev)
     mid = torch.where(mask, means, base)
-    if tr.fixed is not None and any(s is not None for s in tr.snap_sec):
+    if tr.fixed is not None and (arc is not None or any(s is not None for s in tr.snap_sec)):
         from ventorum.geometry.lattice import _smooth_stations
 
-        _, mid = _smooth_stations(eta, tr.fixed, tr.spacing, torch)
+        _, mid = _smooth_stations(eta, tr.fixed, tr.spacing, torch, arc)
     span = torch.clamp_min(eta[1:] - eta[:-1], 1e-300)
     frac = (mid - eta[:-1]) / span
     fr = torch.stack([d["y_frac"] for d in p["sec"]])

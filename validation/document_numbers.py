@@ -202,8 +202,8 @@ def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
 
     The wing has the chord 1 m and the semi-span 3 m. It is one surface when
     *spacing* is None. Otherwise it has three parts that meet at half of the
-    semi-span, with *count* strips on each part of one side. *spacing* is the
-    spacing of the middle part, and the outer parts use the automatic spacing.
+    semi-span, with *count* strips on each part of one side and the spacing
+    *spacing* on all parts.
     """
     def part(name: str, semi_span: float, **options) -> vt.LiftingSurface:
         return vt.LiftingSurface(name=name, semi_span=semi_span, **options,
@@ -213,12 +213,12 @@ def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
         surfaces = [part("wing", 3.0)]
     else:
         outer = part("outer", 1.5, position=np.array([0.0, 1.5, 0.0]), is_symmetric=False)
-        surfaces = [part("middle", 1.5, spacing=spacing), outer, outer.mirrored()]
+        surfaces = [part("middle", 1.5), outer, outer.mirrored()]
     aircraft = vt.Aircraft(surfaces=surfaces, S_ref=6.0, b_ref=6.0, c_ref=1.0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         result = vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0)),
-                            vt.SolverSettings(solver_type=solver, n_panels=count, n_chord=4))
+                            vt.SolverSettings(solver_type=solver, n_panels=count, n_chord=4, spacing=spacing or "auto"))
     totals = result.totals
     return totals.CL, totals.CDi / totals.CL**2, result.details["lattice"]
 
@@ -226,15 +226,15 @@ def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
 def _joint_widths() -> str:
     """Compare a wing in three parts with the same wing as one surface [%]."""
     lattice, line = _wing_parts(None, 160, "vlm"), _wing_parts(None, 160, "linear")
-    rows = ["| spacing of the middle part | strips on each part | width ratio at the joint | $C_L$, lattice "
+    rows = ["| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice "
             "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
-    for spacing in ("auto", "uniform"):
+    for spacing in ("half-cosine", "auto"):
         for count in (8, 16, 32, 80):
             lift, drag, mesh = _wing_parts(spacing, count, "vlm")
             middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
             values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
             rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
-                        + " | ".join(f"{100.0 * (value - 1.0):+.2f} %" for value in values) + " |")
+                        + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in values) + " |")
     return "\n".join(rows)
 
 

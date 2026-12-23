@@ -192,6 +192,7 @@ def test_discretize_aircraft_surfaces_with_proportional_and_auto():
         semi_span=0.5,
         dihedral=np.radians(-35.0),
         is_symmetric=True,
+        position=np.array([5.0, 0.0, 0.0]),  # behind the wing: roots on one line would join
     )
     ac = vt.Aircraft(surfaces=[main_wing, v_tail])
     settings = vt.SolverSettings(

@@ -3093,11 +3093,10 @@ def lattice_convergence_notes(
     if not lifting_line and folds["junction"] > WINGLET_KINK_NOTE_DEG:
         notes.append(
             f"Joined surfaces with a fold of {folds['junction']:.0f} deg (a winglet or a fin on a tip): the "
-            "near-field loads converge slowly with the spanwise panel count. In a measured case (a wing with "
-            "90 deg winglets, automatic spacing) CL was not monotone with the panel count and the sideslip "
-            "rolling moment Cl drifted; without the force on the chordwise legs at the junction the loads "
-            "converged. Compare two spanwise panel counts, or uniform spacing, before you use the lateral "
-            "values."
+            "near-field lateral loads converge slowly with the spanwise panel count. In a measured case (a wing "
+            "with 90 deg winglets and narrow strips at the junction) CL was not monotone with the panel count "
+            "and the sideslip rolling moment Cl drifted; without the force on the chordwise legs at the junction "
+            "the loads converged. Compare two spanwise panel counts before you use the lateral values."
         )
     if folds["root"] > DIHEDRAL_BREAK_NOTE_DEG:
         notes.append(

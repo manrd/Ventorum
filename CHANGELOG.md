@@ -254,12 +254,9 @@ a minor version can change a public interface.
 
 - The lattice solvers give a mesh warning, which is also a trust note without
   a penalty, when the strips of two joined surfaces differ in width by more
-  than a factor of 4 at their common edge. The automatic spacing makes such a
-  joint at each tip that joins another surface: with the default settings, a
-  rectangular wing in three parts has about 4 % less lift than the same wing
-  as one surface, and the trust score gave no note. The theory manual explains
-  the error, and the user manual says how to set the strips. Results do not
-  change.
+  than a factor of 4 at their common edge. This can occur with an explicit
+  spacing or with very different strip counts. The theory manual explains the
+  error.
 - The adjoint gradients of the V1 viscous coupling (`gradients` with
   `coupling="v1"`) also cover a vortex lattice with fixed control points
   (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
@@ -674,6 +671,20 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The automatic spanwise spacing makes no narrow strips at the root or the tip
+  of a surface that meets another surface there, and it gives all surfaces at
+  one joint the same strip width. Before, a tip kept its narrow strips where
+  another surface started, and the step of the strip width gave wrong loads
+  that did not converge: with the default settings a rectangular wing in three
+  parts had about 4 % less lift and 20 % less induced drag than the same wing
+  as one surface. The results of the vortex lattice and of the numerical
+  lifting lines change for wings in parts, wings with winglets, T-tails, fins
+  on a tail and other joined surfaces with the automatic spacing. A surface
+  with an explicit spacing, a single surface and surfaces that do not meet
+  keep their results bit for bit. Node displacements that were made for the
+  old strips of a joined surface no longer fit the mesh: make them again with
+  `undeformed_nodes`. The planform gradients include the motion of the strips
+  with the spans of the neighbours. The 3D panel method does not change.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
