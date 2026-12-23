@@ -36,7 +36,8 @@ surface pressure of the bodies. The lattice solvers need a surface, so the
 runner uses the isolated slender-body loads of each body
 (``ventorum.bodies.isolated_loads``). These are for free air: a result with a
 height is "refused". A drag is "refused" with each solver. The report names
-the method.
+the method. A closed body has no lift in free air, so the ``CL`` abscissa
+cannot select its angle of attack.
 
 With ``panel3d`` the drag has no profile drag: ``CD`` is ``CDi`` and has this
 mark. This solver reads the section shape (``shape``) and not the section data
@@ -102,6 +103,8 @@ def table(header, rows):
 NOT_REACHED = "not reached"
 #: Start of the error text of a result that the solver does not give.
 REFUSED = "refused"
+#: Largest range [-] of the total lift coefficient over the alpha sweep of a body without lift (round-off).
+CONSTANT_CL = 1e-9
 #: Coefficients of the loads of a component (each solver with bodies gives them).
 COMPONENT_LOADS = ("CL", "CY", "Cl", "Cm", "Cn")
 
@@ -133,6 +136,9 @@ def refusal(case, result, solver):
         if drag and result.component != "total":
             return ("the solver `panel3d` gives only the near-field pressure drag of a component, "
                     "and this does not compare with the drag of the result")
+        if bodies_alone and case.h_m is None and result.h_m is None and (result.CL is not None or result.slope_of):
+            # Potential flow without circulation: the lift that the solver gives is the error of its mesh.
+            return "a body alone has no lift in potential flow in free air, so a lift coefficient gives no angle of attack"
         return ""
     if drag and result.component != "surfaces":
         return f"the slender-body loads of the solver `{solver}` have no drag"
@@ -262,7 +268,8 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
     height is not > 0 are left out. A plain quantity is evaluated with the
     mesh of the sweep; a derivative uses one mesh for its own cases.
     Returns ``(alpha_deg, value, note)``. Raises ``NotReached`` when the
-    target is outside the CL range of the sweep (no extrapolation). When
+    target is outside the CL range of the sweep (no extrapolation), and
+    ``ValueError`` when a body alone has the same lift at each angle. When
     ``panel3d`` refuses each angle, its error goes to the caller.
     """
     if h_point is None:
@@ -278,6 +285,9 @@ def value_at_cl(case, result, aircraft, settings, cl_target, h_point):
     alpha_deg, (cl_lo, cl_hi), sweep_settings = alpha_for_cl(
         aircraft, cl_target, case.beta_deg, make_sweep, settings, alpha_grid_deg=grid, solve=solve_case
     )
+    if not aircraft.surfaces and cl_hi - cl_lo <= CONSTANT_CL:
+        raise ValueError("the body has the same total lift coefficient at each angle of the alpha sweep, "
+                         "so a lift coefficient gives no angle of attack")
     if grid and np.isnan(cl_lo) and resolve_solver_type(settings.solver_type) == "panel3d":
         # The sweep leaves out an angle that the solver refuses. Here it refused all of them: show its error.
         solve_case(aircraft.clone(), condition=make_sweep(grid[0], case.beta_deg), settings=sweep_settings)

@@ -413,3 +413,18 @@ def test_result_that_the_method_of_a_body_alone_does_not_give_is_refused(tmp_pat
     (line,) = [ln for ln in text.splitlines() if ln.startswith("Not compared: ")]
     assert reason in line
     assert ("\nMethod: " in text) == (solver != "fourier")
+
+
+@pytest.mark.parametrize(("solver", "status"), [("vlm", "error"), ("panel3d", "refused")])
+def test_lift_coefficient_of_a_closed_body_alone_gives_no_angle(tmp_path, runner, solver, status):
+    """A closed body alone has no lift at any angle, so ``CL`` cannot select an angle of attack.
+
+    Regression: the runner took the first angle of the sweep, or an angle from the mesh error of the panel solver.
+    """
+    case = _case(tmp_path, [_body(base=0.0)], [_result("Cm", alpha=None, CL=[0.0]),
+                                               _result("Cm", alpha=None, slope_of="CL", CL_range=[0.0, 0.1])],
+                 references=REFERENCES)
+    text, counted = runner.build_report(tmp_path, [case], [], [], solver)
+    assert text.count(f"| {status} | - | n/a |") == 2
+    assert text.count("so a lift coefficient gives no angle of attack.") == 2
+    assert counted["synthetic_points"] == 0

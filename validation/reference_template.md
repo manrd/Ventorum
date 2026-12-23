@@ -178,6 +178,9 @@ of the bodies (`ventorum.bodies.isolated_loads`). These loads are for free air
 and have no drag, so a result with a height, `CD` or `CDi` is refused. The
 `fourier` solver does not support bodies. The report names the method.
 
+A closed body alone has no lift in free air. Then a lift coefficient gives no
+angle of attack: use `alpha_deg` and not `CL`.
+
 ## The case
 
 ```toml
