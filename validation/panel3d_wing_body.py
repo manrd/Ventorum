@@ -28,7 +28,9 @@ References and checks
   ratio of the joined exposed wing on the same mesh level.
 * The jump of the body doublet across the side line against the strength of
   the root wake strip, the zero operator entries across that line, the closed
-  volume, and the zero lift of the body alone (d'Alembert). The doublet is a
+  volume, and the zero lift of the body alone (d'Alembert). The body alone has
+  the stations of a wing ahead of its middle: a mesh that is symmetric fore
+  and aft has no lift by symmetry, whatever the solver does. The doublet is a
   panel value half a panel from the line, so the jump of the panel values has
   an error of first order. The script also gives the jump at the line itself,
   from the panel values and their surface gradients on each side.
@@ -87,6 +89,8 @@ ALPHAS = (0.0, 2.0, 4.0, 6.0, 8.0)
 LEVELS = (3, 4, 6)
 #: Mesh name of the panel counts of a default analysis.
 DEFAULT = "default"
+#: Leading edge [m] of the wing that gives the ring stations of the body alone in the check of its lift.
+X_LE_AHEAD = 2.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -292,6 +296,10 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
     alone = _solver(mesh_body(shape.body(), n_circ=n["n_circ"], half=True, _stations=info["stations"]), semi,
                     wake_length)
     alone_results = alone.solve_conditions(conds)
+    _, ahead = _build_wing_body(dataclasses.replace(shape, x_le=X_LE_AHEAD).wing(semi), coords, shape.body(),
+                                n["n_chord"], 1, "cosine", None, n["n_rings"], n["n_circ"], "cosine", growth)
+    lift = _solver(mesh_body(shape.body(), n_circ=n["n_circ"], half=True, _stations=ahead["stations"]), semi,
+                   wake_length).solve(conds[-1]).CL
 
     alpha = np.radians(ALPHAS)
     cl = np.array([r.CL for r in results])
@@ -341,7 +349,7 @@ def measure(level: int | str, tau: float, *, shape: Shape = STRAIGHT, spacing: s
         "CL_alpha": float(np.polyfit(alpha, cl, 1)[0]),
         "x_np": float(X_REF - C_REF * np.polyfit(cl, cm, 1)[0]),
         "body_moment": float(np.polyfit(alpha, [p[1].Cm for p in parts], 1)[0] - np.polyfit(alpha, alone_cm, 1)[0]),
-        "alone_CL": float(alone_results[-1].CL),
+        "alone_CL": float(lift),
     }
 
 
@@ -432,7 +440,8 @@ def acceptance(rows: list[dict]) -> list[dict]:
     worst = max(sum(r["edges"].values()) for r in rows)
     add("9", "open edges, edges with more than two panels and orientation conflicts", worst, "0", worst == 0)
     worst = max(abs(r["alone_CL"]) for r in rows)
-    add("10", "CL of the body alone on the same body stations at 8 deg", worst, "1e-4", worst < 1e-4)
+    add("10", "CL of the body alone at 8 deg, on the body stations of a wing ahead of its middle", worst, "1e-4",
+        worst < 1e-4)
     return checks
 
 
@@ -506,7 +515,11 @@ def case_table(rows: list[dict]) -> str:
 
 
 def convergence_table(rows: list[dict]) -> str:
-    """Return the extrapolated values of the three finest levels as Markdown."""
+    """Return the extrapolated values of the three finest levels as Markdown.
+
+    A group with fewer than three levels, or with values that are not
+    monotonic, has no extrapolated value. The table gives the reason.
+    """
     quantities = (("x_np", "neutral point [m]", 4), ("body_moment", "body moment [1/rad]", 3),
                   ("CL_alpha", "lift slope [1/rad]", 3))
     lines = ["| r/s | Quantity | Levels | Values | Observed order | Extrapolated | Index [%] |",
@@ -518,7 +531,7 @@ def convergence_table(rows: list[dict]) -> str:
             order, value, index = extrapolate(levels, [r[key] for r in group])
             numbers = " / ".join(f"{r[key]:.{digits}f}" for r in group)
             tail = (f"{order:.2f} | {value:.{digits}f} | {100 * index:.2f}" if math.isfinite(order)
-                    else "not monotonic | - | -")
+                    else f"{'needs three levels' if len(group) < 3 else 'not monotonic'} | - | -")
             lines.append(f"| {_name(tau)} | {text} | {' / '.join(map(str, levels))} | {numbers} | {tail} |")
     return "\n".join(lines)
 

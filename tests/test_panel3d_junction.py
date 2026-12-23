@@ -813,6 +813,30 @@ def test_root_strip_table_marks_a_value_above_its_limit(monkeypatch):
     assert "| 50.0 | 0.500 | 2.00 / 1.51 (over) | 0.000 / -0.210 (over) |" in lines[1]
 
 
+def test_lift_of_the_body_alone_is_measured_on_stations_that_are_not_symmetric():
+    """The check of the body alone has a small lift that is not zero by the symmetry of the mesh.
+
+    A wing at the middle of the spheroid gives body stations that are
+    symmetric fore and aft. The lift of the body alone is then zero on each
+    mesh, and the check cannot fail.
+    """
+    from validation import panel3d_wing_body as script
+
+    row = script.measure(2, 0.2)
+    assert 1e-7 < abs(row["alone_CL"]) < 1e-4
+
+
+def test_convergence_table_says_why_it_has_no_extrapolated_value():
+    """Two levels are too few for the extrapolation, and three levels can be not monotonic."""
+    from validation import panel3d_wing_body as script
+
+    rows = [_made_up_row(level, 0.2, x_np=x) for level, x in ((3, 3.50), (4, 3.52), (6, 3.51))]
+    table = script.convergence_table(rows[:2])
+    assert table.count("needs three levels") == 3 and "not monotonic" not in table
+    table = script.convergence_table(rows)
+    assert "needs three levels" not in table and table.count("not monotonic") == 3
+
+
 def test_checks_of_a_coarse_level_are_not_measured():
     """A coarse level enters only the checks that hold at each level; the other checks have no data."""
     from validation import panel3d_wing_body as script
