@@ -16,7 +16,14 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
-from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, TabulatedAirfoil, WingSection
+from ventorum.core.datatypes import (
+    Aircraft,
+    FlightCondition,
+    LiftingSurface,
+    SolverSettings,
+    TabulatedAirfoil,
+    WingSection,
+)
 from ventorum.core.trust import NONCONVERGENCE_PENALTY
 from ventorum.viscous import alpha_correction
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -56,6 +63,12 @@ def _flat_plate() -> TabulatedAirfoil:
     angle = np.radians(deg)
     attached = 1.0 / (1.0 + np.exp(np.abs(deg) - 14.0))
     return _table("flat plate", deg, attached * 6.0 * angle + (1.0 - attached) * 1.05 * np.sin(2.0 * angle))
+
+
+def _stalling(start: float) -> TabulatedAirfoil:
+    """Return a polar from *start* to 30 deg: zero lift at -3 deg, the lift maximum at 12 deg, then a constant lift."""
+    deg = np.arange(start, 31.0)
+    return _table(f"from {start:g} deg", deg, np.where(deg <= 12.0, 5.5 * np.radians(deg + 3.0), 0.9))
 
 
 #: A case just below the limit for each model: polar and angle of attack [deg].
@@ -138,18 +151,27 @@ def _assert_refused(result) -> None:
     assert "branches" not in result.details
 
 
+def _refuse(state, delta, stalled, outside, width=None, surfaces=None) -> bool:
+    """Apply the limit to the corrections [rad] of one surface of equal strips, or of the given surfaces."""
+    delta = np.asarray(delta, dtype=float)
+    return alpha_correction._refuse_large_correction(
+        state, delta, np.array(stalled, bool), np.array(outside, bool),
+        np.ones(delta.size) if width is None else np.asarray(width, dtype=float),
+        [slice(0, delta.size)] if surfaces is None else surfaces)
+
+
 @pytest.mark.parametrize(("size", "refused"), [
     (np.nextafter(0.5 * np.pi, 0.0), False), (0.5 * np.pi, True), (-0.5 * np.pi, True), (np.nan, False)])
 def test_the_limit_includes_90_deg_exactly(size, refused):
     """A correction of exactly 90 deg is refused in both directions."""
     state = {"converged": True}
     inside = np.zeros(3, dtype=bool)
-    assert alpha_correction._refuse_large_correction(state, np.array([0.1, size, 0.2]), inside, inside) is refused
+    assert _refuse(state, [0.1, size, 0.2], inside, inside) is refused
     assert state["converged"] is not refused
 
 
 @pytest.mark.parametrize(("converged", "post", "outside", "kept"), [
-    (True, [0, 0, 0, 0], [0, 0, 1, 1], True),    # two held tip strips, half of the strips inside
+    (True, [0, 0, 0, 0], [0, 0, 1, 1], True),    # two held tip strips, half of the span inside
     (True, [0, 0, 0, 0], [0, 1, 1, 1], False),   # the table does not describe most of the wing
     (True, [1, 0, 0, 0], [0, 0, 0, 1], False),   # another strip is past the stall
     (True, [0, 0, 0, 0], [0, 0, 1, 0], False),   # the large correction is on a strip inside its table
@@ -158,11 +180,65 @@ def test_the_limit_includes_90_deg_exactly(size, refused):
 def test_only_held_strips_of_an_attached_wing_are_an_exception(converged, post, outside, kept):
     """The limit keeps a closed attached state whose large corrections are only on held strips."""
     state = {"converged": converged}
-    delta = np.array([0.0, 0.1, 0.2, -3.0])
-    refused = alpha_correction._refuse_large_correction(state, delta, np.array(post, bool), np.array(outside, bool))
+    refused = _refuse(state, [0.0, 0.1, 0.2, -3.0], post, outside)
     assert refused is not kept
     assert ("short_table" in state) is kept and ("large_correction" in state) is not kept
     assert state["converged"] is kept
+
+
+@pytest.mark.parametrize(("outside", "width", "surfaces", "kept"), [
+    ([0, 1, 1, 1], [6, 1, 2, 2], [slice(0, 4)], True),                 # three of four strips on 5/11 of the span
+    ([0, 0, 0, 1], [1, 1, 1, 4], [slice(0, 4)], False),                # one of four strips on 4/7 of the span
+    ([0, 1, 1, 1, 1], [0.3, 0.1, 0.05, 0.05, 0.1], [slice(0, 5)], True),  # one half of the span, with round-off
+    ([0, 0, 1, 1], [1, 1, 1, 1], [slice(0, 2), slice(2, 4)], False),   # all strips of the second surface
+    ([1, 1, 1, 0, 0, 1], [1] * 6, [slice(0, 2), slice(2, 6)], True),   # the first surface has no strip above the limit
+])
+def test_the_share_of_held_strips_is_the_span_of_each_surface(outside, width, surfaces, kept):
+    """The held strips can take one half of the span of each surface that has a strip above the limit."""
+    state = {"converged": True}
+    delta = np.zeros(len(outside))
+    delta[-1] = -3.0
+    assert _refuse(state, delta, np.zeros(len(outside)), outside, width, surfaces) is not kept
+    assert state["converged"] is kept
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_a_tail_does_not_keep_a_wing_outside_its_table(monkeypatch, model):
+    """A wing whose strips are all outside the table is refused, also when a tail reads inside its table.
+
+    Regression: the strips of all surfaces counted together. The tail has as many
+    strips as the wing, so one half of the strips read inside a table.
+    """
+    wing, settings = _case(model)
+    settings.n_panels = 20
+    tail = LiftingSurface(name="Tail", semi_span=1.5, position=np.array([5.0, 0.0, 0.5]), sections=[
+        WingSection(y_frac=0.0, chord=0.7), WingSection(y_frac=1.0, chord=0.7)])
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
+    polars = {"Wing": _stalling(4.0), "Tail": _stalling(-15.0)}
+    results = []
+    for aircraft, table in ((Aircraft(name="wing and tail", surfaces=[wing, tail]), polars), (wing, polars["Wing"])):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            results.append(solve_viscous(aircraft, condition, settings, table, model=model, tol=TOLERANCE))
+    both, alone = results
+    held = both.details["outside_table_strips"]
+    assert held[:40].all() and not held[40:].any() and held.size == 80
+    for result in (both, alone):
+        _assert_refused(result)
+
+
+@pytest.mark.parametrize("n_panels", [10, 40])
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_the_verdict_for_a_short_table_does_not_depend_on_the_strip_count(model, n_panels):
+    """More than one half of the strips, but less than one half of the span, hold the end value.
+
+    The strips of the cosine mesh are narrow at the tips, where the wing is
+    outside its table.
+    """
+    result = _solve(model, _stalling(3.0), 4.0, settings={"n_panels": n_panels})
+    held = result.details["outside_table_strips"]
+    assert np.mean(held) > 0.5 and np.average(held, weights=result.details["lattice"].width) < 0.45
+    assert _largest(result) > 90.0 and result.converged
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])

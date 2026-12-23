@@ -282,9 +282,9 @@ STALL_START_MARGIN_DEG = 5.0
 #: from a source. The turn of the two-variable mode has the same limit value.
 _CORRECTION_LIMIT = 0.5 * np.pi
 
-#: Smallest part of the strips [-] that must read inside their polar table for
-#: the short-table exception of the correction limit. A code limit, not from a
-#: source: with more held strips the table does not describe the wing.
+#: Smallest part of the span [-] of a surface that must read inside its polar
+#: table for the short-table exception of the correction limit. A code limit, not
+#: from a source: with more held strips the table does not describe the surface.
 _SHORT_TABLE_INSIDE = 0.5
 
 #: Hinge height of a control surface for a polar source, as a fraction of
@@ -2825,7 +2825,8 @@ def _chord_position(
     return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
-def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarray, outside: np.ndarray) -> bool:
+def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarray, outside: np.ndarray,
+                             width: np.ndarray, surfaces: Sequence[slice]) -> bool:
     """Report a one-variable state with a correction of 90 deg or more as not converged.
 
     The Newton solve can close the strip equations with a turn that has no
@@ -2836,9 +2837,11 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarra
     strips then hold the end value of the table, and only a large correction
     gives that lift where the lift of the wing goes to zero. The rule keeps
     such a state when no strip is past a stall, every strip above the limit
-    holds an end value, and at least ``_SHORT_TABLE_INSIDE`` of the strips
-    read inside their table. The polar coverage rule of the trust score rates
-    the held strips.
+    holds an end value, and each surface with a strip above the limit reads
+    inside its table on at least ``_SHORT_TABLE_INSIDE`` of its span. The span
+    does not depend on the mesh, and a surface inside its table does not
+    count for another surface. The polar coverage rule of the trust score
+    rates the held strips.
 
     Parameters
     ----------
@@ -2852,6 +2855,10 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarra
         The corrections [rad] of all strips of the lattice.
     post_stall, outside : np.ndarray
         The masks of :func:`_strip_stall_state` for all strips.
+    width : np.ndarray
+        The width [m] of all strips.
+    surfaces : sequence of slice
+        The strips of each surface.
 
     Returns
     -------
@@ -2863,8 +2870,10 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, post_stall: np.ndarra
     if not np.any(over):
         return False
     found = {"largest": float(np.max(size[over])), "strips": int(np.count_nonzero(over)), "of": len(size)}
-    if (sol["converged"] and not np.any(post_stall) and np.all(outside[over])
-            and np.mean(~outside) >= _SHORT_TABLE_INSIDE):
+    # The margin keeps a span share of exactly one half when the sums have round-off.
+    described = all(np.average(~outside[s], weights=width[s]) >= _SHORT_TABLE_INSIDE - 1e-12
+                    for s in surfaces if np.any(over[s]))
+    if sol["converged"] and not np.any(post_stall) and np.all(outside[over]) and described:
         sol["short_table"] = found
         return False
     sol["large_correction"] = {**found, "closed": bool(sol["converged"])}
@@ -3318,7 +3327,8 @@ def _solve_condition(
         if two_variable:
             return False
         post, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
-        return _refuse_large_correction(sol, full(sol["delta"]), full(post, dtype=bool), full(outside, dtype=bool))
+        return _refuse_large_correction(sol, full(sol["delta"]), full(post, dtype=bool), full(outside, dtype=bool),
+                                        lattice.width, [s.strips for s in lattice.surfaces])
 
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
@@ -5228,7 +5238,8 @@ class _PanelCoupling:
         def refused(sol: dict) -> bool:
             # The correction limit applies to a final state only.
             post, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"])
-            return _refuse_large_correction(sol, self.full(sol["x"][:ns]), self.full(post), self.full(outside))
+            return _refuse_large_correction(sol, self.full(sol["x"][:ns]), self.full(post), self.full(outside),
+                                            self.width, [s.strips for s in self.lattice.surfaces])
 
         refused(primary)
         primary["panel"] = panel_result(primary)
