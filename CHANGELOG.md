@@ -677,8 +677,9 @@ a minor version can change a public interface.
   profile applies to both precisions (`tenuon` to float64 only).
 - Every float64 case of the GPU Tenuon parity check has the tolerance 1e-12
   (it was 1e-11), and the check covers every Tenuon operator of the GPU
-  paths. The GPU check suite has version 2, so a GPU parity record of
-  version 1 is stale.
+  paths, also the float32 output of every matrix of the 3D panel path
+  (tolerance 2e-7). The GPU check suite has version 2, so a GPU parity record
+  of version 1 is stale.
 - Without an active machine profile, the CPU and GPU Tenuon parity records
   are stored in `tenuon_parity.json` in the Ventorum configuration folder
   instead of memory only or a new minimal machine profile. A missing

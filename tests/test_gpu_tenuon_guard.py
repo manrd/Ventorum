@@ -1677,7 +1677,7 @@ _GPU_SUITES = {
                     "g_ray_dir", "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd",
                     "masked_forward_matrix", "masked_forward_vector"),
             "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output",
-                        "C_float32_output"),
+                        "C_float32_output", "pair_C_float32_output", "double_sets_float32_output"),
             "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64",
                         "stream1_float32", "stream2_float32", "velocity1_float32", "velocity2_float32"),
             "bodies": ("line_velocity_float64", "line_velocity_float32"),

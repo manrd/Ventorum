@@ -39,7 +39,8 @@ CASES = {
     "vjp": ("g_targets", "g_target_vec", "g_target_rc2", "g_seg_a", "g_seg_b", "g_end_a", "g_end_b", "g_ray_dir",
             "g_src_rc2", "g_weight", "gq", "gqn", "g_tg_rc2", "gp", "ggamma", "g_rc2", "gd", "masked_forward_matrix",
             "masked_forward_vector"),
-    "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output", "C_float32_output"),
+    "panel3d": ("B", "C", "source_rhs", "pair_C", "pair_R", "double_sets", "B_float32_output", "C_float32_output",
+                "pair_C_float32_output", "double_sets_float32_output"),
     "panel2d": ("stream1_float64", "stream2_float64", "velocity1_float64", "velocity2_float64", "stream1_float32",
                 "stream2_float32", "velocity1_float32", "velocity2_float32"),
     "bodies": ("line_velocity_float64", "line_velocity_float32"),
@@ -53,8 +54,9 @@ FAMILIES = tuple(CASES)
 #: tolerance or the list of families changes: saved ok and failed records of
 #: an older suite are then stale, and the next selection runs the check again.
 #: A test pins the families, the case names and the tolerances to the number.
-#: Version 2: the eval, masked-forward and double-sets cases, and the
-#: tolerance 1e-12 of every float64 case.
+#: Version 2: the eval, masked-forward and double-sets cases, the float32
+#: output of the pair and double-sets matrices, and the tolerance 1e-12 of
+#: every float64 case.
 CHECK_SUITE_VERSION = 2
 
 
@@ -362,8 +364,15 @@ def _check_panel3d(vt, ops, device) -> dict:
     }
     C_t32, B_t32 = ops.laplace_polygon_matrices(tg, geom, plane_limit="minus_normal", far_field_ratio=5.0,
                                                 far_field_mode="quadrupole", out_dtype="float32")
-    cases["B_float32_output"] = _case(B_t32.to(torch.float64).cpu().numpy(), B_ref, TOLERANCES["float32_output"])
-    cases["C_float32_output"] = _case(C_t32.to(torch.float64).cpu().numpy(), C_ref, TOLERANCES["float32_output"])
+    # The two ground-effect operators with the float32 output that a float32 panel solve asks for.
+    Cpair_t32, _ = ops.laplace_polygon_pair_system(tg, geom, geom_b, sign, s6g, far_field_ratio=5.0, out_dtype="float32")
+    Csets_t32 = ops.laplace_polygon_double_sets(
+        tg, [geom, geom_b], weights=[1.0, sign], plane_limit="minus_normal", far_field_ratio=5.0,
+        far_field_mode="quadrupole", out_dtype="float32", layout="row_major",
+        stream=torch.cuda.current_stream(device))
+    for name, got, ref in (("B", B_t32, B_ref), ("C", C_t32, C_ref), ("pair_C", Cpair_t32, Cpair_ref),
+                           ("double_sets", Csets_t32, Cpair_ref)):
+        cases[f"{name}_float32_output"] = _case(got.to(torch.float64).cpu().numpy(), ref, TOLERANCES["float32_output"])
     return _finish_family("panel3d", cases)
 
 

@@ -84,6 +84,10 @@ def test_tenuon_parity_check_covers_eval_masked_forward_and_double_sets(tmp_path
                              ("panel3d", "double_sets")):
             rec = fam[family]["cases"][name]
             assert rec["pass"] is True, (family, name, rec)
+        # The float32 output of every matrix operator of the 3D panel path: the error is the rounding to float32.
+        for name in ("B", "C", "pair_C", "double_sets"):
+            rounded, exact = fam["panel3d"]["cases"][f"{name}_float32_output"], fam["panel3d"]["cases"][name]
+            assert rounded["pass"] is True and exact["rel"] < 1.0e-12 < 1.0e-10 < rounded["rel"] <= 2.0e-7, (name, rounded)
         assert report["ok"] is True, report["errors"]
     finally:
         prof.reset_profile_cache()
