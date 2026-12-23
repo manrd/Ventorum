@@ -301,16 +301,18 @@ a minor version can change a public interface.
   machine. The tuner can choose Tenuon for the lattice kernels, the VJP
   kernels and the CPU kernels of the 3D panel solver; on the GPU only at
   float64, where its lattice and VJP kernels run. The GPU 3D panel path, the
-  2D panel kernels and the body kernels use Tenuon only after a manual
-  selection. A manual selection that cannot run refuses the GPU solves with
+  2D panel kernels, the body kernels and every dense LU on the GPU use Tenuon
+  only after a manual selection; a tuned Tenuon choice keeps the LU of
+  PyTorch. A manual selection that cannot run refuses the GPU solves with
   the reason; `gpu.info()` and the machine tool of the agents then give it in
   the key `kernels_reason`. Without Tenuon, or with Tenuon not selected, no
   result changes.
 - The dispatch records name Tenuon where it ran. In a GPU lattice solve,
-  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (the
-  Newton steps of the nonlinear lifting line and large float32 systems). In
-  a GPU 3D panel solve, `kernel_backend` is `"tenuon"`, and `solve` is
-  `"tenuon"` or, for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
+  `dense_solve` is `"tenuon"` when Tenuon `DenseLU` solved a system (after a
+  manual selection: the Newton steps of the nonlinear lifting line and large
+  float32 systems), and `"torch"` with a tuned Tenuon choice. In a GPU 3D
+  panel solve, `kernel_backend` is `"tenuon"`, and `solve` is `"tenuon"` or,
+  for float64 systems of 256 rows or more, `"tenuon_mixed"`: a
   float32 factor with refinement in float64, with the keys
   `refinement_steps` and `refinement_fallback`. The device note of a GPU
   panel time march names the Tenuon dense solver. `bodies` is `"tenuon"` when

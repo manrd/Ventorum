@@ -54,8 +54,8 @@ that the tuner stored in the machine profile for the current precision
 (key ``"gpu"``, ``"kernels"``, one entry per precision) when it can run,
 else Warp when Warp has a CUDA device, else PyTorch. A tuned float32 entry
 never selects Tenuon, and a tuned Tenuon entry applies to the families of
-:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method uses Tenuon only
-after a manual selection. A family that has no
+:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method and the dense LU
+solves use Tenuon only after a manual selection. A family that has no
 kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
@@ -120,8 +120,9 @@ TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp", "panel3d"})
 # The kernel families that have Tenuon kernels (the ring family has none).
 TENUON_FAMILIES = frozenset({"lattice", "vjp", "panel3d"})
 # The families that a tuned Tenuon choice of the machine profile may switch.
-# The tuner times Tenuon for these families only. The panel3d family (and the
-# 2D panel and body paths) use Tenuon only after a manual selection.
+# The tuner times Tenuon for these families only. The panel3d family, the 2D
+# panel and body paths and the dense LU solves (ventorum.gpu.linalg_tenuon) use
+# Tenuon only after a manual selection.
 TUNED_TENUON_FAMILIES = frozenset({"lattice", "vjp"})
 # Kernel family of each solver family of use_gpu.
 _KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}

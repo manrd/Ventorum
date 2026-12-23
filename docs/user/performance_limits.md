@@ -343,9 +343,11 @@ than the 3 % tie margin; on a tie the incumbent stays. A float32 run never
 selects Tenuon from the tuned entry. Tenuon runs the float64 lattice steps it
 covers (influence, tensor, induced, trefftz) without leg chains. The loads
 and the Newton residual and trial kernels stay on Warp when it can run,
-else PyTorch. With Tenuon selected, the Newton step solves and the large
-float32 direct solves use Tenuon DenseLU; the batched preconditioner and
-the float64 and small direct solves stay on PyTorch (`torch.linalg`).
+else PyTorch. After a manual selection of Tenuon, the Newton step solves
+and the large float32 direct solves use Tenuon DenseLU; a tuned Tenuon
+choice keeps the LU of PyTorch, because the tuner does not time these
+solves. The batched preconditioner and the float64 and small direct solves
+always stay on PyTorch (`torch.linalg`).
 The 3D panel method uses Tenuon only after a manual selection, until the
 tuner times its GPU path with Tenuon. A float64 GPU system of 256 rows or
 more then uses the mixed-precision Tenuon DenseLU (a float32 factor with

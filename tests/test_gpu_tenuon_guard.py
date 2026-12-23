@@ -343,6 +343,38 @@ def test_tuned_tenuon_choice_does_not_select_manual_only_families(tenuon_env, mo
     assert gpu.kernel_backend("panel3d") == "torch"
 
 
+def test_dense_solves_use_tenuon_only_after_a_manual_selection(tenuon_env, monkeypatch):
+    """A tuned Tenuon choice switches the lattice kernels and keeps the LU of PyTorch in every dense GPU solve."""
+    import torch
+
+    from ventorum.gpu import linalg_tenuon
+
+    class DeviceTensor(torch.Tensor):
+        """A tensor that says that it is on a CUDA device (no GPU is necessary)."""
+
+        is_cuda = True
+
+    meta = _capable(tenuon_env, monkeypatch)
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    tenuon_env["gpu"] = {"precision": "float64", "kernels": {"float32": "warp", "float64": "tenuon"},
+                         "tenuon": _valid_record(meta)}
+    matrices = [torch.eye(3, dtype=dtype).as_subclass(DeviceTensor) for dtype in (torch.float64, torch.float32)]
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    for matrix in matrices:
+        assert linalg_tenuon.ready(matrix) is False
+        assert linalg_tenuon.ready(matrix, "panel3d") is False
+    # A manual selection switches the dense solves on, in both precisions.
+    gpu.set_kernel_backend("tenuon")
+    for precision in ("float64", "float32"):
+        tenuon_env["gpu"]["precision"] = precision
+        for matrix in matrices:
+            assert linalg_tenuon.ready(matrix) is True
+            assert linalg_tenuon.ready(matrix, "panel3d") is True
+    assert linalg_tenuon.ready(torch.eye(3)) is False
+    gpu.set_kernel_backend("auto")
+    assert not any(linalg_tenuon.ready(matrix) for matrix in matrices)
+
+
 def test_ring_family_falls_back_to_torch_without_warp(tenuon_env, monkeypatch):
     """With Tenuon selected at float64 and no Warp, the ring family uses the PyTorch kernels."""
     meta = _capable(tenuon_env, monkeypatch)

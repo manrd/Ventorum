@@ -698,16 +698,17 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # iterations of the nonlinear lifting line, engine.llt_nonlinear),
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
 # dense solves use the PyTorch linear algebra (torch.linalg) on the GPU,
-# except with Tenuon selected: the Newton step solves (engine.newton_solve)
-# and the large float32 direct solves (engine._direct_tenuon) use Tenuon
-# DenseLU; the batched preconditioner (engine.batched_solve) and the float64
-# and small direct solves stay on torch. The value "warp" is the kernel
-# backend placeholder: the dispatch record gives the backend of each step as
-# it ran (see ventorum.gpu.engine.step_backend): "tenuon" for the float64
-# lattice steps it covers, else "warp" or "torch". The loads and newton
-# entries name the backend that ran. "dense_solve" is "torch" here; the
-# record of a group gives "tenuon" when Tenuon DenseLU solved a system of
-# the group (see _results).
+# except after a manual selection of Tenuon: the Newton step solves
+# (engine.newton_solve) and the large float32 direct solves
+# (engine._direct_tenuon) then use Tenuon DenseLU; the batched preconditioner
+# (engine.batched_solve) and the float64 and small direct solves stay on
+# torch. A tuned Tenuon choice keeps every dense solve on torch. The value
+# "warp" is the kernel backend placeholder: the dispatch record gives the
+# backend of each step as it ran (see ventorum.gpu.engine.step_backend):
+# "tenuon" for the float64 lattice steps it covers, else "warp" or "torch".
+# The loads and newton entries name the backend that ran. "dense_solve" is
+# "torch" here; the record of a group gives "tenuon" when Tenuon DenseLU
+# solved a system of the group (see _results).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},

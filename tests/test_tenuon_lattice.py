@@ -204,6 +204,63 @@ def test_dense_solve_record_names_tenuon_when_its_lu_solved_the_newton_steps(ten
                     assert r.details["dispatch"]["backends"]["dense_solve"] == ("tenuon" if ran else "torch")
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("h", [None, 8.0])
+def test_tuned_tenuon_choice_keeps_the_pytorch_lu_of_the_newton_steps(tenuon_gpu, monkeypatch, h):
+    """A tuned float64 choice runs the lattice kernels on Tenuon and every dense LU on PyTorch; the record says so."""
+    torch = pytest.importorskip("torch")
+    from tenuon import ops as tops
+
+    from ventorum.gpu import engine
+
+    record_lookup = profile_mod.tuned_setting
+
+    def tuned(*keys, default=None):
+        if keys == ("gpu", "kernels"):
+            return {"float32": "warp", "float64": "tenuon"}
+        return record_lookup(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", tuned)
+    factorized = []
+
+    class CountingLU(tops.DenseLU):
+        def factorize(self, *args, **kwargs):
+            factorized.append(1)
+            return super().factorize(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "DenseLU", CountingLU)
+    ac = _aircraft(False)
+    alphas = np.radians([2.0, 6.0, 10.0])
+    st = vt.SolverSettings(solver_type="nonlinear", n_panels=12)
+    ref = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "cpu", "float64", h)
+    results = {}
+    for selection in ("auto", "tenuon"):
+        gpu.set_kernel_backend(selection)
+        gpu.set_precision("float64")
+        assert gpu.kernel_backend("lattice") == "tenuon"
+        factorized.clear()
+        results[selection] = _sweep(vt.NonlinearLLTSolver(), ac, st, alphas, "gpu", "float64", h)
+        manual = selection == "tenuon"
+        assert bool(factorized) is manual
+        for r in results[selection]:
+            backends = r.details["dispatch"]["backends"]
+            assert backends["tensor"] == backends["trefftz"] == "tenuon"
+            assert backends["dense_solve"] == ("tenuon" if manual else "torch")
+        _assert_close(ref, results[selection], TOL["float64"])
+    # The solve of one Newton step with the tuned choice has the bits of the PyTorch path.
+    gpu.set_kernel_backend("auto")
+    rng = np.random.default_rng(8)
+    JT = torch.as_tensor(rng.normal(size=(2, 40, 40)), dtype=torch.float64, device="cuda")
+    rhs = torch.as_tensor(rng.normal(size=(2, 40)), dtype=torch.float64, device="cuda")
+    factorized.clear()
+    x_tuned, bad_tuned = engine.newton_solve(JT, rhs, engine.kernels("float64"))
+    monkeypatch.setattr(profile_mod, "tuned_setting", record_lookup)
+    assert gpu.kernel_backend("lattice") != "tenuon"
+    x_torch, bad_torch = engine.newton_solve(JT, rhs, engine.kernels("float64"))
+    assert factorized == []
+    assert torch.equal(x_tuned, x_torch) and torch.equal(bad_tuned, bad_torch)
+
+
 def test_dense_solve_marks_of_parallel_threads_do_not_mix():
     """A Tenuon dense solve in one thread does not mark the solve of another thread."""
     import threading

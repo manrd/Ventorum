@@ -78,7 +78,10 @@ def test_panel_plane_band_uses_input_precision():
 
 
 def test_tenuon_dense_solve_documentation_matches_the_code():
-    """The GPU documents state that Tenuon DenseLU runs the Newton step and large float32 direct solves."""
+    """The GPU documents state that Tenuon DenseLU runs the Newton step and large float32 direct solves.
+
+    It does so only after a manual selection: a tuned Tenuon choice keeps the LU of PyTorch.
+    """
     guide = " ".join(_page("user/how_to_gpu").split())
     tenuon_text = guide.split("What Tenuon runs:")[1].split(" Tenuon also covers")[0]
     assert "Newton step solves" in tenuon_text and "large float32 direct solves" in tenuon_text
@@ -91,6 +94,12 @@ def test_tenuon_dense_solve_documentation_matches_the_code():
     arch = " ".join(_page("design/performance_architecture").split())
     assert '`"dense_solve"` names the solver of the dense systems' in arch
     assert "Tenuon `DenseLU`" in arch
+    results = " ".join(_page("user/results").split())
+    backends = " ".join(_page("user/how_to_backends").split())
+    for text in (tenuon_text, pl12, arch, results, backends):
+        assert "After a manual selection of Tenuon, the Newton step solves and the large float32 direct solves use" in text
+        assert "a tuned Tenuon choice keeps the LU of PyTorch" in text
+        assert "With Tenuon selected, the Newton step solves" not in text
 
 
 def test_tenuon_mixed_dense_solve_documentation():
