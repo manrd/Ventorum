@@ -48,6 +48,7 @@ import functools
 import math
 from types import MappingProxyType as _MappingProxyType
 
+from ventorum.core import _thick_wing
 from ventorum.core.constants import (
     A_SL,
     MACH_LIMIT_INCOMPRESSIBLE,
@@ -424,17 +425,45 @@ _MIXED_GROUND_POLAR_LIMIT = (
 )
 
 
-def _thin_wing_ground_limit(uses_height: Sequence[bool] | None) -> str:
+def _thin_wing_ground_limit(uses_height: Sequence[bool] | None, thick_note: bool = False) -> str:
     """Return the ground proximity text of a thin-wing method.
 
     *uses_height* has one flag [-] per strip of the angle-of-attack coupling:
     True when the strip reads its section polar at its height above the
-    ground. None means a method without such polars.
+    ground. None means a method without such polars. *thick_note* is True
+    when the result has the note of the thick-wing ground rule. That note
+    gives the effect of the thickness at low lift, so this text does not.
     """
     flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
-    if not flags.any():
-        return _THIN_WING_GROUND_LIMIT
-    return _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+    text = _THIN_WING_GROUND_LIMIT
+    if flags.any():
+        text = _GROUND_POLAR_LIMIT if flags.all() else _MIXED_GROUND_POLAR_LIMIT
+    if thick_note:
+        head, _, tail = text.partition(" At low lift, ")
+        text = head + tail.partition("or loses lift.")[2]
+    return text
+
+
+def _panel_ground_limit(uses_height: Sequence[bool] | None, extreme: bool, thick_note: bool) -> str:
+    """Return the ground proximity text of the 3D panel method.
+
+    *uses_height* has one flag [-] per strip of a viscous coupling: True when
+    the section polar or the boundary layer of the strip is at its height
+    above the ground. None means a solve without such strips. *extreme* is
+    True below h/c 0.1. *thick_note* is True when the result has the note of
+    the thick-wing ground rule, which gives the effect of the missing gap flow.
+    """
+    flags = np.asarray(() if uses_height is None else uses_height, dtype=bool)
+    model = "It does not model viscous flow in the gap."
+    if flags.any():
+        strips = ("The viscous coupling adds 2D viscous effects at the strip height." if flags.all() else
+                  "Some strips read their section polar at the strip height, with 2D viscous effects. "
+                  "The other strips do not include these effects in the gap.")
+        model = f"{strips} Three-dimensional viscous flow in the gap is not modelled."
+    text = f"The 3D panel method includes section thickness. {model} Check the loads with a finer mesh near the ground."
+    if extreme and not thick_note and not flags.any():
+        text += " Viscous effects in the gap, which this method does not model, can change the loads here."
+    return text
 
 
 #: Body incidence limits [deg] of a 3D panel result with bodies. The
@@ -4915,15 +4944,18 @@ def _evaluate_aerodynamic_trust_case(
     section_feedback_margin: float | None = None,
     strip_spike_strips: Sequence[int] | None = None,
     uses_height: Sequence[bool] | None = None,
+    thick_wing: dict | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The angle-of-attack coupling gives two inputs that the public entry does
-    not take: *strip_spike_strips* (the strip indices of a strip spike) and
-    *uses_height* (one flag [-] per strip: the section polar is read at the
-    height of the strip). The second one selects only the text of the ground
-    proximity warning.
+    The solvers give three inputs that the public entry does not take. The
+    viscous coupling gives *strip_spike_strips* (the strip indices of a strip
+    spike) and *uses_height* (one flag [-] per strip: the section polar or the
+    boundary layer is at the height of the strip). The second one selects only
+    the text of the ground proximity warning. *thick_wing* is the result of
+    :func:`ventorum.core._thick_wing.case` for a thick main wing near the
+    ground (:mod:`ventorum.core._thick_wing` gives the rule).
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5128,6 +5160,7 @@ def _evaluate_aerodynamic_trust_case(
         h_over_c is not None and solver in ("panel3d", "3dp")
         and bool(mesh_stats and mesh_stats.get("body_meshes"))
     )
+    thick = _thick_wing.outcome(solver_type, h_over_c, thick_wing)
     if h_over_c is not None:
         hc = float(h_over_c)
         size_label = "h_min/D" if body_only else "h_min/c_max"
@@ -5138,14 +5171,8 @@ def _evaluate_aerodynamic_trust_case(
             ground_pen = 0.20
             proximity = f"Strong ground effect ({size_label}={hc:.3f} < 0.3)."
         if ground_pen:
-            panel = solver in ("panel3d", "3dp")
-            if panel:
-                limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
-                         "in the gap. Check the loads with a finer mesh near the ground.")
-                if hc < 0.1:
-                    limit += " Viscous effects in the gap, which this method does not model, can change the loads here."
-            else:
-                limit = _thin_wing_ground_limit(uses_height)
+            limit = (_panel_ground_limit(uses_height, hc < 0.1, thick is not None) if solver in ("panel3d", "3dp")
+                     else _thin_wing_ground_limit(uses_height, thick is not None))
             warnings.append(f"{proximity} {limit}")
         if (not body_only and hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
@@ -5167,6 +5194,10 @@ def _evaluate_aerodynamic_trust_case(
     elif body_in_ground:
         warnings.append(_PANEL3D_BODY_GROUND_NOTE)
     penalties["ground_proximity"] = ground_pen
+    if thick is not None:
+        # The larger of the two ground penalties counts. This factor is its rest above the first one.
+        penalties["thick_wing_ground"] = max(0.0, thick[0] - ground_pen)
+        warnings.append(thick[1])
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
     limits = []

@@ -44,7 +44,7 @@ Far from the ground the height derivatives go to zero, and the differences of th
 
 ## Which solver to use
 
-- Vortex lattice (default): valid down to small gaps. The trust score warns below h_min/c = 0.3.
+- Vortex lattice (default): valid down to small gaps. The trust score warns below h_min/c = 0.3. A thick wing at low lift gets a lower rating (see [Rating of a thick wing at low lift](ground_effect.md#rating-of-a-thick-wing-at-low-lift)).
 - Lifting lines: refused below h_min/c = 1 (see the ground-effect notes). The Fourier solver has no ground effect.
 
 For a grid of heights, angles and bank angles, use `GroundEffectSweep` (see [Ground effect](how_to_ground_effect.md)). The [theory chapter](../theory/ground_effect.md) gives the method and its limits.

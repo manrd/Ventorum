@@ -683,6 +683,33 @@ def _ground_spread() -> str:
     return ground_spread_text(spread, data, thin)
 
 
+def _thick_wing_rule() -> str:
+    """Return the conditions of the thick-wing ground rule from its constants (Markdown)."""
+    from ventorum.core import _thick_wing as rule
+    from ventorum.core.trust import _rating_from_score
+
+    heights = []
+    for name, solver in (("Vortex lattice", "vlm"), ("3D panel method", "panel3d")):
+        high, low = rule.HEIGHTS[solver]
+        first, second = (f"{rating if rating == 'UNRELIABLE' else f'at most {rating}'} (penalty {penalty:.2f})"
+                         for penalty in rule.PENALTIES[solver] for rating in [_rating_from_score(1.0 - penalty)])
+        heights.append(f"  - {name}: below {high:g} the rating is {first}. Below {low:g} it is {second}.\n")
+    return (
+        "- Height: the clearance ratio h_min/c_max is below the limits of the solver.\n" + "".join(heights) +
+        f"- Thickness: the mean streamwise t/c of the main wing is {rule.MIN_THICKNESS:g} or more. The chord is the "
+        "weight of the mean over the span.\n"
+        f"- Lift: the lift coefficient $C_L$ is below the limit ${rule.LIFT_FACTOR:g}\\,\\cos^2\\Lambda\\,"
+        "\\frac{AR}{AR + 2}\\,\\sqrt{t/c}\\,\\ln(\\bar c/\\bar h)$. A zero or a negative lift is also a low lift."
+    )
+
+
+def _thick_wing_limits() -> str:
+    """Return the measured lift limits of the thick-wing ground rule (Markdown)."""
+    from validation import thick_wing_ground as measurement
+
+    return measurement.text(measurement.measure())
+
+
 def _lifting_line_ground() -> str:
     """Return the ground lift difference of the lifting lines from the lattice (Markdown)."""
     from validation import lifting_line_ground as measurement
@@ -723,6 +750,8 @@ def measurements() -> dict[str, str]:
         "tenuon-mixed-solve": _tenuon_mixed_solve(),
         "float32-difference": _float32_difference(),
         "ground-spread": _ground_spread(),
+        "thick-wing-rule": _thick_wing_rule(),
+        "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-ground": _lifting_line_ground(),
     }
 

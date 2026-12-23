@@ -14,7 +14,8 @@ Model
   low lift, a real thick section gains less lift than the sheet, or loses
   lift (suction under the wing; J. W. Paulson, Jr. and S. O. Kjelgaard,
   NASA TP-2068, 1982). This model cannot show that. The trust score warns
-  below h_min/c = 0.3.
+  below h_min/c = 0.3, and it lowers the rating of a thick wing at low lift
+  (:mod:`ventorum.core._thick_wing`).
 
 Solver limits
 -------------

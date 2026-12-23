@@ -118,8 +118,15 @@ warning of the vortex-lattice coupling then says: "The section polars include 2D
 and viscous effects at the strip height. Three-dimensional viscous flow in the gap is not
 modelled." With free-air polars the coupling gives the warning of the vortex lattice (see
 [Section thickness near the ground](../user/ground_effect.md#section-thickness-near-the-ground)).
-When only some strips read a polar at their height, the warning says so. The text does not
-change the score.
+When only some strips read a polar at their height, the warning says so.
+The thick-surface coupling with these polars says: "The viscous coupling adds 2D viscous
+effects at the strip height. Three-dimensional viscous flow in the gap is not modelled." The
+text does not change the score.
+
+A thick main wing at low lift gets a lower rating near the ground. The rule does not apply
+when polars at the strip height cover the main wing: they hold the 2D thickness and viscous
+effects of the gap. With free-air polars the rule applies in both couplings (see
+[Thick wing near the ground](trust_score.md#thick-wing-near-the-ground)).
 
 The ground plane of a condition is parallel to the free stream, so in the section frame it is tilted by the attitude of the strip. A polar with a height axis is a pitch curve: the section pitches about its quarter chord at a fixed height, with the onset parallel to the ground. The vortex-lattice section is linear in the angle (small angles) and keeps the image positions of the attitude. Its line therefore has the value of the section at its own attitude, but its slope is the slope at a fixed ground line, not the slope of the pitch curve. An identity polar from a converged flat-plate pitch curve thus leaves a small correction that is proportional to the downwash of the strip; it converges to a small value when the mesh is refined. The thick-surface coupling inverts the pitch curve itself (see "The thick section reference" below).
 

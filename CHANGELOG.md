@@ -242,6 +242,10 @@ a minor version can change a public interface.
   page also says that the measured lift of a thick wing lies between the two
   inviscid solvers. The lifting-line page has a table of the lift increment
   near the ground from `validation/lifting_line_ground.py`.
+- The ground-effect page gives the rating rule of a thick wing at low lift and
+  the measured lift coefficients at which the section thickness changes the
+  lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
+  lattice and the 3D panel method.
 
 ### Added
 
@@ -629,6 +633,25 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The trust score lowers the rating of a thick main wing near the ground at low
+  lift. The rule applies to the vortex lattice and to the 3D panel method:
+  steady solves, sweeps, batches, GPU solves, unsteady runs and the viscous
+  coupling. The rating of the vortex lattice is at most MODERATE below
+  h_min/c_max 0.45 and at most LOW below 0.3. The rating of the 3D panel
+  method, also with a viscous coupling, is at most MODERATE below 0.7 and
+  UNRELIABLE below 0.3. The mean thickness ratio must be 0.06 or more. The
+  lift coefficient must be below a limit that depends on the height, the
+  thickness, the aspect ratio and the sweep. The new factor is
+  `thick_wing_ground`. A note says that the lattice gives too much lift, or
+  that the panel method gives too little, and advises to take the lift between
+  the two results (Kjelgaard and Paulson, NASA TM-80199, 1981; Paulson and
+  Kjelgaard, NASA TP-2068, 1982). Section polars at the strip height on the
+  main wing stop the rule. Loads do not change.
+- The ground-proximity warning of the 3D panel method says that the viscous
+  coupling adds 2D viscous effects at the strip height, with section polars at
+  that height (V1) or with strip boundary layers (V2). Before, it said that the
+  method does not model viscous flow in the gap. Three-dimensional viscous flow
+  in the gap stays outside the model.
 - Two-solution check of a closed sharp trailing edge in the 2D viscous
   solver: the check tries start angles from 1 to 4 deg below the angle, and
   it compares float32 solves with a larger limit. A check that stops before
