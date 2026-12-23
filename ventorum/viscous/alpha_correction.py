@@ -4911,9 +4911,10 @@ class _PanelCoupling:
 
         metadata_settings = dataclasses.replace(settings, n_chord=1)
         chord_spacing = metadata_settings.chord_spacing
-        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        # The strips of the panel mesh: each surface is one closed body with its own spacing.
+        key = ("panel", *lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing))
         lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
-            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing, match_joints=False,
         ))
         # Keep the cached section-mode lattice intact. Only the panel
         # metadata uses the sealed control transition of the thick mesh.

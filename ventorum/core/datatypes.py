@@ -1803,7 +1803,10 @@ class SolverSettings:
         ``"root"`` or ``"uniform"``. ``"auto"`` gives ``"half-cosine"`` for
         the lifting-line solvers, and for the VLM ``"half-cosine"`` on planar
         wings and ``"cosine"`` with sweep or dihedral (taken from the actual
-        leading-edge line, so explicit ``x_le``/``z_le`` count too).
+        leading-edge line, so explicit ``x_le``/``z_le`` count too). Where
+        the root or the tip of a surface meets another surface, ``"auto"``
+        makes no narrow strips there and gives the surfaces at the joint one
+        strip width. An explicit spacing does not change.
     max_iterations : int
         Maximum Newton iterations of the nonlinear lifting line.
     tolerance : float

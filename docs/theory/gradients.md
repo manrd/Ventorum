@@ -689,7 +689,13 @@ unchanged.
   spanwise station stay fixed, but the stations move with the parameters. A station
   snapped to a section break tracks the span fraction of its section; the control
   stations next to a moved snap are the means of their edges, as in the mesh
-  builder. The chain rule runs through a differentiable port of the geometry
+  builder. Where the ends of surfaces meet, the automatic spacing gives the
+  strips [one width](vortex_lattice.md#strip-widths-at-a-joint), so a change of one
+  span also moves the stations of the other surfaces. The derivative of the
+  spacing angles comes from the width conditions (implicit function theorem).
+  The end that sets the width stays the same. When two ends set the width
+  together, the production result has a kink there, and the gradient keeps
+  both ends. The chain rule runs through a differentiable port of the geometry
   builder: edge geometry, station rule, strip interpolation of the section
   properties, control-point fractions and automatic reference values. The port
   reproduces the numpy builder to 1e-14.

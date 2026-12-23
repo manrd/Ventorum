@@ -87,7 +87,14 @@ from ventorum.geometry.controls import (
     flap_moment_derivative,  # noqa: F401 (re-exported for lattice_cache builder helpers)
     validate_controls,
 )
-from ventorum.geometry.discretization import compute_surface_n_panels, get_spacing
+from ventorum.geometry.discretization import (
+    _arc_angles,
+    _arc_name,
+    _end_strip_angle,
+    _end_strip_fraction,
+    compute_surface_n_panels,
+    get_spacing,
+)
 from ventorum.utils.vec import cross3
 
 #: Limits of the control-point factor CLAF = a0 / (2 pi) of the vortex lattice
@@ -1222,7 +1229,10 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
 
 
 def resolve_spacing(spacing: str | None, surf: LiftingSurface, collocation: str) -> str:
-    """Spacing rule for a surface. ``"auto"`` depends on the method.
+    """Spacing rule for a surface without other surfaces. ``"auto"`` depends on the method.
+
+    :func:`_aircraft_spacings` changes the automatic spacing where the ends
+    of surfaces meet.
 
     Lifting line: always tip clustering (``"half-cosine"``, which is cosine
     spacing over the whole span). Clustering at the root makes the lifting
@@ -1266,14 +1276,15 @@ def _section_breaks(surf: LiftingSurface) -> list[float]:
     return out
 
 
-def _smooth_stations(edges: Any, fixed: np.ndarray, spacing: str, xp: Any = np) -> tuple:
+def _smooth_stations(edges: Any, fixed: np.ndarray, spacing: str, xp: Any = np, arc: tuple | None = None) -> tuple:
     """Fit fixed span fractions [-] with a cubic in the spacing parameter.
 
     Use a Hermite cubic with harmonic mean slopes at interior knots.
     This is a Ventorum spacing rule. M. R. Mendenhall and S. B. Spangler
     (NASA CR-3004) align lattice columns at flap edges. M. Drela and
     H. Youngren (AVL User Primer) recommend smooth changes of strip width.
-    The planform adjoint uses the same map with torch tensors.
+    The planform adjoint uses the same map with torch tensors. It gives
+    the two angles *arc* [rad] of the spacing of a joined surface as tensors.
     """
     # Invert the spacing only at interior knots. The inverse can have
     # an infinite derivative at a fixed root or tip.
@@ -1295,6 +1306,16 @@ def _smooth_stations(edges: Any, fixed: np.ndarray, spacing: str, xp: Any = np) 
 
         def restore(x):
             return 1 - (1 - x) ** 1.4
+    elif arc is not None or _arc_angles(spacing) is not None:
+        # Two angles [rad] of the cosine map, as numbers or as torch tensors.
+        start, end = _arc_angles(spacing) if arc is None else arc
+        if xp is not np and arc is None:
+            start, end = edges.new_tensor(start), edges.new_tensor(end)
+        low, scale = xp.sin(start), xp.sin(end) - xp.sin(start)
+        t, length = xp.arcsin(low + scale * e) - start, end - start
+
+        def restore(x):
+            return (xp.sin(start + x) - low) / scale
     else:
         t, length = e, 1.0
 
@@ -1420,6 +1441,169 @@ def _surface_count(surf: LiftingSurface, settings: SolverSettings, ref_semi: flo
     return int(settings.n_panels)
 
 
+@dataclass
+class _JointSpacing:
+    """Spacing of the surfaces of an aircraft with the ends that meet (see :func:`_aircraft_spacings`).
+
+    An end is a pair of the surface index and 0 for the root or 1 for the tip.
+    """
+
+    names: list[str]                                        # spacing name of each surface
+    counts: list[int]                                       # strips of the defining half of each surface
+    groups: list[list[tuple[int, int]]] = field(default_factory=list)    # ends that meet, per joint
+    angles: list[list[float] | None] = field(default_factory=list)       # clustering angles at the root and the tip [rad]
+    rates: dict = field(default_factory=dict)               # span length per unit span fraction at each end [m]
+    fixed: dict = field(default_factory=dict)               # end strip fraction of a surface with an explicit spacing [-]
+
+
+#: Clustering angles [rad] at the root and at the tip of the automatic spacings.
+_CLUSTER_ANGLES = {"half-cosine": (0.0, 0.5 * np.pi), "cosine": (0.5 * np.pi, 0.5 * np.pi)}
+
+
+def _joined_ends(surfaces: Sequence[LiftingSurface], paired: Sequence[bool]) -> list[tuple]:
+    """Return the pairs of surface ends that can form a joint.
+
+    Compare the leading-edge and trailing-edge points [m] of the root and
+    tip sections of all surfaces, in both orders. The limit is the largest
+    join tolerance, ``JOIN_TOL_CHORD_MAX_FRACTION`` times the shorter
+    chord. The tip of a symmetric surface counts only when both halves
+    meet another surface, because the two halves have the same strips.
+    """
+    mirror = np.array([1.0, -1.0, 1.0])
+    points, owner = [], []
+    for i, (surf, pair) in enumerate(zip(surfaces, paired)):
+        geo = surface_edge_geometry(surf, np.array([sec.y_frac for sec in _sorted_sections(surf)]), pair)
+        for end, k in enumerate((0, -1)):
+            edge = np.array([geo["le"][k], geo["te"][k]])
+            images = [edge * mirror if surf.mirror_y else edge]
+            if surf.is_symmetric and end == 1:
+                images.append(edge * mirror)
+            points.extend(images)
+            owner.extend([(i, end)] * len(images))
+    p = np.array(points, dtype=float)
+    chord = np.linalg.norm(p[:, 1] - p[:, 0], axis=1)
+    gap = np.minimum(*(np.max(np.linalg.norm(p[:, None] - q[None], axis=-1), axis=-1) for q in (p, p[:, ::-1])))
+    index = np.array([i for i, _ in owner])
+    meets = ((gap <= JOIN_TOL_CHORD_MAX_FRACTION * np.minimum(chord[:, None], chord))
+             & (index[:, None] != index) & (np.minimum(chord[:, None], chord) > 1e-12))
+    # Remove an end when one of its images has no partner. This can take the
+    # partner of another end away, so repeat.
+    while True:
+        free = {end for end, row in zip(owner, meets) if not row.any()}
+        drop = np.array([end in free for end in owner])
+        if not np.any(meets[drop]):
+            break
+        meets[drop] = False
+        meets[:, drop] = False
+    return sorted({(owner[a], owner[b]) for a, b in zip(*np.nonzero(np.triu(meets)))})
+
+
+def _length_rate(surf: LiftingSurface, end: int) -> float:
+    """Return the length in the y-z plane per unit span fraction next to the root (0) or the tip (1) [m]."""
+    secs = _sorted_sections(surf)
+    a, b = (secs[0], secs[1]) if end == 0 else (secs[-2], secs[-1])
+    _, y, z = surface_reference_line(surf, np.array([a.y_frac, b.y_frac]))
+    return float(np.hypot(y[1] - y[0], z[1] - z[0]) / (b.y_frac - a.y_frac))
+
+
+def _ends_join(surfaces: Sequence[LiftingSurface], paired: Sequence[bool], pair: tuple, step: dict) -> bool:
+    """Apply the join rule of the lattice to two ends with strips of the span fractions *step* [-]."""
+    slices = []
+    for i, end in pair:
+        surf = surfaces[i]
+        eta = np.array([0.0, step[i, end]]) if end == 0 else np.array([1.0 - step[i, end], 1.0])
+        geo = surface_edge_geometry(surf, eta, paired[i])
+        side = np.array([1.0, -1.0 if surf.mirror_y else 1.0, 1.0])
+        slices.append(SurfaceSlice(surf.name, i, False, slice(0, 1), geo["le"] * side, geo["te"] * side,
+                                   geo["chord"], geo["twist"]))
+    a, b = slices
+    ends = (pair[0][1], pair[1][1])
+    # A symmetric tip meets the other edge on the right or on the left side.
+    mirrored = replace(a, edge_le=a.edge_le * [1.0, -1.0, 1.0], edge_te=a.edge_te * [1.0, -1.0, 1.0])
+    return any(ends in _relate_surfaces(s, b)[2]["edges"] for s in (a, mirrored))
+
+
+def _match_strips(state: _JointSpacing) -> None:
+    """Set the clustering angles [rad] so that the strips at each joint have one width [m].
+
+    At a joint an end needs no narrow strips. The target is the smallest
+    width of the ends without clustering. An end with wider strips gets the
+    angle that gives the target width. When a surface has a joint at both
+    ends the two angles depend on each other, so repeat.
+    """
+    for i, end in state.rates:
+        if state.angles[i] is not None:
+            state.angles[i][end] = 0.0
+    for _ in range(50):
+        change = 0.0
+        for group in state.groups:
+            widths = [rate * (state.fixed[i, end] if state.angles[i] is None
+                              else _end_strip_fraction(state.counts[i], 0.0, state.angles[i][1 - end]))
+                      for (i, end), rate in ((key, state.rates[key]) for key in group)]
+            for i, end in group:
+                if state.angles[i] is None:
+                    continue
+                angle = _end_strip_angle(state.counts[i], min(widths) / state.rates[i, end], state.angles[i][1 - end])
+                change = max(change, abs(angle - state.angles[i][end]))
+                state.angles[i][end] = angle
+        if change < 1e-12:
+            break
+
+
+def _aircraft_spacings(aircraft: Aircraft, settings: SolverSettings, collocation: str) -> _JointSpacing:
+    """Return the spacing of each surface, with strips of one width where the ends of surfaces meet.
+
+    The automatic spacing makes narrow strips at each tip. Where another
+    surface starts at that tip there is no free edge: the narrow strips are
+    not necessary, and next to the wide strips of the other surface they give
+    wrong loads (:data:`JOINT_WIDTH_RATIO_MAX`). So a surface with the
+    automatic spacing gets no narrow strips at such an end, and the ends at
+    one joint get the same strip width (:func:`_match_strips`). M. Drela and
+    H. Youngren (AVL User Primer) recommend a smooth change of the strip
+    width. A surface with an explicit spacing keeps it, and the automatic
+    surfaces take its width when it is the narrower one.
+
+    The rule applies when the ends also join on the resulting mesh
+    (:func:`_relate_surfaces`). All other surfaces keep the spacing of
+    :func:`resolve_spacing`.
+    """
+    surfaces = aircraft.surfaces
+    asked = [s.spacing if s.spacing is not None else settings.spacing for s in surfaces]
+    names = [resolve_spacing(name, s, collocation) for name, s in zip(asked, surfaces)]
+    auto = [(name or "auto").lower().replace("_", "-") == "auto" for name in asked]
+    ref_semi = max((s.semi_span for s in surfaces), default=1.0)
+    counts = [_surface_count(s, settings, ref_semi) for s in surfaces]
+    plain = _JointSpacing(names, counts)
+    if len(surfaces) < 2 or not any(auto):
+        return plain
+    paired = root_axis_pairs(aircraft)
+    pairs = _joined_ends(surfaces, paired)
+    while pairs:
+        groups: list[set] = []
+        for pair in pairs:
+            hit = [g for g in groups if g & set(pair)]
+            groups = [g for g in groups if g not in hit] + [set(pair).union(*hit)]
+        state = _JointSpacing(list(names), counts, [sorted(g) for g in groups],
+                              [list(_CLUSTER_ANGLES[name]) if a else None for name, a in zip(names, auto)],
+                              {end: _length_rate(surfaces[end[0]], end[1]) for g in groups for end in g})
+        for i, end in state.rates:
+            if not auto[i]:
+                edges, _ = get_spacing(names[i], counts[i])
+                state.fixed[i, end] = float(edges[1] - edges[0] if end == 0 else edges[-1] - edges[-2])
+        _match_strips(state)
+        step = {(i, end): state.fixed[i, end] if state.angles[i] is None
+                else _end_strip_fraction(counts[i], state.angles[i][end], state.angles[i][1 - end])
+                for i, end in state.rates}
+        kept = [pair for pair in pairs if _ends_join(surfaces, paired, pair, step)]
+        if len(kept) == len(pairs):
+            for i, angles in enumerate(state.angles):
+                if angles is not None and tuple(angles) != _CLUSTER_ANGLES[names[i]]:
+                    state.names[i] = _arc_name(-angles[0], angles[1])
+            return state
+        pairs = kept
+    return plain
+
+
 def _check_lattice_size(aircraft: Aircraft, settings: SolverSettings, n_chord: int) -> None:
     """Check the smallest effective work space before the mesh allocates any arrays.
 
@@ -1446,6 +1630,7 @@ def _surface_mesh_eta(
     ref_semi: float,
     *,
     n_chord: int | None = None,
+    spacing: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Spanwise strip edges and control-point stations of the defining half of a surface.
 
@@ -1468,6 +1653,9 @@ def _surface_mesh_eta(
         semi-span of the aircraft surfaces.
     n_chord : int or None
         Actual chordwise count. Use the solver settings for a node query.
+    spacing : str or None
+        Spacing name of the surface in its aircraft (:func:`_aircraft_spacings`).
+        None gives the spacing of the surface without other surfaces.
 
     Returns
     -------
@@ -1476,7 +1664,8 @@ def _surface_mesh_eta(
         stations ``eta_mid`` (n_edges - 1,), as fractions of the semi-span.
     """
     n_sp = _surface_count(surf, settings, ref_semi)
-    spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
+    if spacing is None:
+        spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
     if n_chord is None:
         n_chord = settings.n_chord
     return _surface_eta(surf, n_sp, spacing, smooth=collocation == "vlm" and n_chord != 1)
@@ -1545,6 +1734,7 @@ def _collapsed_control_gap_notes(
             if inner_strips[-1] + 1 != outer_strips[0]:
                 continue
             found = None
+            shown = "auto" if _arc_angles(spacing) else spacing
             for count in range(len(eta_mid) + 1, _CONTROL_GAP_MAX_PANELS + 1):
                 edges, mids = _surface_eta(surf, count, spacing, smooth=smooth)
                 inner_new, outer_new = strips(inner, mids), strips(outer, mids)
@@ -1553,10 +1743,10 @@ def _collapsed_control_gap_notes(
                     found = count
                     break
             advice = (
-                f"Set this surface's n_panels = {found} ({spacing} spacing) to keep a strip edge "
+                f"Set this surface's n_panels = {found} ({shown} spacing) to keep a strip edge "
                 "between the controls and resolve the gap."
                 if found is not None else
-                f"No n_panels up to {_CONTROL_GAP_MAX_PANELS} ({spacing} spacing) resolves the gap: "
+                f"No n_panels up to {_CONTROL_GAP_MAX_PANELS} ({shown} spacing) resolves the gap: "
                 "make the controls touch, or make the gap wider."
             )
             notes.append(
@@ -3115,14 +3305,15 @@ def _clear_zero_displacements(aircraft: Aircraft, settings: SolverSettings) -> N
     """
     from ventorum.solvers.factory import resolve_solver_type
 
-    for surf in aircraft.surfaces:
+    for i, surf in enumerate(aircraft.surfaces):
         if surf.node_displacements is None or _has_node_motion(surf):
             continue
         solver = resolve_solver_type(settings.solver_type)
         if solver in ("vlm", "linear", "nonlinear"):
             collocation = "vlm" if solver == "vlm" else "llt"
             ref_semi = max(s.semi_span for s in aircraft.surfaces)
-            eta_e, _ = _surface_mesh_eta(surf, settings, collocation, ref_semi)
+            eta_e, _ = _surface_mesh_eta(surf, settings, collocation, ref_semi,
+                                         spacing=_aircraft_spacings(aircraft, settings, collocation).names[i])
             _check_displacement_grid(surf, eta_e)
         surf.node_displacements = None
 
@@ -3134,12 +3325,15 @@ def _build_lattice(
     collocation: str = "vlm",
     n_chord: int = 1,
     chord_spacing: str = "uniform",
+    match_joints: bool = True,
 ) -> VortexLattice:
     """Build from checked geometry and mesh settings.
 
     The panel solver also uses this path for section metadata after its
     own mesh checks. Its spanwise count can be below the lattice solver
-    minimum. No lattice aerodynamic solve uses that metadata mesh.
+    minimum. No lattice aerodynamic solve uses that metadata mesh. Its
+    surfaces are closed bodies that do not join, so *match_joints* is then
+    False and each surface keeps its own spacing.
     """
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation rule {collocation!r}; use 'vlm' or 'llt'.")
@@ -3207,12 +3401,16 @@ def _build_lattice(
 
     # Flap sets at a surface joint keep the grid of the joined surface.
     joined_ends = _joined_surface_ends(aircraft.surfaces) if is_chordwise else [False] * len(aircraft.surfaces)
+    if match_joints:
+        spacings = _aircraft_spacings(aircraft, settings, collocation).names
+    else:
+        spacings = [resolve_spacing(s.spacing if s.spacing is not None else settings.spacing, s, collocation)
+                    for s in aircraft.surfaces]
     for s_idx, surf in enumerate(aircraft.surfaces):
-        eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi, n_chord=n_chord)
+        eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi, n_chord=n_chord,
+                                           spacing=spacings[s_idx])
         if len(surf.controls) > 1:
-            spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing,
-                                      surf, collocation)
-            for note in _collapsed_control_gap_notes(surf, eta_e, eta_mid, spacing, is_chordwise):
+            for note in _collapsed_control_gap_notes(surf, eta_e, eta_mid, spacings[s_idx], is_chordwise):
                 mesh_warnings.append(note)
                 warnings.warn(note, RuntimeWarning, stacklevel=2)
         secs = _sorted_sections(surf)
