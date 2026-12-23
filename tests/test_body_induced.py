@@ -354,6 +354,72 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
     assert np.ptp(loads) < 0.03, loads
 
 
+@pytest.mark.parametrize("nose", [False, True])
+@pytest.mark.parametrize("end, sweep, dihedral", [("blunt end", 30.0, 0.0), ("blunt end", 5.0, 0.0), ("blunt end", -25.0, 0.0),
+                                                  ("blunt end", 30.0, 0.35), ("flat tail", 30.0, 0.0), ("flat tail", -25.0, 0.0)])
+def test_swept_row_through_an_end_face_gives_a_continuous_load(end, sweep, dihedral, nose):
+    """The load has no step when a swept row starts to leave the body through its end face, at the centre or at the rim.
+
+    The row has one bound vortex per side with the same circulation in each
+    strip. Its root moves through the end. Before, the vortex went around the
+    complete section as soon as a small part of it was in the body, and the
+    load changed by up to 70 % at the centre.
+    """
+    settings, body, side = _settings(8, 1), _fuselage(end, nose), -1.0 if nose else 1.0
+    # The root is at the end, or it is so far inside that a row without dihedral leaves at the rim.
+    places = [0.0] + [-0.15 * np.tan(np.radians(sweep))] * (sweep > 0.0 and dihedral == 0.0)
+    for place in places:
+        loads, faces = [], []
+        for distance in (place - 1e-6, place + 1e-6):
+            surface = _wing(1.2, 0.8, sweep_le=np.radians(side * sweep), dihedral=dihedral,
+                            position=np.array([side * (5.0 + distance) - 0.2, 0.0, 0.0]))
+            lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[surface]), settings, vt.FlightCondition())
+            outer = _outer(body, lattice, [True])
+            faces.append(np.count_nonzero(np.abs(outer.skin[:, 0]) > 5.0 - 1e-9))
+            loads.append(np.sum(induced.direct_rows(outer).moment))
+        assert sorted(faces) == [0, 2]
+        assert loads[0] == pytest.approx(loads[1], rel=2e-3), (place, loads)
+
+
+def test_path_of_a_vortex_that_leaves_through_an_end_face():
+    """A point on the face at the fraction s of the radius: s^2 of the path around the rim, 1 - s^2 of the straight path.
+
+    Compare with polygons along the two paths. The stations are more than
+    one radius ahead of the end, so the core of the end has no effect. The
+    vortex on the face has the force of the stream (1 + k1) V.
+    """
+    body = replace(_fuselage("blunt end"), roll=0.3)
+    lattice, _ = _solve(_wing(1.2, 0.8, sweep_le=0.5, position=np.array([4.75, 0.0, 0.04])), _settings(6, 1))
+    outer = _outer(body, lattice, [True])
+    assert len(outer.left) == len(outer.right) == 1
+    points = np.column_stack((np.linspace(1.0, 4.8, 7), np.zeros(7), np.zeros(7)))
+    outer = replace(outer, points=points, weights=np.random.default_rng(2).normal(size=(7, 2)))
+    wash, load = induced._wrapped(outer)
+    sums = induced._through_face(outer, load + (wash @ outer.weights) * [-1.0, 1.0])
+    c, s = outer.up[2], outer.up[1]
+    for k, (x, y, z) in enumerate(outer.skin):
+        assert x == pytest.approx(5.0) and not np.isclose(y, 0.0)
+        share = (y**2 + z**2) / 0.15**2
+        assert 0.05 < share < 0.6
+        start = np.arctan2(z, y)
+        crown = np.arctan2(c, s)
+        arc = start + np.linspace(0.0, (crown - start + np.pi) % (2.0 * np.pi) - np.pi, 3001)
+        around = np.column_stack((np.full(3001, x), 0.15 * np.cos(arc), 0.15 * np.sin(arc)))
+        plane = [x, y - c * (c * y - s * z), z + s * (c * y - s * z)]
+        expected = np.zeros(2)
+        for weight, path in ((share, np.vstack(([x, y, z], around))), (1.0 - share, np.array([[x, y, z], plane]))):
+            path = path if k == 0 else path[::-1]
+            field = segment_velocity(points, path[:-1], path[1:], 0.0).sum(axis=1) @ outer.up
+            expected += weight * (field @ outer.weights) * [-1.0, 1.0]
+        # The width of each complete path is the lateral distance of the point from the plane of the body axis.
+        # The arc on the skin has the slope of the skin: it adds the difference to the load on the face.
+        lift = (1.0 + induced.inertia_factors(body)[0]) * abs(c * y - s * z)
+        width = 0.15 * abs(np.cos(start - crown + 0.5 * np.pi))
+        arc_only = load[k] - (1.0 + induced.inertia_factors(body)[0]) * width * np.array([1.0, -x])
+        expected += lift * np.array([1.0, -x]) + share * arc_only
+        np.testing.assert_allclose(sums[k], expected, rtol=1e-5, atol=1e-7)
+
+
 @pytest.mark.parametrize("sweep", [25.0, 0.0, -20.0, -35.0])
 @pytest.mark.parametrize("distance", [0.2, 0.5])
 def test_canard_at_the_nose_converges_with_the_spanwise_mesh(distance, sweep):

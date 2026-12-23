@@ -453,6 +453,20 @@ the fraction $s<1$ of the section radius, the upwash has the factor $s^2$, as
 in a vortex with a constant vorticity. So the load is finite for each place
 of the surface, and it converges with the spanwise mesh.
 
+A swept row can leave the body through the face of an open end. Let $s<1$ be
+the distance of this point from the centre of the end, divided by the radius
+of the section in this direction. A vortex on the face can go out to the rim
+and then around the section, or straight to the plane of the body axis. The
+part $s^2$ takes the first path, and the part $1-s^2$ the second one. The
+vortex on the face has the force of the stream $(1+k_1)V$, because the
+covered strip has its lift there. If the point $P$ is on the face, $K$ uses
+the half width of the section times $s$. So the load has no step when a row
+moves from the skin over the rim to the centre of the face, and then behind
+the end. Two steps stay. One is at the place where the quarter-chord line
+touches the rim from outside: $P$ then moves from the plane of the body axis
+to the rim. The other one is at the place where the complete surface leaves
+the body. The body then gets a force, as for each surface that clears it.
+
 ### Comparison with a panel model of the junction
 
 `validation/body_field.py` solves wing-body layouts with the vortex

@@ -247,6 +247,17 @@ def _level(body: SlenderBody, points: np.ndarray) -> np.ndarray:
     return np.where((a > 0.0) & (b > 0.0), (b * y) ** 2 + (a * z) ** 2 - (a * b) ** 2, np.inf)
 
 
+def _fraction(body: SlenderBody, points: np.ndarray) -> np.ndarray:
+    """Return the distance of local points [m] from the centre of their section, divided by the radius in this direction [-].
+
+    It is exactly one on the skin. It is smaller for a point on the face of
+    an open end.
+    """
+    a, b, _, _, centre = _section(body, points[:, 0])
+    s = np.hypot(points[:, 1] / a, (points[:, 2] - centre) / b)
+    return np.where(s < 1.0 - 1e-6, s, 1.0)
+
+
 def _covered(body: SlenderBody, start: np.ndarray, end: np.ndarray) -> np.ndarray:
     """Return the ends t0, t1 [-] of the part of each segment inside the body, shape (n, 2).
 
@@ -509,7 +520,10 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
     without a span takes the span of the other side: a fin beside the plane
     of the body axis has one side only. *mean_chord* is the mean chord [m] of
     these surfaces. If the line does not enter the body, P is in the plane of
-    the body axis, the section there has no width and K is one.
+    the body axis, the section there has no width and K is one. If the line
+    leaves through the face of an open end, K changes from the value at the
+    rim to one at the centre: the half width has the fraction of the section
+    radius of P as a factor.
     """
     lateral, upward = _lateral(body, up, line)
     span = np.maximum(_spans(lateral, upward), extent)
@@ -529,8 +543,9 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
     ratio = np.hypot(up[2] * a, up[1] * b) / (np.mean(span[found]) if found.any() else np.inf)
     level = height / np.hypot(up[1] * a, up[2] * b)
     aspect = 2.0 * float(np.mean(span[found] if found.any() else span)) / mean_chord
-    sides = [Junction(interference_factors(min(float(tau), 0.999))[0], float(x), float(tau), float(z), float(c), aspect)
-             for tau, x, z, c in zip(ratio, station, level, width)]
+    beside = ratio * _fraction(body, line[k] + t[:, None] * (line[k + 1] - line[k]))
+    sides = [Junction(interference_factors(min(float(wide), 0.999))[0], float(x), float(tau), float(z), float(c), aspect)
+             for wide, tau, x, z, c in zip(beside, ratio, station, level, width)]
     left, right = found
     return (sides[0] if left or not right else sides[1]), (sides[1] if right or not left else sides[0])
 
@@ -708,6 +723,27 @@ def _distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarr
     return np.linalg.norm(arm - t[..., None] * line, axis=2)
 
 
+def _open_ends(body: SlenderBody) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return the centre and the radii of each open end in local axes [m], shape (3,) each.
+
+    The radius along the axis is the geometric mean of the two radii of the section.
+    """
+    ends = body.x[[0, -1]]
+    a, b, _, _, centre = _section(body, ends)
+    centres, radii = np.column_stack((ends, np.zeros(2), centre)), np.column_stack((np.sqrt(a * b), a, b))
+    return [(centres[k], radii[k]) for k in np.flatnonzero(radii[:, 0])]
+
+
+def _end_core(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Return the factors of the wash of k segments at the m stations with each open end as their core, shape (k, m)."""
+    factor = np.ones((len(start), len(outer.points)))
+    for centre, radii in _open_ends(outer.body):
+        close = np.flatnonzero(np.abs(outer.points[:, 0] - centre[0]) < radii[0])
+        s = _distance(outer.points[close] / radii, start / radii, end / radii)
+        factor[:, close] = np.minimum(factor[:, close], s * s)
+    return factor
+
+
 def _core_factors(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return the segments that need a core and the factors of their wash at the m stations, shape (k,) and (k, m).
 
@@ -735,21 +771,12 @@ def _core_factors(outer: OuterVortices, start: np.ndarray, end: np.ndarray) -> t
     leg &= (low[:, 0] < high[:, 0]) & (low[:, 1] < np.max(a)) & (high[:, 1] > -np.max(a))
     leg &= (low[:, 2] < np.max(centre + b)) & (high[:, 2] > np.min(centre - b))
 
-    # An open end has the radii of its section. Along the axis it has their geometric mean.
-    ends = body.x[[0, -1]]
-    half_width, half_height, _, _, middle = _section(body, ends)
-    radii = np.column_stack((np.sqrt(half_width * half_height), half_width, half_height))
-    is_open, near = np.flatnonzero(radii[:, 0]), leg.copy()
-    for k in is_open:
-        point = np.array([[ends[k], 0.0, middle[k]]])
-        near[:parts] |= _distance(point / radii[k], start[:parts] / radii[k], end[:parts] / radii[k])[:, 0] < 2.0
+    near = leg.copy()
+    for point, radii in _open_ends(body):
+        near[:parts] |= _distance(point[None] / radii, start[:parts] / radii, end[:parts] / radii)[:, 0] < 2.0
     index = np.flatnonzero(near)
     leg, start, end = leg[index], start[index], end[index]
-    factor = np.ones((len(index), len(x)))
-    for k in is_open:
-        close = np.flatnonzero(np.abs(x - ends[k]) < radii[k, 0])
-        s = _distance(outer.points[close] / radii[k], start / radii[k], end / radii[k])
-        factor[:, close] = np.minimum(factor[:, close], s * s)
+    factor = _end_core(outer, start, end)
 
     line = end - start
     t = (x - start[:, :1]) / np.where(leg, line[:, 0], 1.0)[:, None]
@@ -802,6 +829,45 @@ def _wrapped(outer: OuterVortices) -> tuple[np.ndarray, np.ndarray]:
     return wash, np.column_stack((force, moment))
 
 
+def _through_face(outer: OuterVortices, around: np.ndarray) -> np.ndarray:
+    """Return the sums of the vortices that close the rows at the skin points, also on an end face, shape (k, 2).
+
+    *around* has the sums of the wrapped vortices (:func:`_wrapped`): force
+    [m] and moment about the local origin [m^2]. A swept row can leave the
+    body through the face of an open end, at the fraction s < 1 of the
+    section radius. A vortex on this face can go out to the rim and then
+    around the body, or straight to the plane of the body axis. The part s^2
+    takes the first path and the part 1 - s^2 the second one. So the load has
+    no step when the row changes to a row through the skin (s = 1), or to a
+    row behind the end (s = 0). A vortex on the face has the end section as
+    its core and the force of the stream (1 + k1) V, as the covered strip has
+    its lift there.
+    """
+    body, m = outer.body, len(outer.left)
+    s = _fraction(body, outer.skin)
+    face = np.flatnonzero(s < 1.0)
+    if not face.size:
+        return around
+    s, point = s[face, None], outer.skin[face]
+    centre = point * [1.0, 0.0, 0.0]
+    centre[:, 2] = _section(body, point[:, 0])[4]
+    rim = centre + (point - centre) / np.where(s > 0.0, s, 1.0)
+    # From left to right: the straight paths, then the paths between the points and the rim.
+    left = (face < m)[:, None]
+    start, end = (np.concatenate((straight[face], np.where(left == side, point, rim)))
+                  for straight, side in zip(straight_closure(outer), (True, False)))
+    width = _lateral(body, outer.up, end)[0] - _lateral(body, outer.up, start)[0]
+    lift = (1.0 + inertia_factors(body)[0]) * width
+    sums = np.column_stack((lift, -lift * start[:, 0]))
+    for j, factor in enumerate(_end_core(outer, start, end)):
+        weights = outer.weights * factor[:, None] * [-1.0, 1.0]
+        sums[j] += _wash_sums(outer.points, outer.up, weights, start[j:j + 1], end[j:j + 1])[0]
+    inward, outward = np.split(sums, 2)
+    around = around.copy()
+    around[face] = s**2 * (around[face] + outward) + (1.0 - s**2) * inward
+    return around
+
+
 def _finish(outer: OuterVortices, force: np.ndarray, moment: np.ndarray) -> InducedRows:
     """Apply the gain and the moment station of each part. Add the two parts of a cut panel."""
     n = len(outer.whole)
@@ -821,7 +887,7 @@ def direct_rows(outer: OuterVortices) -> InducedRows:
     if len(outer.skin):
         wash, load = _wrapped(outer)
         part = np.concatenate((outer.left, len(outer.whole) + np.arange(len(outer.right))))
-        sums[part] += load + (wash @ outer.weights) * [-1.0, 1.0]
+        sums[part] += _through_face(outer, load + (wash @ outer.weights) * [-1.0, 1.0])
     rows = _finish(outer, sums[:, 0], sums[:, 1])
     return InducedRows(rows.force, rows.moment - outer.carried)
 
