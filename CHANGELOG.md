@@ -246,12 +246,32 @@ a minor version can change a public interface.
   the measured lift coefficients at which the section thickness changes the
   lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
   lattice and the 3D panel method.
-- The ground-effect page says that a section polar of a ground height needs a
-  viscous coupling. Without a coupling, the numerical lifting lines and the
-  vortex lattice count the 2D ground effect twice.
+- The ground-effect page says how each solver treats a section polar of a ground
+  height, with and without a viscous coupling.
 
 ### Added
 
+- `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
+  `PolarTable.at` and the live 2D solver source set it, and copies, blends,
+  control deflections and the JSON files keep it. None is free air. A section
+  polar of a ground height holds the 2D ground effect, and the ground images of
+  a wing hold it too. Without a viscous coupling:
+  - The nonlinear lifting line removes the image velocity of the polar from its
+    section relation, so it counts the 2D ground effect once. This changes its
+    lift near the ground with such polars only.
+    `validation/nonlinear_line_speed.py` measures it with the polar of an ideal
+    flat plate, and the lifting-line page gives the table.
+  - The vortex lattice and the linear lifting line count it twice, as before.
+  - Each of these solvers gives a warning in ground effect that names the number
+    of such strips and the alternatives: free-air section polars, or the
+    viscous coupling with a polar table that has a height axis.
+- The key `trust_rating` in each `irodov` dictionary: the results of
+  `height_derivatives` and `derivative_matrix`, and the agent tools
+  `ventorum_ground_effect`, `ventorum_stability_derivatives` and
+  `ventorum_derivative_matrix`. It is the rating of the Irodov margin: the
+  lowest rating of the solved cases for the vortex lattice, and `"UNRELIABLE"`
+  for a lifting line. It is None (JSON null) without a margin. No coefficient
+  and no other rating changes.
 - The adjoint gradients of the V1 viscous coupling (`gradients` with
   `coupling="v1"`) also cover a vortex lattice with fixed control points
   (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
@@ -353,7 +373,7 @@ a minor version can change a public interface.
   sweep, the batch, the chunked sweep and the CPU fallback of the GPU
   nonlinear solve evaluate the velocity-tensor influence in blocks of
   target rows and keep only the Jacobian and its LU copy (about 16 bytes per
-  unknown squared, against the 88 bytes per unknown squared of the default
+  unknown squared, against the 48 bytes per unknown squared of the default
   estimate). The results are bit-identical (with the numpy reference
   kernels: equal to round-off); the path is slower, because it
   evaluates the kernel again in each pass over the blocks.
@@ -674,6 +694,43 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The nonlinear lifting line takes the section lift at the local speed and the
+  local angle in the section plane: `G = 1/2 c W_s Cl(alpha_s)` (M. Drela,
+  "QPROP Formulation", 2006, equation 16; A. van Garrel, ECN-C--03-079, 2003).
+  The chordwise speed of the section is the speed normal to the bound vortex,
+  divided by the cosine of the sweep. Before, the section lift used the
+  free-stream speed and the vortex force used the local speed. The circulation
+  was then wrong in sideslip, on a swept wing with dihedral, and near the
+  ground, where the lift increment was too large. The relation is the same in
+  free air and in ground effect, with body rates, on the CPU and the GPU, in
+  the low-memory path and in the gradients. It gives the circulation of very
+  long wings with sweep, sideslip, dihedral, twist and camber within the error
+  of their finite aspect ratio. For sections without camber, the lift increment
+  near the ground agrees with the vortex lattice.
+  `validation/nonlinear_line_speed.py` measures this, and the lifting-line page
+  gives the tables. The results of this solver change:
+  - In free air without sideslip, CL and CDi change a little. The change
+    increases with the angle of attack, the sweep and the camber. It is larger
+    on a swept wing with dihedral. On a wing with a large sweep, CL is nearer
+    to that of the vortex lattice. On a flat wing with little or no sweep at a
+    high angle of attack, CL is a little further from it: the former error
+    partly hid the lift deficit of one vortex per chord.
+  - In sideslip, the lift changes, and the rolling moment of a swept wing
+    changes strongly.
+  - Near the ground, the lift increment is smaller. The Irodov margin of a wing
+    with a tail is nearer to that of the vortex lattice. It stays UNRELIABLE.
+  - Past the maximum lift, the equations have more than one solution. The solver
+    can find another one than before, so CL at one angle can change strongly, in
+    both directions.
+  - `alpha_eff` and `alpha_i` use the chord axis of the relation.
+
+  The linear lifting line does not change. The two lifting lines therefore do
+  not agree in sideslip, and near the ground with camber, until the linear
+  solver has the same relation. The viscous coupling uses the linear equation,
+  so its results do not change.
+- The Newton solve of the nonlinear lifting line needs less host memory on the
+  default path. The estimate is 6 dense matrices (48 bytes per unknown squared,
+  before: 88).
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
@@ -1225,12 +1282,12 @@ a minor version can change a public interface.
   the steps between them. Uniform gusts keep their values (bit-identical).
 - The ground effect note of the lifting lines said that they under-predict
   the lift increment compared with the vortex lattice. The measurement shows
-  that the linear solver agrees with the lattice and that the nonlinear
-  solver gives a larger increment. The note now gives the measured
-  difference of each solver for sections without camber. With camber, the
-  difference can be larger. The note also says that a lifting line keeps the
-  section lift at the quarter chord. Use the vortex lattice for the pitching
-  moment near the ground. Only the text changes.
+  that both solvers agree with the lattice for sections without camber (the
+  nonlinear solver with its new section relation, see Changed). The note now
+  gives the measured difference. With camber, the difference can be larger.
+  The note also says that a lifting line keeps the section lift at the quarter
+  chord. Use the vortex lattice for the pitching moment near the ground. Only
+  the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix
   for an invalid pivot before a factor is cached or used (free air and
   ground), and gives an error that names the matrix. A GPU

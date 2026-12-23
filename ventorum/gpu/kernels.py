@@ -1069,53 +1069,47 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         return wp.vec2d(cd, cm)
 
     @wp.func(module=module)
-    def nl_residual(W: wp.vec3d, g: wp.float64, sc: wp.float64, dlv: wp.vec3d, nv: wp.vec3d, av: wp.vec3d,
-                    pol: Polars, i: int):
-        # Residual R_i = 2 |W x dl| G - V^2 dA Cl(alpha) of one strip.
-        wx = wp.cross(W, dlv)
-        al = wp.atan2(wp.dot(W, nv), wp.dot(W, av))
-        c = polar_cl(pol, i, al)
-        return wp.float64(2.0) * wp.length(wx) * g - sc * c[0]
+    def nl_residual(W: wp.vec3d, g: wp.float64, c: wp.float64, nv: wp.vec3d, sv: wp.vec3d, pol: Polars, i: int):
+        # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of one strip (the equations
+        # of ventorum.aero.section_speed) with the normal nv and the axis sv.
+        w_n = wp.dot(W, nv)
+        w_s = wp.dot(W, sv)
+        cl = polar_cl(pol, i, wp.atan2(w_n, w_s))
+        return wp.float64(2.0) * g - c * wp.sqrt(w_n * w_n + w_s * w_s) * cl[0]
 
     @wp.kernel(module=module)
-    def nl_state(W: wp.array2d(dtype=wp.vec3d), g: wp.array2d(dtype=wp.float64), dl: wp.array(dtype=wp.vec3d),
-                 nrm: wp.array(dtype=wp.vec3d), adir: wp.array(dtype=wp.vec3d), scale: wp.array2d(dtype=wp.float64),
-                 pol: Polars, R: wp.array2d(dtype=wp.float64), wxn: wp.array2d(dtype=wp.float64),
-                 alpha: wp.array2d(dtype=wp.float64), c_an: wp.array2d(dtype=wp.float64),
-                 c_va: wp.array2d(dtype=wp.float64), d2: wp.array2d(dtype=wp.float64),
-                 wvec: wp.array2d(dtype=wp.vec3d)):
-        # The state of strip i of case k (solve_llt_nonlinear, evaluate):
-        # |W x dl|, alpha, the residual R = 2 |W x dl| G - V^2 dA Cl, the
-        # Jacobian terms c_an = V^2 dA dCl (W . a) / |W|^2, c_va = V^2 dA dCl
-        # (W . n) / |W|^2 and w = dl x u with u = (W x dl) / |W x dl|, and the
-        # damped fixed-point direction d2 = V^2 dA Cl / (2 |W x dl|) - G.
+    def nl_state(W: wp.array2d(dtype=wp.vec3d), g: wp.array2d(dtype=wp.float64), chord: wp.array(dtype=wp.float64),
+                 nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d), pol: Polars,
+                 R: wp.array2d(dtype=wp.float64), alpha: wp.array2d(dtype=wp.float64),
+                 c_n: wp.array2d(dtype=wp.float64), c_s: wp.array2d(dtype=wp.float64),
+                 d2: wp.array2d(dtype=wp.float64)):
+        # The state of strip i of case k (ventorum.aero.section_speed): the
+        # angle alpha_s, the residual R = 2 G - c |W_s| Cl, the Jacobian terms
+        # c_n = c (Cl W.n + Cl' W.a_s) / |W_s| and c_s = c (Cl W.a_s - Cl' W.n)
+        # / |W_s|, and the damped fixed-point direction d2 = c |W_s| Cl / 2 - G.
         k, i = wp.tid()
-        Wk = W[k, i]
-        wx = wp.cross(Wk, dl[i])
-        n_ = wp.length(wx)
-        a_n = wp.dot(Wk, nrm[i])
-        a_a = wp.dot(Wk, adir[i])
-        al = wp.atan2(a_n, a_a)
+        w_n = wp.dot(W[k, i], nrm[i])
+        w_s = wp.dot(W[k, i], axis[i])
+        speed = wp.sqrt(w_n * w_n + w_s * w_s)
+        al = wp.atan2(w_n, w_s)
         c = polar_cl(pol, i, al)
-        sc = scale[k, i]
         gi = g[k, i]
-        wxn[k, i] = n_
+        lift = chord[i] * speed * c[0]
         alpha[k, i] = al
-        R[k, i] = wp.float64(2.0) * n_ * gi - sc * c[0]
-        fac = sc * c[1] / wp.max(a_a * a_a + a_n * a_n, wp.float64(1e-300))
-        c_an[k, i] = fac * a_a
-        c_va[k, i] = fac * a_n
-        d2[k, i] = sc * c[0] / (wp.float64(2.0) * wp.max(n_, wp.float64(1e-300))) - gi
-        u = wx / wp.max(n_, wp.float64(1e-300))
-        wvec[k, i] = wp.cross(dl[i], u)
+        R[k, i] = wp.float64(2.0) * gi - lift
+        fac = chord[i] / wp.max(speed, wp.float64(1e-300))
+        c_n[k, i] = fac * (c[0] * w_n + c[1] * w_s)
+        c_s[k, i] = fac * (c[0] * w_s - c[1] * w_n)
+        d2[k, i] = wp.float64(0.5) * lift - gi
 
     @wp.kernel(module=module)
     def nl_reduce(R: wp.array2d(dtype=wp.float64), scale: wp.array2d(dtype=wp.float64), tol: wp.float64,
                   first: int, accepted: wp.array(dtype=wp.int32), active0: wp.array(dtype=wp.int32),
                   conv: wp.array(dtype=wp.int32), active: wp.array(dtype=wp.int32),
                   f0: wp.array(dtype=wp.float64), res: wp.array(dtype=wp.float64)):
-        # The merit 0.5 sum (R / (V^2 dA))^2 and the residual max |R| / (V^2 dA)
-        # of case k, and its flags: converged, and still iterating (a case with
+        # The merit 0.5 sum (R / (V c))^2 and the residual max |R| / (V c) of
+        # case k (V is the onset speed of the strip), and its flags:
+        # converged, and still iterating (a case with
         # no accepted trial stops; its state did not change). wp.max ignores a
         # NaN operand, so a NaN residual is set to infinity: a case with a NaN
         # state is never converged. The merit is then NaN, and no trial passes
@@ -1193,9 +1187,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     def nl_trials(W0: wp.array2d(dtype=wp.vec3d), U1: wp.array2d(dtype=wp.vec3d), U2: wp.array2d(dtype=wp.vec3d),
                   g: wp.array2d(dtype=wp.float64), d1: wp.array2d(dtype=wp.float64), d2: wp.array2d(dtype=wp.float64),
                   lam: wp.array(dtype=wp.float64), sel: wp.array(dtype=wp.int32),
-                  dl: wp.array(dtype=wp.vec3d), nrm: wp.array(dtype=wp.vec3d), adir: wp.array(dtype=wp.vec3d),
+                  chord: wp.array(dtype=wp.float64), nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d),
                   scale: wp.array2d(dtype=wp.float64), pol: Polars, rr: wp.array3d(dtype=wp.float64)):
-        # The squared scaled residual (R / (V^2 dA))^2 of strip i at the trial
+        # The squared scaled residual (R / (V c))^2 of strip i at the trial
         # point l of case k: the circulation g + lam d and the velocity
         # W0 + lam U, with (d, U) the Newton step (sel 0) or the fixed-point
         # direction (sel 1). The velocity is linear in the circulation, so one
@@ -1210,12 +1204,12 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         else:
             Wt = Wt + t * U2[k, i]
             gt = gt + t * d2[k, i]
-        r = nl_residual(Wt, gt, scale[k, i], dl[i], nrm[i], adir[i], pol, i) / scale[k, i]
+        r = nl_residual(Wt, gt, chord[i], nrm[i], axis[i], pol, i) / scale[k, i]
         rr[k, l, i] = r * r
 
     @wp.kernel(module=module)
     def nl_merit(rr: wp.array3d(dtype=wp.float64), merit: wp.array2d(dtype=wp.float64)):
-        # Merit 0.5 sum_i (R_i / (V^2 dA_i))^2 of the trial point l of case k
+        # Merit 0.5 sum_i (R_i / (V_i c_i))^2 of the trial point l of case k
         # (the strips in order, so the sum does not depend on the launch).
         k, l = wp.tid()
         m = wp.float64(0.0)
@@ -1226,34 +1220,39 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     def make_jacobian(fold: bool = False):
         M = wp.array2d if fold else wp.array3d
 
-        def nl_jacobian(cases: wp.array(dtype=wp.int32), VtT: M(dtype=vec), AnT: M(dtype=T),
-                        VaT: M(dtype=T), g: wp.array2d(dtype=wp.float64), wxn: wp.array2d(dtype=wp.float64),
-                        c_an: wp.array2d(dtype=wp.float64), c_va: wp.array2d(dtype=wp.float64),
-                        wvec: wp.array2d(dtype=wp.vec3d), JT: M(dtype=T)):
-            # Transposed Jacobian of the case cases[c]: J[i, j] = 2 G_i (v_ij . w_i)
-            # - c_an[i] (v_ij . n_i) + c_va[i] (v_ij . a_i) + diag(2 |W x dl|) (the
-            # terms of solve_llt_nonlinear; c_an, c_va and w from nl_state).
+        def nl_jacobian(cases: wp.array(dtype=wp.int32), AnT: M(dtype=T), AsT: M(dtype=T),
+                        c_n: wp.array2d(dtype=wp.float64), c_s: wp.array2d(dtype=wp.float64), JT: M(dtype=T)):
+            # Transposed Jacobian of the case cases[c]: J[i, j] = 2 delta_ij
+            # - c_n[i] (v_ij . n_i) - c_s[i] (v_ij . a_s,i), with c_n and c_s
+            # from nl_state (the vector t of ventorum.aero.section_speed).
             # With *fold* the matrices are 2-D (K n, n), row k n + j (see make_tensor).
             c, j, i = wp.tid()
             k = cases[c]
+            v = T(0.0)
+            if i == j:
+                v = T(2.0)
             if wp.static(fold):
-                v = (T(wp.float64(2.0) * g[k, i]) * wp.dot(VtT[k * VtT.shape[1] + j, i], tvec(wvec[k, i]))
-                     - T(c_an[k, i]) * AnT[k * AnT.shape[1] + j, i]
-                     + T(c_va[k, i]) * VaT[k * VaT.shape[1] + j, i])
-                if i == j:
-                    v = v + T(wp.float64(2.0) * wxn[k, i])
-                JT[c * JT.shape[1] + j, i] = v
+                r = k * AnT.shape[1] + j
+                JT[c * JT.shape[1] + j, i] = v - T(c_n[k, i]) * AnT[r, i] - T(c_s[k, i]) * AsT[r, i]
             else:
-                v = (T(wp.float64(2.0) * g[k, i]) * wp.dot(VtT[k, j, i], tvec(wvec[k, i]))
-                     - T(c_an[k, i]) * AnT[k, j, i] + T(c_va[k, i]) * VaT[k, j, i])
-                if i == j:
-                    v = v + T(wp.float64(2.0) * wxn[k, i])
-                JT[c, j, i] = v
+                JT[c, j, i] = v - T(c_n[k, i]) * AnT[k, j, i] - T(c_s[k, i]) * AsT[k, j, i]
 
         name = f"nl_jacobian_{precision}{'_fold' if fold else ''}"
         return wp.kernel(nl_jacobian, name=name, module=module)
 
     nl_jacobian = make_jacobian()
+
+    @wp.func(module=module)
+    def geometric_angle(U: wp.vec3d, nv: wp.vec3d, av: wp.vec3d, dlv: wp.vec3d, has_ae: int):
+        # Section angle of the onset U. With has_ae 2 (the angles of the
+        # nonlinear lifting line) the chord axis is that of its section
+        # relation (section_axis of ventorum.aero.section_speed).
+        ax = av
+        if has_ae == 2:
+            along = wp.dot(dlv, av)
+            across = dlv - along * av
+            ax = av - across * (along / wp.dot(across, across))
+        return wp.atan2(wp.dot(nv, U), wp.dot(ax, U))
 
     @wp.kernel(module=module)
     def loads_strip(G: wp.array2d(dtype=wp.float64), vmid: wp.array2d(dtype=wp.vec3d),
@@ -1330,7 +1329,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         c = chord[s]
         w = width[s]
         cl = wp.float64(2.0) * sg / (Vk * c)
-        ag = wp.atan2(wp.dot(nrm[s], d), wp.dot(cdir[s], d))
+        ag = geometric_angle(d, nrm[s], cdir[s], dl[s], has_ae)
         ae = aL0[s] + cl / (wp.max(a0[s], wp.float64(1e-9)) / pgb)
         if has_ae != 0:
             ae = ae_in[k, s]
@@ -1445,7 +1444,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         u34 = Vd - wp.cross(om, p34 - rp)
         if washed != 0:
             u34 = u34 + aft_wash[k, s]
-        ag = wp.atan2(wp.dot(nrm[s], u34), wp.dot(cdir[s], u34))
+        ag = geometric_angle(u34, nrm[s], cdir[s], dl[s], has_ae)
         ae = aL0[s] + cl / (wp.max(a0[s], wp.float64(1e-9)) / pgb)
         if has_ae != 0:
             ae = ae_in[k, s]

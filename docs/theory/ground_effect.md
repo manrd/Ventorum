@@ -100,9 +100,7 @@ height, also above the height where the lifting lines give their ground note.
 - With sweep, the change of the span load moves $x_h$. The shift on each section
   is still missing.
 - A tail moves $x_h$, because the lift of each surface changes in a different way
-  with the height. The shift on each surface is still missing. The nonlinear line
-  has a second error with a tail: its lift increment is too large near the ground
-  (see [Lift increment near the ground](numerical_lifting_line.md#lift-increment-near-the-ground)).
+  with the height. The shift on each surface is still missing.
 
 The script `validation/lifting_line_ground.py` compares the Irodov margin of the
 solvers.

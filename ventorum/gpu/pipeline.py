@@ -558,7 +558,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
                             ref_point, alpha_eff, use_leg=solver.name == "vlm", extra={"gamma": G},
                             symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega, body_flow=flow,
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0,
-                            polar_token=polar_token)
+                            polar_token=polar_token, section_axis=solver.name == "nonlinear")
 
     arrays = solve_loads(G, v_points)
     if solver.name == "vlm" and engine.any_deferred_bad(pending):
@@ -653,7 +653,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 unsettled[first:] = True
     g, alpha_u, W = out["g"], out["alpha"], out["W"]
     vinf = prep["Vinf"]
-    if "section" in md:
+    if prep["separate_force"]:
         vp_sub = engine.llt_force_velocity(dl, md, cs, g)
     else:
         vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])

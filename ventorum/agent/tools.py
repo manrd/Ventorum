@@ -1807,6 +1807,7 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
                                "pivot_point_m": [rnd(v, 5) for v in rp],
                                "alpha_step_deg": 0.5,
                                "headline_h_m": head["h_m"] if head else None,
+                               "trust_rating": head["trust_rating"] if head else None,
                                "computed_at": "lowest valid height" if only_lowest else "every valid height"}
     txt = ""
     if head is not None:
@@ -2334,6 +2335,7 @@ def stability_derivatives(
             "x_alpha_m": rnd(iro.get("x_alpha_m"), 5), "x_h_m": rnd(iro.get("x_h_m"), 5),
             "irodov_margin": rnd(mg, 5),
             "verdict": _irodov_verdict(rnd(mg, 12), hd_err if hd is None else "a lift slope is near zero or at the round-off level of the solve"),
+            "trust_rating": iro.get("trust_rating"),
             "h_step_m": rnd(hd.steps["h_m"], 6) if hd is not None else None,
             "alpha_step_deg": 0.5,
             "pivot_point_m": [rnd(v, 5) for v in ac.moment_reference()],
@@ -3872,7 +3874,8 @@ def derivative_matrix(
         iro = raw_diag["irodov"]
         diags["irodov_margin"] = rnd(iro.get("margin"), 5)
         diags["irodov"] = {"x_alpha_m": rnd(iro.get("x_alpha_m"), 5), "x_h_m": rnd(iro.get("x_h_m"), 5),
-                           "irodov_margin": rnd(iro.get("margin"), 5), "verdict": iro.get("verdict")}
+                           "irodov_margin": rnd(iro.get("margin"), 5), "verdict": iro.get("verdict"),
+                           "trust_rating": iro.get("trust_rating")}
     if "controls" in raw_diag:
         diags["controls"] = {
             name: {"CY_farfield_delta_per_rad": rnd(d["CY_farfield"]),

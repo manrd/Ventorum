@@ -101,7 +101,7 @@ Rules for a change:
 ## Small numerical rules
 
 * `utils.vec.cross3` replaces `numpy.cross` on small arrays: the same formula and order of operations (the same bits), without the axis handling of `numpy.cross`.
-* The Newton Jacobian of the nonlinear lifting line uses the scalar triple product `u_i . (v_ij x dl_i) = v_ij . (dl_i x u_i)`: one cross product per strip instead of one per pair.
+* The Newton Jacobian of the nonlinear lifting line is one contraction of the velocity tensor with one vector per strip (`residual_direction` in `ventorum/aero/section_speed.py`), so the solve keeps no second matrix of projected velocities. The GPU keeps the two projections of the tensor on the strip normal and on the chord axis of the section relation, because they do not change between the iterations.
 * The symmetry test of the loads compares `|a - b| <= atol` directly (the same answer as `np.allclose` with `rtol = 0` for finite data).
 * **Trefftz-plane half evaluation on the CPU.** `trefftz_induced_drag_batch` evaluates the normal wash only at the right strips in symmetric cases (`wake_dirs[k][1] == 0.0`, ground normal y-component zero, symmetric lattice, and symmetric circulation to relative 1e-12). It mirrors the normal wash to the left strips. The result is the same to round-off because physical symmetry makes the normal wash at each left strip equal to that of its mirror strip on the right.
 

@@ -80,28 +80,36 @@ The force calculation uses the velocity at `Q_i` without the correction.
 
 ### Nonlinear lifting line
 
-The residual of strip `i` (Phillips and Snyder 2000, eq. 15 in dimensional form) is
+The residual of strip `i` is that of the
+[section relation](numerical_lifting_line.md#section-relation-of-the-nonlinear-solver):
 
 ```text
-R_i = 2 |W_i x dl_i| G_i - s_i Cl_i(alpha_i)
-W_i = U_i + sum_j v_ij G_j,   alpha_i = atan2(W_i . n_i, W_i . a_i),   s_i = |U_i|^2 dA_i
+R_i = 2 G_i - c_i q_i Cl_i(alpha_i)
+W_i = U_i + sum_j v_ij G_j,   q_i^2 = wn_i^2 + wa_i^2,   alpha_i = atan2(wn_i, wa_i)
+wn_i = W_i . n_i,   wa_i = W_i . a_s,i,   a_s,i = a_i - e_i (dl_i . a_i) / (dl_i . e_i)
 ```
 
-with `U_i` the free stream (or the local onset with body rates, below), `n_i` the
-normal and `a_i` the chord direction of the strip, and `v_ij` the velocity per unit
-circulation of unknown `j` at the control point of strip `i`. The Newton Jacobian is
+with `U_i` the free stream (or the local onset with body rates, below), `c_i` the
+chord, `n_i` the normal, `a_i` the chord direction, `e_i = n_i x a_i` the span axis and
+`dl_i` the bound vortex of the strip, and `v_ij` the velocity per unit circulation of
+unknown `j` at the control point of strip `i`. The Newton Jacobian is
 
 ```text
-J_ij = 2 G_i v_ij . (dl_i x u_i) - s_i Cl_i'(alpha_i) (wa_i vn_ij - wn_i va_ij) / (wa_i^2 + wn_i^2)
-       + delta_ij 2 |W_i x dl_i|
+J_ij = 2 delta_ij - v_ij . t_i
+t_i = c_i / q_i [(Cl_i wn_i + Cl_i' wa_i) n_i + (Cl_i wa_i - Cl_i' wn_i) a_s,i]
 ```
 
-with `u_i = (W_i x dl_i) / |W_i x dl_i|`, `wn_i = W_i . n_i`, `wa_i = W_i . a_i`,
-`vn_ij = v_ij . n_i` and `va_ij = v_ij . a_i`: the Jacobian of the Newton iteration of the
+This is the Jacobian of the Newton iteration of the
 production solve. The adjoint solves `J^T lambda_j = df_j/dG` at the converged `G*`, and
 the total derivative is the gradient of `f_j(G*, x) - lambda_j . R(G*, x)`. The reference
-copy gives `R` with its graph in the inputs (the induced velocity `W_i - U_i` comes from
-the kernel products, so both paths of the partials apply) and `J` without a graph. A test
+copy gives `R` with its graph in the inputs and `J` without a graph. The induced velocity
+`W_i - U_i` comes from the kernel products, so both paths of the partials apply. The axis
+`a_s,i` has its graph in the edge nodes, thus the gradients with the nodes and with the
+planform include its change. In ground effect, `v_ii` leaves out the image velocity of a
+section polar of a ground height (see
+[Section polars of a ground height](numerical_lifting_line.md#section-polars-of-a-ground-height)).
+The polar and its height are data, so a derivative with respect to `h` moves the wing and
+keeps the polar. Both solves call the functions of `ventorum.aero.section_speed`. A test
 compares `J` with the automatic derivative of `R` (1e-12). The converged state has a
 residual of the order of the solver tolerance, and the gradient has an error of the same
 order. For a nonlinear lifting line, `check_gradients` limits the Newton
@@ -824,14 +832,14 @@ tolerance vector `f` (Higham 2002, section 7.1). The rounding error of a compute
 of terms is bounded by `gamma_m sum_k |t_ik|` (Higham 2002, lemma 3.1), not by `|b_i|`,
 so the production solve and the reference copy can agree on `b_i` only to about
 `u sum_k |t_ik|`. With `f = |b|`, an untwisted cambered wing at exactly
-`alpha = alpha_L0` gave a backward error of order 1 for a correct state (0.29 on the
-vortex lattice and 0.54 on the nonlinear lifting line in float64), because its terms
-cancel and `|b|` is at the round-off; this occurs only within about 1e-10 rad of that
+`alpha = alpha_L0` gave a backward error of order 1 for a correct state (for example
+0.29 on the vortex lattice in float64), because its terms cancel and `|b|` is at the round-off; this occurs only within about 1e-10 rad of that
 angle in float64. With `f = sum_k |t_ik|` the same states give 3e-16 or less. When the terms
 do not cancel, `sum_k |t_ik|` is of the order of `|b_i|` and the check is as strict as
-with `|b|`. For the nonlinear lifting line, the terms of a row are `|A| |G*|`,
-`2 |W x dl| |G*|` and `|U|^2 dA` times the section lift with the terms of the section
-angle (`sum_k |W_k n_k| / |W|`) and of `alpha_L0` multiplied by the slope.
+with `|b|`. For the nonlinear lifting line, the terms of a row are `|A| |G*|`, `2 |G*|`
+and `c q` times the section lift. The last one includes the terms of the speed `q`, and
+the terms of the section angle and of `alpha_L0` multiplied by the slope. The terms of
+`wn` are `sum_k |W_k n_k|`, and those of `wa` are the same with the axis `a_s`.
 
 For the nonlinear lifting line, `A` is the Newton Jacobian and `A G* - b` is the
 residual of the section lift. Above 1e-6 (the gradients and the production solve both

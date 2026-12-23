@@ -269,8 +269,10 @@ class DerivativeMatrixResult:
     diagnostics : dict[str, Any]
         Diagnostic quantities: ``static_margin`` [-] and ``neutral_point_x``
         [m] from the body-axis Cm_alpha; ``irodov_margin`` [-] and
-        ``irodov`` in ground effect with the height group; ``controls``, one entry per control
-        name with the far-field derivatives ``CY_farfield`` and
+        ``irodov`` in ground effect with the height group (with the
+        ``trust_rating`` of the margin, see
+        :class:`ventorum.solvers.height_derivatives.HeightDerivativesResult`);
+        ``controls``, one entry per control name with the far-field derivatives ``CY_farfield`` and
         ``Cn_trefftz`` [1/rad] and the near/far lateral ``warnings``.
     notes : list of str
         Notes on the methods and conventions.

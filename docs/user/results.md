@@ -93,8 +93,9 @@ At the drag limit the heuristic CDi and L/D bands use a score of zero.
 The CL band keeps the overall score.
 
 The height derivative of `Cm`, the height centre `x_h` and the Irodov margin
-of a lifting line have the rating UNRELIABLE. The notes of the result give
-this rating. The overall rating and `drag_rating` do not include it. See
+of a lifting line have the rating UNRELIABLE. The notes of the result and the
+key `trust_rating` of each `irodov` dictionary give this rating. The overall
+rating and `drag_rating` do not include it. See
 [Height stability of the lifting lines](../theory/trust_score.md#height-stability-of-the-lifting-lines).
 
 For `time_response`, `free_flight`, their batch variants and `indicial_response`, trust applies the steady section-stall limits to the worst stored load state and names its time (before step normalisation for indicial results).

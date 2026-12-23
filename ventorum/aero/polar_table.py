@@ -119,7 +119,8 @@ class _SourcePolar(TabulatedAirfoil):
         result = cls(name=polar.name, alpha=polar.alpha, Cl_data=polar.Cl_data,
                      Cd_data=polar.Cd_data, Cm_data=polar.Cm_data, Re=polar.Re,
                      Cl_circulation_data=polar.Cl_circulation_data, gap_mask=polar.gap_mask,
-                     two_solution_rating=getattr(polar, "two_solution_rating", None))
+                     two_solution_rating=getattr(polar, "two_solution_rating", None),
+                     h_over_c=getattr(polar, "h_over_c", None))
         result.provider = provider
         result.requested_deg = np.unique(requested_deg)
         result.inputs = inputs
@@ -375,7 +376,8 @@ class PolarTable:
             with the same interpolation, and an angle with a NaN
             circulation lift is also dropped. Its ``gap_mask`` marks the
             intervals that bridge a dropped point, or is None when no
-            interval does.
+            interval does. Its ``h_over_c`` is the query height, or None
+            for a free-air table.
 
         Raises
         ------
@@ -573,6 +575,7 @@ class PolarTable:
                 ),
                 gap_mask=bridged if bool(np.any(bridged)) else None,
                 two_solution_rating=rating_keep,
+                h_over_c=None if self.h_over_c is None else query_h,
             ),
             dropped,
         )

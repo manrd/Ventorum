@@ -2,16 +2,24 @@
 """
 Nonlinear numerical lifting line with section polars.
 
-The equations are those of the linear lifting line (Phillips & Snyder 2000),
-but the section lift comes from the section polar at the local angle of
-attack, and the local velocity includes the induced velocity::
+The strips are coupled as in the lifting line of Phillips and Snyder (2000).
+The section lift comes from the section polar at the local speed and the
+local angle of attack, with the induced velocity::
 
-    R_i = 2 |W_i x dl_i| G_i - V_inf^2 dA_i Cl_i(alpha_i) = 0
-    W_i = V_inf + sum_j v_ij G_j,   alpha_i = atan2(W_i . n_i, W_i . a_i)
+    R_i = 2 G_i - c_i |W_s,i| Cl_i(alpha_i) = 0
+    W_i = V_inf + sum_j v_ij G_j,   alpha_i = atan2(W_i . n_i, W_i . a_s,i)
+    |W_s,i|^2 = (W_i . n_i)^2 + (W_i . a_s,i)^2
 
-The system is solved by Newton's method with a backtracking line search,
-starting from the linear solution. Convergence is tested on the error of
-the section lift coefficient (``SolverSettings.tolerance``).
+The axis ``a_s,i`` lies in the plane of the strip, normal to its bound
+vortex. :mod:`ventorum.aero.section_speed` defines it and gives the sources of
+the relation. The system is solved by Newton's method with a backtracking
+line search, starting from the linear form of the relation. Convergence is
+tested on the error of the section lift coefficient
+(``SolverSettings.tolerance``).
+
+The linear lifting line (:mod:`ventorum.solvers.linear`) keeps the free-stream
+speed in its section lift. The two solvers therefore differ in sideslip, and
+near the ground with camber.
 
 By default (``section_point="weissinger"``) the section equations use
 the three-quarter-chord point of J. Weissinger (1947) on every surface.
@@ -58,6 +66,7 @@ from ventorum.solvers.core import (
     linear_llt_from_tensor,
     llt_batch_chunk_size,
     llt_velocity_tensors,
+    remove_polar_images,
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
@@ -74,7 +83,7 @@ from ventorum.utils.validation import (
 # max(HYSTERESIS_CL_DIFFERENCE, 1000 * settings.tolerance): two converged
 # states of the same branch, reached from different starts, agree much closer
 # than this. Measured on the fold wing (16 panels, 6 to 20 deg): same-branch
-# difference at most 7.7e-8, branch difference at least 0.22. Measured with V1
+# difference at most 3.1e-10, branch difference at least 0.037. Measured with V1
 # (stall polar, 8 panels, 10 to 20 deg): same-branch difference 4.4e-11,
 # branch difference 0.12 to 0.52. Both numbers are code settings.
 HYSTERESIS_CL_DIFFERENCE = 1.0e-3
@@ -82,7 +91,7 @@ HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 #: seeded result that counts as an asymmetric root for the two-solution trust
 #: rule. A seeded start can decay to the symmetric root: on the fold wing (16
 #: panels, 6 deg, seed 0.02) the asymmetry is below 1e-6, while the measured
-#: asymmetric roots of the review cases are 0.24 to 0.55 on the fold wing
+#: asymmetric roots of the review cases are 0.22 to 0.52 on the fold wing
 #: (10 to 19 deg, seed 0.1 to 0.5) and 0.019 to 0.56 with V1. The limit 1e-3
 #: sits in this gap.
 _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
@@ -107,8 +116,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         """Solve for the panel circulation with Newton's method.
 
         If the solve does not converge, the method starts again from the
-        linear solution and from scaled linear solutions. It keeps the
-        result with the smallest finite residual. The influence (*Vt*, a
+        solution of the linear form of the section relation and from scaled
+        values of it. It keeps the result with the smallest finite residual. The influence (*Vt*, a
         velocity tensor or the blockwise influence, built here if None) is
         shared by all starts. With ``settings.nonlinear_low_memory=True`` the
         built influence is blockwise and no full velocity tensor is kept; the
@@ -145,8 +154,9 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             if low_memory:
                 Vt = _llt_velocity_blocks(lattice, umap, np.asarray(wake_dir, dtype=float), ground)
             else:
-                Vt = llt_velocity_tensors(lattice, umap, np.asarray(wake_dir, dtype=float)[None, :],
-                                          [ground])[0]
+                Vt, = remove_polar_images(
+                    llt_velocity_tensors(lattice, umap, np.asarray(wake_dir, dtype=float)[None, :], [ground]),
+                    lattice, umap, [ground])
         kw = dict(
             use_symmetry=use_sym,
             max_iterations=int(settings.max_iterations),
@@ -233,7 +243,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     g_prev = sol[0] if sol[2].converged else None
                     out.append(sol)
             else:
-                Vts = llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1])
+                Vts = remove_polar_images(llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1]),
+                                          lattice, umaps[0], grounds[k0:k1])
                 for j, k in enumerate(range(k0, k1)):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=Vts[j],
@@ -439,7 +450,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             influence = _llt_velocity_blocks(lat, umap, np.asarray(wd, dtype=float), ground)
             g = _linear_llt_from_blocks(influence, lat, condition, umap, ref_point)
         else:
-            Vt = llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground])[0]
+            Vt, = remove_polar_images(llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground]),
+                                      lat, umap, [ground])
             g = linear_llt_from_tensor(lat, condition, umap, Vt, ref_point)
         return g[umap.panel_column]
 

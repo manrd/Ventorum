@@ -327,7 +327,7 @@ def complete_post_stall(
         name=polar.name, Re=polar.Re, alpha=extend(0, alpha), Cl_data=extend(1, cl),
         Cd_data=extend(2, cd), Cm_data=extend(3, cm), Cl_circulation_data=extend(4, polar._prepared_circulation),
         gap_mask=gaps, completion_model=extend(5, np.full(len(alpha), "")),
-        two_solution_rating=ratings,
+        two_solution_rating=ratings, h_over_c=polar.h_over_c,
         completion_source=(f"{polar.name}, Kirchhoff (Thwaites 1960, Leishman and Beddoes 1989), "
                            f"Viterna and Corrigan 1982, Rayleigh 1876, AR={ar:g}, "
                            f"Cd_max={maximum:g}, blend={blend_deg:g} deg"),
@@ -451,6 +451,11 @@ def blend_tabulated(
                     ratings[i] = value
     rating = ratings if any(value is not None for value in ratings) else None
 
+    # The height of the blend. The main part of the 2D ground effect is the
+    # normal velocity of the image, about proportional to 1/h^2, so the blend
+    # has the mean of 1/h^2. Free air is an infinite height.
+    inverse_square = sum(wk / af.h_over_c**2 for af, wk in ((af1, 1.0 - w), (af2, w)) if af.h_over_c is not None)
+
     result = TabulatedAirfoil(
         name=f"blend({af1.name},{af2.name},w={w:.2f})",
         alpha=alpha_common,
@@ -461,6 +466,7 @@ def blend_tabulated(
         Cl_circulation_data=cl_circ,
         gap_mask=bridged if bool(np.any(bridged)) else None,
         two_solution_rating=rating,
+        h_over_c=1.0 / np.sqrt(inverse_square) if inverse_square > 0.0 else None,
     )
     inputs = [af for af, wk in ((af1, 1 - w), (af2, w)) if wk > 0 and isinstance(af, CompletedPolar)]
     if not inputs:
@@ -479,5 +485,6 @@ def blend_tabulated(
         completion_source=" + ".join(af.completion_source for af in inputs),
         two_solution_rating=(None if result.two_solution_rating is None
                              else np.array(result.two_solution_rating, dtype=object)),
+        h_over_c=result.h_over_c,
     )
 

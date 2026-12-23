@@ -52,6 +52,7 @@ import weakref
 import numpy as np
 import torch
 
+from ventorum.aero.section_speed import image_velocity, polar_ground_heights
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
@@ -639,7 +640,7 @@ class DeviceLattice:
             }
             data["w_src_of"] = view(data["src_of"], wp.int32)
             if sd is not None:
-                for name in ("normal", "chord_dir", "dl", "area", "a0", "alpha_L0"):
+                for name in ("normal", "chord_dir", "dl", "area", "a0", "alpha_L0", "chord", "axis", "zero_lift"):
                     data[name] = _f64(sd[name])
                 data["strip_np"] = np.asarray(sd["strip"], dtype=np.int64)
                 data["strip"] = _tensor(data["strip_np"])
@@ -1514,22 +1515,56 @@ def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: b
     return st, t
 
 
+def _project(Vt: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+    """Return the component of a velocity tensor (K, n, n, 3) along one vector (n, 3) per target, contiguous."""
+    return torch.einsum("kjic,ic->kji", Vt, direction.to(Vt.dtype)).contiguous()
+
+
+def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
+    """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``)."""
+    from ventorum.core.trust import _llt_weissinger_mask
+
+    strips = md["strip_np"]
+    heights = polar_ground_heights([lattice.airfoils[s] for s in strips]) if cs.n_img else None
+    if heights is None:
+        return None
+    on = np.isfinite(heights)
+    chord = lattice.chord[strips]
+    images = image_velocity(md["chord_dir"], md["normal"], cs.GK[:, None, :],
+                            _f64(0.5 * chord * _llt_weissinger_mask(lattice)[strips]),
+                            _f64(np.where(on, heights, 1.0) * chord), torch)
+    return images * _f64(on.astype(float))[:, None]
+
+
 def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Tensor,
                           V: torch.Tensor, omega: torch.Tensor | None = None, ref_point=None) -> dict:
-    """Return the data of the Newton solves of a batch: velocity tensor, projections, polars, linear start."""
+    """Return the data of the Newton solves of a batch: velocity tensor, projections, polars, linear start.
+
+    The projections are those of the section relation
+    (:mod:`ventorum.aero.section_speed`): on the strip normal ``n`` and on the
+    axis ``a_s``. The start solves its linear form
+    ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``.
+    """
     K, n = cs.K, md["n"]
     k = dl.k
-    T = dl.T
     Vt, An = _llt_influence(dl, md, cs, 0, K, section="section" in md)
-    adir = md["chord_dir"]
-    Va = torch.einsum("kjic,ic->kji", Vt, adir.to(T)).contiguous()
     strips = md["strip_np"]
+    images = _polar_images(md, cs, lattice)
+    if images is not None:
+        # The polars hold this part of the ground images (one diagonal term per strip).
+        Vt.diagonal(dim1=1, dim2=2).sub_(images.transpose(1, 2).to(Vt.dtype))
+        An.diagonal(dim1=1, dim2=2).sub_((images * md["normal"]).sum(-1).to(An.dtype))
     pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips],
                               role=("unknowns", md["symmetric"]), circulation=True)
-    diag, rhs, scale, vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
-    g_lin = batched_solve(An, rhs, diag64=diag, kern=k)
-    return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "Va": Va, "pol": pol, "pol_t": pol_t,
-            "Vinf": vinf, "scale": scale, "g_lin": g_lin}
+    vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)[3]
+    onset = vinf if vinf.dim() == 3 else vinf[:, None, :]
+    scale = torch.linalg.vector_norm(onset, dim=-1) * md["chord"]
+    diag = (2.0 / (md["a0"] * md["chord"])).expand(K, n).contiguous()
+    # The matrix of the start is freed before the projection on the axis.
+    g_lin = batched_solve(_project(Vt, md["zero_lift"]), (onset * md["zero_lift"]).sum(-1), diag64=diag, kern=k)
+    As = _project(Vt, md["axis"])
+    return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
+            "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
 
 
 # The GPU hands the cases that are still not converged after this many Newton
@@ -1556,8 +1591,9 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     """Solve the nonlinear lifting line of all cases with Newton's method.
 
     The method of :func:`ventorum.solvers.core.solve_llt_nonlinear` for all
-    cases together: the residual ``R_i = 2 |W_i x dl_i| G_i - V^2 dA_i
-    Cl_i(alpha_i)``, the Jacobian, the backtracking line search with the
+    cases together: the residual ``R_i = 2 G_i - c_i |W_s,i| Cl_i(alpha_i)``
+    (:mod:`ventorum.aero.section_speed`), the Jacobian, the backtracking
+    line search with the
     sufficient-decrease test (step lengths 1 to 1/1024), and the damped
     fixed-point fallback. The local velocity is linear in the circulation,
     so all trial points of one iteration come from two products with the
@@ -1570,7 +1606,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     ----------
     g_start : (K, n) tensor or None
         Start circulation of the unknowns [m^2/s]; None starts from the
-        linear lifting line (the same velocity tensor).
+        linear form of the section relation (the same velocity tensor).
     active0 : (K,) bool tensor or None
         The cases to iterate; the others are only evaluated at their start.
     handover, handover_after : int
@@ -1590,14 +1626,14 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     view = _argument_view(k)
     dev = _dev()
     i32 = torch.int32
-    Vt, An, Va, pol = prep["Vt"], prep["An"], prep["Va"], prep["pol"]
+    Vt, An, As, pol = prep["Vt"], prep["An"], prep["As"], prep["pol"]
     Vinf, scale = prep["Vinf"], prep["scale"]
-    w_dl, w_n, w_a = (cview(md, name, wp.vec3d) for name in ("dl", "normal", "chord_dir"))
+    strip = [cview(md, "chord", wp.float64), cview(md, "normal", wp.vec3d), cview(md, "axis", wp.vec3d)]
     w_scale = view(scale, wp.float64)
     fold = fold_cases(n, elem_bytes(Vt, k.vec))
     w_Vt = view_fold(Vt, k.vec, fold)
     w_An = view_fold(An, k.T, fold)
-    w_Va = view_fold(Va, k.T, fold)
+    w_As = view_fold(As, k.T, fold)
     contract = k.fold.contract if fold else k.contract
     contract2 = k.fold.contract2 if fold else k.contract2
     jacobian = k.fold.nl_jacobian if fold else k.nl_jacobian
@@ -1605,9 +1641,8 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     lam, sel = _trial_steps()
     L = lam.shape[0]
     w_lam, w_sel = view(lam, wp.float64), view(sel, wp.int32)
-    st = {name: torch.empty((K, n), dtype=_F64, device=dev) for name in ("R", "wxn", "alpha", "c_an", "c_va", "d2")}
-    st["wvec"] = torch.empty((K, n, 3), dtype=_F64, device=dev)
-    w_st = {name: view(t, wp.vec3d if name == "wvec" else wp.float64) for name, t in st.items()}
+    st = {name: torch.empty((K, n), dtype=_F64, device=dev) for name in ("R", "alpha", "c_n", "c_s", "d2")}
+    w_st = {name: view(t, wp.float64) for name, t in st.items()}
     flags = {name: torch.zeros(K, dtype=i32, device=dev) for name in ("accepted", "conv", "active", "has_step", "iters")}
     flags["active0"] = (torch.ones(K, dtype=i32, device=dev) if active0 is None else active0.to(i32).contiguous())
     w_f = {name: view(t, wp.int32) for name, t in flags.items()}
@@ -1628,8 +1663,8 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     w_W, w_g = view(W, wp.vec3d), view(g, wp.float64)
 
     def state() -> None:
-        launch(k.nl_state, (K, n), [w_W, w_g, w_dl, w_n, w_a, w_scale, pol, w_st["R"], w_st["wxn"], w_st["alpha"],
-                                    w_st["c_an"], w_st["c_va"], w_st["d2"], w_st["wvec"]])
+        launch(k.nl_state, (K, n), [w_W, w_g, *strip, pol, w_st["R"], w_st["alpha"], w_st["c_n"], w_st["c_s"],
+                                    w_st["d2"]])
 
     def reduce(first: int) -> torch.Tensor:
         res = torch.empty(K, dtype=_F64, device=dev)
@@ -1656,15 +1691,15 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
             break
         # Jacobian of the active cases (transposed) and the Newton step.
         JT = torch.empty((m, n, n), dtype=dl.T, device=dev)
-        launch(jacobian, (m, n, n), [view(idx.to(i32), wp.int32), w_Vt, w_An, w_Va, w_g, w_st["wxn"],
-                                    w_st["c_an"], w_st["c_va"], w_st["wvec"], view_fold(JT, k.T, fold)])
+        launch(jacobian, (m, n, n), [view(idx.to(i32), wp.int32), w_An, w_As, w_st["c_n"], w_st["c_s"],
+                                    view_fold(JT, k.T, fold)])
         step_a, bad = newton_solve(JT, -st["R"][idx], k)
         step.zero_()
         step[idx] = torch.where(bad[:, None], 0.0, step_a)
         flags["has_step"].zero_()
         flags["has_step"][idx] = (~bad).to(i32)
         launch(contract2, (K, n), [w_Vt, w_step, w_st["d2"], w_U1, w_U2])
-        launch(k.nl_trials, (K, L, n), [w_W, w_U1, w_U2, w_g, w_step, w_st["d2"], w_lam, w_sel, w_dl, w_n, w_a,
+        launch(k.nl_trials, (K, L, n), [w_W, w_U1, w_U2, w_g, w_step, w_st["d2"], w_lam, w_sel, *strip,
                                         w_scale, pol, w_rr])
         launch(k.nl_merit, (K, L), [w_rr, w_mer])
         # The first accepted trial of each case (the order of the CPU rules)
@@ -2117,7 +2152,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None, polar_token: tuple | None = None) -> dict:
+          body_flow=None, polar_token: tuple | None = None, section_axis: bool = False) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -2162,6 +2197,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         The result of :func:`check_polars` of this solve. When it is for
         ``lattice.airfoils`` (the same list object), the airfoils are not
         read again. Without it, or for another list, they are read here.
+    section_axis : bool
+        True when *alpha_eff* comes from the nonlinear lifting line (see
+        ``_section_axis`` of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Returns
     -------
@@ -2283,6 +2321,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
     ae = alpha_eff.contiguous() if alpha_eff is not None else w_n
+    has_ae = 0 if alpha_eff is None else (2 if section_axis else 1)
     span = torch.empty((K, 8, n_s), dtype=_F64, device=dev)
     sforce = torch.empty((K, n_s, 3), dtype=_F64, device=dev)
     part = torch.empty((K, n_s, 12), dtype=_F64, device=dev)
@@ -2302,7 +2341,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),
             cview(lt, "chord", wp.float64), cview(lt, "width", wp.float64), cview(lt, "normal", v3),
             cview(lt, "chord_dir", v3), cview(lt, "dl", v3), cview(lt, "qc_mid", v3), cview(lt, "a0", wp.float64),
-            cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), 1 if alpha_eff is not None else 0, pol, float(pg_beta),
+            cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), has_ae, pol, float(pg_beta),
             view(w_n.contiguous(), wp.float64), view(seg_len.contiguous(), wp.float64),
             w_span, view(sforce, v3), w_part] + aft_args + wash_args)
     else:
@@ -2314,7 +2353,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),
             cview(lt, "chord", wp.float64), cview(lt, "width", wp.float64), cview(lt, "normal", v3),
             cview(lt, "chord_dir", v3), cview(lt, "dl", v3), cview(lt, "qc_mid", v3), cview(lt, "a0", wp.float64),
-            cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), 1 if alpha_eff is not None else 0, pol, float(pg_beta),
+            cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), has_ae, pol, float(pg_beta),
             view(w_n.contiguous(), wp.float64), view(seg_len.contiguous(), wp.float64),
             w_span, view(sforce, v3), w_part] + aft_args)
     tot = torch.empty((K, 22), dtype=_F64, device=dev)

@@ -25,6 +25,7 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
+from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG, polar_ground_heights
 from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -136,15 +137,15 @@ LLT_SWEEP_WARNING_DEG = 2.5
 LLT_GE_MIN_H_OVER_C = 1.0
 LLT_GE_WARN_H_OVER_C = 2.0
 
-#: Difference of the ground lift increment of the lifting lines from the
-#: vortex lattice [% of the free-air CL]: the largest magnitude of the linear
-#: solver and the largest excess of the nonlinear solver. The section lift of
-#: the nonlinear solver uses the free-stream speed, so it leaves out the lower
-#: streamwise speed that the ground images cause. The values hold for sections
-#: without camber. With camber, the linear solver leaves out the lower speed
-#: in the term of the zero-lift angle, and both differences can be larger.
-#: validation/lifting_line_ground.py measures and checks the values.
-_LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 6.0}
+#: Largest difference of the ground lift increment of the lifting lines from
+#: the vortex lattice [% of the free-air CL]. The values hold for sections
+#: without camber. With camber, one vortex per strip puts the lift of the
+#: camber at the quarter chord, and both differences can be larger. The ground
+#: images lower the streamwise speed. The nonlinear solver includes this in
+#: the section lift. The linear solver leaves it out in the term of the
+#: zero-lift angle. validation/lifting_line_ground.py measures and checks the
+#: values.
+_LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
 # V_inf (a local helix angle of about 6 deg), the straight wake of the
@@ -158,18 +159,36 @@ def _lifting_line_ground_note(solver: str, clearance: float) -> str:
     *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
     clearance over the largest physical chord [-].
     """
-    cases = "on unswept wings without camber (AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2)"
-    limit = " With camber, the difference can be larger."
-    claims = {
-        "linear": (" The inviscid lift increment of the linear solver agreed with the VLM within "
-                   f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT['linear']:g} % of CL {cases}.{limit}"),
-        "nonlinear": (" The nonlinear solver over-predicts the lift increment compared with the VLM, by up to "
-                      f"about {_LLT_GE_LIFT_DIFFERENCE_PERCENT['nonlinear']:g} % of CL {cases}. The excess "
-                      f"increases with CL and decreases with the height.{limit}"),
-    }
+    claim = ""
+    if solver in _LLT_GE_LIFT_DIFFERENCE_PERCENT:
+        claim = (f" The inviscid lift increment of the {solver} solver agreed with the VLM within "
+                 f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT[solver]:g} % of CL on unswept wings without camber "
+                 "(AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2). With camber, the difference can be larger.")
     return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
             "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
-            f"for the pitching moment near the ground.{claims.get(solver, '')}")
+            f"for the pitching moment near the ground.{claim}")
+
+
+def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
+    """Return the note about section polars of a ground height for a case in ground effect.
+
+    Such a polar holds the 2D ground effect of the section, and the ground
+    images of a wing hold it too. *solver* is ``"vlm"``, ``"linear"`` or
+    ``"nonlinear"``. *heights* [chord] is the result of
+    :func:`ventorum.aero.section_speed.polar_ground_heights` for all strips.
+    """
+    own = heights[np.isfinite(heights)]
+    text = (f"{own.size} of {heights.size} strips have a section polar of a ground height "
+            f"(lowest h/c {own.min():.2f}).")
+    if solver == "nonlinear":
+        return (f"{text} The solver removes the 2D image velocity of this polar from the section relation, so it "
+                f"counts the 2D ground effect once (not on a strip steeper than {STEEP_STRIP_LIMIT_DEG:g} deg). The "
+                "polar needs its circulation lift, and its height does not follow the height of the strip. Use "
+                "free-air section polars, or give the polar table with its height axis to the viscous coupling "
+                "(solve_viscous), which reads it at the height of each strip.")
+    return (f"{text} The solver takes the lift slope from this polar, and its ground images add the 2D ground effect "
+            "a second time, so the lift increment near the ground is too large. Use free-air section polars, or give "
+            "the polar table with its height axis to the viscous coupling (solve_viscous).")
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -923,7 +942,7 @@ class LatticeSolver(BaseSolver):
         loads = compute_loads(
             case, gamma, condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
-            v_control=getattr(info, "v_control", None),
+            v_control=getattr(info, "v_control", None), _section_axis=alpha_eff is not None,
         )
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
@@ -1046,7 +1065,8 @@ class LatticeSolver(BaseSolver):
         A batch computes them once per lattice (``lattice.geom_cache``). The
         keys are ``sweep_deg`` (mean quarter-chord sweep of the main surface [deg]),
         ``max_sweep_rad`` (the same [rad]), ``sweep_note`` (the lifting-line
-        sweep note, or None), ``convergence`` (the warnings, then the notes
+        sweep note, or None), ``polar_heights`` (the ground heights of the
+        section polars, or None), ``convergence`` (the warnings, then the notes
         of :func:`lattice_convergence_notes`), ``quiet`` (the trust notes
         that are not run-time warnings: the convergence notes, the body-rate
         note and the tip edge suction note), ``polar_limits``,
@@ -1069,6 +1089,7 @@ class LatticeSolver(BaseSolver):
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
             "sweep_note": sweep_note,
+            "polar_heights": polar_ground_heights(lattice.airfoils),
             "convergence": tuple(conv_warnings + conv_notes),
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
@@ -1143,6 +1164,8 @@ class LatticeSolver(BaseSolver):
         sweep_deg = cst["sweep_deg"]
         if cst["sweep_note"] is not None:
             notes.append(cst["sweep_note"])
+        if ground is not None and cst["polar_heights"] is not None:
+            notes.append(_ground_polar_note(self.name, cst["polar_heights"]))
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
@@ -1516,6 +1539,7 @@ class LatticeSolver(BaseSolver):
                         work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
                         alpha_eff_strips=alpha_effs, wake_dirs=wds,
                         v_controls=None if any(v is None for v in vcs) else np.array(vcs),
+                        _section_axis=alpha_effs is not None,
                     )
                 dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
                                          bodies="body_model" in lattice.geom_cache)

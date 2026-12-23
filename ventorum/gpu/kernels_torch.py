@@ -53,6 +53,8 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from ventorum.aero.section_speed import section_axis
+
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _INV_2PI = 1.0 / (2.0 * math.pi)
 _F64 = torch.float64
@@ -647,38 +649,36 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         return torch.where(lin, pol.cd0[idx], cd_t), torch.where(lin, pol.cm0[idx], cm_t)
 
     # ----------------------------------------------------------------------- nonlinear lifting line
-    def nl_residual(W, g, sc, dlv, nv, av, pol, idx):
-        # Residual R_i = 2 |W x dl| G - V^2 dA Cl(alpha) of the strips.
-        wx = _cross(W, dlv)
-        al = torch.atan2(_dot(W, nv), _dot(W, av))
-        cl, _ = polar_cl(pol, idx, al)
-        return 2.0 * torch.linalg.vector_norm(wx, dim=-1) * g - sc * cl
+    def nl_residual(W, g, c, nv, sv, pol, idx):
+        # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of the strips (the
+        # equations of ventorum.aero.section_speed).
+        w_n = _dot(W, nv)
+        w_s = _dot(W, sv)
+        cl, _ = polar_cl(pol, idx, torch.atan2(w_n, w_s))
+        return 2.0 * g - c * torch.sqrt(w_n * w_n + w_s * w_s) * cl
 
     @_torch_kernel
-    def nl_state(dim, W, g, dl, nrm, adir, scale, pol, R, wxn, alpha, c_an, c_va, d2, wvec):
+    def nl_state(dim, W, g, chord, nrm, axis, pol, R, alpha, c_n, c_s, d2):
         # The state of strip i of case k (see the Warp kernel nl_state).
         K, n = int(dim[0]), int(dim[1])
         with torch.no_grad():
             idx = torch.arange(n, device=W.device)[None, :].expand(K, n)
-            wx = _cross(W, dl[None])
-            n_ = torch.linalg.vector_norm(wx, dim=-1)
-            a_n = _dot(W, nrm[None])
-            a_a = _dot(W, adir[None])
-            al = torch.atan2(a_n, a_a)
+            w_n = _dot(W, nrm[None])
+            w_s = _dot(W, axis[None])
+            speed = torch.sqrt(w_n * w_n + w_s * w_s)
+            al = torch.atan2(w_n, w_s)
             cl, dcl = polar_cl(pol, idx, al)
-            wxn.copy_(n_)
+            lift = chord[None] * speed * cl
             alpha.copy_(al)
-            R.copy_(2.0 * n_ * g - scale * cl)
-            fac = scale * dcl / torch.clamp(a_a * a_a + a_n * a_n, min=1e-300)
-            c_an.copy_(fac * a_a)
-            c_va.copy_(fac * a_n)
-            d2.copy_(scale * cl / (2.0 * torch.clamp(n_, min=1e-300)) - g)
-            u = wx / torch.clamp(n_, min=1e-300)[..., None]
-            wvec.copy_(_cross(dl[None], u))
+            R.copy_(2.0 * g - lift)
+            fac = chord[None] / torch.clamp(speed, min=1e-300)
+            c_n.copy_(fac * (cl * w_n + dcl * w_s))
+            c_s.copy_(fac * (cl * w_s - dcl * w_n))
+            d2.copy_(0.5 * lift - g)
 
     @_torch_kernel
     def nl_reduce(dim, R, scale, tol, first, accepted, active0, conv, active, f0, res):
-        # Merit 0.5 sum (R / (V^2 dA))^2, residual max |R| / (V^2 dA) (a NaN
+        # Merit 0.5 sum (R / (V c))^2, residual max |R| / (V c) (a NaN
         # residual is infinite), and the flags converged and still iterating.
         with torch.no_grad():
             q = R / scale
@@ -720,7 +720,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             iters.add_((active != 0).to(iters.dtype))
 
     @_torch_kernel
-    def nl_trials(dim, W0, U1, U2, g, d1, d2, lam, sel, dl, nrm, adir, scale, pol, rr):
+    def nl_trials(dim, W0, U1, U2, g, d1, d2, lam, sel, chord, nrm, axis, scale, pol, rr):
         # Squared scaled residual of strip i at the trial point l of case k.
         K, L, n = int(dim[0]), int(dim[1]), int(dim[2])
         with torch.no_grad():
@@ -730,38 +730,33 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             gt = g[:, None] + t * torch.where(s0, d1[:, None], d2[:, None])
             idx = torch.arange(n, device=W0.device)[None, None, :].expand(K, L, n)
             sc = scale[:, None, :]
-            r = nl_residual(Wt, gt, sc, dl[None, None], nrm[None, None], adir[None, None], pol, idx) / sc
+            r = nl_residual(Wt, gt, chord[None, None], nrm[None, None], axis[None, None], pol, idx) / sc
             rr.copy_(r * r)
 
     @_torch_kernel
     def nl_merit(dim, rr, merit):
-        # Merit 0.5 sum_i (R_i / (V^2 dA_i))^2 of the trial point l of case k.
+        # Merit 0.5 sum_i (R_i / (V_i c_i))^2 of the trial point l of case k.
         with torch.no_grad():
             merit.copy_(0.5 * rr.sum(2))
 
     @_torch_kernel
-    def nl_jacobian(dim, cases, VtT, AnT, VaT, g, wxn, c_an, c_va, wvec, JT):
+    def nl_jacobian(dim, cases, AnT, AsT, c_n, c_s, JT):
         # Transposed Jacobian of the case cases[c] (see the Warp kernel nl_jacobian).
         # Folded matrices are 2-D (K n, n), row k n + j (see the Warp make_tensor).
         m, n = int(dim[0]), int(dim[1])
         if m == 0:
             return
-        if VtT.dim() == 3:
-            VtT = VtT.reshape(-1, n, n, 3)
         if AnT.dim() == 2:
             AnT = AnT.reshape(-1, n, n)
-            VaT = VaT.reshape(-1, n, n)
+            AsT = AsT.reshape(-1, n, n)
             JT = JT.reshape(-1, n, n)
         with torch.no_grad():
-            per = max(1, BLOCK_BYTES // max(1, n * n * 3 * VtT.element_size()))
+            per = max(1, BLOCK_BYTES // max(1, n * n * 3 * AnT.element_size()))
             for c0 in range(0, m, per):
                 c1 = min(m, c0 + per)
                 ks = cases[c0:c1].long()
-                w = wvec[ks].to(T)                                   # (mc, n_i, 3)
-                gi = (2.0 * g[ks]).to(T)                             # (mc, n_i)
-                v = gi[:, None, :] * _dot(VtT[ks], w[:, None, :, :])
-                v = v - c_an[ks].to(T)[:, None, :] * AnT[ks] + c_va[ks].to(T)[:, None, :] * VaT[ks]
-                v.diagonal(dim1=1, dim2=2).add_((2.0 * wxn[ks]).to(T))
+                v = -(c_n[ks].to(T)[:, None, :] * AnT[ks] + c_s[ks].to(T)[:, None, :] * AsT[ks])
+                v.diagonal(dim1=1, dim2=2).add_(2.0)
                 JT[c0:c1] = v
 
     # ----------------------------------------------------------------------- loads
@@ -812,9 +807,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             c = chord[None]
             w = width[None]
             sidx = torch.arange(n_s, device=dev)[None, :].expand(K, n_s)
+            # The chord axis of the geometric angle (see the Warp function geometric_angle).
+            axis = section_axis(cdir, dl) if int(has_ae) == 2 else cdir
             if omega is None:
                 cl = 2.0 * sg / (Vk[:, None] * c)
-                ag = torch.atan2(_dot(nrm[None], d), _dot(cdir[None], d))
+                ag = torch.atan2(_dot(nrm[None], d), _dot(axis[None], d))
             else:
                 u_qc = onset(qc)
                 if washed:
@@ -825,7 +822,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
                 u34 = onset(p34)
                 if washed:
                     u34 = u34 + aft_wash
-                ag = torch.atan2(_dot(nrm[None], u34), _dot(cdir[None], u34))
+                ag = torch.atan2(_dot(nrm[None], u34), _dot(axis[None], u34))
             ae = aL0[None] + cl / (torch.clamp(a0[None], min=1e-9) / pgb)
             if has_ae:
                 ae = ae_in

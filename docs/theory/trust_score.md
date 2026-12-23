@@ -338,17 +338,21 @@ viscous coupling of the lifting lines.
 
 | Result | Place of the rating |
 | --- | --- |
-| `height_derivatives` | `notes` |
-| `derivative_matrix` | `notes`, and below each table of `as_table()` |
+| `height_derivatives` | `notes`, and `irodov["trust_rating"]` for the margin |
+| `derivative_matrix` | `notes`, below each table of `as_table()`, and `diagnostics["irodov"]["trust_rating"]` for the margin |
 | `GroundEffectSweepResult.compute_stability_derivatives` | `warnings` |
 | `plot_pitch_stability` | Title and legend |
 | `input_error_bars` with an uncertainty of `h` | `notes` of the result and of the bar of $C_m$, and below the table of `summary()` |
 | `gradients` of $C_m$ with respect to `h` | `notes` |
 | `gradient_vjp` with a seed for $C_m$ and the input `h` | `RuntimeWarning` |
-| Agent tools | `trust_rating` and `trust_score` (0) of the Irodov rows, and the notes |
+| Agent tools | `trust_rating` of `irodov` and of the Irodov rows, `trust_score` (0) of these rows, and the notes |
 
 In the wind axes with sideslip, $C_l$ also holds a part of the pitching moment.
 The note then names $C_l$ too.
+
+The key `trust_rating` of an `irodov` dictionary gives the rating of the margin for
+each solver. For the vortex lattice it is the lowest rating of all solved cases
+(the base state and the steps).
 
 The rule changes no coefficient. The trust score, the rating and the bands of
 $C_L$ and $C_{D_i}$ do not use it, because the height centre does not enter them.

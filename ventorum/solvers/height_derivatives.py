@@ -96,6 +96,9 @@ class HeightDerivativesResult:
         The verdict is ``"not available"`` also when ``|CL_h|`` is below
         the round-off noise bound of the solve precision (far from the
         ground, see ``_irodov``).
+        ``trust_rating``: the trust rating of the margin. It is the lowest
+        rating of the solved cases, and ``"UNRELIABLE"`` for a lifting line
+        (see *notes*). None without a margin.
     axes : str
         Axes of the moments: ``"body"``, ``"stability"`` or ``"wind"`` of
         the base condition, held fixed.
@@ -173,7 +176,7 @@ class HeightDerivativesResult:
         """Return a JSON-compatible dictionary without the result object."""
         return {
             "derivatives": {k: _json_float(v) for k, v in self.derivatives.items()},
-            "irodov": {k: (_json_float(v) if k != "verdict" else v) for k, v in self.irodov.items()},
+            "irodov": {k: (v if isinstance(v, str) else _json_float(v)) for k, v in self.irodov.items()},
             "axes": self.axes,
             "steps": {k: float(v) for k, v in self.steps.items()},
             "drag_basis": self.drag_basis,
@@ -240,6 +243,26 @@ def _irodov(matrix_body: np.ndarray, c_ref: float, *, base: np.ndarray | None = 
     margin = (x_alpha - x_h) / c_ref
     verdict = "stable" if margin > 0.0 else "unstable"
     return {"x_alpha_m": float(x_alpha), "x_h_m": float(x_h), "margin": float(margin), "verdict": verdict}
+
+
+def _margin_rating(margin: float | None, base: SolverResult, stepped: dict[str, Any] | None,
+                   lifting_line: bool) -> str | None:
+    """Return the trust rating of the Irodov *margin*, or None without a margin.
+
+    The margin comes from the loads of all cases, so it has the lowest rating
+    of them: that of the *stepped* case of :func:`stepped_trust_minimum`, or
+    that of the *base* case. A lifting line does not model the shift of the
+    lift with the height, so its margin is ``"UNRELIABLE"`` (see
+    :func:`ventorum.core.trust._lifting_line_height_note`).
+    """
+    if margin is None:
+        return None
+    if lifting_line:
+        return "UNRELIABLE"
+    if stepped is not None:
+        return stepped["rating"]
+    trust = base.totals.trust
+    return None if trust is None else trust.rating
 
 
 def height_derivatives(
@@ -484,6 +507,7 @@ def height_derivatives(
     stepped = stepped_trust_minimum(results, labels)
     if stepped is not None:
         notes.append(stepped_trust_note(stepped))
+    irodov["trust_rating"] = _margin_rating(irodov["margin"], base, stepped, height_note is not None)
     from ventorum.gpu.memory import combined_memory_notes
 
     notes.extend(combined_memory_notes(r.details.get("notes", ()) for r in results))

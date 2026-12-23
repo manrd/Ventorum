@@ -1071,14 +1071,14 @@ def test_gpu_pipeline_host_term_uses_the_low_memory_fallback_case(gpu_device, mo
     The host limit is one byte below the GPU host term with the low-memory
     CPU case, so every host-term warning of the solve (the lattice checks
     and the check of the GPU pipeline) must give the low-memory case. The
-    size (128 unknowns) puts the low-memory estimate below the default one.
+    size (192 unknowns) puts the low-memory estimate below the default one.
     """
     from ventorum.solvers.factory import make_solver
     from ventorum.solvers.lattice_base import _unknown_count
     from ventorum.utils import validation
 
     wing, condition = _study_fallback_case()
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=128, use_symmetry=True,
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=192, use_symmetry=True,
                                  nonlinear_low_memory=True)
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
@@ -1086,7 +1086,7 @@ def test_gpu_pipeline_host_term_uses_the_low_memory_fallback_case(gpu_device, mo
         warnings.simplefilter("ignore")
         lattice = make_solver("nonlinear").build(aircraft, settings, condition, None, aircraft.moment_reference())
     n = _unknown_count(lattice, condition, None, settings)
-    assert n == 128
+    assert n == 192
     low = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
     assert validation.dense_work_bytes(n, "nonlinear") > low
     fixed = validation.GPU_HOST_FIXED_BYTES
@@ -1121,16 +1121,16 @@ def test_gpu_body_tail_in_ground_effect_host_term_counts_the_full_tensor(gpu_dev
     from ventorum.utils import validation
 
     polar = _polar(stall=True)
-    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=96,
+    wing = vt.LiftingSurface(name="wing", semi_span=5.0, position=np.array([0.0, 0.0, 0.5]), n_panels=144,
                              sections=[vt.WingSection(y_frac=y, chord=1.0, airfoil=polar) for y in (0, 1)])
-    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=32,
+    tail = vt.LiftingSurface(name="tail", semi_span=1.7, position=np.array([4.0, 0.0, 0.9]), n_panels=48,
                              sections=[vt.WingSection(y_frac=y, chord=0.7, airfoil=polar) for y in (0, 1)])
     body = SlenderBody(name="hull", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
                        height=[0.0, 1.0, 1.0, 0.0], centerline_z=[0.0, 0.0, 0.05, 0.1], separation_x=4.5)
     aircraft = vt.Aircraft(surfaces=[wing, tail], bodies=[body], ref_point=[0.5, 0.0, 0.0])
     aircraft.compute_reference_values()
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(6.0), h=2.5)
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=96, max_iterations=40,
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=144, max_iterations=40,
                                  nonlinear_low_memory=True)
     gpu.set_device("gpu")
     gpu.set_precision("float32")

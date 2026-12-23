@@ -51,7 +51,7 @@ $$
 = \mathbf U_i\cdot \mathbf n_i - |\mathbf U_i|\,\alpha_{L0,i}.
 $$
 
-With no rates, U_i = V d and the equation is the original one. The nonlinear lifting line uses the local velocity W_i = U_i + sum_j v_ij Gamma_j in the section angle and the residual 2 |W_i x dl_i| Gamma_i - |U_i|^2 dA_i Cl_i(alpha_i).
+With no rates, U_i = V d and the equation is the original one. The nonlinear lifting line uses the local velocity W_i = U_i + sum_j v_ij Gamma_j in its section relation (see [Section relation of the nonlinear solver](numerical_lifting_line.md#section-relation-of-the-nonlinear-solver)). The residual is 2 Gamma_i - c_i W_s,i Cl_i(alpha_i), with the speed W_s,i and the angle alpha_i of W_i in the section plane.
 
 ### Section moment with one chordwise panel
 
@@ -110,7 +110,7 @@ $$
 
 For large A the first three tend to the strip-theory values -a_0/8, C_L/4 and -C_L/8 of the elliptic wing (Etkin and Reid 1996 give the strip-theory method). C_n_r here has no profile-drag part.
 
-The linear lifting line differs from these closed forms by a term of order alpha^2 (|C_l_p| smaller, |C_n_p| larger). The cause is the linearisation of Phillips and Snyder (2000): the magnitude of the Kutta-Joukowski force omits the induced velocity, and the section angle uses its small-angle form. The nonlinear lifting line with linear sections keeps both and agrees with the closed forms more closely; `test_linear_lifting_line_roll_derivatives_differ_from_closed_forms_by_order_alpha_squared` gives the measured values.
+These closed forms are the limit of a small angle of attack. At a finite angle, the derivatives of the lifting lines differ from them by a term of order alpha^2 (|C_l_p| smaller, |C_n_p| larger). The nonlinear lifting line with linear sections has the same term as the vortex lattice. The term of the linear lifting line is larger. The cause is the linearisation of Phillips and Snyder (2000): the magnitude of the Kutta-Joukowski force omits the induced velocity, and the section angle uses its small-angle form. `test_lifting_line_roll_derivatives_differ_from_closed_forms_by_order_alpha_squared` gives the measured values.
 
 ## Assumptions
 

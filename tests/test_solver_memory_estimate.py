@@ -199,7 +199,7 @@ def test_nonlinear_estimate_is_above_one_matrix():
     n = 100
     assert validation.DENSE_WORK_MATRICES["nonlinear"] > 1
     assert validation.dense_work_bytes(n, "nonlinear") > 8 * n**2
-    assert validation.dense_work_bytes(n, "nonlinear") == 88 * n**2
+    assert validation.dense_work_bytes(n, "nonlinear") == 48 * n**2
     assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
     assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
     assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) > 16 * n**2
@@ -209,14 +209,14 @@ def _low_memory_estimate(n: int, rows: int | None = None) -> int:
     """Return the low-memory nonlinear estimate [B], stated from the code counts.
 
     The Jacobian and its LU copy (2 arrays of n by n), the arrays of one
-    block (10 arrays of rows by n: the block of the velocity tensor counts
-    3, the contractions and the products of the Jacobian rows 7) and the
-    O(n) arrays (320 float64 values per unknown), all float64. *rows* is
+    block (4 arrays of rows by n: the block of the velocity tensor counts
+    3, the Jacobian rows 1) and the O(n) arrays (320 float64 values per
+    unknown), all float64. *rows* is
     the block size, at most n (None: the block size of the code).
     """
     rows = int(core._LLT_BLOCK_ROWS) if rows is None else int(rows)
     rows = min(rows, n)
-    return 8 * (2 * n * n + 10 * rows * n + 320 * n)
+    return 8 * (2 * n * n + 4 * rows * n + 320 * n)
 
 
 def test_low_memory_estimate_adds_the_block_and_state_terms(monkeypatch):
@@ -227,7 +227,7 @@ def test_low_memory_estimate_adds_the_block_and_state_terms(monkeypatch):
     sizes). The block term follows the block size of the code and stops
     growing with the rows when the block holds every unknown.
     """
-    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 10
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 4
     assert validation.NONLINEAR_LOW_MEMORY_STATE_VALUES == 320
     for n in (1, 10, 64, 100, 2000):
         assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n), n
@@ -236,7 +236,7 @@ def test_low_memory_estimate_adds_the_block_and_state_terms(monkeypatch):
     assert validation.dense_work_bytes(100, "nonlinear", low_memory=True) == _low_memory_estimate(100, 7)
     assert validation.dense_work_bytes(5, "nonlinear", low_memory=True) == _low_memory_estimate(5, 5)
     # The default estimate and the other solvers do not change.
-    assert validation.dense_work_bytes(100, "nonlinear") == 88 * 100**2
+    assert validation.dense_work_bytes(100, "nonlinear") == 48 * 100**2
     assert validation.dense_work_bytes(100, "vlm", low_memory=True) == 16 * 100**2
 
 
@@ -416,7 +416,7 @@ def test_work_space_constants_match_the_code_counts():
     """
     from ventorum.solvers import core
 
-    expected = {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    expected = {"vlm": 2, "linear": 4, "nonlinear": 6, "panel3d": 4}
     assert validation.DENSE_WORK_MATRICES == expected
     assert validation.DENSE_WORK_MATRICES_BATCH == {**expected, "linear": 7}
     # The linear batch count is the code estimate of core._llt_batch_case_bytes:
@@ -436,14 +436,13 @@ def test_work_space_constants_match_the_code_counts():
     Vt = core.llt_velocity_tensors(lattice, umap, np.array([[1.0, 0.0, 0.0]]), [None])[0]
     assert Vt.shape == (umap.n, umap.n, 3)
     assert expected["linear"] == Vt.shape[2] + 1
-    # The default nonlinear code count: the velocity tensor (3), vn and va
-    # (2), dwxn and dalpha (2), the two Jacobian products and the Jacobian
-    # (3) = 10, plus the one-matrix margin that keeps the estimate an upper
-    # bound (measured slope 10.01 matrices).
-    assert expected["nonlinear"] == 3 + 2 + 2 + 3 + 1
+    # The default nonlinear code count: the velocity tensor (3), the Jacobian
+    # and its LU copy (2) = 5, plus the one-matrix margin that keeps the
+    # estimate an upper bound (measured slope 5.01 matrices).
+    assert expected["nonlinear"] == 3 + 2 + 1
     # The opt-in low-memory path keeps the Jacobian and its LU copy only.
     assert validation.NONLINEAR_LOW_MEMORY_MATRICES == 2
-    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 3 + 7
+    assert validation.NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS == 3 + 1
     n = 10
     assert validation.dense_work_bytes(n, "nonlinear", low_memory=True) == _low_memory_estimate(n)
     assert int(core._LLT_BLOCK_ROWS) > 0
@@ -544,7 +543,7 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
             assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize)
                     == validation.dense_work_bytes(n, solver, itemsize=itemsize))
     # The CPU estimates (float64 host arrays) keep the code counts.
-    assert validation.DENSE_WORK_MATRICES == {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    assert validation.DENSE_WORK_MATRICES == {"vlm": 2, "linear": 4, "nonlinear": 6, "panel3d": 4}
     assert validation.DENSE_WORK_MATRICES_BATCH["linear"] == 7
     with pytest.raises(ValueError, match="No measured GPU device term"):
         validation.gpu_bytes_per_unknown2("vlm", 4)
@@ -774,7 +773,7 @@ def test_gpu_check_low_memory_changes_only_the_host_fallback_term(monkeypatch):
     """The option does not change the measured GPU device term; the host fallback case uses 2 matrices."""
     from ventorum.panel3d import gpu as panel_gpu
 
-    n = 120
+    n = 240  # The option lowers the estimate above about 150 unknowns.
     default_cpu = validation.dense_work_bytes(n, "nonlinear")
     low_cpu = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
     assert default_cpu > low_cpu
@@ -836,7 +835,7 @@ def test_gpu_host_warning_names_the_low_memory_option_for_the_default_nonlinear_
     """
     from ventorum.panel3d import gpu as panel_gpu
 
-    n = 120
+    n = 240
     fixed = validation.GPU_HOST_FIXED_BYTES
     default_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch)
     low_cpu = validation.dense_work_bytes(n, "nonlinear", batch=batch, low_memory=True)
@@ -868,7 +867,7 @@ def test_full_tensor_path_counts_the_default_estimate_without_the_hint(monkeypat
     """
     from ventorum.panel3d import gpu as panel_gpu
 
-    n = 120
+    n = 240
     default = validation.dense_work_bytes(n, "nonlinear")
     assert default > validation.dense_work_bytes(n, "nonlinear", low_memory=True)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: default)
@@ -883,7 +882,7 @@ def test_full_tensor_path_counts_the_default_estimate_without_the_hint(monkeypat
     messages = [str(w.message) for w in _memory_warnings(caught)]
     assert len(messages) == 1, messages
     assert f"needs about {default} bytes" in messages[0]
-    assert "(11 dense float64 arrays in host memory)" in messages[0]
+    assert "(6 dense float64 arrays in host memory)" in messages[0]
     assert "nonlinear_low_memory" not in messages[0]
     fixed = validation.GPU_HOST_FIXED_BYTES
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**15)
