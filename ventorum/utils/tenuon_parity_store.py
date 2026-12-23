@@ -110,8 +110,11 @@ def machine_fingerprint() -> str:
 
 def _parse_file(path: Path) -> dict[str, Any]:
     """Return the content of the parity file *path* as it is on disk; an empty dict when unusable."""
+    from ventorum.hardware import profile
+
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        # As for the profile: a process that replaces the file must not hide its entries.
+        parsed = json.loads(profile._read_text(path))
     except (OSError, ValueError):
         parsed = None
     if isinstance(parsed, dict) and parsed.get("schema") == SCHEMA:

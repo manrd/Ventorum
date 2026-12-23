@@ -917,6 +917,12 @@ a minor version can change a public interface.
   precision and the device are the same after the run as before it, also
   after an error. With `VENTORUM_DEVICE=gpu` on a machine without a usable
   GPU, the tuner no longer loses its profile at the end of the run.
+- On Windows, a process no longer misses the machine profile when another
+  process replaces the file in the same moment (a tuner run, or the write of
+  a Tenuon parity record). Windows refuses the read for a few milliseconds.
+  The process then used the built-in defaults until its end. The reader now
+  tries again for less than 0.1 s. The reader of `tenuon_parity.json` does the
+  same.
 - The first use of the CPU and GPU Tenuon kernels from parallel threads no
   longer refuses one of them. While another thread imported PyTorch, the
   capability probe of the CPU kernels could fail for the life of the process,
