@@ -765,7 +765,7 @@ NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 4
 #: (the state term) of the low-memory path, counted from the code as an
 #: upper bound. The Newton states: the current state and up to four trial
 #: states of a line-search batch (``_LLT_TRIAL_BATCH``), 10 values each (W 3,
-#: W.n, W.a_s, |W_s|, alpha, Cl, the residual and dCl/dalpha): 50.
+#: W.n, W.a_s, ``|W_s|``, alpha, Cl, the residual and dCl/dalpha): 50.
 #: The Newton and line-search vectors: the iterate, the step, the trial
 #: iterate, the fixed-point iterate and its difference, and up to 15 trial
 #: vectors (10 damping factors and 5 fixed-point factors): 20. The strip
