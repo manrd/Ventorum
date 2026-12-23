@@ -837,7 +837,8 @@ def _junction_wake_load(wake, result, S_ref: float, half: bool) -> dict:
         ``CD_wake = CZ_wake sin(alpha) + CDi (1 - cos(alpha))``.
     """
     alpha, speed = float(result.condition.alpha), float(result.condition.V_inf)
-    width = np.abs(wake.p_right[:, 1] - wake.p_left[:, 1])
+    # Each strip runs towards +y on both half wings. A folded tip runs back.
+    width = wake.p_right[:, 1] - wake.p_left[:, 1]
     # Positive lift has a negative wake strength in the sign of the solver.
     strength = -float(np.sum(np.asarray(result.mu_w) * width)) * (2.0 if half else 1.0)
     far = 2.0 * math.cos(alpha) * strength / (speed * S_ref)

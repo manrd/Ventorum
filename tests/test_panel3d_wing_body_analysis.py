@@ -407,6 +407,28 @@ def test_load_on_the_wake_brings_the_surface_drag_to_the_trefftz_drag():
     assert abs(zero["CD_wake"]) < 1e-12 and abs(zero["CZ_wake"]) < 1e-9
 
 
+def test_wake_load_takes_the_width_of_a_strip_with_its_sign():
+    """A tip that is folded towards the body carries its strength over a negative width."""
+    from types import SimpleNamespace
+
+    from ventorum.panel3d.junction import _junction_wake_load
+
+    wake = SimpleNamespace(p_left=np.array([[1.0, 0.0, 0.0], [1.0, 2.0, 0.0]]),
+                           p_right=np.array([[1.0, 2.0, 0.0], [1.0, 1.5, 0.4]]))
+    # Two strips of 3 m^2/s: 2 m wide, and 0.5 m wide towards the body.
+    result = SimpleNamespace(condition=_condition(6.0), mu_w=np.array([-3.0, -3.0]), CL=0.2, CD_pressure=0.01,
+                             CDi_trefftz=0.02)
+    load = _junction_wake_load(wake, result, 4.0, half=True)
+    alpha = np.radians(6.0)
+    normal = 2.0 * np.cos(alpha) * 2.0 * 3.0 * (2.0 - 0.5) / (30.0 * 4.0)
+    surface = 0.2 * np.cos(alpha) + 0.01 * np.sin(alpha)
+    assert load["CZ_surface"] == pytest.approx(surface, rel=1e-12)
+    assert load["CZ_wake"] == pytest.approx(normal - surface, rel=1e-12)
+    assert load["CD_wake"] == pytest.approx((normal - surface) * np.sin(alpha) + 0.02 * (1.0 - np.cos(alpha)), rel=1e-12)
+    full = _junction_wake_load(wake, result, 4.0, half=False)
+    assert full["CZ_wake"] + surface == pytest.approx(0.5 * normal, rel=1e-12)
+
+
 def test_drag_rule_of_the_trust_score_counts_the_load_on_the_wake():
     """A fine mesh whose surface drag is 18 % below the Trefftz drag keeps its score when the wake has the rest."""
     from ventorum.core.trust import panel3d_mesh_checks
