@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import warnings
 from collections.abc import Mapping
@@ -119,6 +120,16 @@ def _open_temporary(folder: Path) -> tuple[int, Path]:
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
 
 
+#: Names of the temporary files of :func:`_open_temporary` and of the former
+#: writer (the key of the entry and a random part).
+_TEMPORARY_NAME = re.compile(r"(?:[0-9a-f]+-[0-9a-f]+-[0-9a-f]{8}|[0-9a-f]{64}\.\w+)\.tmp")
+
+#: Failed writes that gave a warning in this process: folder, action and error
+#: number. Python itself forgets the shown warnings each time a program uses
+#: ``warnings.catch_warnings``, and the solvers of this package use it.
+_WARNED: set[tuple[str, str, int | None]] = set()
+
+
 class PolarCache:
     """Content-addressed disk cache for section polars.
 
@@ -126,7 +137,9 @@ class PolarCache:
     ----------
     directory : str, Path or None
         Cache folder. None uses the environment variable ``VENTORUM_CACHE``
-        plus ``/polars``, else ``~/.cache/ventorum/polars``.
+        plus ``/polars``, else ``~/.cache/ventorum/polars``. When the system
+        refuses to make this folder, the cache holds no polar: :meth:`get`
+        finds nothing and the first :meth:`put` gives a warning.
     """
 
     def __init__(self, directory: str | Path | None = None) -> None:
@@ -136,7 +149,11 @@ class PolarCache:
             self._directory = Path(os.environ["VENTORUM_CACHE"]) / "polars"
         else:
             self._directory = Path.home() / ".cache" / "ventorum" / "polars"
-        self._directory.mkdir(parents=True, exist_ok=True)
+        try:
+            self._directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # The cache only saves time: the sources also work without it.
+            pass
 
     @property
     def directory(self) -> Path:
@@ -203,9 +220,16 @@ class PolarCache:
         Path
             The intended cache path. A failed write or a failed atomic
             replace emits a warning after one attempt (for example a folder
-            that denies writes, or a full disk). The cache only saves time:
-            the solved polar remains usable, the prior entry stays intact,
-            and no temporary file stays.
+            that denies writes, or a full disk). A process gives this warning
+            once for each folder and kind of failure. The cache only saves
+            time: the solved polar remains usable, and the prior entry stays
+            intact.
+
+        Notes
+        -----
+        The temporary file of a failed write is removed. It stays only in a
+        folder that permits new files but denies their removal, or when the
+        system stops the process during the write. :meth:`clear` removes it.
         """
         path = self.path_for(payload)
         text = json.dumps(_polar_to_dict(polar), indent=2)
@@ -225,21 +249,39 @@ class PolarCache:
                     pass
             if not isinstance(error, OSError):
                 raise
-            # The text has no temporary name, so Python shows it once per folder.
-            warnings.warn(f"Could not {action} polar cache entry in {self._directory}: {error.strerror or error}. "
-                          "The polar is not saved, and the next run solves it again.", UserWarning, stacklevel=2)
+            failure = (str(self._directory), action, error.errno)
+            if failure not in _WARNED:
+                _WARNED.add(failure)
+                # A second process with the same polar can have the entry open: then a good entry exists.
+                effect = ("The former entry stays." if os.path.exists(path)
+                          else "The polar is not saved, and the next run solves it again.")
+                warnings.warn(f"Could not {action} polar cache entry in {self._directory}: {error.strerror or error}. "
+                              f"{effect} Later failures of this kind in this folder give no warning.",
+                              UserWarning, stacklevel=2)
         return path
 
     def clear(self) -> int:
-        """Remove all cached polars and return the file count.
+        """Remove all cached polars and return their number.
+
+        The method also removes the temporary files that stopped or failed
+        writes left in the folder. A polar that another process writes at the
+        same time can be lost: that process then gives the warning of
+        :meth:`put`.
 
         Returns
         -------
         int
-            Number of cache files removed.
+            Number of cached polars removed, without the temporary files.
         """
         count = 0
         for path in self._directory.glob("*.json"):
             path.unlink()
             count += 1
+        for path in self._directory.glob("*.tmp"):
+            if _TEMPORARY_NAME.fullmatch(path.name):
+                try:
+                    path.unlink()
+                except OSError:
+                    # Windows does not remove a file that a writer has open.
+                    pass
         return count

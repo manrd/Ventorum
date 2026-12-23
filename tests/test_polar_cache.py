@@ -7,6 +7,8 @@ import os
 import stat
 import subprocess
 import sys
+import threading
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +18,6 @@ from ventorum.aero.polar_cache import PolarCache, _polar_to_dict
 from ventorum.core.datatypes import TabulatedAirfoil
 
 REPO = Path(__file__).resolve().parents[1]
-#: Access rule (write data or add a file) of Windows for all users: the well-known identifier of "Everyone".
-EVERYONE = "*S-1-1-0"
 
 
 def _polar(shift=0.0):
@@ -47,27 +47,11 @@ def opened(monkeypatch):
 
 
 @pytest.fixture
-def denied(tmp_path):
-    """Return a folder that denies a new file: an access rule on Windows, the mode bits elsewhere."""
+def denied(tmp_path, deny_file_creation):
+    """Return a folder that denies a new file and a new folder (a real access rule, or the mode bits)."""
     folder = tmp_path / "denied"
     folder.mkdir()
-    if os.name == "nt":
-        subprocess.run(["icacls", str(folder), "/deny", f"{EVERYONE}:(WD)"], check=True, capture_output=True)
-    else:
-        folder.chmod(0o555)
-    try:
-        try:
-            (folder / "probe").write_text("x")
-        except PermissionError:
-            pass
-        else:
-            pytest.skip("This account can write in a folder that denies writes.")
-        yield folder
-    finally:
-        if os.name == "nt":
-            subprocess.run(["icacls", str(folder), "/remove:d", EVERYONE], check=True, capture_output=True)
-        else:
-            folder.chmod(0o755)
+    return deny_file_creation(folder)
 
 
 def test_folder_that_denies_writes_gives_one_attempt_and_a_warning(denied, opened):
@@ -81,13 +65,59 @@ def test_folder_that_denies_writes_gives_one_attempt_and_a_warning(denied, opene
         cache.put({"key": 1}, _polar())
         cache.put({"key": 2}, _polar())
     assert len(opened) == 2
-    # The same text for each entry: Python then shows it once.
-    assert len({str(w.message) for w in caught}) == 1 and str(denied) in str(caught[0].message)
+    message, = [str(w.message) for w in caught]
+    assert str(denied) in message and "The polar is not saved, and the next run solves it again." in message
     assert _entries(denied) == []
     assert cache.get({"key": 1}) is None
 
 
-def test_polar_source_returns_the_polar_when_the_folder_denies_writes(denied):
+def test_a_process_gives_one_warning_for_each_folder_and_kind_of_failure(denied, tmp_path, monkeypatch):
+    """Regression: the solvers use ``warnings.catch_warnings``, and Python then forgets the shown warnings.
+
+    A run with many polars gave the same text again and again.
+    """
+    def messages(cache, count):
+        out = []
+        for key in range(count):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                cache.put({"key": key}, _polar())
+            out += [str(w.message) for w in caught]
+        return out
+
+    text, = messages(PolarCache(denied), 4)
+    assert text.endswith("Later failures of this kind in this folder give no warning.")
+    assert messages(PolarCache(denied), 1) == []
+
+    def refused(*args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", refused)
+    other, = messages(PolarCache(tmp_path / "other"), 2)
+    assert "Could not replace" in other and str(tmp_path / "other") in other
+
+
+def test_cache_folder_that_cannot_be_made_gives_a_warning_and_the_polar(denied, monkeypatch):
+    """The default sources work when the system refuses the cache folder, for example in a read-only home folder.
+
+    Regression: the constructor of the cache raised the error, so these calls gave no polar.
+    """
+    from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    monkeypatch.setenv("VENTORUM_CACHE", str(denied / "new"))
+    cache = PolarCache()
+    assert cache.directory == denied / "new" / "polars"
+    assert cache.get({"key": 1}) is None and cache.clear() == 0
+    XfoilPolarSource()
+    want = Ventorum2DPolarSource(cache=False, n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
+    with pytest.warns(UserWarning, match="Could not write polar cache entry"):
+        got = Ventorum2DPolarSource(n_panels=80).polar("NACA 0012", 1e6, [0.0, 2.0])
+    np.testing.assert_array_equal(got.Cl_data, want.Cl_data)
+    assert _entries(denied) == []
+
+
+def test_polar_source_returns_the_polar_when_the_folder_denies_writes(denied, opened):
     """A solve with a cache that cannot be written gives the same polar as a solve without a cache."""
     from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 
@@ -156,6 +186,75 @@ def test_failed_write_leaves_no_temporary_file(tmp_path, monkeypatch, error):
     monkeypatch.undo()
     assert path.read_bytes() == before
     assert _entries(tmp_path) == [path.name]
+
+
+@pytest.mark.parametrize("entry", [False, True])
+def test_the_warning_says_what_stays(tmp_path, monkeypatch, entry):
+    """Regression: the text promised a new solve also when a good entry with the same key was on the disk.
+
+    On Windows this occurs when two runs write the same polar at the same time.
+    """
+    def refused(*args):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    cache = PolarCache(tmp_path)
+    if entry:
+        cache.put({"key": 1}, _polar())
+    monkeypatch.setattr(os, "replace", refused)
+    with pytest.warns(UserWarning, match="Could not replace polar cache entry") as caught:
+        cache.put({"key": 1}, _polar())
+    text = str(caught[0].message)
+    assert ("The former entry stays." in text) is entry
+    assert ("the next run solves it again" in text) is not entry
+    assert (cache.get({"key": 1}) is not None) is entry
+
+
+def test_the_writer_does_not_use_a_file_that_exists(tmp_path, monkeypatch):
+    """The open is exclusive: a file with the temporary name belongs to another writer."""
+    monkeypatch.setattr(os, "urandom", lambda size: bytes(size))
+    other = tmp_path / f"{os.getpid():x}-{threading.get_ident():x}-{'0' * 8}.tmp"
+    other.write_text("another writer")
+    with pytest.warns(UserWarning, match="Could not write polar cache entry"):
+        PolarCache(tmp_path).put({"key": 1}, _polar())
+    assert _entries(tmp_path) == [other.name] and other.read_text() == "another writer"
+
+
+def test_temporary_file_that_cannot_be_removed(tmp_path, monkeypatch):
+    """The error of the removal does not reach the caller. ``clear`` removes the file later."""
+    def refused(*args):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    cache = PolarCache(tmp_path)
+    monkeypatch.setattr(os, "replace", refused)
+    monkeypatch.setattr(os, "unlink", refused)
+    with pytest.warns(UserWarning, match="Could not replace polar cache entry"):
+        cache.put({"key": 1}, _polar())
+    monkeypatch.undo()
+    name, = _entries(tmp_path)
+    assert name.endswith(".tmp")
+    assert cache.clear() == 0 and _entries(tmp_path) == []
+
+
+def test_clear_removes_the_entries_and_the_temporary_files(tmp_path):
+    """A process that stops during a write leaves its temporary file. Other files of the folder stay."""
+    cache = PolarCache(tmp_path)
+    first, _ = (cache.put({"key": key}, _polar()) for key in (1, 2))
+    (tmp_path / "1a2c-1f40-0011aabb.tmp").write_text("{")
+    (tmp_path / f"{first.stem}.k3_x9ab2.tmp").write_text("{")  # the name of the former writer
+    (tmp_path / "notes.tmp").write_text("a file of the user")
+    assert cache.clear() == 2
+    assert _entries(tmp_path) == ["notes.tmp"]
+
+
+def test_clear_leaves_a_temporary_file_in_use(tmp_path):
+    """Windows refuses to remove a file that a writer has open. ``clear`` then gives no error."""
+    path = tmp_path / "1a2c-1f40-0011aabb.tmp"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT)
+    try:
+        assert PolarCache(tmp_path).clear() == 0
+        assert path.exists() is (os.name == "nt")
+    finally:
+        os.close(fd)
 
 
 def test_read_only_entry(tmp_path):
