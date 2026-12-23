@@ -295,7 +295,8 @@ class _SurfaceField:
                 side = max(sides, key=lambda junction: junction.ratio)
                 middle = side.station + 0.25 * side.chord
                 junctions.append(dict(
-                    surface=self.names[k], main=bool(outer.carries[k] and group[k] == group[main]), radius=side.ratio,
+                    surface=self.names[k], main=bool(outer.carries[k] and group[k] == group[main]),
+                    upright=bool(outer.upright[k]), radius=side.ratio,
                     height=max(abs(junction.height) for junction in sides), chord=side.chord, aspect=side.aspect,
                     nose=middle - body.x[0], tail=body.x[-1] - middle,
                     ahead=(side.station - body.x[0]) / body.length, partial=bool(outer.partial[k])))
@@ -303,8 +304,8 @@ class _SurfaceField:
                 fineness=body.fineness(), section=float(np.max(body.height) / np.max(body.width)),
                 junctions=junctions, clears=bool(outer.clears.any()),
                 shared=any(shared[k] for k in np.flatnonzero(outer.carries)),
-                beside=bool(body.position[1] or body.roll or body.yaw),
-                open_end=body.separation_x is not None or bool(np.any(body.area(body.x[[0, -1]]) > 0.0))))
+                beside=bool(body.position[1] or body.roll or body.yaw), blunt_nose=bool(body.area(body.x[0]) > 0.0),
+                open_end=body.separation_x is not None or bool(body.area(body.x[-1]) > 0.0)))
         self._facts[main] = facts
         return facts
 
@@ -366,11 +367,11 @@ class _BodyModel:
     def induced_loads(self, gamma, condition, S_ref, c_ref, ref_point) -> list[BodyLoads]:
         """Return the load of each body in the field of the surfaces.
 
-        *gamma* is the circulation of each panel [m^2/s]. A surface that
-        crosses the body gives a pitching moment only. A surface that clears
-        the body also gives a force. The model has the vertical part only:
-        the force is along the lift direction, and there is no side force,
-        rolling moment or yawing moment.
+        *gamma* is the circulation of each panel [m^2/s]. A wing that crosses
+        the body gives a pitching moment only. A surface that clears the
+        body and a fin beside its axis also give a force. The model has the
+        vertical part only: the force is along the lift direction, and there
+        is no side force, rolling moment or yawing moment.
         """
         direction = lift_direction(condition.alpha)
         momentum = condition.rho * condition.V_inf
@@ -413,7 +414,7 @@ class _BodyModel:
         for body in induced:
             loads.extras["moment_total_geometry_axes"][1] += body.moment[1]
             totals.Cm += body.Cm
-            # Without a clear surface the lift and the force keep every bit.
+            # Without a surface that gives a force, the lift and the force keep every bit.
             if body.CL != 0.0:
                 loads.extras["force_total_body"] += body.force
                 totals.CL += body.CL

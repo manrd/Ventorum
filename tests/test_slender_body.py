@@ -266,6 +266,39 @@ def test_end_of_a_body_can_be_an_edge():
         assert getattr(loads[2], key) == pytest.approx(getattr(loads[0], key), rel=1e-5)
 
 
+#: Sizes [m] of a front face: round, elliptic, a horizontal edge and a vertical edge.
+_FRONTS = [(0.6, 0.6), (0.5, 0.3), (0.6, 0.0), (0.0, 0.5)]
+
+
+@pytest.mark.parametrize("front", _FRONTS)
+@pytest.mark.parametrize("tail, stop", [((0.4, 0.4), None), ((0.0, 0.0), None), ((0.0, 0.0), 6.5)])
+def test_solid_front_face_has_no_momentum_ahead_of_it(front, tail, stop):
+    """The force is the flux at the end of the body only, and a blunt front is the limit of a very short pointed nose."""
+    width, height = ([a, 1, 1, b] for a, b in zip(front, tail))
+    options = dict(centerline_z=[0.05, 0, 0, 0.1], position=[0.4, 1, 0.2], roll=0.3, pitch=0.02, yaw=-0.03, separation_x=stop)
+    body = SlenderBody([-1, 1, 5, 7], width, height, **options)
+    condition = dict(alpha=0.05, beta=-0.03, p=0.1, q=0.2, r=-0.1, ref=[0.5, -0.4, 0.3])
+    blunt, step = _loads(body, **condition), 1e-7
+    options["centerline_z"] = [0.05, *options["centerline_z"]]
+    pointed = _loads(SlenderBody([-1 - step, -1, 1, 5, 7], [0, *width], [0, *height], **options), **condition)
+    np.testing.assert_allclose(blunt.force, pointed.force, rtol=1e-12, atol=1e-12 * np.max(np.abs(pointed.moment)))
+    np.testing.assert_allclose(blunt.moment, pointed.moment, rtol=0, atol=1e-6 * np.max(np.abs(pointed.moment)))
+    if stop is None and not any(tail):
+        assert not blunt.force.any()
+    # Without attitude, camber and rates, the lift is the slender limit of the end section.
+    plain = SlenderBody([-1, 1, 5, 7], width, height, separation_x=stop)
+    end = np.interp(7 if stop is None else stop, plain.x, plain.width)
+    assert _loads(plain, alpha=0.04).CL == pytest.approx(np.pi / 2 * end**2 * 0.04 * np.cos(0.04) / 13, rel=1e-12)
+
+
+def test_flat_faced_cylinder_has_its_lift_at_the_front_face():
+    """All of the added mass starts to move at the front face, so the slender lift acts there, 3 m ahead of the middle."""
+    body = SlenderBody([0, 6], [1, 1], [1, 1])
+    result, lift = _loads(body, alpha=0.04), 2 * np.pi * 0.25 * 0.04 / 13
+    assert result.CL == pytest.approx(lift * np.cos(0.04), rel=1e-12)
+    assert result.Cm == pytest.approx((3 * _factor(body) - 3) * lift / 1.5, rel=1e-12)
+
+
 def test_truncated_spheroid_uses_effective_base_and_partial_volume():
     # The equator is the effective base. The volume ahead of it is 2 a S_b / 3 = 2 S_b. The middle of the
     # body is at the equator, so the slender couple about it is 2 m times the lift.

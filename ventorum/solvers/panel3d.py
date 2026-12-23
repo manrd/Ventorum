@@ -2870,7 +2870,9 @@ class PanelMethodSolver(BaseSolver):
             if getattr(self, "_viscous_coupling", None) is not None:
                 raise _junction_refusal("The viscous coupling")
             for cond in cond_list:
-                _check_junction_condition(cond, ground is not None or cond.h is not None)
+                _check_junction_condition(cond, ground)
+                if ground is not None or cond.h is not None:
+                    raise _junction_refusal("Ground effect")
 
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)

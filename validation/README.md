@@ -40,11 +40,11 @@
   also compares the aerodynamic centre of measured wing-body cases in the
   format of `reference_template.md`; the repository has no such case.
 
-* **Bodies with an open end**: `python validation/open_end.py` compares the
-  isolated loads of round bodies with an open end, or with a separation
-  station, with a boundary solution of the potential flow. The solution has
-  sources on the skin and no slender-body assumption. A long cylinder behind
-  the end is the model of the dead water.
+* **Bodies with an open end or a front face**: `python validation/open_end.py`
+  compares the isolated loads of round bodies with an open end, a separation
+  station or a flat front face with a boundary solution of the potential
+  flow. The solution has sources on the skin and no slender-body assumption.
+  A long cylinder behind the end is the model of the dead water.
 
 * **Speed history**: `python validation/perf_history.py --history PATH`
   appends one timing record per run to a history file outside the
@@ -78,6 +78,9 @@
   `docs/_panel3d_wing_body.inc`. Without an option the script solves the
   mesh directly, also with a body that an analysis refuses. The exit code
   is 1 when a check of the table fails.
+  `python validation/panel3d_wing_body_ground.py` measures the same mesh
+  above a level ground plane at three clearances. `--data FILE` keeps the
+  finished cases.
 
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown

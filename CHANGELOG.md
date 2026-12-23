@@ -651,9 +651,17 @@ a minor version can change a public interface.
   against the body side (`PanelMesh.cut_edges`), and the root wake follows
   the body to its tail. The automatic spanwise spacing limits how narrow the
   root strip can be beside the body panels (`JUNCTION_ROOT_STRIP_LIMIT`). The
-  relaxed wake, ground effect, sideslip, body rates, the unsteady march and the
-  viscous couplings refuse this mesh. `validation/panel3d_wing_body.py`
-  measures the mesh. Other results do not change.
+  relaxed wake, sideslip, body rates, the unsteady march and the viscous
+  couplings refuse this mesh. `validation/panel3d_wing_body.py` measures the
+  mesh. Other results do not change.
+- `PanelSolver` solves the closed wing-body mesh above a level ground plane. The
+  root wake follows the side of the body to its tail and then runs along the free
+  stream, as the other strips. Bank, sideslip, body rates and a plane that is not
+  below the aircraft are refused, and a body or a wing that touches the ground
+  gives advice. `vt.analyze` still refuses ground effect for a wing on a body:
+  `validation/panel3d_wing_body_ground.py` measures the loads, and the height
+  centre changes too much between two mesh levels for the smallest body near the
+  ground. Results in free air and results of wings and bodies alone do not change.
 - `vt.analyze` with the 3D panel solver solves one mid wing that crosses one
   body of revolution, up to a body radius of 0.2 of the semi-span
   (`JUNCTION_RATIO_LIMIT`), in free air without sideslip and body rates. The
@@ -965,6 +973,27 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- Vertical surfaces that pass through a slender body beside its axis, such
+  as twin fins or canted fins with their roots in the body, give the body a
+  force in the lattice solvers. Before, the body got a couple only, as from a
+  wing, although the strips of the fins do not carry the lift of the body
+  between them. The body now gets the force and the moment of the two-term
+  model minus those of the covered strips. `CL`, `Cm` and their derivatives
+  change for these aircraft, on the CPU, on the GPU and in the gradients, and
+  the node gradients of `CL` are refused, as with a surface that clears the
+  body. A trust note names each fin beside the axis. Wings, V-tails with
+  their root on the body axis and fins in the plane of the axis keep every
+  digit.
+- A slender body with a first station that has a size has a solid front
+  face. There is no transverse momentum ahead of it. Before, both body loads
+  of the lattice solvers (`isolated_loads` and the load in the field of the
+  lifting surfaces) took this station as an open end and subtracted its
+  momentum, so the lift was too small. The lift of the body alone now
+  depends on its end only, and a closed body with a blunt nose has no lift.
+  A boundary solution confirms it for three front faces
+  (`validation/open_end.py`, table in `docs/theory/bodies.md`). The CPU, the
+  GPU path and the gradients use this rule. A trust note names a blunt nose.
+  Bodies with a pointed nose keep every digit.
 - The isolated moment of a slender body with elliptic sections uses the
   exact factors of the ellipsoid with the length, the largest width and the
   largest height of the body, in pitch and in yaw. The load in the field of
