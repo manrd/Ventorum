@@ -676,6 +676,25 @@ def test_loads_of_a_wing_on_a_body_pass_the_checks_of_the_validation_script():
     assert all(r["entries_across_without_list"] > 0 for r in rows)
 
 
+@pytest.mark.slow
+def test_two_checks_fail_at_a_body_radius_of_0_3_as_the_theory_page_says():
+    """The largest measured body fails the checks 2b and 6a on the working levels, and no other check.
+
+    The jump at the line and the drag with the load on the wake, which the
+    page names as the better values, are smaller than the two failed values.
+    """
+    from pathlib import Path
+
+    from validation import panel3d_wing_body as script
+
+    rows = [script.measure(level, 0.3) for level in (3, 4)]
+    assert [c["item"] for c in script.acceptance(rows) if c["ok"] is False] == ["2b", "6a"]
+    assert rows[1]["jump_aft_line"] < 0.25 * rows[1]["jump_aft"]
+    assert all(c["balance"] < 0.6 * c["plain"] for c in script.additional_checks(rows))
+    page = (Path(__file__).resolve().parents[1] / "docs" / "theory" / "panel3d.md").read_text(encoding="utf-8")
+    assert "Two checks fail at $r/s = 0.3$" in page and "(check 2b," in page and "(check 6a," in page
+
+
 def test_load_on_the_rigid_wake_closes_the_drag_balance_of_a_wing_on_a_body():
     """The momentum balance with the load on the wake holds as on the joined exposed wing, and better on a finer mesh.
 
