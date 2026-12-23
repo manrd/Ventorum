@@ -1083,18 +1083,24 @@ a minor version can change a public interface.
   uses the rows and still refuses such a table. All other results are
   bit-identical.
 - Disk cache of the Ventorum-2D section polars: the key now holds the name
-  of the kernel backend when the 2D solver uses the optional Tenuon
-  kernels. Before, a run after a switch of the kernels could read the polar
-  of the other kernels, which differs in round-off, so the run did not
-  repeat bit for bit. The key of the default kernels does not change: the
-  present cache files stay valid.
+  and the capability key of the kernel backend when the 2D solver uses the
+  optional Tenuon kernels. Before, a run after a switch of the kernels or
+  after an update of Tenuon could read the polar of the other kernels, which
+  differs in round-off, so the run did not repeat bit for bit. The source does
+  not store a polar when the kernels changed during its solve. The key of the
+  default kernels does not change: the cache files of the default kernels stay
+  valid. A former run with Tenuon stored its polars under this same key. If
+  you ran the 2D solver with Tenuon before this change, clear the cache once:
+  `ventorum.aero.polar_cache.PolarCache().clear()`.
 - Disk cache of the section polars: when an entry cannot be written (a
-  folder that denies new files, a full disk), the solve now gives a warning
-  after one attempt and returns the polar. Before, the error ended the run.
-  On Windows the writer took the refused write for a name that exists and
-  tried again, practically without end. The name of the temporary file is
-  now shorter than the name of the entry. Thus a long folder path that can
-  hold the entry can also hold the temporary file.
+  folder that denies new files, a full disk) or when the cache folder cannot
+  be made, the solve now gives a warning after one attempt and returns the
+  polar. Before, the error ended the run. A process gives the warning once for
+  each folder and kind of failure. On Windows the writer took the refused
+  write for a name that exists and tried again, practically without end. The
+  name of the temporary file is now shorter than the name of the entry. Thus a
+  long folder path that can hold the entry can also hold the temporary file.
+  `PolarCache.clear` also removes the temporary files of stopped writes.
 - `load_database` ignores a `README.md` in the folder of the reference cases
   (upper or lower case). Before, this file stopped the load of all cases.
 - The adjoint gradients of the 3D panel solver on a half mesh give the

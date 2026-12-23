@@ -256,7 +256,7 @@ def test_cache_key_holds_package_version_and_solver_revision(tmp_path, fake_solv
     assert len(module.solver_fingerprint()) > 0
 
 
-def _switch_kernels(monkeypatch, backend, available=True):
+def _switch_kernels(monkeypatch, backend, available=True, build="build 1"):
     """Set the state of the kernel backend switch as if Tenuon is (or is not) available. No Tenuon kernel runs."""
     from ventorum.aero import vortex
     from ventorum.panel2d import kernels_tenuon
@@ -266,6 +266,7 @@ def _switch_kernels(monkeypatch, backend, available=True):
     monkeypatch.setattr(vortex, "_kernel_backend", backend)
     monkeypatch.setattr(vortex, "_tenuon_manual_ready", lambda: available)
     monkeypatch.setattr(tenuon, "available", lambda: available)
+    monkeypatch.setattr(tenuon, "capability_key", lambda: build)
 
 
 @pytest.mark.parametrize(("backend", "available"), [("auto", True), ("numpy", True), ("tenuon", False)])
@@ -313,8 +314,61 @@ def test_each_2d_kernel_backend_has_its_own_cache_entry(tmp_path, fake_solver, m
         assert len(fake_solver) == solves, backend
     default, selected = payloads[0], payloads[-1]
     assert "kernel_backend" not in default
-    assert selected == {**default, "kernel_backend": "tenuon"}
+    assert selected == {**default, "kernel_backend": {"name": "tenuon", "capability_key": "build 1"}}
     assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+def test_each_tenuon_build_has_its_own_cache_entry(tmp_path, fake_solver, monkeypatch):
+    """After an update of Tenuon the source does not read the polar of the former build."""
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    for build, solves in (("build 1", 1), ("build 2", 2), ("build 1", 2)):
+        _switch_kernels(monkeypatch, "tenuon", build=build)
+        source.polar("naca 0012", 1e6, [0.0, 4.0])
+        assert len(fake_solver) == solves, build
+
+
+@pytest.mark.parametrize(("start", "end"), [("auto", "tenuon"), ("tenuon", "auto")])
+def test_a_polar_of_two_kernel_sets_is_not_stored(tmp_path, fake_solver, monkeypatch, start, end):
+    """Another thread can change the kernels during a solve.
+
+    Regression: the source stored such a polar under the kernels of the start.
+    """
+    import ventorum.aero.polar_source_v2d as module
+
+    solve = module.solve_viscous
+
+    def switched(*args, **kwargs):
+        res = solve(*args, **kwargs)
+        _switch_kernels(monkeypatch, end)
+        return res
+
+    _switch_kernels(monkeypatch, start)
+    monkeypatch.setattr(module, "solve_viscous", switched)
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    polar = source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(polar.alpha) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_polar_with_a_tenuon_kernel_is_not_a_default_entry(tmp_path, fake_solver, monkeypatch):
+    """The solver reports a Tenuon kernel of the solve, also when the default kernels are back at its end."""
+    import ventorum.aero.polar_source_v2d as module
+
+    solve = module.solve_viscous
+
+    def mixed(*args, **kwargs):
+        res = solve(*args, **kwargs)
+        res.details = [{}, {"dispatch": {"backend": "tenuon"}}]
+        return res
+
+    _switch_kernels(monkeypatch, "auto")
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "solve_viscous", mixed)
+        source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert list(tmp_path.iterdir()) == []
+    source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 def test_height_and_flap_pass_through(fake_solver):
