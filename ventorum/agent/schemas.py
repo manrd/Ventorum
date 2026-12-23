@@ -1996,6 +1996,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "drag_rating_lowest for the aerodynamic rows and the lowest overall rating "
                        "including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
                        "and stepped_trust_min (null when no stepped case has lower trust than its base); "
+                       "irodov.trust_rating is the rating of the margin at irodov.headline_h_m; "
                        "irodov.notes names each lower-trust step. The solvers 'linear' and 'nonlinear' do "
                        "not model the shift of the lift with the height: their Irodov rows are rated "
                        "UNRELIABLE, and the summary does not include this rating. Use 'vlm' for the margin. "
@@ -2040,8 +2041,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "in ground effect at constant height, and the tool also computes the Irodov "
                        "height-pitch margin (irodov, 9 more solves): near the ground the pitch verdict is "
                        "the Irodov margin, because the static margin alone is not the static stability "
-                       "criterion. The solvers 'linear' and 'nonlinear' do not model the shift of the lift "
-                       "with the height: their Irodov margin is rated UNRELIABLE. Use 'vlm' for it. "
+                       "criterion. irodov.trust_rating is the trust rating of the margin. The solvers "
+                       "'linear' and 'nonlinear' do not model the shift of the lift with the height: their "
+                       "Irodov margin is rated UNRELIABLE. Use 'vlm' for it. "
                        "Every detail level gives the trust rating and the warnings.",
         "parameters": {
             "type": "object",
@@ -2241,7 +2243,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Full aerodynamic derivative matrix of one flight state: sensitivity of the six "
                        "force and moment coefficients (CL, CD, CY, Cl, Cm, Cn) to static variables (alpha, "
                        "beta, and in ground effect phi and h/c), control deflections, and body rates "
-                       "(p_hat, q_hat, r_hat).",
+                       "(p_hat, q_hat, r_hat). With the height group, diagnostics.irodov gives the Irodov "
+                       "height-pitch margin and its trust_rating.",
         "parameters": {
             "type": "object",
             "properties": {

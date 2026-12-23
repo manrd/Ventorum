@@ -64,7 +64,7 @@ Force rows (CL, CD, CY) are relative to the free stream in every set. In the sta
 
 When `condition.h` is set and `groups` is the default, `derivative_matrix` adds the height group. With the height group, the static and height columns come from `height_derivatives` at fixed pivot height, and the diagnostics give the Irodov margin. Without the height group (for example `groups=("static",)`), the static columns come from `static_derivatives` at the same state: the bank and height cases are not solved, and the diagnostics have no Irodov margin. Requesting the height group in free air raises a `ValueError`.
 
-With a lifting line, `notes` rates the height derivative of `Cm`, `x_h` and the Irodov margin UNRELIABLE at every height. `res.as_table()` gives this note below each table. Use the vortex lattice for these values (see [Lifting lines: the missing shift of the lift](../theory/ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
+With a lifting line, `notes` rates the height derivative of `Cm`, `x_h` and the Irodov margin UNRELIABLE at every height. `res.as_table()` gives this note below each table. `res.diagnostics["irodov"]["trust_rating"]` gives the rating of the margin for each solver. Use the vortex lattice for these values (see [Lifting lines: the missing shift of the lift](../theory/ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
 
 A case of the differences that touches the ground raises `GroundStrikeError`. The steps of `derivative_matrix` are fixed; use a larger height, or call `height_derivatives` or `static_derivatives` with smaller steps.
 
@@ -74,6 +74,7 @@ A case of the differences that touches the ground raises `GroundStrikeError`. Th
 - `static_margin`: static margin fraction of body-axis pitch stability.
 - `neutral_point_x`: neutral point x position in geometry coordinates [m].
 - `irodov_margin`: height-pitch stability margin in ground effect.
+- `irodov`: the dictionary of `height_derivatives` with the two centres, the margin, its verdict and its `trust_rating`.
 - `controls`: one entry per control name, `diagnostics["controls"][name]`, with the Trefftz-plane lateral derivatives `CY_farfield` and `Cn_trefftz` [1/rad] and the trust warnings when the near/far lateral rule applies.
 
 Export methods:

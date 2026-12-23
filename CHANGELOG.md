@@ -252,6 +252,13 @@ a minor version can change a public interface.
 
 ### Added
 
+- The key `trust_rating` in each `irodov` dictionary: the results of
+  `height_derivatives` and `derivative_matrix`, and the agent tools
+  `ventorum_ground_effect`, `ventorum_stability_derivatives` and
+  `ventorum_derivative_matrix`. It is the rating of the Irodov margin: the
+  lowest rating of the solved cases for the vortex lattice, and `"UNRELIABLE"`
+  for a lifting line. It is None (JSON null) without a margin. No coefficient
+  and no other rating changes.
 - The adjoint gradients of the V1 viscous coupling (`gradients` with
   `coupling="v1"`) also cover a vortex lattice with fixed control points
   (`VLMSettings(fixed_control_points=True)`), for each section lift slope.
