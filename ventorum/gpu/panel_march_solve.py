@@ -6,6 +6,11 @@ as a right preconditioner for GMRES (Y. Saad and M. H. Schultz, 1986).
 For a float32 LU, refine the direct solution with float64 residuals and
 updates (N. J. Higham, Accuracy and Stability of Numerical Algorithms,
 second edition, 2002, chapter 12).
+
+With a manual Tenuon selection of the GPU kernels, the factors come from
+Tenuon DenseLU. A float64 system of 256 rows or more then uses the
+mixed-precision mode of :mod:`ventorum.gpu.linalg_tenuon`: a float32 factor
+with iterative refinement in float64.
 """
 
 from __future__ import annotations
@@ -90,9 +95,13 @@ class PanelMarchSolve:
         Precision of the body and strip LU factors.
     up, lo : torch.Tensor
         Upper and lower trailing-edge indices in strip order on the device.
+    record : callable, optional
+        Function that gets each Tenuon factor after a solve with it. The
+        march records the dense solver that ran.
     """
 
-    def __init__(self, dtype, up, lo):
+    def __init__(self, dtype, up, lo, record=None):
+        self.record = record
         self.dtype = dtype
         self.up = up
         self.lo = lo
@@ -106,9 +115,11 @@ class PanelMarchSolve:
     def _inverse(self, first):
         """Build the inverse of the anchor C plus the current wake term D E."""
         def solve_lu(lu, rhs):
-            if rhs.ndim == 1:
-                return panel_gpu.lu_solve_device(lu, rhs[:, None].to(self.dtype))[:, 0].double()
-            return panel_gpu.lu_solve_device(lu, rhs.to(self.dtype)).double()
+            one = rhs.ndim == 1
+            solution = panel_gpu.lu_solve_device(lu, (rhs[:, None] if one else rhs).to(self.dtype))
+            if self.record is not None and getattr(lu, "is_tenuon_factor", False):
+                self.record(lu)
+            return (solution[:, 0] if one else solution).double()
 
         def solve_body(rhs):
             return solve_lu(self.lu, rhs)

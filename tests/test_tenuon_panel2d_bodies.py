@@ -14,8 +14,10 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.gpu import tenuon_parity as gtp
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
+from ventorum.utils.tenuon_parity_store import ventorum_version
 
 
 def _need_tenuon():
@@ -34,7 +36,8 @@ def tenuon_backend(monkeypatch):
     families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
     record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
               "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-              "worst": {}, "families": families, "errors": []}
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
     real = profile_mod.tuned_setting
 
     def fake(*keys, default=None):
@@ -84,6 +87,64 @@ def test_panel2d_and_bodies_tenuon_off_by_default(monkeypatch):
     p_start = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float64, device="cuda:0")
     p_end = torch.tensor([[1.0, 0.0], [1.0, 1.0]], dtype=torch.float64, device="cuda:0")
     assert inf._tenuon_2d_ready(field, p_start, p_end) is False
+
+
+@pytest.mark.gpu
+def test_tuned_tenuon_choice_does_not_switch_panel2d_and_bodies(monkeypatch):
+    """A tuned Tenuon choice leaves the 2D panel and body kernels on the fallback backend."""
+    _need_tenuon()
+    torch = pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.airfoil import airfoil
+    from ventorum.gpu import bodies as GB
+    from ventorum.panel2d import influence as inf
+    from ventorum.panel2d.solver import solve_inviscid
+
+    meta = ts.tenuon_metadata()
+    families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+    record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
+              "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
+    real = profile_mod.tuned_setting
+
+    def fake(*keys, default=None):
+        if keys == ("gpu", "kernels"):
+            return {"float32": "warp", "float64": "tenuon"}
+        if keys == ("gpu", "precision"):
+            return "float64"
+        if keys == ("gpu", "tenuon"):
+            return record
+        return real(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake)
+    monkeypatch.setattr(gpu, "_kernels", "auto")
+    assert ts.tenuon_selected() is True and gpu.kernel_backend("lattice") == "tenuon"
+    assert ts.tenuon_manual_selected() is False
+    field = torch.zeros((4, 2), dtype=torch.float64, device="cuda:0")
+    p_start = torch.tensor([[0.0, 0.0], [1.0, 0.0]], dtype=torch.float64, device="cuda:0")
+    p_end = torch.tensor([[1.0, 0.0], [1.0, 1.0]], dtype=torch.float64, device="cuda:0")
+    assert inf._tenuon_2d_ready(field, p_start, p_end) is False
+    targets = torch.tensor([[0.0, 1.0, 0.0], [1.0, 1.0, 0.5]], dtype=torch.float64, device="cuda:0")
+    points = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64, device="cuda:0")
+    sources = torch.ones((1, 2), dtype=torch.float64, device="cuda:0")
+    doublets = torch.zeros((1, 2, 3), dtype=torch.float64, device="cuda:0")
+    assert GB._tenuon_line_ready(targets, points, sources, doublets) is False
+    # A full inviscid 2D solve on CUDA under the tuned choice does not call Tenuon and matches numpy.
+    calls = []
+    real_stream = tops.laplace_2d_segment_stream_linear
+
+    def count_stream(*args, **kwargs):
+        calls.append(1)
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "laplace_2d_segment_stream_linear", count_stream)
+    coords = airfoil("2412", n_points=61).coords
+    alphas = [0.0, 4.0]
+    ref = solve_inviscid(coords, alphas)
+    out = solve_inviscid(coords, alphas, backend="torch", device="cuda", dtype=torch.float64)
+    assert calls == []
+    np.testing.assert_allclose(out.Cl.cpu().numpy(), ref.Cl, rtol=0.0, atol=1.0e-10)
 
 
 @pytest.mark.gpu
@@ -185,8 +246,10 @@ def test_tenuon_panel2d_solve_matches_numpy(tenuon_backend, monkeypatch, height)
 
     monkeypatch.setattr(tops, "laplace_2d_segment_stream_linear", count)
     ref = solve_inviscid(coords, alphas, height=height)
+    assert ref.details == {}
     out = solve_inviscid(coords, alphas, height=height, backend="torch", device="cuda", dtype=torch.float64)
     assert calls
+    assert out.details == {"dispatch": {"backend": "tenuon"}}
     np.testing.assert_allclose(out.Cl.cpu().numpy(), ref.Cl, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cm.cpu().numpy(), ref.Cm, rtol=0.0, atol=1.0e-10)
     np.testing.assert_allclose(out.Cp.cpu().numpy(), np.asarray(ref.Cp), rtol=0.0, atol=1.0e-10)
@@ -225,6 +288,50 @@ def test_tenuon_bodies_line_velocity_matches_reference(tenuon_backend, monkeypat
                     for k in range(cases)])
     assert got.shape == ref.shape
     assert _rel(got.cpu().numpy(), ref) <= 1.0e-11
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,with_tail,used", [
+    ("float64", True, True),
+    ("float64", False, False),
+    ("float32", True, True),
+    ("float32", False, False),
+])
+def test_tenuon_bodies_gpu_dispatch_record_names_only_the_backend_that_ran(
+        tenuon_backend, monkeypatch, precision, with_tail, used):
+    """The GPU body record says tenuon only when the Tenuon line kernel ran in this solve."""
+    pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.bodies import SlenderBody
+
+    calls = []
+    real = tops.laplace_line_singularity_eval
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "laplace_line_singularity_eval", count)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    wing = vt.LiftingSurface(name="Wing", semi_span=5.0)
+    surfaces = [wing]
+    if with_tail:
+        surfaces.append(vt.LiftingSurface(
+            name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 1.2]),
+            sections=[vt.WingSection(y_frac=e, chord=0.7) for e in (0.0, 1.0)],
+        ))
+    body = SlenderBody(name="Fuselage", x=[-2.5, 0.0, 3.0, 5.8], width=[0.0, 0.8, 0.8, 0.0],
+                       height=[0.0, 1.0, 1.0, 0.0])
+    ac = vt.Aircraft(surfaces=surfaces, ref_point=[0.5, 0.0, 0.0])
+    ac.bodies.append(body)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=16)
+    res = vt.VortexLatticeSolver().solve_sweep(ac, vt.FlightCondition(V_inf=35.0), st, np.radians([2.0, 6.0]))
+    backends = res[0].details["dispatch"]["backends"]
+    if used:
+        assert calls and backends["bodies"] == "tenuon"
+    else:
+        assert calls == [] and backends["bodies"] == "torch"
 
 
 @pytest.mark.gpu

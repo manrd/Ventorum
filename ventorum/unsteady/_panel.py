@@ -301,8 +301,9 @@ class _PanelMarch:
             self.core = build(_PanelStepper)
         # Record the final device after the memory check.
         reason = " ".join(self.dispatch[3].split()).replace(".;", ";").rstrip(".")
-        self.notes.insert(0, f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
-                             f"({self.backend}). Device choice: {reason}.")
+        self._execution_note = (f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
+                                f"({self.backend}). Device choice: {reason}.")
+        self.notes.insert(0, self._execution_note)
         self.gust_fn = self.core._field
         if self.initial_wake == "steady":
             self.initial_wake_length = self.core.solver.wake_length
@@ -335,11 +336,26 @@ class _PanelMarch:
         state, self.last = saved
         self.core.restore_state(state)
 
+    def _name_dense_solver(self):
+        """Add the Tenuon dense solver that ran to the note on the device; PyTorch factors add nothing."""
+        ran = self.core.solver.dense_solve_record()
+        if ran is None:
+            return
+        text = " Tenuon DenseLU solved the dense systems"
+        if ran["solve"] == "tenuon_mixed":
+            steps = ran["refinement_steps"]
+            text += (f" in mixed precision (a float32 factor with at most {steps} refinement step{'' if steps == 1 else 's'} "
+                     "in float64 for 256 rows or more")
+            text += "; the float64 LU fallback ran)" if ran["refinement_fallback"] else ")"
+        self.notes[0] = f"{self._execution_note}{text}."
+
     def advance(self, *, dd_step=None, rate_step=None, **pose):
         """Record onset speed [m/s] and clearance [m] for the current trial."""
         i = self.core.step
         self.core._field = self.gust_fn
         self.last = loads = self.core.advance(controls=dd_step, controls_dot=rate_step, **pose)
+        if self.device == "gpu":
+            self._name_dense_solver()
         self.local_mach[i] = loads.peak_onset_speed / self._sound
         if self.plan.settings.panel_kutta == "pressure":
             # A retry writes the same sample. Contact excludes that sample.
@@ -367,8 +383,19 @@ class _PanelMarch:
 
     def trust(self, base, n_steps, mean=None):
         """Check the actual accepted history, including a possible early stop."""
+        from ventorum.gpu import memory as gpu_memory
+
         trust = copy.deepcopy(base.totals.trust)
         notes = []
+        for march in (self, mean):
+            # A march on the CPU after a GPU memory fallback (its own, or the
+            # one of the other history of an indicial pair) gives the note
+            # with the device reason (owner decision).
+            reason = None if march is None else march.dispatch[3]
+            if gpu_memory.is_memory_fallback_reason(reason):
+                note = gpu_memory.device_memory_note(reason)
+                if note not in notes:
+                    notes.append(note)
         if self.n_chord < _CM_ALPHA_DOT_NOTE_LIMIT:
             error = _cm_alpha_dot_error(self.n_chord)
             # Below the first measured count the error is larger than the held value.

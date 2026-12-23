@@ -254,11 +254,20 @@ def test_fallback_reason_worker_thread(monkeypatch):
 
 
 def test_fallback_reason_cost_model(monkeypatch):
-    """GPU fallback reason gives the two cost-model times when the model rejects the GPU."""
+    """GPU fallback reason gives the two cost-model times when the model rejects the GPU.
+
+    The early memory checks of the build and the solve must not ask the GPU:
+    the reason says that the availability was not checked, and that must be
+    true.
+    """
     old_dev = gpu.get_device()
     try:
         gpu.set_device("auto")
-        monkeypatch.setattr(gpu, "available", lambda: True)
+
+        def refused(*args, **kwargs):
+            raise AssertionError("the cost-model CPU decision asked the GPU")
+
+        monkeypatch.setattr(gpu, "available", refused)
         # Cost model where CPU is faster than GPU
         fake_model = {
             "n": [100, 1000],
@@ -786,7 +795,7 @@ def test_lifting_line_cpu_dispatch(solver_type):
 
 @pytest.mark.gpu
 def test_panel3d_gpu_dispatch_names_the_kernel_backend():
-    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel module backend."""
+    """The 3D panel GPU record keeps backends.kernel = gpu and names the kernel backend only when Tenuon ran."""
     if not gpu.available():
         pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
     old_dev = gpu.get_device()
@@ -805,8 +814,11 @@ def test_panel3d_gpu_dispatch_names_the_kernel_backend():
         disp = res.details["dispatch"]
         assert disp["device"] == "gpu"
         assert disp["backends"]["kernel"] == "gpu"
-        assert disp["backends"]["solve"] == "torch"
-        assert disp["backends"]["kernel_backend"] == (gpu.kernel_backend("panel3d") or "warp")
+        if gpu.kernel_backend("panel3d") == "tenuon":
+            assert disp["backends"]["kernel_backend"] == "tenuon"
+            assert disp["backends"]["solve"] == "tenuon"
+        else:
+            assert disp["backends"] == {"kernel": "gpu", "solve": "torch"}
     finally:
         gpu.set_device(old_dev)
         gpu.set_precision(old_prec)

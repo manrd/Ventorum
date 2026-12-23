@@ -1197,7 +1197,7 @@ def test_gpu_float32_gate_against_float64(backend: str, gpu_device, restore_vjp_
         _assert_same_gradients_per_output(res["float64"], res["float32"], outputs, 1e-3, f"{case_id}:gate")
 
 
-@pytest.mark.parametrize("backend", ["numba", "cython", "numpy"])
+@pytest.mark.parametrize("backend", ["numba", "cython", "tenuon", "numpy"])
 def test_cpu_kernels_float32_note(backend: str, cpu_device, restore_vjp_backend) -> None:
     """A float32 request on a CPU kernel path says that the O(n^2) partials are float64 values.
 

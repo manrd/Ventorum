@@ -3,6 +3,11 @@
 The parity tests pin the results and the work counters of the paths that the
 two-solution check reads. The check adds diagnostic work only: it does not
 change the returned solution, and its work is not part of the public counters.
+
+The pinned values come from one platform (``_RECORDED_PLATFORM``, see
+``tests/parity_platform.py``). The comparison is bit for bit there, for each
+thread count. On another platform a load has the bound ``_PLATFORM_ATOL``, and
+the counters are not compared: the Newton path can change at round-off.
 """
 
 import warnings
@@ -10,10 +15,56 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from parity_platform import on_recording_platform
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous
+
+#: Platform key of the pinned values (the recording platform of the speed parity set,
+#: see tests/test_panel2d_speed_parity.py).
+_RECORDED_PLATFORM = {
+    "blas": "scipy-openblas 0.3.34.0.0",
+    "isa": "avx2",
+    "machine": "amd64",
+    "numba": "0.68",
+    "numpy": "2.5",
+    "platform": "win32",
+    "python": "3.12",
+    "scipy": "1.18",
+}
+
+#: Largest allowed difference of a pinned load on another platform [-]. It also applies to the
+#: difference of the two solutions of a flagged pair. Each value is at least ten times the largest
+#: difference that was measured on the pinned cases on four other platforms: a Zen 2 CPU with
+#: another BLAS build and another torch, and the recording machine with three emulated older CPUs
+#: (OpenBLAS core type Sandybridge; Prescott; Prescott with the baseline kernels of Numba, MKL and
+#: torch). The largest differences are 6.9e-12 (Cl), 8.2e-14 (Cd) and 1.6e-12 (Cm), all on the
+#: close pair of NACA 2412 at 6 deg (measured on 2026-12-22). The two solutions of the pinned
+#: pairs differ by 1.3e-3 or more in Cl, so the bound cannot hide a change of the solution.
+_PLATFORM_ATOL = {"Cl": 1e-10, "Cd": 1e-12, "Cm": 2e-11}
+
+
+def _assert_pinned(name, value, recorded):
+    """Compare the load *name* [-] with its pinned value (see the module text)."""
+    if on_recording_platform(_RECORDED_PLATFORM):
+        np.testing.assert_array_equal(value, recorded, err_msg=name)
+    else:
+        np.testing.assert_allclose(value, recorded, rtol=0.0, atol=_PLATFORM_ATOL[name], err_msg=name)
+
+
+def _assert_counters(result, **recorded):
+    """Compare the work counters with their pinned values on the recording platform."""
+    if on_recording_platform(_RECORDED_PLATFORM):
+        for name, value in recorded.items():
+            np.testing.assert_array_equal(getattr(result, name), value, err_msg=name)
+
+
+def _assert_same_result(first, second):
+    """Compare two solves of one process bit for bit: the loads and the work counters (on each platform)."""
+    for name in ("Cl", "Cl_circulation", "Cl_pressure", "Cd", "Cd_friction", "Cd_pressure", "Cm", "residual",
+                 "iterations", "newton_iterations", "linear_solves", "newton_solves"):
+        np.testing.assert_array_equal(getattr(first, name), getattr(second, name), err_msg=name)
 
 
 @pytest.fixture(autouse=True)
@@ -54,13 +105,10 @@ def test_parity_single_sharp_angle():
     """Pin the loads and the work of one closed sharp solve (the high-lift branch)."""
     r = _solve(_sharp("4412", 160), 8.0, 1e6)
     assert r.converged
-    assert r.Cl == 1.2382901469243826
-    assert r.Cd == 0.013672135710005202
-    assert r.Cm == -0.07818102724042776
-    assert r.iterations == 19
-    assert r.newton_iterations == 19
-    assert r.linear_solves == 19
-    assert r.newton_solves == 1
+    _assert_pinned("Cl", r.Cl, 1.2382901469243826)
+    _assert_pinned("Cd", r.Cd, 0.013672135710005202)
+    _assert_pinned("Cm", r.Cm, -0.07818102724042776)
+    _assert_counters(r, iterations=19, newton_iterations=19, linear_solves=19, newton_solves=1)
 
 
 @pytest.mark.slow
@@ -68,19 +116,14 @@ def test_parity_sweep_over_a_sharp_angle():
     """Pin every angle of a sweep that crosses a two-solution angle (the low-lift branch)."""
     r = _solve(_sharp("4412", 160), [0.0, 2.0, 4.0, 6.0, 8.0], 1e6)
     assert np.all(r.converged)
-    np.testing.assert_array_equal(
-        r.Cl, [0.46314057882320947, 0.6817672871010463, 0.8868492882398936, 1.046514036474691,
-               1.146169032830874])
-    np.testing.assert_array_equal(
-        r.Cd, [0.007539691998892223, 0.0066243166483338665, 0.007576055437926896, 0.009149970481471214,
-               0.012772085664397158])
-    np.testing.assert_array_equal(
-        r.Cm, [-0.09839816801732758, -0.09729329409750599, -0.09352280372667786, -0.08051230775948973,
-               -0.05782101350472236])
-    np.testing.assert_array_equal(r.iterations, [15, 33, 21, 16, 24])
-    np.testing.assert_array_equal(r.newton_iterations, [15, 33, 21, 16, 24])
-    np.testing.assert_array_equal(r.linear_solves, [15, 41, 21, 16, 24])
-    np.testing.assert_array_equal(r.newton_solves, [1, 2, 2, 1, 1])
+    _assert_pinned("Cl", r.Cl, [0.46314057882320947, 0.6817672871010463, 0.8868492882398936, 1.046514036474691,
+                                1.146169032830874])
+    _assert_pinned("Cd", r.Cd, [0.007539691998892223, 0.0066243166483338665, 0.007576055437926896,
+                                0.009149970481471214, 0.012772085664397158])
+    _assert_pinned("Cm", r.Cm, [-0.09839816801732758, -0.09729329409750599, -0.09352280372667786,
+                                -0.08051230775948973, -0.05782101350472236])
+    _assert_counters(r, iterations=[15, 33, 21, 16, 24], newton_iterations=[15, 33, 21, 16, 24],
+                     linear_solves=[15, 41, 21, 16, 24], newton_solves=[1, 2, 2, 1, 1])
 
 
 def test_check_option_off_at_a_closed_sharp_edge():
@@ -91,10 +134,10 @@ def test_check_option_off_at_a_closed_sharp_edge():
     """
     r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
     assert r.converged
-    assert r.Cl == 1.2382901469243826
-    assert r.Cd == 0.013672135710005202
-    assert r.Cm == -0.07818102724042776
-    assert "two_solutions" not in r.details
+    _assert_pinned("Cl", r.Cl, 1.2382901469243826)
+    _assert_pinned("Cd", r.Cd, 0.013672135710005202)
+    _assert_pinned("Cm", r.Cm, -0.07818102724042776)
+    assert set(r.details) == {"near_wake"}
     assert "not checked for a second converged solution" in r.reason
     assert "two converged solutions" not in r.reason
 
@@ -104,13 +147,14 @@ def test_check_option_off_at_an_open_edge():
     r = _solve(airfoil("0012", n_points=161), 4.0, 1e6, check_two_solutions=False)
     assert r.converged
     assert r.reason == "converged"
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
 
 
 def test_check_option_off_at_a_blunt_edge():
     """A blunt (open) edge gets no unchecked note either."""
     r = _solve(airfoil("4412", n_points=81, closed_te=False), 2.0, 1e6, check_two_solutions=False)
     assert r.converged
+    assert set(r.details) == {"near_wake"}
     assert "not checked for a second converged solution" not in r.reason
 
 
@@ -125,8 +169,8 @@ def test_batch_check_option_off():
                                             device="cpu", dtype="float64")):
         res = run()
         assert res[0].converged
-        assert res[0].Cl == 0.3768203653357364
-        assert "two_solutions" not in res[0].details
+        _assert_pinned("Cl", res[0].Cl, 0.3768203653357364)
+        assert set(res[0].details) == {"near_wake"}
         assert "not checked for a second converged solution" in res[0].reason
 
 
@@ -137,6 +181,7 @@ def test_flapped_check_option_off():
     r = solve_viscous_flapped(_sharp("4412", 160), 4.0, 1e6, x_hinge=0.75, deflection_deg=0.0,
                               check_two_solutions=False)
     assert r.converged
+    assert set(r.details) == {"near_wake", "reached_deflection", "step_history"}
     assert "not checked for a second converged solution" in r.reason
 
 
@@ -150,23 +195,22 @@ def test_parity_blunt_trailing_edge():
     """Pin the loads, the work and the reason of an open trailing edge (its path must not change)."""
     r = _solve(airfoil("0012", n_points=161), 4.0, 1e6)
     assert r.converged
-    assert r.Cl == 0.41293573294387065
-    assert r.Cd == 0.007694938973062478
-    assert r.Cm == 0.008703548454803967
-    assert r.iterations == 15
-    assert r.newton_iterations == 15
-    assert r.linear_solves == 15
-    assert r.newton_solves == 1
-    assert r.reason == "converged"
-    assert "two_solutions" not in r.details
+    _assert_pinned("Cl", r.Cl, 0.41293573294387065)
+    _assert_pinned("Cd", r.Cd, 0.007694938973062478)
+    _assert_pinned("Cm", r.Cm, 0.008703548454803967)
+    _assert_counters(r, iterations=15, newton_iterations=15, linear_solves=15, newton_solves=1)
+    assert r.reason.startswith("converged") and "second converged solution" not in r.reason
+    if on_recording_platform(_RECORDED_PLATFORM):
+        assert r.reason == "converged"
+    assert set(r.details) == {"near_wake"}
 
 
 def test_single_solution_sharp_angle_is_not_flagged():
     """A closed sharp angle with one solution keeps its reason and has no details."""
     r = _solve(_sharp("4412", 160), 4.0, 1e6)
     assert r.converged
-    assert r.Cl == 0.8927761060095654
-    assert "two_solutions" not in r.details
+    _assert_pinned("Cl", r.Cl, 0.8927761060095654)
+    assert set(r.details) == {"near_wake"}
     assert "two converged solutions" not in r.reason
 
 
@@ -174,13 +218,10 @@ def test_parity_closed_sharp_angle():
     """Pin a closed sharp angle (its loads and work must not change with the check)."""
     r = _solve(_sharp("0012", 160), 2.0, 1e6)
     assert r.converged
-    assert r.Cl == 0.2026488131715414
-    assert r.Cd == 0.006415494246297473
-    assert r.Cm == 0.005105764842624615
-    assert r.iterations == 20
-    assert r.newton_iterations == 20
-    assert r.linear_solves == 20
-    assert r.newton_solves == 2
+    _assert_pinned("Cl", r.Cl, 0.2026488131715414)
+    _assert_pinned("Cd", r.Cd, 0.006415494246297473)
+    _assert_pinned("Cm", r.Cm, 0.005105764842624615)
+    _assert_counters(r, iterations=20, newton_iterations=20, linear_solves=20, newton_solves=2)
 
 
 def test_false_branch_of_a_warm_seed_is_not_a_second_solution():
@@ -197,8 +238,8 @@ def test_false_branch_of_a_warm_seed_is_not_a_second_solution():
         warnings.simplefilter("error", UserWarning)
         r = solve_viscous(_sharp("0012", 160), 2.0, 1e6)
     assert r.converged
-    assert r.Cl == 0.2026488131715414
-    assert "two_solutions" not in r.details
+    _assert_pinned("Cl", r.Cl, 0.2026488131715414)
+    assert set(r.details) == {"near_wake", "rejected_other"}
     assert "two converged solutions" not in r.reason
     rejected = r.details["rejected_other"]
     assert rejected["route"] == "warm start from 1 deg"
@@ -216,7 +257,7 @@ def test_single_sharp_angle_with_two_solutions():
     """
     r = _solve(_sharp("0012", 240), 4.0, 1e6)
     assert r.converged
-    assert r.Cl == 0.3768203653357364
+    _assert_pinned("Cl", r.Cl, 0.3768203653357364)
     two = r.details["two_solutions"]
     assert two["trust_rating"] == "UNRELIABLE"
     assert two["selected_route"] == "cold start at the angle"
@@ -248,7 +289,7 @@ def test_small_spread_keeps_the_flag_with_an_uncertainty():
     assert r.converged
     two = r.details["two_solutions"]
     assert two["trust_rating"] == "MODERATE"
-    assert two["spread"]["Cl"] == pytest.approx(0.0013332189479501322, rel=1e-12)
+    _assert_pinned("Cl", two["spread"]["Cl"], 0.0013332189479501322)
     assert two["uncertainty"] == two["spread"]
     assert two["limits"]["Cl"] == 0.01
     assert "Trust rating MODERATE" in r.reason
@@ -322,6 +363,10 @@ def test_two_solution_check_does_not_write_the_sweep_cache(monkeypatch):
 
     monkeypatch.setattr(viscous, "_angle_probe", lambda *a, **k: None)
     monkeypatch.setattr(viscous, "_cold_path", cold)
+    # This test isolates the cache copy of the cold route; the wider seed
+    # window is covered by the miss regression tests.
+    monkeypatch.setattr(viscous, "TWO_SOLUTION_SEED_STEPS", ())
+    monkeypatch.setattr(viscous, "_two_solution_seed_angles", lambda *a, **k: [])
     cache = {"detect_two_solutions": True, "zero_lift": 0.5}
     viscous._two_solution_check(setup, row, 6.0, np.zeros((3, 2)), 1e6, 1e-6, 50, {}, None,
                                 viscous.StopRules(), cache)
@@ -330,7 +375,7 @@ def test_two_solution_check_does_not_write_the_sweep_cache(monkeypatch):
 
 
 def test_restart_drops_the_two_solution_details(monkeypatch):
-    """A replaced row keeps its other details but not the two-solution pair of the old row."""
+    """A replaced row keeps its other details but no entry of the two-solution check of the old row."""
     from ventorum.panel2d import viscous
 
     saw = 5e-3 * (1.0 + 0.25 * (-1.0) ** np.arange(30))
@@ -345,6 +390,8 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
 
     rows = {0.0: row(0.0, smooth),
             2.0: row(2.0, saw, details={"two_solutions": {"trust_rating": "UNRELIABLE"},
+                                       "rejected_other": {"route": "cold start at the angle"},
+                                       "two_solution_check": {"stopped": "its work limit"},
                                        "reached_deflection": 2.0})}
     states = {0.0: (object(), object())}
 
@@ -354,9 +401,10 @@ def test_restart_drops_the_two_solution_details(monkeypatch):
 
     monkeypatch.setattr(viscous, "_warm_path", lambda *a, **k: (object(), Res()))
     monkeypatch.setattr(viscous, "row_from_result", lambda setup, res, alpha: row(alpha, smooth))
+    # The replacement row is checked again; this test isolates the details merge.
+    monkeypatch.setattr(viscous, "_two_solution_check", lambda *a, **k: None)
     viscous.restart_false_branches(rows, states, np.zeros((3, 2)), 1e6, 1e-6, 50, {})
-    assert "two_solutions" not in rows[2.0]["details"]
-    assert rows[2.0]["details"]["reached_deflection"] == 2.0
+    assert rows[2.0]["details"] == {"reached_deflection": 2.0}
     assert "two converged solutions" not in rows[2.0]["reason"]
 
 
@@ -407,6 +455,7 @@ def test_opened_edge_entry_of_a_flagged_angle():
     and the spread do not change.
     """
     r = _solve(_sharp("4412", 160), 8.0, 1e6)
+    unchecked = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
     two = r.details["two_solutions"]
     opened = two["opened_edge"]
     assert opened["converged"] is True
@@ -419,15 +468,17 @@ def test_opened_edge_entry_of_a_flagged_angle():
     assert opened["distances"]["primary"] == pytest.approx(3.107569671946697e-3, rel=1e-6)
     assert opened["distances"]["other"] == pytest.approx(9.522868376545346e-2, rel=1e-6)
     # The public loads, the rating and the spread are those of the closed pair.
-    assert r.Cl == 1.2382901469243826
+    _assert_pinned("Cl", r.Cl, 1.2382901469243826)
     assert two["trust_rating"] == "UNRELIABLE"
-    assert two["spread"]["Cl"] == pytest.approx(0.09212111409350676, rel=1e-12)
+    _assert_pinned("Cl", two["spread"]["Cl"], 0.09212111409350676)
     # One sentence on the opened section joins the note (details and reason).
     assert "The minimally opened section" in two["note"]
     assert "information only" in two["note"]
     assert "The minimally opened section" in r.reason
-    # Its work is in check_work, not in the public counters.
-    assert r.iterations == 19 and r.newton_solves == 1
+    # Its work is in check_work, not in the public counters: a solve without the check has the
+    # same loads and counters, bit for bit on each platform.
+    _assert_same_result(r, unchecked)
+    _assert_counters(r, iterations=19, newton_solves=1)
     assert two["check_work"]["newton_solves"] >= 2
 
 
@@ -445,7 +496,7 @@ def test_opened_edge_of_a_warm_flagged_angle_repeats_the_route():
     assert opened["route"] == "warm start from 6 deg"
     assert opened["nearest_branch"] == "other"
     assert opened["distances"]["other"] < opened["distances"]["primary"]
-    assert r.Cl[-1] == 1.146169032830874
+    _assert_pinned("Cl", r.Cl[-1], 1.146169032830874)
 
 
 def test_opened_edge_runs_only_for_a_flag(monkeypatch):
@@ -455,9 +506,9 @@ def test_opened_edge_runs_only_for_a_flag(monkeypatch):
     calls = []
     monkeypatch.setattr(viscous, "_opened_edge_solve", lambda *args, **kwargs: calls.append(args))
     r = _solve(_sharp("4412", 160), 4.0, 1e6)
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     r = _solve(_sharp("4412", 160), 8.0, 1e6, check_two_solutions=False)
-    assert "two_solutions" not in r.details
+    assert set(r.details) == {"near_wake"}
     assert calls == []
 
 
@@ -493,7 +544,7 @@ def test_sweep_selects_by_continuation_and_flags():
     Cl = 1.146169, and the independent cold start gives Cl = 1.238290.
     """
     r = _solve(_sharp("4412", 160), [0.0, 2.0, 4.0, 6.0, 8.0], 1e6)
-    assert r.Cl[-1] == 1.146169032830874
+    _assert_pinned("Cl", r.Cl[-1], 1.146169032830874)
     two = r.details[-1]["two_solutions"]
     assert two["selected_route"] == "warm start from 6 deg"
     assert two["primary"]["Cl"] == r.Cl[-1]
@@ -507,7 +558,7 @@ def test_batch_carries_the_two_solution_details():
 
     res = solve_viscous_batch([ViscousCase(_sharp("0012", 240), 4.0, 1e6)], device="cpu", dtype="float64")
     assert res[0].converged
-    assert res[0].Cl == 0.3768203653357364
+    _assert_pinned("Cl", res[0].Cl, 0.3768203653357364)
     assert res[0].details["two_solutions"]["trust_rating"] == "UNRELIABLE"
 
 
@@ -688,8 +739,9 @@ def test_polar_source_keeps_a_two_solution_angle():
     """The live polar keeps a flagged angle with the continuation value and carries the rating.
 
     Closed NACA 4412, 160 panels, Re 1e6, sweep 0 to 8 deg. The sweep flags
-    2, 4 and 8 deg (the other start finds another converged solution at each).
-    8 deg is UNRELIABLE (dCl = 0.092); the others are below the graded limits.
+    2, 4, 6 and 8 deg (the other route finds another converged solution at
+    each). 2 deg is UNRELIABLE (dCl = 0.0109) and 4 deg is MODERATE
+    (dCl = 0.0059); 6 and 8 deg are UNRELIABLE (dCl = 0.041 and 0.092).
     Before this change the flagged angles were dropped and became gaps.
     """
     from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
@@ -701,6 +753,9 @@ def test_polar_source_keeps_a_two_solution_angle():
     assert polar.gap_mask is None
     np.testing.assert_allclose(np.degrees(polar.alpha), [0.0, 2.0, 4.0, 6.0, 8.0], rtol=0.0, atol=1e-12)
     assert polar.two_solution_rating[0] is None
+    assert polar.two_solution_rating[1] == "UNRELIABLE"
+    assert polar.two_solution_rating[2] == "MODERATE"
+    assert polar.two_solution_rating[3] == "UNRELIABLE"
     assert polar.two_solution_rating[-1] == "UNRELIABLE"
     assert polar.two_solution_angles() is not None
     table = build_polar_table(source, _sharp("4412", 160), [1e6], [0.0, 2.0, 4.0, 6.0, 8.0], workers=1)

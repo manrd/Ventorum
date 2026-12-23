@@ -42,12 +42,33 @@
   each path. `--no-timing` counts the passes only; `--memory` adds the
   tracemalloc host peak of each path.
 
+* **Backward error of the V1 state**:
+  `python validation/v1_backward_error.py` measures the two values of the
+  backward-error check of the V1 gradients, on correct reference copies
+  and on copies with a defect made on purpose (see `docs/theory/gradients.md`).
+  `--write` writes the table and the text on the two limits of that page to
+  `docs/_v1_backward_error.inc`. It needs an NVIDIA GPU, because the table
+  has float32 values. The script stops with an error when a limit of the
+  code does not separate the correct states from the defects. `--groups`
+  and `--configs` select a part of the cases.
+
 * **GPU gate**: `python validation/gpu_gate.py <log.md>` runs all GPU
   tests and all examples on an NVIDIA GPU and writes a short Markdown
   log for the phase-gate record (see `docs/contributing/index.md`). The
   pytest step has a timeout of 3600 s (`--pytest-timeout SECONDS`). A
   skipped GPU test is not a pass: the log lists the skip reasons, ends with
   "GPU gate: INCOMPLETE" and the exit code is 3.
+
+* **GPU memory peaks**: `python validation/gpu_memory_peaks.py` measures the
+  device memory of the GPU lifting-line solves on an NVIDIA GPU. It writes
+  `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
+  and the tables of `docs/user/performance_limits.md`. Run it again after a
+  change of the device arrays of these solves. The run stops when the section
+  polar tables on the GPU do not have the size that the code counts. The run
+  also measures the device memory of a first solve that the PyTorch allocator
+  does not count. The guide gives this value, and the check does not use it.
+  `--check` measures and compares, and changes no file. The PyTorch rows use
+  the smallest chunk of their pair sums, so they take most of the time.
 
 The references are in `ventorum/reference/analytic.py` (with citations) and
 the loader with the provenance check is in

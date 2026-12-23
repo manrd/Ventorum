@@ -202,7 +202,8 @@ class GPUPanelStepper(_PanelStepper):
     def _solve_sample(self, rhs, first):
         """Solve for body doublets [m^2/s] and check the complete residual."""
         t = self._state.tensors
-        solver = PanelMarchSolve(panel_gpu.resolve_dtype(self.precision), t["up"], t["lo"])
+        solver = PanelMarchSolve(panel_gpu.resolve_dtype(self.precision), t["up"], t["lo"],
+                                 record=self.solver._record_tenuon_solve)
         solver.lu = t.pop("lu", None)
         initial = t["mu"]
         solver._current = t.get("current", False)

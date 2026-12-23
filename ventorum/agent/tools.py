@@ -3602,7 +3602,9 @@ def _panel_error_bars(
         spec = _interval_format(low, high)
         lines.append(f"{name}={fmt(value, spec)} [{fmt(low, spec)}, {fmt(high, spec)}] ({est.state})")
 
-    notes = [PANEL_BAR_NOTE] + list(report.notes[:1])
+    from ventorum.gpu.memory import is_memory_note
+
+    notes = [PANEL_BAR_NOTE] + list(report.notes[:1]) + [note for note in report.notes[1:] if is_memory_note(note)]
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     if airfoil_note is not None:
         notes.append(airfoil_note)
@@ -5902,7 +5904,9 @@ def machine_capabilities() -> dict[str, Any]:
     ``"valid"``, ``"other machine"``, ``"old schema"`` or ``"disabled"``.
     The profile status describes the loaded state. The advice identifies a
     newer file. The hardware scan can find a GPU that the pipelines cannot
-    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``.
+    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``. The key
+    ``gpu_pipeline.kernels_reason`` is there only when the selected GPU
+    kernels cannot run: GPU solves are then refused.
 
     Returns
     -------
@@ -5933,6 +5937,8 @@ def machine_capabilities() -> dict[str, Any]:
     profile, advice = _profile_status(hw.fingerprint)
     gpu_txt = hw.gpu_name if hw.gpu_available else "no GPU"
     pipeline_txt = "available"
+    if gpu_pipeline.get("kernels_reason"):
+        pipeline_txt = f"refuses GPU solves with the selected kernels. {gpu_pipeline['kernels_reason']}"
     if not gpu_pipeline["available"]:
         pipeline_txt = f"unavailable. {gpu_pipeline['reason']}"
         if hw.gpu_available:
@@ -6059,6 +6065,10 @@ _AIRFOIL_WAKE_PANELS = 30
 #: Convergence tolerance of the Ventorum-2D solves of the polar tool [-]
 #: (fixed: not a tool input).
 AIRFOIL_V2D_TOL = 1e-4
+#: Convergence tolerance [-] of these solves at a closed sharp trailing edge when the
+#: two-solution check is on. The check runs only when the tolerance is well below its
+#: comparison limit (see :func:`ventorum.panel2d.viscous.two_solution_check_allowed`).
+AIRFOIL_V2D_CHECK_TOL = 1e-6
 
 
 def _prop_number(value: Any, name: str, props: dict[str, dict[str, Any]]) -> float:
@@ -6298,12 +6308,24 @@ def _polar_angles(
 
 def _check_airfoil_work(
     n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
-    sharp: bool = False,
+    sharp: bool = False, passes: int = 1,
 ) -> None:
     """Check the work at the requested angles, then include the longest continuation path.
 
-    ``sharp`` (a closed sharp trailing edge) adds the angle work budget of the
-    two-solution check, which runs at every converged angle of such an edge.
+    ``sharp`` (a closed sharp trailing edge with the two-solution check on)
+    adds the work allowance of the check and of the opened-edge solve,
+    which run at every converged angle of such an edge. Together they run
+    with a total work limit of
+    :func:`ventorum.panel2d.viscous.two_solution_work_limit`
+    (two times the work budget plus the warm-path allowance). A
+    false-branch restart replaces a flagged row and runs the check again
+    with a new limit, so the estimate reserves two such limits per angle.
+    The reserved allowance is an upper bound for their work.
+
+    ``passes`` is the number of passes over the angles: 2 with the
+    hysteresis option, else 1. The descending pass solves each angle once
+    more, with the same budgets of the angle and of its continuation path.
+    The restart and the check run in the first pass only.
     """
     if source == "xfoil":
         per_angle = max_iter * n_panels**2
@@ -6314,19 +6336,23 @@ def _check_airfoil_work(
 
         # Each warm path can visit both halves at every subdivision.
         warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
-        # The false-branch restart has its own angle budget.
-        iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
-        if sharp:
-            # The two-solution check has its own angle work budget, and so has
-            # the minimally opened section that it solves after a flag (the
-            # worst case: every angle is flagged). Each of them can also run
-            # a continuation path, as the primary solve does.
-            iterations += 2 * (viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET))
+        one_pass = viscous.WORK_BUDGET
         if steps:
             # Each of the two wake weights can require a cold start (three
             # initial states) and a separate budget for each path step.
             cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
-            iterations += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+            one_pass += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+        # The false-branch restart has its own angle budget.
+        iterations = passes * one_pass + min(warm, viscous.WORK_BUDGET)
+        if sharp:
+            # The two-solution check and the minimally opened section that it
+            # solves after a flag run with a total work limit of
+            # two_solution_work_limit; the check long-path cap is inside that
+            # limit. A false-branch restart replaces a flagged row and checks
+            # the replacement row again with a new limit. The worst case is a
+            # flag and a restart at every angle, so reserve two limits.
+            iterations += 2 * viscous.two_solution_work_limit(
+                max_iter, viscous.StopRules(work_budget=viscous.WORK_BUDGET))
         # Three unknowns at every section node and every wake node.
         size = 3 * (n_panels + 1 + _AIRFOIL_WAKE_PANELS + 1)
         per_angle = iterations * (1 + vii.LM_TRIALS) * _lu_work(size)
@@ -6423,12 +6449,31 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
                 if part.startswith(("near-wake sawtooth:", "transition rule:", "two converged solutions",
-                                    "not checked for a second converged solution", "hysteresis:",
+                                    "not checked for a second converged solution",
+                                    "not fully checked for a second converged solution", "hysteresis:",
                                     "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
                     break
     return list(dict.fromkeys(notes))
+
+
+def _higher_lift_solution(details, index: int) -> dict[str, Any] | None:
+    """Return the second solution of a flagged angle when it has the higher lift, else None.
+
+    *details* is the ``details`` of the polar result and *index* the angle.
+    The magnitude of ``Cl`` decides, so the rule also works at negative lift.
+    The choice is an engineering rule, not a proof:
+    neither the residual nor the wake checks select one of the two solutions
+    at a closed sharp trailing edge.
+    """
+    row = details[index] if isinstance(details, (list, tuple)) and index < len(details) else details
+    pair = row.get("two_solutions") if isinstance(row, dict) else None
+    if not pair:
+        return None
+    others = [s for s in (pair.get("other"), *pair.get("others", ())) if s and np.isfinite(s["Cl"])]
+    best = max([pair["primary"], *others], key=lambda s: abs(float(s["Cl"])))
+    return None if best is pair["primary"] else best
 
 
 @_tool
@@ -6502,9 +6547,17 @@ def airfoil_polar(
         Only with ``source="ventorum2d"``.
     check_two_solutions : bool, optional
         Check each converged angle of a closed sharp trailing edge for a
-        second converged solution. Default True. False saves that work; the
-        reason of the angle then says that it was not checked. Only with
-        ``source="ventorum2d"``.
+        second converged solution. Default True. The check needs a small
+        Newton tolerance: the tool then solves such a section at
+        ``tol = 1e-6``. Every other section, and a closed sharp edge with
+        the check off, keeps ``tol = 1e-4``. ``options.tol`` gives the
+        value used. A second solution gives a note in ``warnings``, and the
+        tool then gives the values of the solution with the higher lift
+        (magnitude of ``Cl``); with ``hysteresis`` it keeps the first pass. False
+        saves the work of the check, and ``warnings`` then says that the
+        angle was not checked. The loads with and without the check can
+        differ in the last digit, or follow different solutions of a
+        flagged pair. Only with ``source="ventorum2d"``.
     hysteresis : bool, optional
         Run the descending hysteresis pass and report the down branch in each
         result. Default False. Only with ``source="ventorum2d"``.
@@ -6560,10 +6613,12 @@ def airfoil_polar(
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
-    # The two-solution check runs at each converged angle of a closed sharp edge.
+    # The two-solution check runs at each converged angle of a closed sharp edge. It needs the
+    # smaller tolerance, so the estimate reserves its work only when the solve uses that tolerance.
     sharp = solved is not None and check_two_solutions and bool(panel_layout([solved.coords]).sharp[0])
-    work_solves = n_solves * (2 if hysteresis and len(alphas) > 1 else 1)
-    _check_airfoil_work(work_solves, iters, n_pan, source=src_name, sharp=sharp)
+    tol = AIRFOIL_V2D_CHECK_TOL if sharp else AIRFOIL_V2D_TOL
+    passes = 2 if hysteresis and n_solves > 1 else 1
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name, sharp=sharp, passes=passes)
 
     if src_name == "xfoil":
         if hysteresis:
@@ -6611,7 +6666,7 @@ def airfoil_polar(
         with blas_single_thread():
             steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
             if steps:
-                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp)
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps, sharp=sharp, passes=passes)
             res = solve_viscous(
                 solved,
                 np.asarray(alphas, dtype=float),
@@ -6625,7 +6680,7 @@ def airfoil_polar(
                 xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
                 height=h_val,
                 max_iter=iters,
-                tol=AIRFOIL_V2D_TOL,
+                tol=tol,
                 base_drag=base_drag,
                 check_two_solutions=check_two_solutions,
                 hysteresis=hysteresis,
@@ -6648,13 +6703,24 @@ def airfoil_polar(
         for i, ok in zip(idx, conv):
             pair = res_xtr[i] if (ok and i < len(res_xtr)) else None
             xtr_out.append(None if pair is None else [rnd(pair[0], 5), rnd(pair[1], 5)])
+        higher: list[str] = []
+        if not hysteresis:
+            # With hysteresis the caller asks for the two branches as they are.
+            for j, (i, ok) in enumerate(zip(idx, conv)):
+                best = _higher_lift_solution(getattr(res, "details", None), i) if ok else None
+                if best is None:
+                    continue
+                cl_out[j], cd_out[j] = rnd(best["Cl"], 6), rnd(best["Cd"], 7)
+                cm_out[j] = rnd(best["Cm"], 6)
+                xtr_out[j] = [rnd(value, 5) for value in best["transition_positions"]]
+                higher.append(f"{alphas[j]:g}")
         opts_out = {
             "n_panels": n_pan,
             "ncrit": ncrit_val,
             "xtr_top": xtr_top_val,
             "xtr_bottom": xtr_bottom_val,
             "max_iter": iters,
-            "tol": AIRFOIL_V2D_TOL,
+            "tol": tol,
             "base_drag": base_drag,
             "check_two_solutions": check_two_solutions,
         }
@@ -6677,6 +6743,12 @@ def airfoil_polar(
                     "start": str(entry["start"]),
                 }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
+        if higher:
+            warns.append(
+                f"airfoil_polar: at alpha = {', '.join(higher)} deg the check found two converged solutions. The values "
+                "are those of the solution with the higher lift, which the note of the angle lists as the second "
+                "solution; solve_viscous keeps the first. The choice is a provisional rule. Where the rating in the "
+                "note is UNRELIABLE, confirm the loads with a second method.")
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:

@@ -405,6 +405,7 @@ def trim(
     Optimization and Nonlinear Equations, SIAM, 1996.
     """
     from ventorum import analyze
+    from ventorum.gpu.memory import combined_memory_notes, is_memory_note
     from ventorum.solvers.factory import resolve_solver_type
     from ventorum.utils.validation import validate_flight_condition, validate_solver_settings
 
@@ -523,6 +524,8 @@ def trim(
 
     devices: set[str] = set()
     precisions: set[str] = set()
+    # The GPU memory notes of each solve (a CPU fallback), for the notes of the result.
+    memory_notes: list[list[str]] = []
 
     def _evaluate(x_vec: np.ndarray) -> tuple[SolverResult | None, np.ndarray | None, str | None]:
         fc = condition.clone()
@@ -540,6 +543,7 @@ def trim(
             return None, None, f"The inner solve did not converge at ({_describe(x_vec)})."
         devices.add(str(sol.details.get("device", "cpu")))
         precisions.add(str(sol.details.get("precision", "float64")))
+        memory_notes.append([n for n in sol.details.get("notes", ()) if is_memory_note(n)])
 
         tot = sol.totals
         if not is_lateral:
@@ -697,6 +701,7 @@ def trim(
         res.pass_residual_histories = histories
         res.device = _set_text(devices)
         res.precision = _set_text(precisions)
+        res.notes.extend(combined_memory_notes(memory_notes))
         return res
 
     def _newton(x0: np.ndarray, budget: int) -> TrimResult:
@@ -849,7 +854,9 @@ def trim(
     final_x: list[float] = [float(v) for v in x]
 
     if n_chord_auto is None:
-        return _newton(x, max_iterations)
+        res = _newton(x, max_iterations)
+        res.notes.extend(combined_memory_notes(memory_notes))
+        return res
 
     # Ground effect with the automatic chordwise count: a pass uses one count.
     # When the automatic count at the trimmed state differs, a new pass starts

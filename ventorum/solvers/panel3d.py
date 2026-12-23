@@ -1367,7 +1367,8 @@ def _build_geometry(
         halves = 2 if surf.is_symmetric and not use_half else 1
         caps = halves if surf.is_symmetric else 2
         if check_memory:
-            check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d")
+            check_solve_memory(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord, "panel3d",
+                               host_only=True)
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -2792,10 +2793,12 @@ class PanelMethodSolver(BaseSolver):
             backend, device, precision, reason = self._resolve_backend(
                 settings, n_panels_total, n_configs, bool(ground_keys)
             )
-            # The dense systems of a GPU solve live in device memory: check that
-            # memory with the element size of the precision (a host check with
-            # float64 would not be the right limit).
-            check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision)
+            # The dense systems of a GPU solve live in device memory. The GPU path
+            # checks that memory with its own estimate before it allocates
+            # (ventorum.panel3d.gpu.check_device_memory), and a short memory
+            # sends the case to the CPU with one warning. Check only the host
+            # term of a GPU solve here, or the dense work space of a CPU solve.
+            check_solve_memory(n_panels_total, "panel3d", device=device, dtype=precision, host_only=True)
         if _fallback_reason:
             reason = f"{reason}; {_fallback_reason}"
         t0 = time.perf_counter()
@@ -2827,10 +2830,17 @@ class PanelMethodSolver(BaseSolver):
                 coupling.prepare(panel_solver, geometry, ac, settings, cond_list)
             return panel_solver
 
+        kernel_tag = None
+        if backend == "gpu":
+            from ventorum import gpu as gpu_select
+
+            # The kernel module of the panel3d family is part of the solver key:
+            # a cached solver built under another kernel backend must not be reused.
+            kernel_tag = gpu_select.kernel_backend("panel3d") or "warp"
         key = None
         if use_cache:
             key = panel_cache.solver_key(geom_key, (
-                solver_class, wake_length, far_ratio, n_wake, kutta, backend, _cuda_device_index(backend),
+                solver_class, wake_length, far_ratio, n_wake, kutta, backend, kernel_tag, _cuda_device_index(backend),
                 precision, ground_solver,
                 float(s_ref), float(b_ref), float(c_ref), np.asarray(rp, dtype=float).tobytes(),
             ) + _thread_settings(backend) + _solver_helpers(backend))
@@ -2845,6 +2855,7 @@ class PanelMethodSolver(BaseSolver):
         try:
             lease = panel_cache.acquire(key, geom_key, geometry, build_solver, gpu=backend == "gpu")
             solver = lease.solver
+            solver.reset_dense_solve_record()
             # Fallback stencils of the surface gradient (counts, no units).
             mesh_stats["gradient_stencil"] = dict(solver.gradient_stencil_stats)
             factorizations_before = int(solver.factorization_count)
@@ -2863,11 +2874,15 @@ class PanelMethodSolver(BaseSolver):
             from ventorum.hardware.profile import active_profile
 
             backends = {"kernel": backend, "solve": "torch" if device == "gpu" else "scipy"}
-            if device == "gpu":
-                from ventorum import gpu as gpu_select
-
-                # Name the GPU kernel module set that the panel kernels used.
-                backends["kernel_backend"] = gpu_select.kernel_backend("panel3d") or "warp"
+            if device == "gpu" and kernel_tag == "tenuon":
+                # The dispatch keys appear only when Tenuon runs the panel kernels.
+                backends["kernel_backend"] = "tenuon"
+                solve_record = solver.dense_solve_record()
+                if solve_record is not None:
+                    backends["solve"] = solve_record["solve"]
+                    if solve_record["solve"] == "tenuon_mixed":
+                        backends["refinement_steps"] = int(solve_record["refinement_steps"])
+                        backends["refinement_fallback"] = bool(solve_record["refinement_fallback"])
             dispatch = {
                 "backend": backend,
                 "device": device,
@@ -3193,6 +3208,14 @@ class PanelMethodSolver(BaseSolver):
             return self.solve(aircraft, condition, settings, ground=ground, ref_point=ref_point,
                               _force_cpu=True, _fallback_reason=reason)
 
+        if _fallback_reason:
+            # The CPU pass after a GPU memory fallback: the result note gives
+            # the device reason (owner decision), in the notes and the trust
+            # warnings. The coefficients and the rating do not change. The
+            # mesh estimate below reads the note of the base solve.
+            from ventorum.gpu import memory as gpu_memory
+
+            gpu_memory.add_device_memory_note(results, _fallback_reason)
         if estimate_mesh_error:
             if not ac.surfaces:
                 for result in results:
@@ -3212,12 +3235,16 @@ class PanelMethodSolver(BaseSolver):
                 conv_reports = _estimate_panel_mesh_error(
                     ac, cond_list, settings, base_results=results if reuse else None, **estimate_inputs,
                 )
+                from ventorum.gpu.memory import is_memory_note
+
                 for result, conv_report in zip(results, conv_reports):
                     result.details["mesh_convergence"] = conv_report.to_dict()
-                    result.details["notes"].extend(conv_report.notes)
+                    # The memory note of the study stays in the study: the result has the one of its own solve.
+                    study_notes = [note for note in conv_report.notes if not is_memory_note(note)]
+                    result.details["notes"].extend(study_notes)
                     # Study notes add warnings only, as in evaluate_aerodynamic_trust.
                     trust = result.totals.trust
-                    for msg in conv_report.notes:
+                    for msg in study_notes:
                         if msg not in trust.warnings:
                             trust.warnings.append(msg)
                         warnings.warn(msg, RuntimeWarning, stacklevel=2)

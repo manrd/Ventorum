@@ -227,10 +227,10 @@ def test_tuner_kernel_backend_step(monkeypatch):
     monkeypatch.setattr(gpu_mod, "warp_available", lambda: False)
     monkeypatch.setattr(gpu_mod, "_check_warp", lambda: (False, "NVIDIA Warp cannot run on this GPU (test)."))
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "torch" and "not measured" in meas["reason"]
+    assert choice == {"float32": "torch", "float64": "torch"} and "not measured" in meas["reason"]
     assert "NVIDIA Warp cannot run on this GPU (test)." in meas["reason"]
 
-    # Both backends can run: the smaller sum of the times wins; Warp wins a tie.
+    # Both backends can run: the smaller sum of the times wins per precision; Warp wins a tie.
     times = {"warp": 1.0, "torch": 2.0}
     state = {"kb": "auto", "dev": "cpu"}
     monkeypatch.setattr(gpu_mod, "warp_available", lambda: True)
@@ -240,12 +240,14 @@ def test_tuner_kernel_backend_step(monkeypatch):
     monkeypatch.setattr(gpu_mod, "set_kernel_backend", lambda k: state.__setitem__("kb", k))
     monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: times[state["kb"]])
     choice, meas = tuner._measure_kernel_backend(True, say.append)
-    assert choice == "warp" and set(meas["seconds"]) == {"warp", "torch"}
+    assert choice == {"float32": "warp", "float64": "warp"}
+    assert set(meas["seconds"]["float32"]) == {"warp", "torch"}
+    assert set(meas["seconds"]["float64"]) == {"warp", "torch"}
     assert state == {"kb": "auto", "dev": "cpu"}
     times = {"warp": 2.0, "torch": 1.0}
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "torch"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "torch", "float64": "torch"}
     times = {"warp": 1.02, "torch": 1.0}
-    assert tuner._measure_kernel_backend(True, say.append)[0] == "warp"
+    assert tuner._measure_kernel_backend(True, say.append)[0] == {"float32": "warp", "float64": "warp"}
 
 
 def test_tuner_saves_a_profile_without_warp(tmp_path, monkeypatch):
@@ -279,7 +281,7 @@ def test_tuner_saves_a_profile_without_warp(tmp_path, monkeypatch):
         monkeypatch.setattr(tuner, "_tune_steps", steps)
         tuner.tune_machine(quick=True, save=True, verbose=False)
         data = json.loads((tmp_path / prof.PROFILE_FILENAME).read_text())
-        assert data["settings"]["gpu"]["kernels"] == "torch"
+        assert data["settings"]["gpu"]["kernels"] == {"float32": "torch", "float64": "torch"}
         assert "not measured" in data["measurements"]["gpu_kernels"]["reason"]
         assert prof.active_profile() is not None
     finally:

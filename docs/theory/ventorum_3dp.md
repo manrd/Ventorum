@@ -1306,6 +1306,14 @@ the defect with the same factors. The original operator, right-hand
 side, residual and corrected doublets stay in float64. This limits
 the error that the time difference amplifies in the pressure.
 
+After a manual selection of the Tenuon GPU kernels, Tenuon `DenseLU`
+factors the systems of the march. A float64 body system of 256 rows or
+more then has a float32 factor and iterative refinement in float64 (see
+[the dense solve of the steady method](panel3d.md#accuracy-at-the-trailing-edge-and-on-the-gpu)).
+The residual check below uses the original float64 operator for these
+solutions too. A note of the result names this solver and its number of
+refinement steps.
+
 The check uses the largest relative Euclidean residual of the complete
 system $b-(C+DE)\mu$ over accepted samples. In ground effect the
 operators include their images. An indicial response uses both

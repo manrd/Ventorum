@@ -75,16 +75,18 @@ _F64 = torch.float64
 # chunks of cases.
 CHUNK_BYTES = 512 * 1024 ** 2
 
-# Largest byte stride of one array dimension that the Warp kernels can
-# address. The Limitations section of the Warp user guide
+# Largest byte stride of one array dimension that the Warp kernels can use.
+# The Limitations section of the Warp user guide
 # (https://nvidia.github.io/warp/) gives these limits: each dimension is at
 # most 2^31 - 1 elements, and "the byte stride of each dimension with more
-# than one element must fit in a signed 32-bit integer". Measured on the
-# reference GPU: a vec3d array whose case stride passed 2^31 bytes gave wrong
-# values without an error. A batched matrix above it is folded to 2-D
-# (K n, n): the same memory, with no large stride. A test lowers it to run
-# the folded path on a small case.
-MAX_CASE_STRIDE = 2 ** 31
+# than one element must fit in a signed 32-bit integer". The largest byte
+# stride is therefore 2^31 - 1. Measured on the reference GPU: a vec3d array
+# whose case stride was exactly 2^31 bytes gave an illegal memory access (a
+# stride of 2^31 - 4096 bytes was correct), and a stride above 2^31 bytes
+# gave wrong values without an error. A batched matrix above the limit is
+# folded to 2-D (K n, n): the same memory, with no large stride. A test
+# lowers it to run the folded path on a small case.
+MAX_CASE_STRIDE = 2 ** 31 - 1
 
 # Number of scalar entries of the Warp vector types the engine passes (see elem_bytes).
 _VEC_ENTRIES = {"vec3d": 3, "vec3f": 3}
@@ -240,11 +242,12 @@ def fold_cases(n: int, elem: int) -> bool:
     Returns
     -------
     bool
-        True when the byte stride of the case dimension, ``n^2 elem``,
-        passes :data:`MAX_CASE_STRIDE`. The number of cases does not enter:
-        the stride of the case dimension is the size of one case, for every
-        number of cases, so one case above the limit is folded too. A fold
-        of one case changes only the shape.
+        True when the byte stride of the case dimension, ``n^2 elem``, is
+        larger than :data:`MAX_CASE_STRIDE` (2^31 - 1 bytes), so a stride
+        of at least 2^31 bytes is folded. The number of cases does not
+        enter: the stride of the case dimension is the size of one case, for
+        every number of cases, so one case at or above the limit is folded
+        too. A fold of one case changes only the shape.
     """
     return n * n * elem > MAX_CASE_STRIDE
 
@@ -611,7 +614,8 @@ class DeviceLattice:
                 return None
             src_of = order.reshape(umap.n, int(counts[0]))   # sources of each unknown, in panel order
             up = np.asarray(umap.unknown_panels)
-            tg = panel_targets(lattice, up)
+            # Only the cores: vlm_system adds the section slope rows itself.
+            tg = panel_targets(lattice, up, section_rows=False)
             if lattice.collocation == "llt":
                 from ventorum.solvers.core import _llt_strip_data
 
@@ -1146,6 +1150,28 @@ def _chunks(K: int, per_case_bytes: int):
         yield k0, min(K, k0 + step)
 
 
+def linear_chunks(K: int, n: int, elem: int):
+    """Yield the case ranges of the chunks of a linear lifting-line batch (:func:`llt_linear`).
+
+    Parameters
+    ----------
+    K : int
+        Number of cases of the batch [-].
+    n : int
+        Number of unknowns of each case [-].
+    elem : int
+        Bytes of one element of the matrices [B].
+
+    Yields
+    ------
+    tuple of int
+        First case and the case after the last one of each chunk. The
+        memory check of the batch (:mod:`ventorum.utils.validation`) uses
+        the same ranges.
+    """
+    yield from _chunks(K, n * n * elem * 12)
+
+
 def batch_data(conditions: list, wds, grounds: list) -> dict:
     """Return the per-case inputs of a batch on the GPU, in one transfer.
 
@@ -1334,7 +1360,8 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     v_all = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
     diag, rhs, _, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
-    for k0, k1 in _chunks(K, n * n * elem * 12):
+    for k0, k1 in linear_chunks(K, n, elem):
+        # The arrays of the chunk before live until the new ones exist.
         Vt, An = llt_tensors(dl, md, cs, k0, k1)
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g
@@ -1841,7 +1868,7 @@ def load_points(dl: DeviceLattice, lattice, fold: bool) -> dict:
         geo = _symmetric_fold(lattice, np.ones(lattice.n_panels), points, swap, leg_forces=True) if fold else None
         eval_panels = np.arange(lattice.n_panels) if geo is None else geo[0]
         P = np.vstack([pk[eval_panels] for pk in points])
-        tg = panel_targets(lattice, np.tile(eval_panels, len(points)))
+        tg = panel_targets(lattice, np.tile(eval_panels, len(points)), section_rows=False)
         data = {"pts": PointSet(dl, P, None, tg.group, tg.rc, dl.use_tg), "n_e": int(eval_panels.size),
                 "eval": _tensor(eval_panels), "swap": swap, "folded": geo is not None}
         if geo is not None:

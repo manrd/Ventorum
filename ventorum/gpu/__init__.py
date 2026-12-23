@@ -46,10 +46,16 @@ Kernel backends
 :func:`kernel_backend` gives the kernels of a family: ``"warp"`` (NVIDIA
 Warp, CUDA only) or ``"torch"`` (PyTorch tensor code, any PyTorch GPU).
 :func:`set_kernel_backend` (or the environment variable
-``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"`` or
-``"torch"``. With ``"auto"``, the backend is the one that the tuner stored
-in the machine profile (key ``"gpu"``, ``"kernels"``) when it can run, else
-Warp when Warp has a CUDA device, else PyTorch. A family that has no
+``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"``,
+``"torch"`` or ``"tenuon"``. A manual ``"tenuon"`` selection through the
+environment variable runs the parity check on first use, as
+:func:`set_kernel_backend` does. With ``"auto"``, the backend is the one
+that the tuner stored in the machine profile for the current precision
+(key ``"gpu"``, ``"kernels"``, one entry per precision) when it can run,
+else Warp when Warp has a CUDA device, else PyTorch. A tuned float32 entry
+never selects Tenuon, and a tuned Tenuon entry applies to the families of
+:data:`TUNED_TENUON_FAMILIES` only: the 3D panel method uses Tenuon only
+after a manual selection. A family that has no
 kernels in the selected backend uses the other backend, and a family that
 has no kernels in a backend that can run stays on the CPU (see
 :data:`TORCH_FAMILIES` and :func:`has_kernels`).
@@ -68,10 +74,11 @@ changed with :func:`set_cache_limit` or the environment variable
 ``VENTORUM_GPU_CACHE_BYTES``. After each GPU batch the least recently used
 lattices above the limit lose their GPU data (the CPU lattice stays
 cached). :func:`release` frees the GPU data of all cached lattices and the
-cached blocks of the PyTorch memory pool. A GPU solve that runs out of
-memory releases the GPU data and runs once more; a second out-of-memory
-error gives one warning, and the cases are solved on the CPU (the reason
-is in ``details["dispatch"]["reason"]``). See :mod:`ventorum.gpu.memory`.
+cached blocks of the PyTorch memory pool. A GPU solve whose memory estimate
+is above the free memory, or that runs out of memory, releases the GPU data
+and tries once more. A second memory problem gives one warning, and the CPU
+solves the cases (the reason is in ``details["dispatch"]["reason"]`` and in a
+note of the result). See :mod:`ventorum.gpu.memory`.
 
 The GPU pipelines need the package ``torch`` with a GPU (CUDA or ROCm).
 The package ``warp-lang`` is optional: it adds the Warp kernels on NVIDIA
@@ -113,6 +120,10 @@ KERNEL_FAMILIES = ("lattice", "ring", "vjp", "panel3d")
 TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp", "panel3d"})
 # The kernel families that have Tenuon kernels (the ring family has none).
 TENUON_FAMILIES = frozenset({"lattice", "vjp", "panel3d"})
+# The families that a tuned Tenuon choice of the machine profile may switch.
+# The tuner times Tenuon for these families only. The panel3d family (and the
+# 2D panel and body paths) use Tenuon only after a manual selection.
+TUNED_TENUON_FAMILIES = frozenset({"lattice", "vjp"})
 # Kernel family of each solver family of use_gpu.
 _KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}
 
@@ -320,6 +331,18 @@ def _driver_check_needed() -> bool:
         and "torch" not in sys.modules
         and _driver_probe_enabled()
     )
+
+
+def _auto_decision_imports_torch() -> bool:
+    """Return True if the automatic device decision of a new process imports PyTorch.
+
+    The decision asks PyTorch for the GPU (:func:`_check`), also on a
+    machine whose GPU PyTorch cannot use. It does not import PyTorch only
+    when the driver check runs (Windows and Linux, not turned off) and finds
+    no CUDA or ROCm driver library. The answer does not depend on the state
+    of this process. The tuner uses it for the cost of a PyTorch LU.
+    """
+    return not (sys.platform in _DRIVER_NAMES and _driver_probe_enabled() and _driver_library() is None)
 
 
 def _arch_entry(name: str) -> tuple[str, int, int, bool] | None:
@@ -613,11 +636,47 @@ def warp_available() -> bool:
     return _check_warp()[0]
 
 
+def _tenuon_record_current(record) -> bool:
+    """Return True when *record* has the capability set, GPU, Ventorum version and check suite of this process."""
+    from ventorum.gpu import tenuon_support
+    from ventorum.gpu.tenuon_parity import CHECK_SUITE_VERSION
+    from ventorum.utils.tenuon_parity_store import ventorum_version
+
+    return (isinstance(record, dict)
+            and record.get("capabilities") == tenuon_support.tenuon_capabilities()
+            and record.get("gpu") == tenuon_support.tenuon_metadata().get("gpu")
+            and record.get("ventorum_version") == ventorum_version()
+            and record.get("check_suite") == CHECK_SUITE_VERSION)
+
+
+def _tenuon_record() -> dict | None:
+    """Return the Tenuon GPU parity record that applies in this process, or None.
+
+    The record of the active machine profile applies when it has the keys of
+    this process (see :func:`_tenuon_record_current`). Without such a record,
+    a matching record in the memory of this process (kept after a profile
+    write that failed) or in ``tenuon_parity.json`` applies. If there is no
+    matching record, the stale record of the profile is returned.
+    """
+    from ventorum.hardware import profile as prof
+
+    record = prof.tuned_setting("gpu", "tenuon", default=None)
+    if _tenuon_record_current(record):
+        return record
+    from ventorum.gpu import tenuon_parity
+
+    other = tenuon_parity.record_from_parity_file()
+    if isinstance(other, dict):
+        return other
+    return record if isinstance(record, dict) else None
+
+
 def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     """Return (state, reason, record) of the Tenuon parity record of this machine.
 
     The states are ``"ok"`` (a valid ok record), ``"missing"`` (no record),
-    ``"stale"`` (another capability set or GPU), ``"failed"`` (a recorded
+    ``"stale"`` (another capability set, GPU, Ventorum version or check
+    suite, or a record without the last two keys), ``"failed"`` (a recorded
     failed parity check) and ``"unavailable"`` (Tenuon cannot run).
     """
     from ventorum.gpu import tenuon_support
@@ -625,32 +684,21 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
     ok, reason = tenuon_available()
     if not ok:
         return "unavailable", f"Tenuon cannot run: {reason}", None
-    from ventorum.hardware import profile as prof
-
-    if prof.autotune_disabled():
-        # active_profile() is None when autotuning is disabled, but a manual
-        # Tenuon selection still uses the parity record of the profile file.
-        # Apply the schema and fingerprint checks of active_profile().
-        from ventorum.hardware.detector import get_machine_fingerprint
-
-        data = prof.read_profile()
-        record = None
-        if (isinstance(data, dict) and data.get("schema") in prof.ACCEPTED_SCHEMAS
-                and data.get("fingerprint") == get_machine_fingerprint()):
-            settings = data.get("settings")
-            gpu_node = settings.get("gpu") if isinstance(settings, dict) else None
-            record = gpu_node.get("tenuon") if isinstance(gpu_node, dict) else None
-    else:
-        record = prof.tuned_setting("gpu", "tenuon", default=None)
-    if not isinstance(record, dict):
-        return "missing", "Tenuon is not chosen: the machine profile has no Tenuon parity record.", None
+    record = _tenuon_record()
+    if record is None:
+        return ("missing", "Tenuon is not chosen: there is no Tenuon parity record of this machine and GPU "
+                "(in the machine profile or in tenuon_parity.json).", None)
     meta = tenuon_support.tenuon_metadata()
     if record.get("capabilities") != tenuon_support.tenuon_capabilities():
         return "stale", "Tenuon is not chosen: the parity record is for another Tenuon capability set.", record
     if record.get("gpu") != meta.get("gpu"):
         return "stale", "Tenuon is not chosen: the parity record is for another GPU.", record
-    from ventorum.gpu.tenuon_parity import FAMILIES
+    from ventorum.gpu.tenuon_parity import CHECK_SUITE_VERSION, FAMILIES
+    from ventorum.utils.tenuon_parity_store import ventorum_version
 
+    if record.get("ventorum_version") != ventorum_version() or record.get("check_suite") != CHECK_SUITE_VERSION:
+        return ("stale", "Tenuon is not chosen: the parity record is from another Ventorum version or "
+                "parity check suite.", record)
     families = record.get("families")
     if not isinstance(families, dict) or not all(families.get(name) is True for name in FAMILIES):
         return "failed", "Tenuon is not chosen: the parity check of this machine is incomplete or failed.", record
@@ -660,7 +708,7 @@ def _tenuon_record_state() -> tuple[str, str | None, dict | None]:
 
 
 def _tenuon_record_status() -> tuple[bool, str | None, dict | None]:
-    """Return whether the machine profile has a valid parity record for the installed Tenuon."""
+    """Return (valid, reason, record) of the GPU parity record for the installed Tenuon."""
     state, reason, record = _tenuon_record_state()
     return state == "ok", reason, record
 
@@ -683,6 +731,16 @@ def _tenuon_failure_detail(record: dict | None) -> str:
     return ""
 
 
+def _tenuon_record_place(record: dict | None) -> tuple[str, str]:
+    """Return (place of the GPU parity record *record*, how to check again) for a refusal text."""
+    from ventorum.hardware import profile as prof
+    from ventorum.utils import tenuon_parity_store as store
+
+    if isinstance(record, dict) and prof.tuned_setting("gpu", "tenuon", default=None) == record:
+        return store.place_text("profile")
+    return store.place_text(store.entry_place("gpu", record))
+
+
 def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict:
     """Run the fixed Tenuon parity check on the GPU and record its result in the machine profile.
 
@@ -695,7 +753,8 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
         PyTorch device of the cases. None uses the current CUDA device.
     record : bool, optional
         If True (default), write the parity record to ``settings.gpu.tenuon``
-        of the machine profile.
+        of the active machine profile, or to ``tenuon_parity.json`` in the
+        configuration folder when no profile is active.
 
     Returns
     -------
@@ -711,13 +770,57 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     return report
 
 
+def _ensure_manual_tenuon_selection() -> None:
+    """Check a manual Tenuon selection and run the parity check when the record is missing or stale.
+
+    Raises
+    ------
+    ValueError
+        If Tenuon cannot run or its parity check fails. The message gives
+        the reason or the measured errors. For a failed check it also names
+        the place of the record and how to run the check again.
+    """
+    ok, reason = tenuon_available()
+    if not ok:
+        raise ValueError(f"The Tenuon kernels cannot run: {reason}")
+    state, reason, record = _tenuon_record_state()
+    checked = False
+    if state in ("missing", "stale"):
+        from ventorum.utils.tenuon_parity_store import check_lock
+
+        with check_lock:
+            # Another thread can have run the check while this thread waited.
+            state, reason, record = _tenuon_record_state()
+            if state in ("missing", "stale"):
+                check_tenuon_parity(record=True)
+                checked = True
+                state, reason, record = _tenuon_record_state()
+    if state == "failed":
+        # Only a check that failed gets the failure text with the errors of its record.
+        detail = _tenuon_failure_detail(record)
+        if detail:
+            place, how = _tenuon_record_place(record)
+            if checked:
+                raise ValueError(f"The Tenuon parity check failed: {detail}. The result is saved {place}; "
+                                 f"a later selection is refused without a new check. To check again, {how}.")
+            date = record.get("date") or "an unknown date"
+            raise ValueError(f"The Tenuon parity check failed on {date} (a saved record of this machine and GPU "
+                             f"{place}; no new check ran): {detail}. To check again, {how}.")
+    if state != "ok":
+        raise ValueError(reason or "The Tenuon kernels cannot be used.")
+
+
 def set_kernel_backend(name: str) -> None:
     """Select the kernel backend of the GPU pipelines: ``"auto"``, ``"warp"``, ``"torch"`` or ``"tenuon"``.
 
     Tenuon is an optional GPU kernel set. A manual ``"tenuon"`` selection
-    runs the parity check once when the machine profile has no valid parity
+    (also through ``VENTORUM_GPU_KERNELS=tenuon``, which runs the check on
+    first use) runs the parity check once when there is no valid parity
     record for the installed Tenuon capability set and this GPU, records the
-    result, and refuses with the measured errors when the check fails.
+    result in the active profile or in ``tenuon_parity.json``, and refuses
+    with the measured errors when the check fails. A matching failed record
+    is reused: the refusal then gives the date of the record, its place and
+    how to run the check again.
 
     Raises
     ------
@@ -732,18 +835,7 @@ def set_kernel_backend(name: str) -> None:
     if key == "warp" and not warp_available():
         raise ValueError(f"The Warp kernels cannot run: {_check_warp()[1]}")
     if key == "tenuon":
-        ok, reason = tenuon_available()
-        if not ok:
-            raise ValueError(f"The Tenuon kernels cannot run: {reason}")
-        state, reason, record = _tenuon_record_state()
-        if state in ("missing", "stale"):
-            check_tenuon_parity(record=True)
-            state, reason, record = _tenuon_record_state()
-        if state != "ok":
-            detail = _tenuon_failure_detail(record)
-            if detail:
-                raise ValueError(f"The Tenuon parity check failed: {detail}")
-            raise ValueError(reason or "The Tenuon kernels cannot be used.")
+        _ensure_manual_tenuon_selection()
     _kernels = key
 
 
@@ -757,17 +849,17 @@ def _preferred_backend() -> str | None:
     if not _check()[0]:
         return None
     if _kernels == "tenuon":
-        ok, _, _ = _tenuon_record_status()
-        if ok:
-            return "tenuon"
-        return "warp" if warp_available() else "torch"
+        # A manual selection through set_kernel_backend or VENTORUM_GPU_KERNELS
+        # runs the parity check on first use and refuses when the check fails.
+        _ensure_manual_tenuon_selection()
+        return "tenuon"
     if _kernels != "auto":
         if _kernels == "warp" and not warp_available():
             return "torch"
         return _kernels
-    from ventorum.hardware.profile import tuned_setting
+    from ventorum.hardware.profile import tuned_gpu_kernels, tuned_setting
 
-    tuned = tuned_setting("gpu", "kernels", default=None)
+    tuned = tuned_gpu_kernels(get_precision(), tuned_setting("gpu", "kernels", default=None))
     if tuned == "tenuon":
         ok, _, _ = _tenuon_record_status()
         if ok:
@@ -786,7 +878,9 @@ def kernel_backend(family: str = "lattice") -> str | None:
     it; else the other backend when it can run and *family* has kernels in
     it; else None (the family runs on the CPU). Tenuon has kernels in the
     families of :data:`TENUON_FAMILIES`; the ring family uses Warp or
-    PyTorch when Tenuon is selected.
+    PyTorch when Tenuon is selected. A Tenuon choice of the tuner applies to
+    the families of :data:`TUNED_TENUON_FAMILIES`; the panel3d family uses
+    Tenuon only after a manual selection.
     """
     if family not in KERNEL_FAMILIES:
         raise ValueError(f"Unknown kernel family {family!r}; use one of {KERNEL_FAMILIES}.")
@@ -794,7 +888,7 @@ def kernel_backend(family: str = "lattice") -> str | None:
     if first is None:
         return None
     if first == "tenuon":
-        if family in TENUON_FAMILIES:
+        if family in (TENUON_FAMILIES if _kernels == "tenuon" else TUNED_TENUON_FAMILIES):
             return "tenuon"
         first = "warp" if warp_available() else "torch"
     for name in (first, "warp" if first == "torch" else "torch"):
@@ -1266,7 +1360,14 @@ def use_gpu(
 
 
 def info() -> dict:
-    """Return the GPU settings and the GPU of this machine (for reports and agent tools)."""
+    """Return the GPU settings and the GPU of this machine (for reports and agent tools).
+
+    A manual Tenuon selection that cannot run (for example
+    ``VENTORUM_GPU_KERNELS=tenuon`` without Tenuon, or a failed parity
+    check) refuses every GPU solve. The report does not raise: ``kernels``
+    then has the value None for each family, and the key ``kernels_reason``
+    gives the reason.
+    """
     ok, reason = _check()
     out = {"device": _device, "precision": get_precision(), "available": ok, "reason": reason,
            "min_work": {f: min_work(f) for f in FAMILIES}, "min_cases": {f: min_cases(f) for f in FAMILIES},
@@ -1277,7 +1378,8 @@ def info() -> dict:
     tenuon_meta = tenuon_support.tenuon_metadata()
     from ventorum.hardware.profile import tuned_setting
 
-    tenuon_record = tuned_setting("gpu", "tenuon", default=None)
+    # The record that a selection uses; without a usable Tenuon, the record of the profile as it is.
+    tenuon_record = _tenuon_record() if tenuon_ok else tuned_setting("gpu", "tenuon", default=None)
     out["tenuon"] = {
         "available": tenuon_ok,
         "reason": tenuon_reason,
@@ -1291,8 +1393,12 @@ def info() -> dict:
 
         props = torch.cuda.get_device_properties(0)
         out.update(name=props.name, memory_gb=round(props.total_memory / 1024 ** 3, 2),
-                   compute_capability=f"{props.major}.{props.minor}",
-                   kernels={f: kernel_backend(f) for f in KERNEL_FAMILIES})
+                   compute_capability=f"{props.major}.{props.minor}")
+        try:
+            out["kernels"] = {f: kernel_backend(f) for f in KERNEL_FAMILIES}
+        except (ValueError, RuntimeError) as exc:
+            out["kernels"] = {f: None for f in KERNEL_FAMILIES}
+            out["kernels_reason"] = str(exc)
         warp_ok, warp_reason = _check_warp()
         out["warp"] = {"available": warp_ok, "reason": warp_reason}
         if torch.version.hip is not None:

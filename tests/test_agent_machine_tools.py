@@ -179,7 +179,7 @@ def test_profile_status_accepts_all_shared_schemas(config_dir):
 
     fp = get_machine_fingerprint()
     assert hasattr(prof, "ACCEPTED_SCHEMAS")
-    assert set(prof.ACCEPTED_SCHEMAS) == {2, 3, prof.SCHEMA_VERSION}
+    assert set(prof.ACCEPTED_SCHEMAS) == {2, 3, 4, prof.SCHEMA_VERSION}
 
     for schema_ver in prof.ACCEPTED_SCHEMAS:
         prof.save_profile({"schema": schema_ver, "fingerprint": fp, "created_utc": "2026-01-01T00:00:00Z", "quick": True})

@@ -461,10 +461,12 @@ def test_dense_work_bytes_refuses_an_unknown_solver():
 def test_gpu_device_term_per_precision(monkeypatch):
     """The device term is 4 bytes per value in float32 and 8 bytes in float64.
 
-    For every solver the device check uses the count of dense work arrays of
-    the table and the element size of the precision. A free device memory of
-    exactly the estimate fits; one byte less gives the device warning with
-    the estimate, the precision name and the device memory.
+    The device check of the vortex lattice and the 3D panel method uses the
+    count of dense work arrays of the table and the element size of the
+    precision; the lifting line uses its measured device term in that
+    precision (see the next test). A free device memory of exactly the
+    estimate fits; one byte less gives the device warning with the estimate,
+    the precision name and the device memory.
     """
     from ventorum.panel3d import gpu as panel_gpu
 
@@ -473,8 +475,12 @@ def test_gpu_device_term_per_precision(monkeypatch):
     n = 120
     for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
         for solver, count in validation.DENSE_WORK_MATRICES.items():
-            need = itemsize * n * n * count
-            assert validation.dense_work_bytes(n, solver, itemsize=itemsize) == need
+            if solver in validation.GPU_MEASURED_SOLVERS:
+                need = validation.gpu_bytes_per_unknown2(solver, itemsize) * n * n
+            else:
+                need = itemsize * n * n * count
+            assert validation.dense_work_bytes(n, solver, itemsize=itemsize) == itemsize * n * n * count
+            assert validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize) == need
             monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -487,6 +493,191 @@ def test_gpu_device_term_per_precision(monkeypatch):
             messages = [str(w.message) for w in _memory_warnings(caught)]
             assert any(f"{need} bytes" in message and precision in message and "device memory" in message
                        for message in messages), (precision, solver, messages)
+
+
+def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monkeypatch):
+    """The GPU lifting-line device term is the largest measured solve peak plus 5 %, per unknown squared.
+
+    The records come from validation/gpu_memory_peaks.py (generated module).
+    The term is rounded up to a whole byte, the same for one solve and per
+    case of a batch. Each GPU kernel backend has its own record; without a
+    name the term uses the backend that is selected now, and a backend
+    without a record (Tenuon, or no GPU) uses the largest record. A lattice
+    without section points has its own records; with the PyTorch kernels its
+    term is not below the term with section points less one fixed set (four
+    values per unknown squared). The CPU estimates do not change, and the
+    vortex lattice and the 3D panel method keep the CPU counts with the GPU
+    element size.
+    """
+    import math
+
+    from ventorum import gpu
+    from ventorum.utils import gpu_peak_records as records
+
+    assert validation.GPU_MEASURED_SOLVERS == ("linear", "nonlinear")
+    assert validation.GPU_LLT_PEAK_MARGIN == 0.05
+    n = 1000
+    for solver in validation.GPU_MEASURED_SOLVERS:
+        for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
+            for points in ("weissinger", "quarter_chord"):
+                section = points == "weissinger"
+                terms = {}
+                for kernels in ("warp", "torch"):
+                    need = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision, kernels, points)] * 1.05
+                    if kernels == "torch" and not section:
+                        full = records.PEAK_BYTES_PER_UNKNOWN2[(solver, precision, kernels, "weissinger")] * 1.05
+                        need = max(need, full - 4 * itemsize)
+                    per = terms[kernels] = validation.gpu_bytes_per_unknown2(
+                        solver, itemsize, kernels, section_points=section)
+                    assert per == math.ceil(need)
+                    assert need <= per < need + 1.0
+                    for batch in (False, True):
+                        # Without a lattice the term is the one with section points (the default rule).
+                        assert not section or validation.gpu_dense_work_bytes(
+                            n, solver, itemsize=itemsize, batch=batch, kernels=kernels) == per * n * n
+                for selected in ("warp", "torch", "tenuon", None):
+                    monkeypatch.setattr(gpu, "kernel_backend", lambda family, name=selected: name)
+                    assert (validation.gpu_bytes_per_unknown2(solver, itemsize, section_points=section)
+                            == terms.get(selected, max(terms.values())))
+    for solver in ("vlm", "panel3d"):
+        for itemsize in (4, 8):
+            assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize)
+                    == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+    # The CPU estimates (float64 host arrays) keep the code counts.
+    assert validation.DENSE_WORK_MATRICES == {"vlm": 2, "linear": 4, "nonlinear": 11, "panel3d": 4}
+    assert validation.DENSE_WORK_MATRICES_BATCH["linear"] == 7
+    with pytest.raises(ValueError, match="No measured GPU device term"):
+        validation.gpu_bytes_per_unknown2("vlm", 4)
+    with pytest.raises(ValueError, match="Unknown solver"):
+        validation.gpu_dense_work_bytes(n, "no-such-solver", itemsize=4)
+
+
+@pytest.mark.parametrize("points", ["weissinger", "quarter_chord"])
+@pytest.mark.parametrize("kernels", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_batch_device_term_counts_the_cases_from_the_records(monkeypatch, precision, kernels, points):
+    """Each further case that the GPU computes together adds the measured warm peak; the margin is on the sum.
+
+    The nonlinear batch holds all its cases. The linear batch works in
+    chunks (the chunk rule of the engine), and the tensors of a second chunk
+    are made while those of the first one are alive: four values per unknown
+    squared and case, and a second matrix with section points in the new
+    chunk. One case keeps its term, and so do the solvers without measured
+    peaks.
+    """
+    import math
+    from types import SimpleNamespace
+
+    from ventorum.gpu import engine
+    from ventorum.gpu import memory as gpu_memory
+    from ventorum.utils import gpu_peak_records as records
+
+    monkeypatch.setattr(gpu_memory, "uses_section_points", lambda lattice: points == "weissinger")
+    monkeypatch.setattr(gpu_memory, "polar_table_bytes", lambda lattice, solver, n: 1000)
+    lattice = SimpleNamespace()
+    n, itemsize = 100, validation.GPU_PRECISION_ITEMSIZE[precision]
+
+    def term(solver, cases):
+        value = validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, kernels=kernels, lattice=lattice,
+                                                cases=cases)
+        return (value - 1000) / n**2
+
+    def record(solver):
+        key = (solver, precision, kernels, points)
+        peak = records.PEAK_BYTES_PER_UNKNOWN2[key]
+        if kernels == "torch" and points == "quarter_chord":
+            # The PyTorch kernels: not below the term with section points less one fixed set.
+            peak = max(peak, records.PEAK_BYTES_PER_UNKNOWN2[(*key[:3], "weissinger")] - 4 * itemsize / 1.05)
+        return peak, records.WARM_BYTES_PER_UNKNOWN2[key]
+
+    for solver in ("linear", "nonlinear"):
+        peak, warm = record(solver)
+        assert term(solver, 1) == validation.gpu_bytes_per_unknown2(
+            solver, itemsize, kernels, section_points=points == "weissinger")
+        for cases in (1, 2, 5, 33):
+            # All cases fit in one chunk at this size.
+            assert term(solver, cases) == math.ceil(1.05 * (peak + (cases - 1) * warm)), (solver, cases)
+    # Chunks of three linear cases. The chunk rule counts 12 values per unknown squared and case.
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * itemsize)
+    peak, warm = record("linear")
+    new = 5 if points == "weissinger" else 4
+    for cases, sizes in ((3, (3, 0)), (4, (3, 1)), (5, (3, 2)), (6, (3, 3)), (9, (3, 3))):
+        assert validation.gpu_batch_chunks(cases, n, "linear", itemsize) == sizes
+        tensors = (4 * 3 + new * sizes[1]) * itemsize if sizes[1] else 0
+        assert term("linear", cases) == math.ceil(1.05 * (peak - warm + max(3 * warm, tensors))), cases
+    assert validation.gpu_batch_chunks(9, n, "nonlinear", itemsize) == (9, 0)
+    for solver in ("vlm", "panel3d"):
+        assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, cases=33)
+                == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_gpu_batch_device_check_names_its_cases(monkeypatch, solver):
+    """A batch that does not fit raises the error of the CPU fallback with its number of cases.
+
+    A free device memory of exactly the batch term passes; one byte less is
+    short. The host term stays the one of one CPU fallback case.
+    """
+    from ventorum import gpu
+    from ventorum.gpu import engine
+    from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n, cases = 100, 7
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * 4)
+    need = validation.gpu_dense_work_bytes(n, solver, itemsize=4, cases=cases)
+    assert need > 2 * validation.gpu_dense_work_bytes(n, solver, itemsize=4)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.gpu_host_bytes(n, solver, batch=True))
+    check = dict(device="gpu", dtype="float32", batch=True, raise_short=True, cases=cases)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        validation.check_solve_memory(n, solver, **check)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need - 1)
+    with pytest.raises(DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, solver, **check)
+    together = "in chunks of 3" if solver == "linear" else "together"
+    assert str(info.value).startswith(f"The {solver} solve of 7 cases {together} with 100 unknowns (")
+    assert "Use fewer cases in one batch, a smaller case or a GPU with more memory." in str(info.value)
+    assert info.value.need_bytes == need == info.value.full_bytes
+
+
+@pytest.mark.parametrize("kernels", ["warp", "torch"])
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_lifting_line_device_check_uses_the_measured_term(monkeypatch, solver, precision, kernels):
+    """The GPU device check of the lifting line falls back at its measured term.
+
+    A free device memory of exactly the term passes; one byte less raises the
+    error of the CPU fallback, with the term and the number of dense arrays
+    that it is equal to. The term is the one of the selected kernel backend.
+    The host check of a CPU solve keeps the CPU count.
+    """
+    from ventorum import gpu
+    from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: kernels)
+    n = 300
+    itemsize = validation.GPU_PRECISION_ITEMSIZE[precision]
+    need = validation.gpu_bytes_per_unknown2(solver, itemsize, kernels) * n * n
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need: v)
+    validation.check_solve_memory(n, solver, device="gpu", dtype=precision, raise_short=True)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
+    with pytest.raises(DeviceMemoryShort) as info:
+        validation.check_solve_memory(n, solver, device="gpu", dtype=precision, raise_short=True)
+    assert info.value.need_bytes == need and info.value.free_bytes == need - 1
+    count = validation.gpu_bytes_per_unknown2(solver, itemsize, kernels) / itemsize
+    assert f"({count:.3g} dense {precision} arrays in device memory, from the measured GPU peak)" in str(info.value)
+    work = validation.dense_work_bytes(n, solver)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: work - 1)
+    with pytest.warns(RuntimeWarning) as caught:
+        validation.check_solve_memory(n, solver, device="cpu")
+    count_cpu = validation.DENSE_WORK_MATRICES[solver]
+    assert any(f"({count_cpu} dense float64 arrays in host memory)" in str(w.message)
+               and f"{work} bytes" in str(w.message) for w in caught)
 
 
 def test_gpu_precision_itemsize_table_drives_the_device_term(monkeypatch):
@@ -580,14 +771,14 @@ def test_gpu_host_term_warning_text(monkeypatch):
 
 
 def test_gpu_check_low_memory_changes_only_the_host_fallback_term(monkeypatch):
-    """The GPU device term keeps the default nonlinear count; the host fallback uses 2 matrices."""
+    """The option does not change the measured GPU device term; the host fallback case uses 2 matrices."""
     from ventorum.panel3d import gpu as panel_gpu
 
     n = 120
     default_cpu = validation.dense_work_bytes(n, "nonlinear")
     low_cpu = validation.dense_work_bytes(n, "nonlinear", low_memory=True)
     assert default_cpu > low_cpu
-    need = validation.dense_work_bytes(n, "nonlinear", itemsize=4)
+    need = validation.gpu_dense_work_bytes(n, "nonlinear", itemsize=4)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
     with pytest.warns(RuntimeWarning) as caught:
@@ -622,7 +813,7 @@ def test_gpu_device_warning_does_not_name_the_low_memory_option(monkeypatch, pre
     from ventorum.panel3d import gpu as panel_gpu
 
     n = 120
-    need = validation.dense_work_bytes(n, "nonlinear", itemsize=validation.GPU_PRECISION_ITEMSIZE[precision])
+    need = validation.gpu_dense_work_bytes(n, "nonlinear", itemsize=validation.GPU_PRECISION_ITEMSIZE[precision])
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
     with warnings.catch_warnings(record=True) as caught:
@@ -766,18 +957,18 @@ def _auto_device_nonlinear_warnings(monkeypatch, low_memory: bool, device_free: 
 
 
 def _check_auto_device_hints(monkeypatch) -> None:
-    """Check the memory warnings of the 24-unknown case for both options and both short memories."""
+    """Check the memory warnings of the 24-unknown case for both options and both short memories.
+
+    A short device memory gives no warning: the automatic early checks use
+    the host memory, and this small case runs on the CPU.
+    """
     big = 10**15
     for low_memory in (False, True):
-        device_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, 1, big)
-        assert device_short, low_memory
-        for message in device_short:
-            assert "device memory" in message, message
-            assert "nonlinear_low_memory" not in message, message
+        assert _auto_device_nonlinear_warnings(monkeypatch, low_memory, 1, big) == [], low_memory
         host_short = _auto_device_nonlinear_warnings(monkeypatch, low_memory, big, 1)
         assert host_short, low_memory
         for message in host_short:
-            assert "GPU runtime buffers" in message, message
+            assert "host memory" in message and "GPU runtime buffers" not in message, message
             if low_memory:
                 assert "nonlinear_low_memory" not in message, message
             else:
@@ -785,13 +976,13 @@ def _check_auto_device_hints(monkeypatch) -> None:
 
 
 def test_auto_device_nonlinear_case_names_the_option_only_on_the_host_warning(monkeypatch):
-    """Under the auto device with a GPU, the hint is on the host warning, never on the device warning.
+    """Under the auto device with a GPU, a small case checks the host memory, and the default warning has the hint.
 
     This is the 24-unknown case of the review: the device setting is
     ``auto``, a GPU is present and the dispatch solves the small case on the
-    CPU. The memory checks then use the GPU branch (device term and host
-    term). The option lowers only the host term (its CPU fallback case), so
-    only the host warning of the default option names it. The GPU is
+    CPU. The early checks count the float64 arrays of the CPU solve against
+    the host memory and do not read the device memory. The option lowers
+    that estimate, so the warning of the default option names it. The GPU is
     replaced here by the CPU path (the GPU batch returns no result), so the
     test runs without a GPU; the gpu-marked test below runs the same case on
     a real device.
@@ -853,7 +1044,12 @@ def test_vlm_fixed_points_cache_terms():
 
 
 def test_docs_gpu_device_table_matches_the_constants():
-    """The GPU device table of docs/user/performance_limits.md comes from the code constants."""
+    """The GPU device table of docs/user/performance_limits.md comes from the code constants.
+
+    The table gives the solvers with the CPU counts on the GPU. The lifting
+    line has its measured device term in the generated block of the page
+    (checked in tests/test_gpu_memory_peaks.py).
+    """
     from pathlib import Path
 
     page = Path(__file__).resolve().parents[1] / "docs" / "user" / "performance_limits.md"
@@ -867,7 +1063,9 @@ def test_docs_gpu_device_table_matches_the_constants():
         rows[cells[0]] = (int(cells[1]), int(cells[2]))
     itemsize = validation.GPU_PRECISION_ITEMSIZE
     assert rows == {name: (itemsize["float32"] * count, itemsize["float64"] * count)
-                    for name, count in validation.DENSE_WORK_MATRICES.items()}
+                    for name, count in validation.DENSE_WORK_MATRICES.items()
+                    if name not in validation.GPU_MEASURED_SOLVERS}
+    assert set(rows) | set(validation.GPU_MEASURED_SOLVERS) == set(validation.DENSE_WORK_MATRICES)
 
 
 def test_docs_name_the_gpu_host_term_and_the_vlm_cache():

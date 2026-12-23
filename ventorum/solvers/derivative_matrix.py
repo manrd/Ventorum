@@ -569,6 +569,7 @@ def derivative_matrix(
     col_methods: list[str] = []
     diagnostics: dict[str, Any] = {}
     notes: list[str] = []
+    group_notes: list[list[str]] = []
     devices: set[str] = set()
     precisions: set[str] = set()
     base_result: SolverResult | None = None
@@ -593,7 +594,7 @@ def derivative_matrix(
         stepped.append(("height", h_res.stepped_trust_min))
         base_result = h_res.base
         drag_bases.add(h_res.drag_basis)
-        notes.extend(h_res.notes)
+        group_notes.append(h_res.notes)
         diagnostics["irodov_margin"] = h_res.irodov.get("margin")
         diagnostics["irodov"] = dict(h_res.irodov)
         cl_a = float(h_res.matrix[0, 0])
@@ -636,7 +637,7 @@ def derivative_matrix(
             stepped.append(("static", s_res.stepped_trust_min))
             base_result = s_res.base
             drag_bases.add(s_res.drag_basis)
-            notes.extend(s_res.notes)
+            group_notes.append(s_res.notes)
             diagnostics["static_margin"] = s_res.static_margin
             diagnostics["neutral_point_x"] = s_res.neutral_point_x
 
@@ -662,7 +663,7 @@ def derivative_matrix(
         if base_result is None:
             base_result = c_res.base
         drag_bases.add(c_res.drag_basis)
-        notes.extend(c_res.notes)
+        group_notes.append(c_res.notes)
 
         ctrl_diags: dict[str, Any] = {}
         for name in ctrl_names:
@@ -703,7 +704,7 @@ def derivative_matrix(
         if base_result is None:
             base_result = r_res.base
         drag_bases.add(r_res.drag_basis)
-        notes.extend(r_res.notes)
+        group_notes.append(r_res.notes)
 
         for j, rate_name in enumerate(("p_hat", "q_hat", "r_hat")):
             body_columns.append(r_res.matrix[:, j])
@@ -717,6 +718,11 @@ def derivative_matrix(
     else:
         matrix_body = np.empty((6, 0), dtype=float)
 
+    # Each group has the GPU memory note of its own solves; the matrix has one for all groups.
+    from ventorum.gpu.memory import combined_memory_notes, is_memory_note
+
+    notes.extend(note for group in group_notes for note in group if not is_memory_note(note))
+    notes.extend(combined_memory_notes(group_notes))
     drag_basis = "CD_total" if "CD_total" in drag_bases else "CDi"
     stepped_min = _lowest_stepped_trust(stepped)
     dev_str = devices.pop() if len(devices) == 1 else "mixed"

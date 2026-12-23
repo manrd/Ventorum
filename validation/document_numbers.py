@@ -4,6 +4,10 @@ Run ``python validation/document_numbers.py`` from the repository root.
 Add ``--check`` to report stale output without changing the files.
 The examples stop before plotting. The script runs no tuner, timing
 comparison or external solver.
+
+One section needs a GPU: the agreement of the mixed-precision Tenuon solve.
+The script measures it on a machine with a CUDA build of Tenuon and keeps
+the stored text on every other machine.
 """
 
 from __future__ import annotations
@@ -499,6 +503,47 @@ def _body_trust_rules() -> str:
     )
 
 
+def _power_of_ten_above(value: float) -> str:
+    """Return the next power of ten above two times *value* [-], for example ``"1e-12"`` for 1.1e-13.
+
+    The factor two keeps the text the same when the measured value changes a
+    little from run to run.
+    """
+    return f"1e{math.ceil(math.log10(2.0 * value))}"
+
+
+def _tenuon_mixed_solve(stored: str | None = None) -> str:
+    """Return the agreement sentence [-] of the mixed-precision Tenuon solve.
+
+    On a machine without a CUDA build of Tenuon, return the text of this
+    section in *stored*, the content of the include file (None reads it).
+    """
+    from validation import panel3d_tenuon_solve as measurement
+
+    reason = measurement.unavailable_reason()
+    if reason is not None:
+        if stored is None:
+            include = ROOT / "docs" / "_measured.inc"
+            stored = include.read_text(encoding="utf-8") if include.exists() else ""
+        start, end = "<!-- tenuon-mixed-solve:start -->\n", "\n<!-- tenuon-mixed-solve:end -->"
+        if stored.count(start) != 1 or stored.count(end) != 1:
+            raise ValueError("The include file has no stored tenuon-mixed-solve section. Run this script on a machine "
+                             f"with a CUDA build of Tenuon ({reason})")
+        return stored.split(start)[1].split(end)[0]
+    free, ground = measurement.measure()
+    if any(row["solver"] != "tenuon_mixed" or row["refinement_fallback"] for row in (free, ground)):
+        raise ValueError("The mixed-precision mode did not run, or its float64 LU fallback ran.")
+    bounds = [_power_of_ten_above(max(row["CL"], row["CDi"], row["Cm"])) for row in (free, ground)]
+    steps = max(row["refinement_steps"] for row in (free, ground))
+    return (
+        f"On the half mesh of a tapered NACA 0012 wing with {free['unknowns']} unknowns (alpha "
+        f"{measurement.ALPHA_DEG:g} deg, V_inf = {measurement.SPEED:g} m/s), the float64 mixed solve on the GPU and the CPU "
+        f"numpy reference differ in CL, CDi and Cm by less than {bounds[0]} relative in free air and by less than "
+        f"{bounds[1]} relative in ground effect at h = {ground['height_m']:.1f} m, with at most {steps} refinement steps "
+        "(measured with `validation/panel3d_tenuon_solve.py`; the exact values depend on the GPU)."
+    )
+
+
 def _load_ground_spread():
     """Load the ground-spread measurement script from validation."""
     path = ROOT / "validation" / "panel3d_ground_spread.py"
@@ -597,6 +642,7 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
+        "tenuon-mixed-solve": _tenuon_mixed_solve(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),

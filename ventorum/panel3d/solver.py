@@ -82,12 +82,15 @@ Backends
 * "numpy" (default): reference kernels and SciPy dense solves on the CPU.
 * "numba": compiled CPU kernels with the same formulas; SciPy solves.
 * "gpu": Warp kernel assembly on the CUDA device, ``torch.linalg``
-  factorization on the device, all unit onset right-hand sides together
-  in each ``lu_solve`` call, array post-processing on the device, results
-  returned as numpy. ``dtype=None`` follows the Ventorum precision
-  selection (float32 on consumer GPUs is accepted). Assembly runs in
-  float64; the matrices are kept, factorized and solved in the requested
-  dtype. A float32 solve uses the same factors for one correction.
+  factorization on the device (Tenuon ``DenseLU`` when that GPU kernel
+  backend is selected; float64 matrices of 256 rows or more use the
+  Tenuon mixed-precision mode, a float32 factor refined in float64), all
+  unit onset right-hand sides together in each ``lu_solve`` call, array
+  post-processing on the device, results returned as numpy. ``dtype=None``
+  follows the Ventorum precision selection (float32 on consumer GPUs is
+  accepted). Assembly runs in float64; the matrices are kept, factorized
+  and solved in the requested dtype. A float32 solve uses the same factors
+  for one correction.
   The residual and the update use float64. If the dense matrices do
   not fit in free device memory, the solver reports the size and stops.
   The gpu backend does no factorization on the CPU and keeps no
@@ -862,6 +865,9 @@ class PanelSolver:
         self._viscous_solve_count = 0
         self._viscous_rhs_count = 0
         self._pressure_solve_count = 0
+        # Summary of the Tenuon dense solves of the current call, and the last one that served a solve.
+        self._tenuon_solves: dict[str, object] | None = None
+        self._tenuon_solve_last: dict[str, object] | None = None
         if self.backend == "gpu":
             import torch
 
@@ -895,6 +901,61 @@ class PanelSolver:
         """
         sub = self._full_solver.factorization_count if self._full_solver is not None else 0
         return int(self._own_factorizations + sub)
+
+    def reset_dense_solve_record(self) -> None:
+        """Forget the Tenuon dense solves of the current solve call.
+
+        The last Tenuon dense solve that served the solver is kept for a call
+        that uses cached unit solutions without a new dense solve.
+        """
+        self._tenuon_solves = None
+        if self._full_solver is not None:
+            self._full_solver.reset_dense_solve_record()
+
+    def _record_tenuon_solve(self, factor) -> None:
+        """Add one Tenuon dense solve to the summary of the current call."""
+        info = {
+            "mixed": bool(getattr(factor, "mixed", False)),
+            "refinement_steps": int(getattr(factor, "last_refinement_iterations", 0)),
+            "refinement_fallback": bool(getattr(factor, "refinement_fallback", False)),
+        }
+        self._tenuon_solves = self._join_solves([self._tenuon_solves, info])
+        self._tenuon_solve_last = info
+
+    @staticmethod
+    def _join_solves(solves) -> dict[str, object] | None:
+        """Return one summary of Tenuon dense-solve summaries (None entries do not count), or None."""
+        solves = [solve for solve in solves if solve is not None]
+        if not solves:
+            return None
+        return {
+            "mixed": any(bool(solve["mixed"]) for solve in solves),
+            "refinement_steps": max(int(solve["refinement_steps"]) for solve in solves),
+            "refinement_fallback": any(bool(solve["refinement_fallback"]) for solve in solves),
+        }
+
+    def dense_solve_record(self) -> dict[str, object] | None:
+        """Return the Tenuon dense solve that ran, or None when no Tenuon dense solve served the solver.
+
+        Returns
+        -------
+        dict or None
+            ``solve`` is ``"tenuon_mixed"`` when a mixed-precision factorization
+            (float64, 256 rows or more) ran, else ``"tenuon"``. ``refinement_steps``
+            is the largest refinement iteration count [-] of the mixed solves
+            of the call and ``refinement_fallback`` is True when the float64
+            LU fallback ran. Includes the full-mesh solver of a half mesh.
+        """
+        solvers = [self] if self._full_solver is None else [self, self._full_solver]
+        ran = (self._join_solves([solver._tenuon_solves for solver in solvers])
+               or self._join_solves([solver._tenuon_solve_last for solver in solvers]))
+        if ran is None:
+            return None
+        return {
+            "solve": "tenuon_mixed" if ran["mixed"] else "tenuon",
+            "refinement_steps": ran["refinement_steps"],
+            "refinement_fallback": ran["refinement_fallback"],
+        }
 
     @property
     def _moment_points(self) -> np.ndarray:
@@ -1149,7 +1210,9 @@ class PanelSolver:
         if getattr(lu_info, "is_tenuon_factor", False):
             from ventorum.gpu import linalg_tenuon
 
-            return linalg_tenuon.solve_like(lu_info, rhs)
+            solution = linalg_tenuon.solve_like(lu_info, rhs)
+            self._record_tenuon_solve(lu_info)
+            return solution
         if isinstance(lu_info[0], np.ndarray):
             # SciPy factors: the CPU path does not need torch.
             return scipy.linalg.lu_solve(lu_info, rhs)
@@ -3007,7 +3070,9 @@ class PanelSolver:
         On the GPU backend, a short device memory or a GPU out-of-memory
         error warns once and solves the same case on the CPU: the owner
         decided that a case that needs more memory than is available is not
-        refused.
+        refused. The result of that CPU solve has the note of
+        :func:`ventorum.gpu.memory.device_memory_note` with the device
+        reason in ``notes``.
 
         Parameters
         ----------
@@ -3023,7 +3088,8 @@ class PanelSolver:
         Returns
         -------
         ventorum.panel3d.relaxation.RelaxedWakeResult
-            Last solved loads, full wake geometry [m] and convergence data.
+            Last solved loads, full wake geometry [m], convergence data and
+            notes.
         """
         from ventorum.panel3d.relaxation import solve_relaxed
 
@@ -3036,12 +3102,15 @@ class PanelSolver:
             from ventorum.gpu.pipeline import is_out_of_memory
 
             if isinstance(exc, memory.DeviceMemoryShort):
-                memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+                reason = memory.warn_device_memory_fallback(exc, "The relaxed-wake 3D panel solve")
             elif is_out_of_memory(exc):
-                memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
+                reason = memory.warn_out_of_memory_fallback(exc, "The relaxed-wake 3D panel solve")
             else:
                 raise
-            return solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+        state = solve_relaxed(self._cpu_solver(), condition, ground, tol, max_iter)
+        # The result note gives the device reason of the fallback (owner decision).
+        state.notes.append(memory.device_memory_note(reason))
+        return state
 
     def _cpu_solver(self) -> PanelSolver:
         """Return a solver of the same mesh and options on the automatic CPU backend."""
