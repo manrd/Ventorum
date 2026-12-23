@@ -965,6 +965,15 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- A tail plane, a canard or a wing with an end of a slender body inside its
+  chord gives the body a part of the force of the model in the lattice
+  solvers: the part of the chord outside the body, times the force minus the
+  lift of the covered strips. The factor of the couple decreases to one in
+  the same way. Before, the body got no force until the surface was
+  completely clear, so the slope of `Cm` had a step of up to 0.5 per rad
+  when a surface left the body. The step of the lift of a tail plane that
+  starts to receive the body wash there stays. A surface that passes through
+  the body with its complete chord keeps every digit.
 - Vertical surfaces that pass through a slender body beside its axis, such
   as twin fins or canted fins with their roots in the body, give the body a
   force in the lattice solvers. Before, the body got a couple only, as from a

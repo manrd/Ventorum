@@ -300,9 +300,10 @@ def _refuse_body_nodes(lattice: Any, beta: float, wrt: tuple[str, ...], outputs:
     of this load change (:mod:`ventorum.bodies.induced`). The adjoint keeps
     them fixed: it has no derivative of the coefficients with the nodes. The
     load is a part of ``Cm``. It is also a part of ``CL`` if a surface
-    clears a body or if a fin crosses it beside its axis, and of the rolling
-    moment in wind axes with sideslip *beta* [rad]. All other outputs keep
-    their node gradients.
+    clears a body, if a fin crosses it beside its axis or if an end of the
+    body is inside the chord of a surface, and of the rolling moment in wind
+    axes with sideslip *beta* [rad]. All other outputs keep their node
+    gradients.
     """
     model = lattice.geom_cache.get("body_model")
     if model is None or "nodes" not in wrt:
@@ -2726,8 +2727,8 @@ def gradients(
         With slender bodies, the flight-condition inputs work for all outputs,
         and ``"nodes"`` for the outputs without the load of the bodies in the
         field of the surfaces: not for ``"Cm"``, and not for ``"CL"`` if a
-        surface clears a body or a fin crosses it beside its axis
-        (``GradientScopeError``).
+        surface clears a body, a fin crosses it beside its axis or an end of
+        the body is inside the chord of a surface (``GradientScopeError``).
         Lengths in m, angles in rad, rates in rad/s, ``y_frac``
         dimensionless, Mach number in [-] per unit Mach. ``"planform"`` gives per surface the semi-span [m],
         sweep_le, dihedral and incidence [rad], position [m] and per-section

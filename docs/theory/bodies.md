@@ -466,6 +466,31 @@ inclination below 60 deg are a wing with a gap. The lattice has no lift in
 the gap, and the body does not get the missing force. So the load of such
 surfaces has a step at 60 deg.
 
+#### A surface at an end of the body
+
+If an end of the body is inside the chord of a wing, a tail plane or a
+canard, only a part of the chord has covered strips. Let $e$ be the part of
+the chord at the body axis that is ahead of the nose or behind the tail. The
+covered strips carry the lift of the body for the other part. So the lattice
+adds the part $e$ of the force that they do not carry, at the point $P$, and
+the factor $K$ decreases with $e$:
+
+$$
+\Delta F=e\,(K_eF-L_c),\qquad \Delta M(x_P)=K_eM(x_P)-M_c(x_P),\qquad
+K_e=1+(1-e)(K-1).
+$$
+
+A wing that passes through the body has $e=0$ and gives a couple only. A
+surface that just leaves the body has $e=1$ and no covered strips, so it has
+the load of a surface that clears the body. The load has no step between the
+two. The weight $e$ is a choice, and the comparison has no such surface: the
+trust note names an end of the body inside the chord. If the quarter-chord
+line is beyond the end, $K$ uses the section of this end.
+
+A tail plane that clears the body also starts to receive the
+[body wash](#body-wash-on-the-tail). The step of its own lift at this place
+stays.
+
 #### Ground effect and lateral flow
 
 With a ground plane, the upwash contains the field of the images of all
@@ -508,13 +533,9 @@ section in this direction. A vortex on the face can go out to the rim
 and then around the section, or straight to the plane of the body axis. The
 part $s^2$ takes the first path, and the part $1-s^2$ the second one. The
 vortex on the face has the force of the stream $(1+k_1)V$, because the
-covered strip has its lift there. If the point $P$ is on the face, $K$ uses
-the half width of the section times $s$. So the load has no step when a row
-moves from the skin over the rim to the centre of the face, and then behind
-the end. Two steps stay. One is at the place where the quarter-chord line
-touches the rim from outside: $P$ then moves from the plane of the body axis
-to the rim. The other one is at the place where the complete surface leaves
-the body. The body then gets a force, as for each surface that clears it.
+covered strip has its lift there. So the load has no step when a row moves
+from the skin over the rim to the centre of the face, and then behind the
+end.
 
 ### Comparison with a panel model of the junction
 

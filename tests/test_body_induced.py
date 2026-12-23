@@ -445,6 +445,8 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
     """The load changes little when a bound vortex of a tail or a canard passes close to the centre of an end face.
 
     The field of the vortex is singular there. The end section is its core.
+    The load also changes with the part of the chord outside the body, so
+    the distances are at most 1 % of a chord.
     """
     x, size = np.array([-2.0, -1.0, 1.0, 5.0]), np.array([0.0, 1.0, 1.0, width])
     body = SlenderBody(-x[::-1], size[::-1], size[::-1]) if nose else SlenderBody(x, size, size)
@@ -453,7 +455,7 @@ def test_surface_at_an_open_end_gives_a_steady_load(width, sweep, nose):
     lattice = make_solver("vlm").build(vt.Aircraft(surfaces=[_swept_tail(False, 0.0, 0.8, np.radians(sweep))]), settings,
                                        vt.FlightCondition())
     row = lattice.a[(lattice.a[:, 1] == 0.0), 0][2]
-    for distance in (-1e-2, -1e-3, 0.0, 1e-15, 1e-12, 1e-9, 1e-6, 1e-4, 1e-3, 1e-2, 3e-2, 1e-1):
+    for distance in (-8e-3, -1e-3, 0.0, 1e-15, 1e-12, 1e-9, 1e-6, 1e-4, 1e-3, 8e-3):
         # The bound vortex is at this distance outside the body.
         station = (-5.0 - distance if nose else 5.0 + distance) - row
         surfaces = [_wing(4.0), _swept_tail(False, station, 0.8, np.radians(sweep))]
@@ -797,6 +799,73 @@ def test_surface_that_clears_the_body(height, force, moment):
     lift = np.sum(gamma * (lattice.b - lattice.a)[:, 1])
     assert rows.force @ gamma / lift == pytest.approx(force, abs=2e-4)
     assert (rows.moment + 0.175 * rows.force) @ gamma / lift == pytest.approx(moment, abs=2e-4)
+
+
+# --- surfaces at an end of the body --------------------------------------------
+
+
+def _at_the_end(kind, distance, sweep):
+    """Return a tail plane behind x = 5 m or a canard ahead of x = -5 m at this distance [m], negative inside the body."""
+    station = 5.0 + distance if kind == "tail" else -5.8 - distance
+    return _swept_tail(False, station, 0.8, np.radians(sweep))
+
+
+@pytest.mark.parametrize("kind", ["tail", "canard"])
+@pytest.mark.parametrize("end", _ENDS)
+@pytest.mark.parametrize("sweep, n_chord", [(0.0, 6), (30.0, 6), (-25.0, 1), (0.0, 1)])
+def test_load_has_no_step_when_a_surface_leaves_the_body(kind, end, sweep, n_chord):
+    """The load of a crossing surface tends to the load of a surface that clears the body.
+
+    The circulation is the same on both sides of this place. Before, the body
+    got no force from a crossing surface, so its load had a step.
+    """
+    from ventorum.bodies.lattice import _crosses_body
+
+    body, settings = _fuselage(end, nose=kind == "canard"), _settings(8, n_chord)
+
+    def lattice(distance):
+        surfaces = [_at_the_end(kind, distance, sweep)]
+        return make_solver("vlm").build(vt.Aircraft(surfaces=surfaces), settings, vt.FlightCondition())
+
+    low, high, loads = -0.2, 0.3, []
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        low, high = (middle, high) if _crosses_body(lattice(middle).surfaces[0], body) else (low, middle)
+    _, gamma = _solve(_at_the_end(kind, low, sweep), settings)
+    for distance, crosses in ((low - 1e-6, True), (high + 1e-6, False)):
+        outer = _outer(body, lattice(distance), [crosses])
+        assert outer.clears.all() == (not crosses) and outer.pushes.all()
+        for rows in (induced.direct_rows(outer), induced.image_rows(outer, GroundPlane([0.0, 0.0, 1.0], -2.0))):
+            loads.append([rows.force @ gamma, rows.moment @ gamma])
+    np.testing.assert_allclose(loads[:2], loads[2:], rtol=0, atol=1e-4)
+    assert abs(loads[0][0]) > 1e-3
+
+
+@pytest.mark.parametrize("method", ("vlm", "linear"))
+def test_canard_leaves_the_nose_in_small_steps(method):
+    """The slope of the pitching moment changes by less than 0.03 per rad when the canard moves by 2 cm. Before: 0.15."""
+    settings, slopes = _settings(12, 6 if method == "vlm" else 1, method), []
+    for distance in np.arange(-0.9, 0.1, 0.02) + 0.003:
+        aircraft = _aircraft(surfaces=[_wing(), _at_the_end("canard", distance, 0.0)], bodies=[_fuselage("blunt end", nose=True)])
+        result = vt.analyze(aircraft, vt.FlightCondition(alpha=0.03), settings)
+        slopes.append(result.details["body_induced_loads"][0].Cm / 0.03)
+    assert np.max(np.abs(np.diff(slopes))) < 0.03, slopes
+
+
+def test_part_of_the_chord_outside_the_body():
+    """The part grows from zero to one with the distance. It sets the force, and the factor K falls to one."""
+    body, gains = _fuselage("blunt end"), []
+    for distance, part in ((-1.0, 0.0), (-0.8, 0.0), (-0.6, 0.25), (-0.4, 0.5), (-0.1, 0.875)):
+        lattice, gamma = _solve(_at_the_end("tail", distance, 0.0), _settings(8, 4))
+        outer = _outer(body, lattice, [True])
+        assert outer.exposed == pytest.approx(np.full(len(outer.exposed), part), abs=1e-12)
+        assert outer.partial[0] == (part > 0.0) == outer.pushes.all() == bool(induced.direct_rows(outer).force.any())
+        gains.append(outer.gain[0])
+    assert np.all(np.diff(gains) < 0.0) and 1.0 < gains[-1] < 1.02
+    # Both ends of a short pod are inside the chord. The pod is beside the plane of symmetry.
+    lattice, _ = _solve(_wing())
+    pod = SlenderBody([0.2, 0.5, 0.9], [0.0, 0.2, 0.0], [0.0, 0.2, 0.0], position=[0.0, 1.1, 0.0])
+    assert _outer(pod, lattice, [True]).exposed == pytest.approx(0.3, abs=1e-12)
 
 
 # --- fins and pylons ----------------------------------------------------------

@@ -95,7 +95,8 @@ input order:
   the body. A fin or a pylon that holds the surface and passes through the
   body does not change this. Twin fins with their roots in the body beside
   its axis also give a force, because their strips do not span the body
-  between them.
+  between them. If an end of the body is inside the chord of a surface, the
+  body gets the part of the force that belongs to the chord outside the body.
 
 Each entry is a `BodyLoads` record. Its `force` [N] and `moment` [N m] use
 geometry axes. The moment is about the solver reference point. The
@@ -230,8 +231,9 @@ including when it checks the final surface mesh.
   the derivatives of the body image terms. The flight inputs work for all
   outputs. The input `"nodes"` does not work for the outputs that contain
   the load of a body in the field of the surfaces: `"Cm"`, also `"CL"` if a
-  surface clears a body or a fin crosses it beside its axis, and also `"Cl"`
-  with `axes="wind"` in sideslip.
+  surface clears a body, a fin crosses it beside its axis or an end of the
+  body is inside the chord of a surface, and also `"Cl"` with `axes="wind"`
+  in sideslip.
   These calls raise `GradientScopeError`, and the message names the outputs
   that work. Use central differences of the solver for the others. Keep the
   body geometry fixed. Check that

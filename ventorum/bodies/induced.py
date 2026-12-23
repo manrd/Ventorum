@@ -29,7 +29,8 @@ Report 962) and W. C. Pitts, J. N. Nielsen and G. E. Kaattari (NACA Report
 force and the moment of the two integrals with ``K = 1``. The covered strips
 of a vertical surface beside the body axis, such as one of two fins, do not
 span the body. This surface adds the force and the moment with ``K = 1``
-minus those of its covered strips.
+minus those of its covered strips. If an end of the body is inside the chord
+of a wing, the wing adds the part of the force for the chord outside the body.
 
 Every term is linear in the circulation. Thus one row of coefficients per
 body gives the load of each case. The functions here have no side effects,
@@ -418,23 +419,27 @@ class OuterVortices:
     clears : numpy.ndarray
         True for a panel of a surface that clears the body, shape (n,).
     pushes : numpy.ndarray
-        True for a panel of a surface that gives the body a force: it clears
-        the body, or it is an upright surface. Shape (n,).
+        True for a panel of a surface that gives the body a force, shape (n,).
+    exposed : numpy.ndarray
+        Part e of the force of each part that the covered strips do not
+        carry [-]. It is one for a surface that clears the body and for an
+        upright surface. For a wing it is the part of its chord outside the
+        ends of the body (see :func:`_beyond_ends`): zero for a wing that
+        passes through the body.
     gain, station : numpy.ndarray
-        K [-] and x_P [m] of each part. An upright surface has K = 1 and the
-        origin as its station.
+        K [-] and (1 - e) x_P [m] of each part. A couple about P and the part
+        e of the force at P have the moment about this station.
     lift : numpy.ndarray
-        Lateral width [m] of the covered part of each panel of an upright
-        surface, shape (n,): its lift per unit density, speed and
-        circulation. It is zero for all other panels.
+        Lateral width of the covered part of each panel times e [m], shape
+        (n,): the lift per unit density, speed and circulation.
     carried : numpy.ndarray
-        Moment of the covered lift about P per unit circulation [m^2], shape (n,).
+        Moment of the covered lift about the station per unit circulation [m^2], shape (n,).
     junction : numpy.ndarray
         The values of :class:`Junction` per surface and body side, shape
         (n_surfaces, 2, 6). They are NaN for a surface that does not cross.
     partial : numpy.ndarray
-        True for a surface that crosses with a part of its chordwise rows:
-        an end of the body is inside its chord. Shape (n_surfaces,).
+        True for a surface that crosses with a part of its chord: an end of
+        the body is inside its chord. Shape (n_surfaces,).
     carries : numpy.ndarray
         True for a surface that crosses the body and is not vertical. Its
         covered strips carry the lift of the body. Shape (n_surfaces,).
@@ -462,6 +467,7 @@ class OuterVortices:
     whole: np.ndarray
     clears: np.ndarray
     pushes: np.ndarray
+    exposed: np.ndarray
     gain: np.ndarray
     station: np.ndarray
     lift: np.ndarray
@@ -535,7 +541,26 @@ def _spans(lateral: np.ndarray, upward: np.ndarray) -> np.ndarray:
     return np.array([part @ length + max(-lateral[-1], 0.0), (1.0 - part) @ length + max(lateral[0], 0.0)])
 
 
-def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction, Junction]:
+def _beyond_ends(body, line, lateral, chord) -> float:
+    """Return the part [-] of the chord of a surface at the body axis that is ahead of the nose or behind the tail.
+
+    *line* has the quarter-chord nodes of the surface in local axes [m],
+    *lateral* their distance from the plane of the body axis [m] and *chord*
+    the chord there [m]. A surface beside this plane uses its nearest node.
+    """
+    order = np.argsort(lateral, kind="stable")
+    place = np.clip(0.0, lateral[order[0]], lateral[order[-1]])
+    quarter, size = (float(np.interp(place, lateral[order], values[order])) for values in (line[:, 0], chord))
+    front = quarter - 0.25 * size
+    return min(max(body.x[0] - front, 0.0) + max(front + size - body.x[-1], 0.0), size) / size
+
+
+def _gain(ratio: float) -> float:
+    """Return K_W(B) [-] of NACA Reports 962 and 1307 at the half width over the semi-span [-]."""
+    return interference_factors(min(float(ratio), 0.999))[0]
+
+
+def _junction(body, up, line, chord, cut, extent, mean_chord, exposed) -> tuple[Junction, Junction]:
     """Return the left and the right junction of one surface with the body.
 
     *line* has the quarter-chord nodes of the surface in local axes [m],
@@ -552,7 +577,11 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
     the body axis, the section there has no width and K is one. If the line
     leaves through an end face, K changes from the value at the rim to one at
     the centre: the half width has the fraction of the section radius of P as
-    a factor.
+    a factor. *exposed* is the part of the chord outside the ends of the body
+    (:func:`_beyond_ends`). If it is not zero, it takes the place of this
+    fraction: K - 1 has the factor ``1 - exposed``, and a line beyond an end
+    uses the section of this end. So K has no step while a surface leaves the
+    body.
     """
     lateral, upward = _lateral(body, up, line)
     span = np.maximum(_spans(lateral, upward), extent)
@@ -562,7 +591,11 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
         order = np.argsort(lateral, kind="stable")
         station, height, width = (float(np.interp(0.0, lateral[order], values[order]))
                                   for values in (line[:, 0], upward, chord))
-        return (Junction(1.0, station, 0.0, height / (0.5 * float(np.max(body.height))), width,
+        gain, end = 1.0, np.clip(station, body.x[0], body.x[-1])
+        if exposed and end != station:
+            a, b = (size[0] for size in _section(body, np.array([end]))[:2])
+            gain += (1.0 - exposed) * (_gain(np.hypot(up[2] * a, up[1] * b) / np.mean(span)) - 1.0)
+        return (Junction(gain, station, 0.0, height / (0.5 * float(np.max(body.height))), width,
                          2.0 * float(np.mean(span)) / mean_chord),) * 2
     k = inside[[0, -1]]
     t = cut[k, (_LEFT, _RIGHT)]
@@ -572,9 +605,12 @@ def _junction(body, up, line, chord, cut, extent, mean_chord) -> tuple[Junction,
     ratio = np.hypot(up[2] * a, up[1] * b) / (np.mean(span[found]) if found.any() else np.inf)
     level = height / np.hypot(up[1] * a, up[2] * b)
     aspect = 2.0 * float(np.mean(span[found] if found.any() else span)) / mean_chord
-    beside = ratio * _fraction(body, line[k] + t[:, None] * (line[k + 1] - line[k]))
-    sides = [Junction(interference_factors(min(float(wide), 0.999))[0], float(x), float(tau), float(z), float(c), aspect)
-             for wide, tau, x, z, c in zip(beside, ratio, station, level, width)]
+    if exposed:
+        gains = [1.0 + (1.0 - exposed) * (_gain(wide) - 1.0) for wide in ratio]
+    else:
+        gains = [_gain(wide) for wide in ratio * _fraction(body, line[k] + t[:, None] * (line[k + 1] - line[k]))]
+    sides = [Junction(gain, float(x), float(tau), float(z), float(c), aspect)
+             for gain, tau, x, z, c in zip(gains, ratio, station, level, width)]
     left, right = found
     return (sides[0] if left or not right else sides[1]), (sides[1] if right or not left else sides[0])
 
@@ -612,6 +648,12 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     V-tail with its root on the axis does not: its covered strips meet there
     and span the body, as those of a wing.
 
+    If an end of the body is inside the chord of a wing, the covered strips
+    carry the lift of the body only for the part of the chord between the
+    ends. The wing gives the body the other part of the force of the model
+    minus the lift of the covered strips. So the load has no step when the
+    wing leaves the body.
+
     Parameters
     ----------
     body : SlenderBody
@@ -647,7 +689,7 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
 
     # One gain and one moment station per surface and side.
     junction = np.full((n_surfaces, 2, len(Junction._fields)), np.nan)
-    gains, stations = np.ones((n_surfaces, 2)), np.zeros((n_surfaces, 2))
+    gains, stations, exposed = np.ones((n_surfaces, 2)), np.zeros((n_surfaces, 2)), np.ones(n_surfaces)
     lateral, upward = zip(*(_lateral(body, up, line) for line in lines))
     extent = np.maximum([[-np.min(h), np.max(h)] for h in lateral], 0.0)
     central = np.max(extent, axis=1) <= _CENTRAL * body.length
@@ -669,18 +711,20 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
     for k, part in zip(crossing, parts):
         one = group == group[k]
         length, area = size[one & (vertical == vertical[k])].sum(axis=0)
-        junction[k] = _junction(body, up, lines[k], vortices.chord[k], part, np.max(extent[one], axis=0), area / length)
+        beyond = _beyond_ends(body, lines[k], lateral[k], vortices.chord[k])
+        junction[k] = _junction(body, up, lines[k], vortices.chord[k], part, np.max(extent[one], axis=0), area / length, beyond)
         if not upright[k]:
-            gains[k], stations[k] = junction[k, :, 0], junction[k, :, 1]
+            gains[k], stations[k], exposed[k] = junction[k, :, 0], (1.0 - beyond) * junction[k, :, 1], beyond
     joined = ~crosses & np.isin(group, group[carries])
     for k in np.flatnonzero(joined):
         members = np.flatnonzero(carries & (group == group[k]))
         main = members[np.argmax(extent[members].sum(axis=1))]
-        gains[k], stations[k] = gains[main], stations[main]
+        gains[k], stations[k], exposed[k] = gains[main], stations[main], exposed[main]
+    exposed[central] = 0.0
     clears = ~(crosses | joined | central)
 
     lift, carried = np.zeros(n), np.zeros(n)
-    lift[covered] = np.where(upright[surface[covered]], reach[:, 1] - reach[:, 0], 0.0)
+    lift[covered] = exposed[surface[covered]] * (reach[:, 1] - reach[:, 0])
     carried[covered] = _carried_moment(body, up, ends[:, 0], ends[:, 1], stations[surface[covered]])
     # A surface with no part outside the body has no body side: no load.
     outside = np.bincount(surface, whole | (cut[:, 0] > 0.0) | (cut[:, 1] < 1.0), n_surfaces) > 0
@@ -706,10 +750,10 @@ def outer_vortices(body: SlenderBody, vortices: SurfaceVortices, crosses, cells:
         end=np.concatenate((stop, b[right], a, b_node, aft[1][bent])),
         wake=(vortices.wake - origin) @ axes, bent=bent, chain=vortices.chain, strip=vortices.strip,
         skin=skin, left=left, right=right, whole=whole, clears=clears[surface],
-        pushes=(clears | upright & outside)[surface],
+        pushes=(outside & (exposed > 0.0))[surface], exposed=np.concatenate((exposed[surface], exposed[surface[right]])),
         gain=np.concatenate((gains[surface, side], gains[surface[right], _RIGHT])),
         station=np.concatenate((stations[surface, side], stations[surface[right], _RIGHT])), lift=lift, carried=carried,
-        junction=junction, partial=crosses & free.reshape(n_surfaces, rows).any(axis=1),
+        junction=junction, partial=crosses & (free.reshape(n_surfaces, rows).any(axis=1) | carries & (exposed > 0.0)),
         carries=carries, upright=upright, central=central,
     )
 
@@ -932,7 +976,7 @@ def _finish(outer: OuterVortices, force: np.ndarray, moment: np.ndarray) -> Indu
     n = len(outer.whole)
     couple = outer.gain * (moment + outer.station * force)
     couple[outer.right] += couple[n:]
-    force = force.copy()
+    force = outer.exposed * outer.gain * force
     force[outer.right] += force[n:]
     return InducedRows(np.where(outer.pushes, force[:n], 0.0), np.where(outer.clears, moment[:n], couple[:n]))
 
@@ -942,8 +986,9 @@ def direct_rows(outer: OuterVortices) -> InducedRows:
 
     The wake rays run along the body axis, so the rows do not depend on the
     flight condition. A surface that crosses the body gives ``K M(P) -
-    M_c(P)``. A surface that clears it gives the force and the moment. An
-    upright surface gives both minus those of its covered strips.
+    M_c(P)``, and the part of the force that belongs to the chord outside the
+    ends of the body. A surface that clears it gives the force and the
+    moment. An upright surface gives both minus those of its covered strips.
     """
     sums = _part_sums(outer, outer.points, outer.up, np.array([1.0, 0.0, 0.0]), core=True) * [-1.0, 1.0]
     if len(outer.skin):
