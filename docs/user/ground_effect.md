@@ -174,8 +174,9 @@ Definitions of the values:
   not known. The general warning stays.
 
 A low tail or a body can set h_min while the wing is higher. The mean clearance
-of the main wing then gives a small limit, so the tail or the body alone does not
-start the rule. The same applies to one low wing tip in a banked attitude.
+of the main wing then gives a smaller limit. The limit is zero when $\bar h$ is
+$\bar c$ or more, so the rule does not apply to a high wing with a part near the
+ground. A low wing tip in a banked attitude also sets h_min but not the limit.
 
 The table gives the lift coefficient at which the effect of the thickness is 5 %
 of the lift. The script `validation/thick_wing_ground.py` measures it. The effect
