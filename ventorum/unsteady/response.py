@@ -69,6 +69,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError
+from ventorum.core.trust import _rating_from_score
 from ventorum.unsteady.derivatives import (
     MIN_TRUST_WAKE_CHORDS,
     _build_unsteady_trust,
@@ -294,14 +295,7 @@ def _add_viscous_notes(
     ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
     the penalty of the steady local-Mach envelope rule.
     """
-    from ventorum.core.trust import (
-        NOT_CONVERGED_PENALTY,
-        RATING_SCORE_HIGH,
-        RATING_SCORE_LOW,
-        RATING_SCORE_MODERATE,
-        _compressibility_penalty,
-        uncertainty_bands,
-    )
+    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, uncertainty_bands
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
 
     for note in notes:
@@ -329,14 +323,7 @@ def _add_viscous_notes(
         value for name, value in trust.factors.items() if name != "error_model"
     )))
     trust.score = min(trust.score, cap)
-    if trust.score >= RATING_SCORE_HIGH:
-        trust.rating = "HIGH"
-    elif trust.score >= RATING_SCORE_MODERATE:
-        trust.rating = "MODERATE"
-    elif trust.score >= RATING_SCORE_LOW:
-        trust.rating = "LOW"
-    else:
-        trust.rating = "UNRELIABLE"
+    trust.rating = _rating_from_score(trust.score)
     if base_totals is not None:
         trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = uncertainty_bands(
             float(base_totals.CL), float(base_totals.CDi),

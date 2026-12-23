@@ -788,12 +788,7 @@ def _separation_trust(totals, open_tail):
     factors = {**old.factors, "strip_separation": trust.POST_STALL_BRANCH_PENALTY}
     cap = 1.0 - sum(value for key, value in factors.items() if key != "error_model")
     score = min(old.score, max(0.0, cap))
-    rating = "UNRELIABLE"
-    if score >= trust.RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= trust.RATING_SCORE_LOW:
-        rating = "LOW"
-    rating = min(old.rating, rating, key=trust.TRUST_RATING_ORDER.index)
+    rating = min(old.rating, trust._rating_from_score(score), key=trust.TRUST_RATING_ORDER.index)
     cl, cdi, ld = trust.uncertainty_bands(totals.CL, totals.CDi, totals.CD_total, score)
     totals.trust = replace(old, factors=factors, rating=rating, score=score,
                            uncertainty_CL=cl, uncertainty_CDi=cdi, uncertainty_LD=ld)

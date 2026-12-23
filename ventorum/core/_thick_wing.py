@@ -67,10 +67,8 @@ HEIGHTS = {"vlm": (0.45, 0.30), "panel3d": (0.70, 0.30)}
 #: Cap penalties [-] of the two height ranges (cap scores 0.80 and 0.60 of the
 #: vortex lattice, 0.80 and 0.35 of the 3D panel method). The larger of this
 #: penalty and the ground proximity penalty counts, so the ground penalty never
-#: falls when the wing goes down. The small reduction keeps a sum with the
-#: penalties of other rules at or below its exact value. Without it, round-off
-#: can turn the lowest LOW score (0.40) into UNRELIABLE.
-PENALTIES = {"vlm": (0.20 - 1e-14, 0.40 - 1e-14), "panel3d": (0.20 - 1e-14, 0.65 - 1e-14)}
+#: falls when the wing goes down.
+PENALTIES = {"vlm": (0.20, 0.40), "panel3d": (0.20, 0.65)}
 #: The solver names of the trust score and their entry in the two tables.
 SOLVERS = {"vlm": "vlm", "viscous_vlm": "vlm", "panel3d": "panel3d", "3dp": "panel3d", "viscous_panel3d": "panel3d"}
 #: Smallest mean streamwise thickness ratio t/c [-] of the main wing.

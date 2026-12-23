@@ -1262,6 +1262,13 @@ a minor version can change a public interface.
   valid. A former run with Tenuon stored its polars under this same key. If
   you ran the 2D solver with Tenuon before this change, clear the cache once:
   `ventorum.aero.polar_cache.PolarCache().clear()`.
+- A trust score of exactly a rating limit gets the rating of the manual. The
+  penalties 0.20 and 0.40 (for example a strong ground effect and a saw-tooth
+  in the circulation) give the score 0.40, the lowest LOW score. Before, the
+  round-off of the sum gave 0.3999999999999999 and the rating UNRELIABLE. The
+  same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
+  No other sum of the fixed penalties changes its rating, and the scores do not
+  change.
 - Machine profile: when the system refuses the file (a folder that denies new
   files, a full disk, a folder that cannot be made), the tuner now gives one
   warning after one attempt and returns the measured profile with the entry

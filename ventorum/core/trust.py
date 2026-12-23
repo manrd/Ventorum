@@ -4159,15 +4159,25 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _without_round_off(score: float) -> float:
+    """Return a score [-] for the comparison with a rating limit.
+
+    A sum of penalties has round-off: 1 - (0.20 + 0.40) is 0.3999999999999999.
+    This is the limit 0.40 of the rating LOW.
+    """
+    return round(score, 12)
+
+
 def _lower_rating_one_step(score, penalties, name):
     """Lower a score by one rating band and record the change in *penalties* [name].
 
     Use the lower limit of the next band on the existing score scale [-].
     Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
     """
+    level = _without_round_off(score)
     for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
                          (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if score >= limit:
+        if level >= limit:
             penalties[name] = score - lower
             return lower
     return score
@@ -4186,20 +4196,26 @@ def _lower_band_keep_order(score: float) -> float:
     rule uses it, so its band step does not make the score rise with the
     incidence.
     """
-    if score >= RATING_SCORE_HIGH:
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return RATING_SCORE_MODERATE
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return RATING_SCORE_LOW
     return score * (RATING_SCORE_LOW / RATING_SCORE_MODERATE)
 
 
 def _rating_from_score(score: float) -> str:
-    """Return the trust rating name of a score [-]."""
-    if score >= RATING_SCORE_HIGH:
+    """Return the trust rating name of a score [-]. All results use this function.
+
+    A score of exactly a limit gets the higher rating, also when the sum of
+    the penalties has round-off (see :func:`_without_round_off`).
+    """
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return "HIGH"
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return "MODERATE"
-    if score >= RATING_SCORE_LOW:
+    if level >= RATING_SCORE_LOW:
         return "LOW"
     return "UNRELIABLE"
 
@@ -4522,14 +4538,7 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
     cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
     score = min(trust.score, cap)
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     # Keep a lower rating that a rule set without a change of score.
     if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
         rating = trust.rating
@@ -5621,14 +5630,7 @@ def _evaluate_aerodynamic_trust_case(
             score = min(score, RATING_SCORE_LOW)
         if score < start:
             penalties["body_incidence"] = start - score
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     if non_finite_result or negative_drag:
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
     if unreliable_vlm:
