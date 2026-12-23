@@ -422,3 +422,96 @@ def test_results_of_a_sweep_have_their_own_wake_load():
     assert high == pytest.approx(3.0 * low, rel=0.02)
     single = _analyze(condition=_condition(6.0)).details["mesh_stats"]["junction"]["CZ_wake"]
     assert high == pytest.approx(single, rel=1e-10)
+
+
+# --------------------------------------------------------------------------
+# Sweeps, batches, options and the GPU
+# --------------------------------------------------------------------------
+
+def _numbers(result) -> np.ndarray:
+    """Return the loads of a result and of its components, and the strip loads, in one array."""
+    totals = result.totals
+    parts = [[c.CL, c.Cm, c.CD_pressure] for c in result.details["component_loads"]]
+    return np.concatenate([[totals.CL, totals.Cm, totals.CDi, totals.CDi_nearfield], np.ravel(parts),
+                           result.spanwise[0].Cl, result.spanwise[0].Cd_i])
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_sweep_and_condition_list_give_the_single_solves(cache):
+    """A sweep, a list of conditions and an instance give each load of the single solve, also at zero lift."""
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    alphas = np.radians([-4.0, 0.0, 3.0, 8.0])
+    settings = _settings(panel_cache=cache)
+    single = [vt.analyze(_aircraft(), condition=_condition(np.degrees(a)), settings=settings) for a in alphas]
+    listed = PanelMethodSolver().solve(_aircraft(), [_condition(np.degrees(a)) for a in alphas], settings)
+    for results in (vt.alpha_sweep(_aircraft(), _condition(), settings, alphas), listed):
+        for a, b in zip(results, single):
+            np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=1e-10, atol=1e-13)
+            assert a.totals.trust.warnings == b.totals.trust.warnings
+
+
+def test_parallel_instances_and_a_parallel_sweep_give_the_single_solves():
+    """A wing on a body beside a wing alone and a second ratio in one parallel run gives the single solves in order."""
+    cases = [_aircraft(), Aircraft(name="W", surfaces=[_wing()]), _aircraft([_wing(0.2)])]
+    instances = [vt.Ventorum(name=str(i), geometry=ac, condition=_condition(), settings=_settings())
+                 for i, ac in enumerate(cases)]
+    done = vt.run_parallel_instances(instances, max_concurrent_instances=2, instance_backend="thread",
+                                     show_progress=False, raise_on_error=True)
+    for ac, instance in zip(cases, done):
+        reference = vt.analyze(ac, condition=_condition(), settings=_settings())
+        assert instance.result.totals.CL == pytest.approx(reference.totals.CL, rel=1e-10)
+        assert instance.result.totals.CDi == pytest.approx(reference.totals.CDi, rel=1e-10)
+    alphas = np.radians([1.0, 5.0])
+    for a, b in zip(vt.alpha_sweep(_aircraft(), _condition(), _settings(), alphas, n_jobs=2),
+                    vt.alpha_sweep(_aircraft(), _condition(), _settings(), alphas)):
+        np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=1e-10, atol=1e-13)
+
+
+def test_pressure_kutta_condition_works_in_the_analysis():
+    """The pressure Kutta option closes on a wing with a body, with the wake load of its corrected strengths."""
+    morino, pressure = _analyze(), _analyze(panel_kutta="pressure")
+    assert pressure.converged and 1.0 < pressure.totals.CL / morino.totals.CL < 1.03
+    load = pressure.details["mesh_stats"]["junction"]
+    assert load["CZ_wake"] == pytest.approx(morino.details["mesh_stats"]["junction"]["CZ_wake"], rel=0.15)
+
+
+def test_mesh_error_estimate_refines_the_wing_on_the_body():
+    """The estimate solves finer wing meshes on the same body counts, and says so."""
+    from ventorum.core.trust import PANEL3D_BODY_MESH_NOTE
+
+    result = _analyze(n_panels=4, n_chord=6, panel_estimate_mesh_error=True)
+    assert PANEL3D_BODY_MESH_NOTE in result.totals.trust.warnings
+    assert set(result.details["mesh_convergence"]) and result.totals.CL > 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("precision", "tol"), [("float64", 1e-10), ("float32", 2e-6)])
+@pytest.mark.parametrize("half", [True, False], ids=["half", "full"])
+def test_gpu_analysis_of_a_wing_on_a_body_matches_the_cpu(half, precision, tol):
+    """The GPU gives the totals, the component loads and the strip loads of the CPU in both precisions."""
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA GPU is not available.")
+    if torch.cuda.mem_get_info()[0] < 512 * 2**20:
+        pytest.skip("Less than 512 MiB are free on the shared GPU.")
+    alphas = np.radians([0.0, 4.0, 8.0])
+    surface = _highly_swept_wing(1.0 / 6.0)
+    settings = _settings(use_symmetry=half, n_panels=12)
+    device, kept = gpu.get_device(), gpu.get_precision()
+    try:
+        gpu.set_precision(precision)
+        on_gpu = vt.alpha_sweep(_aircraft([surface]), _condition(), dataclasses.replace(settings, panel_backend="gpu"),
+                                alphas)
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(kept)
+    for a, b in zip(on_gpu, vt.alpha_sweep(_aircraft([surface]), _condition(), settings, alphas)):
+        assert a.details["dispatch"]["backend"] == "gpu" and a.details["precision"] == precision
+        np.testing.assert_allclose(_numbers(a), _numbers(b), rtol=0.0, atol=50.0 * tol)
+        assert a.totals.CL == pytest.approx(b.totals.CL, abs=tol)
+        assert a.totals.CDi == pytest.approx(b.totals.CDi, abs=tol)
