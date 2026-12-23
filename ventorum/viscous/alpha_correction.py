@@ -73,8 +73,10 @@ already has the Glauert shift) have ``alpha0_TA,j = alpha0_j``: no change.
 
 Ground effect. When the polar of a strip has the ground height (a table
 with a height axis, or a source with ground support), the 2D section of
-the vortex-lattice strip also has its images in the ground, so the 2D
-ground effect is not counted twice. The images are in the ground line of
+the vortex-lattice or lifting-line strip also has its images in the
+ground, so the 2D ground effect is not counted twice. The section of the
+lifting line is its bound vortex with one image, and the section point of
+the solver (:func:`_llt_section_slopes`). The images are in the ground line of
 the section plane of the strip: a point at the height ``h`` has the
 distance ``h / cos(Gamma_g)`` from that line, with ``Gamma_g`` the angle of
 the span axis from the ground plane (the 3D panel coupling uses the same
@@ -198,6 +200,7 @@ from ventorum.core.trust import (
     _apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
+    _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
     lattice_spanwise_stats,
@@ -1638,6 +1641,56 @@ def _thin_airfoil_zero_lift(
     return out
 
 
+def _llt_section_slopes(
+    lattice: VortexLattice, strips: np.ndarray, ground: GroundPlane | None, with_images: np.ndarray
+) -> np.ndarray:
+    """Return the lift slope [1/rad] of each lifting-line strip section.
+
+    The section is the strip airfoil with its slope ``a0``. With
+    ``with_images`` the bound vortex of the section also has its image in
+    the ground line of the section plane (see :func:`_section_images`), as
+    in the lifting-line equations (method of images, Katz and Plotkin
+    2001). Per unit circulation, the image gives the normal velocity ``K``
+    [1/m] at the section point of the solver (the three-quarter chord or
+    the quarter chord). For an unswept wing of infinite span, the equation
+    of a strip is ``(2 / (a0 c) - K) Gamma = V (alpha - alpha_L0)``, so the
+    slope is ``a0 / (1 - a0 c K / 2)`` and the zero-lift angle does not
+    change. A polar that holds the ground height replaces this lift. It
+    does not add to it.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lifting-line lattice.
+    strips : numpy.ndarray
+        Independent strip indices.
+    ground : GroundPlane or None
+        Ground plane of the case.
+    with_images : numpy.ndarray
+        True for the strips whose polar holds the ground height.
+
+    Returns
+    -------
+    numpy.ndarray
+        Lift slopes of the strip sections [1/rad].
+    """
+    a_sec = np.maximum(lattice.a0[strips], 1e-6)
+    on = np.flatnonzero(with_images)
+    if ground is None or not on.size:
+        return a_sec
+    s = np.asarray(strips)[on]
+    chord = lattice.chord[s]
+    # Direction cosines of the ground normal along the chord and the normal of the strip.
+    along, across = lattice.chord_dir[s] @ ground.normal, lattice.normal[s] @ ground.normal
+    # Chordwise and normal distances from the image vortex to the section point [m].
+    distance = 2.0 * ground.height(lattice.qc_mid[s]) / (along**2 + across**2)
+    rx = 0.5 * chord * _llt_weissinger_mask(lattice)[s] + distance * along
+    rz = distance * across
+    k = rx / (2.0 * np.pi * (rx * rx + rz * rz))
+    a_sec[on] /= 1.0 - 0.5 * a_sec[on] * chord * k
+    return a_sec
+
+
 def _strip_span_axes(lattice: VortexLattice, strips: np.ndarray) -> np.ndarray:
     """Return the unit span axis ``n x c`` [-] of each strip, shape (n_strips, 3).
 
@@ -3031,7 +3084,7 @@ def _solve_condition(
         else:
             alpha0_ta = _thin_airfoil_zero_lift(lattice, aircraft, strips, alpha0, alpha0_clean, ground, uses_height)
     else:
-        a_sec = np.maximum(lattice.a0[strips], 1e-6)
+        a_sec = _llt_section_slopes(lattice, strips, ground, uses_height)
         alpha0 = lattice.alpha_L0[strips].astype(float)
         # The strip airfoil of the lifting line already has the Glauert flap shift.
         alpha0_ta = alpha0.copy()

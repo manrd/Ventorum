@@ -27,7 +27,7 @@ out = sweep.run_sweep(heights=[0.4, 0.6, 1.0], alphas_deg=[2.0, 4.0, 6.0], phis_
 deriv = out.compute_stability_derivatives()
 ```
 
-`run_sweep` accepts `V_inf`, `rho`, `ref_point`, `height_ref`, `compute_strike_limit` and `progress`. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). Plot helpers (`plot_height_sweep`, `plot_roll_effect`, `plot_pitch_stability`, `plot_ground_effect_matrix`) draw the grids.
+`run_sweep` accepts `V_inf`, `rho`, `ref_point`, `height_ref`, `compute_strike_limit` and `progress`. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). With a lifting line, `warnings` rates `Cm_h`, `x_h` and the margin UNRELIABLE: use the vortex lattice (see [Lifting lines: the missing shift of the lift](../theory/ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)). Plot helpers (`plot_height_sweep`, `plot_roll_effect`, `plot_pitch_stability`, `plot_ground_effect_matrix`) draw the grids.
 
 Read `deriv["note"]` for the grid summary at the bank nearest zero.
 The counts cannot identify the signs at a particular trim. At verified

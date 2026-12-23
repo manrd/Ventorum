@@ -11,7 +11,7 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 - Read `res.totals` for the same integrated results as `res.solver_result.totals`. This read-only property gives `Cl` and `Cn` in body axes. The fields `res.Cl` and `res.Cn` use stability axes.
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
 - The validity check and the trust score divide the smallest clearance by the largest physical chord. The result stores this ratio in `h_min_over_c`. The ratio `h_over_c` uses the specified height and the reference chord. A change to the reference chord does not change the clearance limit.
-- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`).
+- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). With a lifting line, `warnings` rates `Cm_h`, `x_h` and the margin UNRELIABLE: use the vortex lattice (see [Lifting lines: the missing shift of the lift](../theory/ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
 
 The `note` summarises the grid at the bank angle nearest zero. That angle
 can be nonzero. The counts can include different points for each sign.
@@ -138,6 +138,19 @@ include them.
 To add the 2D thickness and viscous effects of the gap to the lattice, use the
 [viscous coupling](../theory/viscous_alpha_correction.md) with section polars at
 the strip height. Its warning near the ground gives the limit of that method.
+
+The coupling with the lifting line (`solve_viscous(..., model="llt")`) also reads
+such polars, from h_min/c = 1. Each coupling counts the 2D ground effect once:
+the polar replaces the 2D ground effect that the wing model already has. With a
+free-air polar, the wing model gives the ground effect alone. For the equations
+and the measured lift increments, see
+[Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
+
+Use a polar of a ground height only with a coupling. When the sections of a wing
+have such a polar (for example from `PolarTable.at(..., h_over_c=...)`), the
+nonlinear lifting line counts the 2D ground effect twice and gives no warning.
+The vortex lattice and the linear lifting line have the same error, because they
+take the lift slope from the polar.
 
 ### Rating of a thick wing at low lift
 

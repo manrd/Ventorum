@@ -56,6 +56,7 @@ from ventorum.core.error_bars import (
     LayerContribution,
     _case_metadata,
 )
+from ventorum.core.trust import _height_moment_names, _lifting_line_height_note
 
 #: Flow inputs with an uncertainty, in output order of the shares.
 FLOW_INPUTS = ("alpha", "beta", "phi", "V_inf", "rho", "h")
@@ -623,6 +624,14 @@ def input_error_bars(
         f"First-order propagation u_c^2 = J U J^T with {uniform_method} gradients; "
         f"coverage factor k = {cover:g}.",
     ]
+    # A lifting line gives no reliable change of the moment with the height.
+    rated = _height_moment_names(axes, float(cond.beta)) if "h" in flow else ()
+    height_note = _lifting_line_height_note(
+        str(base_res.solver_type), f"the share of h in the {' and '.join(f'{name} bar' for name in rated)}")
+    if rated and height_note is not None:
+        notes.append(height_note)
+        for name in rated:
+            bars[name].notes.append(height_note)
     return ErrorBarResult(
         bars=bars,
         axes=axes,

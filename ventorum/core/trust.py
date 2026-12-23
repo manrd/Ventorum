@@ -3251,6 +3251,76 @@ def stepped_trust_note(info: dict) -> str:
     )
 
 
+#: First words of a note that rates single quantities of a result, and not the result.
+_QUANTITY_RATING_START = "Trust rating UNRELIABLE for"
+
+#: Quantities of the height stability that use the change of Cm with the height.
+_HEIGHT_QUANTITIES = "x_h, the Irodov margin and Cm_h (in the wind axes with sideslip also Cl_h)"
+
+
+def _lifting_line_height_note(solver: str, quantities: str = _HEIGHT_QUANTITIES) -> str | None:
+    """Return the rating of the height stability of a numerical lifting line.
+
+    A numerical lifting line keeps the lift of each section at its quarter
+    chord (W. F. Phillips and D. O. Snyder, Journal of Aircraft 37(4), 2000,
+    pp. 662-670). Near the ground, the lift of a wing moves aft. The change
+    of the moment with the height does not include this shift, so each
+    result that uses this change is unreliable. The rule applies at every
+    height, and also to a wing with a tail: the tail moves the height
+    centre, but the shift of the lift on each surface is still missing. The
+    trust of the loads does not use the rule.
+
+    Parameters
+    ----------
+    solver : str
+        Canonical solver name.
+    quantities : str, optional
+        Names of the quantities of the result to which the rating applies.
+
+    Returns
+    -------
+    str or None
+        The note with the rating and its reason. None when *solver* is not a
+        numerical lifting line.
+    """
+    if solver not in ("linear", "nonlinear"):
+        return None
+    return (
+        f"{_QUANTITY_RATING_START} {quantities}: a lifting line keeps the lift of each section at its quarter "
+        "chord. Near the ground, the lift of a wing moves aft. This shift is missing at every height, so the Irodov "
+        "margin is usually too large (not on the safe side). A tail moves the height centre, but the shift on each "
+        "surface is still missing. The ratings of CL and CDi do not change. Use the vortex lattice ('vlm')."
+    )
+
+
+def _quantity_rating_notes(notes: Sequence[str]) -> list[str]:
+    """Return the notes that rate single quantities of a result UNRELIABLE.
+
+    A printed table shows the values without the notes of the result. It must
+    give these ratings, because a user can keep only the table.
+    """
+    return [str(note) for note in notes if str(note).startswith(_QUANTITY_RATING_START)]
+
+
+def _height_moment_names(axes: str, beta: float) -> tuple[str, ...]:
+    """Return the moment coefficients that hold the body-axis Cm.
+
+    Parameters
+    ----------
+    axes : str
+        Axes of the moments: ``"body"``, ``"stability"`` or ``"wind"``.
+    beta : float
+        Sideslip angle [rad].
+
+    Returns
+    -------
+    tuple of str
+        ``("Cm",)``, or ``("Cl", "Cm")`` in the wind axes with sideslip,
+        where the turn about the z axis mixes the two.
+    """
+    return ("Cl", "Cm") if axes == "wind" and beta != 0.0 else ("Cm",)
+
+
 def fourier_convergence_notes(surface: LiftingSurface | None, AR: float, n_terms: int) -> list[str]:
     """Return the notes and warnings of the Fourier lifting line.
 

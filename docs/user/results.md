@@ -92,6 +92,11 @@ the lower skin can be closer to the ground than the trailing edge.
 At the drag limit the heuristic CDi and L/D bands use a score of zero.
 The CL band keeps the overall score.
 
+The height derivative of `Cm`, the height centre `x_h` and the Irodov margin
+of a lifting line have the rating UNRELIABLE. The notes of the result give
+this rating. The overall rating and `drag_rating` do not include it. See
+[Height stability of the lifting lines](../theory/trust_score.md#height-stability-of-the-lifting-lines).
+
 For `time_response`, `free_flight`, their batch variants and `indicial_response`, trust applies the steady section-stall limits to the worst stored load state and names its time (before step normalisation for indicial results).
 
 - Predicted error: for the lifting line, the vortex lattice and the 3D panel method, the rating comes from a calibrated error model. It predicts the error `E` of the result (the largest of the relative CL error, half the relative CDi error and the centre-of-pressure shift in reference chords) from the aspect ratio, the sweep, the taper, the panel counts, the ground clearance and the control deflections. The rating is the band of `k * E` (`k` is a calibrated safety factor): HIGH below 2 %, MODERATE below 5 %, LOW below 15 %, UNRELIABLE from 15 %. The factor `error_model` of the trust score gives its share. When `k * E` is 2 % or more, a warning gives the value and a recommendation names the input that controls it. The lifting line has a model error that falls only slowly with the aspect ratio, so most lifting-line results are rated LOW or below; use the vortex lattice for a smaller error. See [Trust score and error bars](../theory/trust_score).
@@ -151,6 +156,8 @@ Each `bars.bars[name]` holds the production value, the interval `[value - k u_c,
 `ventorum.gradients` uses the discrete adjoint for the VLM and the linear and nonlinear lifting lines. It supports linear or tabulated airfoils, control deflections and body rates. For the Fourier solver, central differences of the production solve give the flow-input gradients. The Fourier solver does not accept section inputs. Section inputs are also unavailable on tabulated airfoils because the table sets the section properties.
 
 A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
+
+With a lifting line in ground effect, the share of an `h` uncertainty in the bar of `Cm` has the rating UNRELIABLE. The notes of the result and of the bar say so, and `bars.summary()` gives the note below the table.
 
 The two layers can use different panel counts and spacings, including surface overrides. The physical surfaces, references, condition, axes and solver must agree. Non-finite input shares become `null` in JSON.
 

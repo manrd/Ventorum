@@ -85,6 +85,11 @@ direction = vt.gradient_vjp(
 print(f"d(sum of strip forces)/dalpha = {direction['alpha']}")
 ```
 
+With a lifting line in ground effect, the derivative of `"Cm"` with respect to `"h"`
+has the rating UNRELIABLE, because the solver does not model the shift of the lift
+with the height. `gradients` states the rating in `notes`, and `gradient_vjp` gives a
+`RuntimeWarning`. Use the vortex lattice for this derivative.
+
 ## Planform parameters
 
 `wrt="planform"` gives gradients with respect to the planform parameters of
@@ -380,7 +385,7 @@ in free air with such a table or source. In ground effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
 normal rotates with `alpha` and its offset moves with the reference point, so
-the VLM strip section images and the polar read height of the vortex lattice
+the strip section images and the polar read height of the vortex lattice
 and the lifting line change with those inputs, and that dependence is frozen in
 this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
 ground normal rotates with `beta` and `"beta"` is refused too.

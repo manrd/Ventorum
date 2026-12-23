@@ -78,6 +78,7 @@ from ventorum.sensitivity.adjoint import (
     _backend_notes,
     _backward_error,
     _gradient_device,
+    _height_notes,
     _pack_jacobian,
     _production_values,
     _refuse_asymmetric_seed,
@@ -300,6 +301,7 @@ def viscous_gradients(
         decambering, int(max_iter), float(tol), float(relaxation),
     )
     jacobian, notes = _viscous_pass(prep, state, wrt, outputs)
+    notes.extend(_height_notes(prep, outputs, wrt))
     return GradientResult(
         values=_viscous_values(prep, outputs),
         jacobian=jacobian,
@@ -355,12 +357,12 @@ def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ..
     beta when the bank angle is not zero, and its offset moves with the moment
     reference point. A polar that reads the height (a polar table with a height
     axis, or a live polar source with ground effect) gives more than the polar
-    itself: the VLM strip section lines add the section ground images to
-    ``a_sec``, ``alpha0`` and ``alpha0_ta``, and the polar read height of both
-    models depends on the ground plane. The V1 adjoint freezes that dependence
-    in this stage, so the gradient with respect to alpha, reference or (with a
-    nonzero bank) beta would miss it. At zero bank the ground normal does not
-    depend on beta, so beta stays available.
+    itself: the strip sections of both models have ground images (in
+    ``a_sec``, and on the lattice also in ``alpha0`` and ``alpha0_ta``), and
+    the polar read height depends on the ground plane. The V1 adjoint freezes
+    that dependence in this stage, so the gradient with respect to alpha,
+    reference or (with a nonzero bank) beta would miss it. At zero bank the
+    ground normal does not depend on beta, so beta stays available.
     """
     if condition.h is None:
         return
@@ -378,8 +380,8 @@ def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ..
         f"The V1 adjoint does not support the input(s) {names} in ground effect when the "
         "section polars read the height (a polar table with a height axis or a live polar "
         "source with ground effect). The ground plane rotates with alpha and its offset moves "
-        "with the moment reference point, so the strip section images (VLM) and the polar read "
-        "height (VLM and lifting line) depend on those inputs.")
+        "with the moment reference point, so the strip section images and the polar read height "
+        "depend on those inputs.")
     if banked:
         message += (
             " The bank angle is not zero, so the ground normal also rotates with beta and the "
@@ -1035,6 +1037,7 @@ class _SectionDifference:
         ground, _h, _notes, _wd = self.solver._case_setup(lattice, cond, st, ac.c_ref, None, rp)
         from ventorum.aero.system import freestream_direction
         from ventorum.viscous.alpha_correction import (
+            _llt_section_slopes,
             _rhs_derivative,
             _section_onset_derivative,
             _strip_span_axes,
@@ -1054,7 +1057,7 @@ class _SectionDifference:
                 else:
                     alpha0_ta = alpha0.copy()
             else:
-                a_sec = np.asarray(lattice.a0[strips], dtype=float)
+                a_sec = _llt_section_slopes(lattice, strips, ground, self.uses_height)
                 alpha0 = np.asarray(lattice.alpha_L0[strips], dtype=float)
                 alpha0_ta = alpha0.copy()
         else:

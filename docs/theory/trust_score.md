@@ -324,6 +324,35 @@ K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground
 Effect* (2000), chapters 2 to 4 (chapter range to be checked). Neither threshold guarantees accuracy
 at larger gaps.
 
+## Height stability of the lifting lines
+
+The linear and nonlinear lifting lines keep the lift of each section at its
+quarter chord. The aft shift of the lift near the ground is missing (see
+[Lifting lines: the missing shift of the lift](ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
+Each result of these solvers in ground effect that gives the height derivative
+of $C_m$, the height centre $x_h$ or the Irodov margin has a note. The note
+starts with "Trust rating UNRELIABLE for" and names the quantities. The rule
+does not depend on the height. It applies also to a wing with a tail and to the
+viscous coupling of the lifting lines.
+
+| Result | Place of the rating |
+| --- | --- |
+| `height_derivatives` | `notes` |
+| `derivative_matrix` | `notes`, and below each table of `as_table()` |
+| `GroundEffectSweepResult.compute_stability_derivatives` | `warnings` |
+| `plot_pitch_stability` | Title and legend |
+| `input_error_bars` with an uncertainty of `h` | `notes` of the result and of the bar of $C_m$, and below the table of `summary()` |
+| `gradients` of $C_m$ with respect to `h` | `notes` |
+| `gradient_vjp` with a seed for $C_m$ and the input `h` | `RuntimeWarning` |
+| Agent tools | `trust_rating` and `trust_score` (0) of the Irodov rows, and the notes |
+
+In the wind axes with sideslip, $C_l$ also holds a part of the pitching moment.
+The note then names $C_l$ too.
+
+The rule changes no coefficient. The trust score, the rating and the bands of
+$C_L$ and $C_{D_i}$ do not use it, because the height centre does not enter them.
+`ventorum.core.trust._lifting_line_height_note` gives the text.
+
 ## Saw-tooth rule
 
 The rule `numerical` adds the penalty 0.40 when the spanwise circulation of a surface has a saw-tooth: the strips alternate up and down. Such an odd-even oscillation is the mode of a near-singular system. An example is the former mean-line lattice with straight horseshoe legs (see the item *Mean-line lattice conditioning* above): on narrow strips its circulation oscillated at the wing tips, and the totals were wrong.

@@ -246,6 +246,9 @@ a minor version can change a public interface.
   the measured lift coefficients at which the section thickness changes the
   lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
   lattice and the 3D panel method.
+- The ground-effect page says that a section polar of a ground height needs a
+  viscous coupling. Without a coupling, the numerical lifting lines and the
+  vortex lattice count the 2D ground effect twice.
 
 ### Added
 
@@ -652,6 +655,21 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The linear and nonlinear lifting lines rate their height derivative of `Cm`,
+  their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
+  with and without a tail and under the viscous coupling. These solvers keep the
+  lift of each section at its quarter chord, so the aft shift of the lift near
+  the ground is missing. The margin of a flat, unswept wing alone is zero or a
+  very small number, where the vortex lattice gives a negative margin, so the
+  result was on the unsafe side without a note above h_min/c 2. The note is in
+  the results of `height_derivatives`, `derivative_matrix`,
+  `compute_stability_derivatives`, `input_error_bars` and `gradients`, below the
+  printed tables of the derivative matrix (`as_table()`) and of the error bars
+  (`summary()`), in the plot of the pitch stability and in the agent tools;
+  `gradient_vjp` gives a `RuntimeWarning`. In `ventorum_ground_effect`, each
+  Irodov row of a lifting line has `trust_rating` `"UNRELIABLE"` and
+  `trust_score` 0. No coefficient, margin or rating of CL and CDi changes, and
+  the vortex-lattice results do not change.
 - The trust score lowers the rating of a thick main wing near the ground at low
   lift. The rule applies to the vortex lattice and to the 3D panel method:
   steady solves, sweeps, batches, GPU solves, unsteady runs and the viscous
@@ -688,6 +706,18 @@ a minor version can change a public interface.
   the strip height gets its own text: the polars include 2D thickness and
   viscous effects, and the three-dimensional viscous flow in the gap is not
   modelled. Loads, trust scores and ratings do not change.
+- The viscous coupling of the lifting line (`solve_viscous(..., model="llt")`)
+  with section polars at the ground height counts the 2D ground effect once.
+  Before, the image of the bound vortex gave this effect in the wing model,
+  and the polar gave it again. The section relation of a strip with such a
+  polar now holds the bound vortex and its image, as in the vortex-lattice
+  coupling. The results change near the ground for polar tables with a height
+  axis and for sources with ground support. Example with an ideal flat-plate
+  polar (AR 8, 4 deg, h_min/c 1): the lift increment is 10.28 % of the
+  free-air CL (before: 13.97 %), and the inviscid lifting line gives 10.46 %.
+  The gradient with respect to the height (`coupling="v1"`) uses the same
+  relation. Free-air polars, free-air conditions and the vortex-lattice
+  coupling give the same results, to the last bit.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -1097,7 +1127,8 @@ a minor version can change a public interface.
   the lift increment compared with the vortex lattice. The measurement shows
   that the linear solver agrees with the lattice and that the nonlinear
   solver gives a larger increment. The note now gives the measured
-  difference of each solver. It also says that a lifting line keeps the
+  difference of each solver for sections without camber. With camber, the
+  difference can be larger. The note also says that a lifting line keeps the
   section lift at the quarter chord. Use the vortex lattice for the pitching
   moment near the ground. Only the text changes.
 - The inviscid 2D solve checks the LU factors of its influence matrix

@@ -142,6 +142,17 @@ On the half mesh of a tapered NACA 0012 wing with 396 unknowns (alpha 4 deg, V_i
 For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi and Cm by less than 1e-6 relative on small lattices (128 panels of the vortex lattice, 32 strips of the linear and nonlinear lifting lines, one angle of 4 deg) and by less than 1e-6 relative on larger lattices (1280 panels, 160 strips, one angle and a sweep of 8 angles from -2 to 12 deg), in free air and in ground effect with the reference point at h = 2.0 m. A difference is relative to the largest value of the coefficient in the case: a coefficient near zero can differ more relative to its own value (measured with `validation/gpu_float32_difference.py`; the exact values depend on the GPU).
 <!-- float32-difference:end -->
 
+<!-- v1-line-ground-polar:start -->
+| h_min/c | Lattice | Lattice, coupled | Line, 3/4 chord | Line, 3/4 chord, coupled | Line, 1/4 chord | Line, 1/4 chord, coupled |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.15 | 10.30 | 10.46 | 10.28 | 5.50 | 10.42 |
+| 1.25 | 7.83 | 7.96 | 7.97 | 7.96 | 4.89 | 8.14 |
+| 1.5 | 6.30 | 6.41 | 6.38 | 6.43 | 4.32 | 6.62 |
+| 2 | 4.40 | 4.48 | 4.44 | 4.50 | 3.39 | 4.70 |
+
+The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
+<!-- v1-line-ground-polar:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -195,5 +206,21 @@ The limit of the lift coefficient falls with the height. It is zero when the mea
 | 1.5 | -0.11 to +0.12 | +0.07 to +3.58 |
 | 2 | -0.08 to +0.07 | +0.04 to +2.45 |
 
-The table gives the range over unswept wings at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
+The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
+
+<!-- lifting-line-irodov:start -->
+| Wing | h_min/c | Vortex lattice | Linear solver | Nonlinear solver |
+| --- | ---: | ---: | ---: | ---: |
+| Straight wing | 1.2 | -0.093 | 0.000 | 0.000 |
+| Straight wing | 1.6 | -0.076 | 0.000 | 0.000 |
+| Straight wing | 2.5 | -0.050 | 0.000 | 0.000 |
+| Swept wing | 1.2 | -0.040 | 0.031 | 0.033 |
+| Swept wing | 1.6 | -0.010 | 0.038 | 0.040 |
+| Swept wing | 2.5 | 0.013 | 0.034 | 0.035 |
+| Straight wing with a tail | 1.2 | -0.726 | -0.636 | -0.487 |
+| Straight wing with a tail | 1.6 | -0.800 | -0.737 | -0.583 |
+| Straight wing with a tail | 2.5 | -0.806 | -0.768 | -0.632 |
+
+The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.24 larger than the margin of the lattice.
+<!-- lifting-line-irodov:end -->
