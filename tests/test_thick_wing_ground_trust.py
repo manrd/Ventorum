@@ -509,6 +509,8 @@ def test_the_ground_rules_of_the_coupling_equal_an_evaluation_with_the_polars(ex
         got = tr._coupled_ground_trust(base, 0.2, thick, flags, 0.2, 0.005, None)
         # The note of the coupling adds the text on the free-air polars.
         expected.warnings = [w + FREE_POLAR_TEXT if LABEL in w else w for w in expected.warnings]
+        # The same order gives the same float sum of the penalties in each Python version.
+        assert list(got.factors) == list(expected.factors)
         assert got.to_dict() == expected.to_dict()
         assert got.uncertainty_CL == expected.uncertainty_CL
         assert got.rating == ("LOW" if rating == "MODERATE" and _notes(got) else rating)

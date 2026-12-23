@@ -1238,6 +1238,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The trust of an unsteady run with ground polars adds its penalties in the
+  order of the steady rating. Before, the sum could differ in the last bit in
+  Python 3.11, and a reported uncertainty could change by one unit in its
+  fourth digit.
 - The load of a slender body in the field of a tail plane is steady if the
   body ends in a horizontal edge (a flat tail) or in a thin section and the
   tail plane is close to this end. Before, the vortex around the body passed

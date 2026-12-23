@@ -4382,9 +4382,12 @@ def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict |
         The changed copy.
     """
     thick = _thick_wing.outcome("viscous_vlm", h_over_c, thick_wing)
-    factors = {name: value for name, value in trust.factors.items() if name != "thick_wing_ground"}
+    # Keep the place of the penalty: the order of a float sum changes its last bit (Python 3.11).
+    factors = dict(trust.factors)
     if thick is not None:
         factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
+    else:
+        factors.pop("thick_wing_ground", None)
     warnings = []
     for text in trust.warnings:
         if text.startswith(("Strong ground effect", "Extreme ground proximity")):
