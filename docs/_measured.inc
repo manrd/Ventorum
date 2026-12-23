@@ -142,6 +142,17 @@ On the half mesh of a tapered NACA 0012 wing with 396 unknowns (alpha 4 deg, V_i
 For a tapered wing with a tail, the float32 results of the GPU and the float64 results of the CPU differ in CL, CDi and Cm by less than 1e-6 relative on small lattices (128 panels of the vortex lattice, 32 strips of the linear and nonlinear lifting lines, one angle of 4 deg) and by less than 1e-6 relative on larger lattices (1280 panels, 160 strips, one angle and a sweep of 8 angles from -2 to 12 deg), in free air and in ground effect with the reference point at h = 2.0 m. A difference is relative to the largest value of the coefficient in the case: a coefficient near zero can differ more relative to its own value (measured with `validation/gpu_float32_difference.py`; the exact values depend on the GPU).
 <!-- float32-difference:end -->
 
+<!-- v1-line-ground-polar:start -->
+| h_min/c | Lattice | Lattice, coupled | Line, 3/4 chord | Line, 3/4 chord, coupled | Line, 1/4 chord | Line, 1/4 chord, coupled |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.15 | 10.30 | 10.46 | 10.28 | 5.50 | 10.42 |
+| 1.25 | 7.83 | 7.96 | 7.97 | 7.96 | 4.89 | 8.14 |
+| 1.5 | 6.30 | 6.41 | 6.38 | 6.43 | 4.32 | 6.62 |
+| 2 | 4.40 | 4.48 | 4.44 | 4.50 | 3.39 | 4.70 |
+
+The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
+<!-- v1-line-ground-polar:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

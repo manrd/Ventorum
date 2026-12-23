@@ -380,7 +380,7 @@ in free air with such a table or source. In ground effect a height-reading polar
 (a polar table with a height axis, or a ground-capable live polar source) also
 refuses `"alpha"` and `"reference"` with `GradientScopeError`: the ground-plane
 normal rotates with `alpha` and its offset moves with the reference point, so
-the VLM strip section images and the polar read height of the vortex lattice
+the strip section images and the polar read height of the vortex lattice
 and the lifting line change with those inputs, and that dependence is frozen in
 this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
 ground normal rotates with `beta` and `"beta"` is refused too.
