@@ -248,6 +248,17 @@ The table gives the difference of the circulation from the exact value, at the m
 The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
 
+<!-- lifting-line-ground-polar:start -->
+| h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |
+| ---: | ---: | ---: | ---: |
+| 1 | 10.46 | 10.33 | 14.02 |
+| 1.25 | 7.97 | 8.02 | 10.09 |
+| 1.5 | 6.38 | 6.48 | 7.74 |
+| 2 | 4.44 | 4.55 | 5.07 |
+
+The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of aspect ratio 8 at 4 deg. The section is an ideal flat plate. In all 36 cases (aspect ratios 4, 8 and 16 at 2, 4 and 8 deg), the increment with the ground polar differs from that with the free-air polar by -0.38 % to +0.50 %. Without the removal, the difference is up to +4.95 %. At mid-span of a very long wing, the lift differs from that of the plate by +0.04 %. Without the removal, the difference is +4.15 %.
+<!-- lifting-line-ground-polar:end -->
+
 <!-- lifting-line-irodov:start -->
 | Wing | h_min/c | Vortex lattice | Linear solver | Nonlinear solver |
 | --- | ---: | ---: | ---: | ---: |

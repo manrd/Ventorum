@@ -246,12 +246,25 @@ a minor version can change a public interface.
   the measured lift coefficients at which the section thickness changes the
   lift by 5 %. `validation/thick_wing_ground.py` measures them with the vortex
   lattice and the 3D panel method.
-- The ground-effect page says that a section polar of a ground height needs a
-  viscous coupling. Without a coupling, the numerical lifting lines and the
-  vortex lattice count the 2D ground effect twice.
+- The ground-effect page says how each solver treats a section polar of a ground
+  height, with and without a viscous coupling.
 
 ### Added
 
+- `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
+  `PolarTable.at` and the live 2D solver source set it, and copies, blends,
+  control deflections and the JSON files keep it. None is free air. A section
+  polar of a ground height holds the 2D ground effect, and the ground images of
+  a wing hold it too. Without a viscous coupling:
+  - The nonlinear lifting line removes the image velocity of the polar from its
+    section relation, so it counts the 2D ground effect once. This changes its
+    lift near the ground with such polars only.
+    `validation/nonlinear_line_speed.py` measures it with the polar of an ideal
+    flat plate, and the lifting-line page gives the table.
+  - The vortex lattice and the linear lifting line count it twice, as before.
+  - Each of these solvers gives a warning in ground effect that names the number
+    of such strips and the alternatives: free-air section polars, or the
+    viscous coupling with a polar table that has a height axis.
 - The key `trust_rating` in each `irodov` dictionary: the results of
   `height_derivatives` and `derivative_matrix`, and the agent tools
   `ventorum_ground_effect`, `ventorum_stability_derivatives` and

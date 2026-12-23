@@ -66,6 +66,7 @@ from ventorum.solvers.core import (
     linear_llt_from_tensor,
     llt_batch_chunk_size,
     llt_velocity_tensors,
+    remove_polar_images,
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
@@ -153,8 +154,9 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             if low_memory:
                 Vt = _llt_velocity_blocks(lattice, umap, np.asarray(wake_dir, dtype=float), ground)
             else:
-                Vt = llt_velocity_tensors(lattice, umap, np.asarray(wake_dir, dtype=float)[None, :],
-                                          [ground])[0]
+                Vt, = remove_polar_images(
+                    llt_velocity_tensors(lattice, umap, np.asarray(wake_dir, dtype=float)[None, :], [ground]),
+                    lattice, umap, [ground])
         kw = dict(
             use_symmetry=use_sym,
             max_iterations=int(settings.max_iterations),
@@ -241,7 +243,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     g_prev = sol[0] if sol[2].converged else None
                     out.append(sol)
             else:
-                Vts = llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1])
+                Vts = remove_polar_images(llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1]),
+                                          lattice, umaps[0], grounds[k0:k1])
                 for j, k in enumerate(range(k0, k1)):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=Vts[j],
@@ -447,7 +450,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             influence = _llt_velocity_blocks(lat, umap, np.asarray(wd, dtype=float), ground)
             g = _linear_llt_from_blocks(influence, lat, condition, umap, ref_point)
         else:
-            Vt = llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground])[0]
+            Vt, = remove_polar_images(llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground]),
+                                      lat, umap, [ground])
             g = linear_llt_from_tensor(lat, condition, umap, Vt, ref_point)
         return g[umap.panel_column]
 

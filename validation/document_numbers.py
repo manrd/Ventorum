@@ -782,6 +782,35 @@ def _lifting_line_long_wing() -> str:
     )
 
 
+def _lifting_line_ground_polar() -> str:
+    """Return the lift increments of the nonlinear lifting line with an ideal ground polar in its sections (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    def listed(values) -> str:
+        *first, last = (f"{value:g}" for value in values)
+        return f"{', '.join(first)} and {last}"
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        rows = measurement.ground_polar_rows()
+        once, twice = (measurement.ground_polar_long_wing(name) for name in ("ground", "twice"))
+    finally:
+        vt.gpu.set_device(previous)
+    errors, former = ([row[name] - row["free"] for row in rows] for name in ("ground", "twice"))
+    ar, alpha_deg = measurement.GROUND_POLAR_TABLE
+    return (
+        f"{measurement.ground_polar_table(rows)}\n\n"
+        f"The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of "
+        f"aspect ratio {ar:g} at {alpha_deg:g} deg. The section is an ideal flat plate. In all {len(rows)} cases (aspect "
+        f"ratios {listed(measurement.ground_script.AR_VALUES)} at {listed(measurement.ground_script.ALPHA_VALUES_DEG)} "
+        "deg), the increment with the ground polar differs from that with the free-air "
+        f"polar by {min(errors):+.2f} % to {max(errors):+.2f} %. Without the removal, the difference is up to "
+        f"{max(former):+.2f} %. At mid-span of a very long wing, the lift differs from that of the plate by {once:+.2f} %. "
+        f"Without the removal, the difference is {twice:+.2f} %."
+    )
+
+
 def _v1_line_ground_polar() -> str:
     """Return the lift increments of the coupled models with an ideal ground polar (Markdown)."""
     from validation import v1_line_ground_polar as measurement
@@ -862,6 +891,7 @@ def measurements() -> dict[str, str]:
         "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }
 

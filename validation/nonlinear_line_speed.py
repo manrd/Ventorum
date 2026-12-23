@@ -47,6 +47,13 @@ ground, ground_camber
     turned by the zero-lift angle. The difference from a lattice on the mean
     line of the section has no limit: one vortex per strip puts the lift of
     the camber at the quarter chord.
+ground_polar
+    Wing sections with the polar of an ideal flat plate at the ground height
+    (``validation/v1_line_ground_polar.py``). This polar holds the 2D ground
+    effect, and the solver must count it once. The lift increment near the
+    ground is compared with that of the free-air polar of the plate, in per
+    cent of the free-air CL. The lift at mid-span of a very long wing is
+    compared with the lift of the plate at that height.
 sweep_effect
     Rolling moment due to yaw per unit lift, ``d(Cl_psi)/d(CL)``, of
     untapered wings of aspect ratio 5.16. The value with 45 deg of sweep
@@ -77,6 +84,7 @@ import numpy as np
 
 import ventorum as vt
 from validation import lifting_line_ground as ground_script
+from validation import v1_line_ground_polar as plate_script
 from ventorum.aero import section_speed
 from ventorum.aero.system import freestream_direction
 from ventorum.solvers import core
@@ -94,6 +102,10 @@ LINEAR_LIMIT = 1.0e-12
 DERIVATIVE_LIMIT = 1.0e-6
 #: Limits of the lift increment minus that of the lattice [% of CL], without and with camber.
 GROUND_LIMITS, GROUND_CAMBER_LIMITS = (-0.15, 0.45), (-0.1, 0.7)
+#: Limits with a ground polar: difference of the lift increment [% of CL], and error of the lift of a long wing [%].
+GROUND_POLAR_LIMIT, GROUND_POLAR_LONG_LIMIT = 0.6, 0.15
+#: Case of the table of the ground polars: aspect ratio [-] and angle of attack [deg].
+GROUND_POLAR_TABLE = (8.0, 4.0)
 #: Interval of the effect of 45 deg of sweep on the roll due to yaw [1/deg].
 SWEEP_EFFECT, SWEEP_EFFECT_WIDTH = 0.0043, 0.0002
 #: Largest change of CL [%] from the former relation: (angle of attack [deg], without camber, with camber).
@@ -442,6 +454,84 @@ def ground_camber() -> list[Row]:
                        line, None)]
 
 
+def plate_sections(height: float) -> dict[str, vt.TabulatedAirfoil]:
+    """Return the polars of the ideal flat plate for the wing sections.
+
+    ``free`` is the polar of free air and ``ground`` that of *height* [chord].
+    ``twice`` has the data of ``ground`` without the height, so the solver
+    counts the 2D ground effect twice.
+    """
+    alpha = np.radians(plate_script.POLAR_ANGLES_DEG)
+    free = _polar("plate, free air", plate_script.POLAR_ANGLES_DEG,
+                  np.array([plate_script.plate_lift(angle) for angle in alpha]))
+    table = plate_script.plate_polar((0.95 * height, height, 1.05 * height))
+    near = table.at(Re=1.0e6, flap_deg=0.0, h_over_c=height)
+    twice = near.clone()
+    twice.h_over_c = None
+    return {"free": free, "ground": near, "twice": twice}
+
+
+def ground_polar_rows(ar_values: tuple[float, ...] = ground_script.AR_VALUES,
+                      alphas_deg: tuple[float, ...] = ground_script.ALPHA_VALUES_DEG,
+                      gaps: tuple[float, ...] = ground_script.GAP_RATIOS, **settings) -> list[dict]:
+    """Return the ground lift increments [% of the free-air CL] with the sections of :func:`plate_sections`.
+
+    Each row has the keys ``ar``, ``alpha_deg`` and ``gap`` (smallest
+    clearance over the chord) and one increment for each section.
+    """
+    rows = []
+    for ar, alpha_deg, gap in itertools.product(ar_values, alphas_deg, gaps):
+        # The trailing edge is 0.75 m aft of the quarter-chord line, and the chord is 1 m.
+        h = gap * (1.0 + ground_script._MARGIN) + 0.75 * math.sin(math.radians(alpha_deg))
+        sections = plate_sections(h)
+        mesh = {"n_panels": plate_script.MESH[0], **settings}
+        free = _solve(ground_script.make_aircraft(ar, 1.0, sections["free"]), alpha_deg, **mesh).totals.CL
+        rows.append({"ar": ar, "alpha_deg": alpha_deg, "gap": gap, **{
+            name: 100.0 * (_solve(ground_script.make_aircraft(ar, 1.0, section), alpha_deg, h=h, **mesh).totals.CL
+                           / free - 1.0) for name, section in sections.items()}})
+    return rows
+
+
+def ground_polar_table(rows: list[dict]) -> str:
+    """Return the increments of the case :data:`GROUND_POLAR_TABLE` as a Markdown table."""
+    lines = ["| h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |",
+             "| ---: | ---: | ---: | ---: |"]
+    lines += [f"| {row['gap']:g} | {row['free']:.2f} | {row['ground']:.2f} | {row['twice']:.2f} |"
+              for row in rows if (row["ar"], row["alpha_deg"]) == GROUND_POLAR_TABLE]
+    return "\n".join(lines)
+
+
+def ground_polar_long_wing(section: str = "ground", section_point: str = "weissinger", alpha_deg: float = 4.0) -> float:
+    """Return the error [%] of the mid-span lift of a very long wing with a polar of :func:`plate_sections`.
+
+    The strip there has no induced angle, so its lift is that of the plate
+    at the height of the wing. The smallest clearance is one chord.
+    """
+    alpha = math.radians(alpha_deg)
+    h = 1.0 + ground_script._MARGIN + 0.75 * math.sin(alpha)
+    aircraft = ground_script.make_aircraft(200.0, 1.0, plate_sections(h)[section])
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=alpha, h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        strips = vt.analyze(aircraft, condition, vt.LLTSettings(
+            solver_type="nonlinear", n_panels=40, spacing="uniform", section_point=section_point,
+            tolerance=1.0e-10)).spanwise[0]
+    lift = float(strips.Cl[np.argmin(np.abs(strips.y))])
+    return 100.0 * (lift / plate_script.plate_lift(alpha, h) - 1.0)
+
+
+def ground_polar() -> list[Row]:
+    """Compare the lift with a section polar of the ground height with the free-air polar and with the plate."""
+    rows = ground_polar_rows()
+    errors = [row["ground"] - row["free"] for row in rows]
+    long_wing = ground_polar_long_wing()
+    return [Row(f"Ground lift increment, ground polar minus free-air polar, {len(rows)} cases [% of CL]",
+                f"{min(errors):+.2f} to {max(errors):+.2f}", f"{GROUND_POLAR_LIMIT:g}",
+                max(map(abs, errors)) <= GROUND_POLAR_LIMIT),
+            Row("Lift of a very long wing with the ground polar [%]", f"{long_wing:+.2f}",
+                f"{GROUND_POLAR_LONG_LIMIT:g}", abs(long_wing) <= GROUND_POLAR_LONG_LIMIT)]
+
+
 # --------------------------------------------------------------------------------------- sweep and sideslip
 def roll_due_to_yaw(sweep_deg: float, solver: str = "nonlinear", ar: float = 5.16) -> float:
     """Return ``d(Cl_psi)/d(CL)`` [1/deg] of an untapered wing at 3 deg, from a solve at 5 deg of sideslip.
@@ -571,7 +661,8 @@ def convergence() -> list[Row]:
 #: Checks of the script, in the order of the report.
 CHECKS = {
     "long_wings": long_wings, "linear_section": linear_section, "derivatives": derivatives, "ground": ground,
-    "ground_camber": ground_camber, "sweep_effect": sweep_effect, "former": former, "convergence": convergence,
+    "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect, "former": former,
+    "convergence": convergence,
 }
 
 

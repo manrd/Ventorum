@@ -25,6 +25,7 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
+from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG, polar_ground_heights
 from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -166,6 +167,28 @@ def _lifting_line_ground_note(solver: str, clearance: float) -> str:
     return (f"Lifting line in ground effect at h_min/c = {clearance:.2f}: one horseshoe per strip keeps the section "
             "lift at the quarter chord and does not follow the chordwise variation of the image flow. Use the VLM "
             f"for the pitching moment near the ground.{claim}")
+
+
+def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
+    """Return the note about section polars of a ground height for a case in ground effect.
+
+    Such a polar holds the 2D ground effect of the section, and the ground
+    images of a wing hold it too. *solver* is ``"vlm"``, ``"linear"`` or
+    ``"nonlinear"``. *heights* [chord] is the result of
+    :func:`ventorum.aero.section_speed.polar_ground_heights` for all strips.
+    """
+    own = heights[np.isfinite(heights)]
+    text = (f"{own.size} of {heights.size} strips have a section polar of a ground height "
+            f"(lowest h/c {own.min():.2f}).")
+    if solver == "nonlinear":
+        return (f"{text} The solver removes the 2D image velocity of this polar from the section relation, so it "
+                f"counts the 2D ground effect once (not on a strip steeper than {STEEP_STRIP_LIMIT_DEG:g} deg). The "
+                "polar needs its circulation lift, and its height does not follow the height of the strip. Use "
+                "free-air section polars, or give the polar table with its height axis to the viscous coupling "
+                "(solve_viscous), which reads it at the height of each strip.")
+    return (f"{text} The solver takes the lift slope from this polar, and its ground images add the 2D ground effect "
+            "a second time, so the lift increment near the ground is too large. Use free-air section polars, or give "
+            "the polar table with its height axis to the viscous coupling (solve_viscous).")
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -1042,7 +1065,8 @@ class LatticeSolver(BaseSolver):
         A batch computes them once per lattice (``lattice.geom_cache``). The
         keys are ``sweep_deg`` (mean quarter-chord sweep of the main surface [deg]),
         ``max_sweep_rad`` (the same [rad]), ``sweep_note`` (the lifting-line
-        sweep note, or None), ``convergence`` (the warnings, then the notes
+        sweep note, or None), ``polar_heights`` (the ground heights of the
+        section polars, or None), ``convergence`` (the warnings, then the notes
         of :func:`lattice_convergence_notes`), ``quiet`` (the trust notes
         that are not run-time warnings: the convergence notes, the body-rate
         note and the tip edge suction note), ``polar_limits``,
@@ -1065,6 +1089,7 @@ class LatticeSolver(BaseSolver):
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
             "sweep_note": sweep_note,
+            "polar_heights": polar_ground_heights(lattice.airfoils),
             "convergence": tuple(conv_warnings + conv_notes),
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
@@ -1139,6 +1164,8 @@ class LatticeSolver(BaseSolver):
         sweep_deg = cst["sweep_deg"]
         if cst["sweep_note"] is not None:
             notes.append(cst["sweep_note"])
+        if ground is not None and cst["polar_heights"] is not None:
+            notes.append(_ground_polar_note(self.name, cst["polar_heights"]))
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]

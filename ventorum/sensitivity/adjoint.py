@@ -8,8 +8,9 @@ All adjoint right-hand sides share one factorization. The total
 derivative is the gradient of the Lagrangian f_j(G*, x) - lambda_j . R(G*, x)
 at the fixed converged G* (Martins and Hwang 2013; Martins and Ning 2021,
 ch. 6). No automatic differentiation runs through the solve. The nonlinear
-lifting line has a residual that is nonlinear in G; its adjoint uses the
-Newton Jacobian dR/dG at the converged state (Phillips and Snyder 2000).
+lifting line couples its strips as Phillips and Snyder (2000) do. Its
+residual is nonlinear in G (:mod:`ventorum.aero.section_speed`), and its
+adjoint uses the Newton Jacobian dR/dG at the converged state.
 
 References
 ----------
@@ -627,6 +628,8 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
             "Cd": pp_from_scipy(f["Cd"], device, dtype),
             "Cm": pp_from_scipy(f["Cm"], device, dtype) if "Cm" in f else None,
             "table_alpha": np.asarray(af.tables()[0], dtype=float),
+            # Ground height of the polar [chord], or None (nonlinear lifting line).
+            "h_over_c": af.h_over_c,
         })
     if not tables:
         return [], None
@@ -2436,7 +2439,7 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
     if b.get("solver") != "nonlinear":
         return []
     notes = ["Nonlinear lifting line: the adjoint uses the Newton Jacobian dR/dG of the section "
-             "lift residual at the converged state (Phillips and Snyder 2000)."]
+             "relation at the converged state (Drela 2006, eq. 16, in the section plane of each strip)."]
     slope = b.get("_nl_slope")
     if slope is not None:
         dcl = np.asarray(slope.cpu(), dtype=float)

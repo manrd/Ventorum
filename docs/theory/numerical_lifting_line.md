@@ -233,6 +233,52 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - A polar can come from a file (`ventorum.aero.polars.load_xfoil_polar`, `load_csv_polar`) or from a run of XFOIL as a separate program (`ventorum.aero.xfoil_runner.run_xfoil`; M. Drela 1989). Ventorum takes the polar as given; its accuracy is that of its source.
 - Between two linear sections, the solver interpolates each coefficient linearly along the span. For two tables, it blends the values at all angles in the common range. It gives a warning if the ranges differ (`ventorum.aero.polars.blend_tabulated`). For a linear section next to a table, the solver first samples the linear model at the table angles. It then blends the two tables. The linear model gives the same values for the pressure lift and the circulation lift, so a blend keeps the circulation lift when both ends have it. The nonlinear lifting line uses the circulation lift and its slope when the polar has them, on the CPU and the GPU.
 
+### Section polars of a ground height
+
+A polar can come from a section above the ground (`PolarTable.at(..., h_over_c=...)` or
+the 2D solver with a height). It then holds the 2D ground effect of the section. The
+ground images of the wing hold the same effect. `TabulatedAirfoil.h_over_c` gives the
+height $h_p$ of such a polar: the distance of its quarter chord from the ground, divided
+by its chord. The normal velocity of the image is about proportional to $1/h_p^2$. A blend
+of two polars therefore has the mean of $1/h_p^2$, and free air is an infinite height.
+
+The 2D part of the ground images is the velocity of one image: that of the bound vortex of
+the strip in the ground line of its section plane. Let $\hat{\mathbf g}$ be the ground
+normal, $\hat{\mathbf g}_s$ its unit vector in the section plane, and $x_i$ [m] the
+distance of the section point $P_i$ from the bound vortex ($c_i/2$ or zero). For a unit
+circulation, the image gives at $P_i$ the velocity [1/m]
+
+```{math}
+:label: eq-llt-polar-image
+\mathbf v_{{\rm img},i} = \frac{(\mathbf r_i\cdot\hat{\mathbf a}_i)\,\hat{\mathbf n}_i
+ - (\mathbf r_i\cdot\hat{\mathbf n}_i)\,\hat{\mathbf a}_i}{2\pi\,|\mathbf r_i|^2} ,\qquad
+\mathbf r_i = x_i\,\hat{\mathbf a}_i + 2\, h_p\, c_i\, \hat{\mathbf g}_s .
+```
+
+The nonlinear solver removes it from the diagonal of the influence:
+$\mathbf v_{ii} \rightarrow \mathbf v_{ii} - \mathbf v_{{\rm img},i}$. The polar then gives
+the 2D ground effect, and the images of the wing give the rest. The
+[viscous coupling](viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect)
+of the linear lifting line removes the same normal velocity. The force of the strip keeps
+the full velocity at the bound vortex. A strip steeper than 60 deg to the ground plane has
+no such section, so it keeps its influence. The polar needs its circulation lift
+(`Cl_circulation_data`): with the pressure lift alone, the circulation is too small near
+the ground.
+
+The check uses the ideal polar of a thin flat plate. This polar has no viscous effect and
+no thickness effect, so the lift increment must be that of the free-air polar.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-ground-polar:start -->
+:end-before: <!-- lifting-line-ground-polar:end -->
+:::
+
+The vortex lattice and the linear lifting line use only the lift slope and the zero-lift
+angle of a polar. They do not remove the image, so they count the 2D ground effect twice.
+In ground effect, each solver gives a note about such polars. The height of a polar in a
+wing section does not follow the height of the strip. For polars at the height of each
+strip, use the viscous coupling with a polar table that has a height axis.
+
 ## Assumptions
 
 - One horseshoe per strip: no chordwise extent. Forces act on the bound vortex only. So the lifting line gives almost no rolling moment due to sideslip on a flat (planar, unswept) wing, where measurements show a stable rolling moment (Goodman and Brewer 1948); use the vortex lattice for lateral derivatives of planar wings.

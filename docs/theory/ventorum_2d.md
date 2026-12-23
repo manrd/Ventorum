@@ -310,6 +310,7 @@ Gaps. An angle that does not converge is dropped from the polar, and the PCHIP i
 - Ground-effect tables store data in four dimensions: $(n_{Re}, n_{\text{flap}}, n_h, n_\alpha)$.
 - Interpolation is linear in $\log_{10} Re$, linear in flap deflection $\delta_{\text{flap}}$, and linear in inverse height $1/h$ (reflecting image singularity decay). The result at one operating point is a tabulated polar: in angle of attack $\alpha$ it uses shape-preserving cubic (PCHIP) interpolation, and outside its angle range it holds the end values (no extrapolation in $\alpha$).
 - Unconverged points are recorded as NaN. Queries outside the table bounds raise errors rather than extrapolating unverified data.
+- A polar of `PolarTable.at` or of the 2D solver near the ground has its height in `TabulatedAirfoil.h_over_c`. A wing solver finds the polars of a ground height by this field (see [Section polars of a ground height](numerical_lifting_line.md#section-polars-of-a-ground-height)).
 
 ## Assumptions
 

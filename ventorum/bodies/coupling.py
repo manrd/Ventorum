@@ -85,6 +85,7 @@ def ground_circulation(solver, lattice, condition, settings, ground, wd, gamma0,
         # holds the plane for the onset. Keep the ground symmetry decision
         # for every Newton start. Recompute the forces with the real plane.
         tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
+        core.remove_polar_images([tensor], lattice, umap, [ground])
         local = settings.clone()
         local.use_symmetry = umap.symmetric
         gamma, alpha, info = solver.solve_circulation(

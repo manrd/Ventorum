@@ -226,3 +226,11 @@ def test_gpu_batch_has_the_section_relation_of_the_cpu(case, precision, backend)
             for name in ("gamma", "alpha_eff", "alpha_i", "Cl"):
                 ref = getattr(host, name)
                 np.testing.assert_allclose(getattr(device, name), ref, rtol=0.0, atol=5 * tol * np.max(np.abs(ref)))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", measurement.CHECKS)
+def test_every_check_of_the_acceptance_script_passes(name):
+    """Each row of ``python -m validation.nonlinear_line_speed`` stays inside its limit."""
+    rows = measurement.run((name,))
+    assert rows and not [row for row in rows if row.passed is False], rows

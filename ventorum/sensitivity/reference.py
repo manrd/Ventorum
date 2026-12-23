@@ -33,7 +33,13 @@ import os
 
 import numpy as np
 
-from ventorum.aero.section_speed import residual_direction, section_axis, section_flow, section_residual
+from ventorum.aero.section_speed import (
+    image_velocity,
+    residual_direction,
+    section_axis,
+    section_flow,
+    section_residual,
+)
 
 try:
     import torch
@@ -1144,7 +1150,7 @@ class TorchReference:
             A, rhs, alpha_u_nl = self._nonlinear_system(
                 t, g_unknown, d, V, cp_u, p34, correction, dl, chord, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
-                tg_group, tg_rc, h, _unknown_onset if rated or washed else None)
+                tg_group, tg_rc, normal_g, _unknown_onset if rated or washed else None)
         else:
             dl_u = dl[b["strip_of_unknown"]]
             area_u = area[b["strip_of_unknown"]]
@@ -1600,7 +1606,7 @@ class TorchReference:
                           s_a: torch.Tensor, s_b: torch.Tensor, s_ate: torch.Tensor,
                           s_bte: torch.Tensor, s_wd: torch.Tensor, rc2_src: torch.Tensor,
                           s_group: torch.Tensor, s_sign: torch.Tensor, s_col: torch.Tensor, n_u: int,
-                          tg_group: torch.Tensor, tg_rc: torch.Tensor, h: torch.Tensor | None,
+                          tg_group: torch.Tensor, tg_rc: torch.Tensor, ground_normal: torch.Tensor | None,
                           onset: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (J, J G - R, alpha) of the nonlinear lifting line at the circulation *g_unknown*.
 
@@ -1611,6 +1617,8 @@ class TorchReference:
         at the three-quarter chord with body rates). The chord axis of the
         relation has a graph in the edge nodes. At the three-quarter-chord
         receiver [m], ``v_ii`` includes the section velocity correction [1/m].
+        In ground effect it leaves out the image velocity of a section polar
+        of a ground height (``ventorum.solvers.core.polar_image_velocity``).
         ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the
@@ -1622,6 +1630,13 @@ class TorchReference:
         chord_u = chord[sou]
         normal_u = normal[sou]
         axis_u = section_axis(cdir[sou], dl[sou])
+        for tab in b.get("tables") or []:
+            if ground_normal is not None and tab["h_over_c"] is not None:
+                i = tab["unknowns"]
+                s = sou[i]
+                image = image_velocity(cdir[s], normal[s], ground_normal,
+                                       0.5 * chord[s] * (b["llt_own"][i] < 0), tab["h_over_c"] * chord[s], torch)
+                correction = correction.index_add(0, i, -image)
         if onset is not None:
             u_on = onset(p34)  # type: ignore[operator]
             scale = torch.linalg.norm(u_on, dim=1) * chord_u
@@ -1629,7 +1644,7 @@ class TorchReference:
             u_on = (V * d).expand(n_u, 3)
             scale = V * chord_u
         g_panel = g_unknown[b["panel_column_full"]]
-        g_src = g_panel * s_sign if h is None else torch.cat((g_panel, g_panel), dim=0) * s_sign
+        g_src = g_panel * s_sign if ground_normal is None else torch.cat((g_panel, g_panel), dim=0) * s_sign
         v_u = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, g_src,
                             tg_group, tg_rc, own=b["llt_own"])
         W = u_on + v_u + correction * g_unknown[:, None]

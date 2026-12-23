@@ -107,6 +107,7 @@ def _extend_one(job):
         Cl_circulation_data=arrays[4] if polar.has_circulation_lift else None,
         gap_mask=gaps if gaps.any() else None,
         two_solution_rating=rating,
+        h_over_c=polar.h_over_c,
     ), dropped
 
 

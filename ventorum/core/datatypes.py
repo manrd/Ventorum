@@ -284,6 +284,13 @@ class TabulatedAirfoil:
         sorts and merges it with the angles (a repeated angle keeps the
         worst rating). The loads at a flagged angle depend on the start
         route of the source. See :meth:`two_solution_rating_at`.
+    h_over_c : float | None
+        Height of the section above the ground in chords [-] at which the
+        polar was made. The polar then holds the 2D ground effect of the
+        section. None (default) is a polar of free air, or a polar that does
+        not say so. :meth:`ventorum.aero.polar_table.PolarTable.at` and the
+        live 2D sources set it. In ground effect, the wing solvers give a note
+        about sections with such a polar.
     """
 
     name: str = "Tabulated Airfoil"
@@ -295,6 +302,7 @@ class TabulatedAirfoil:
     Cl_circulation_data: np.ndarray | None = None
     gap_mask: np.ndarray | None = None
     two_solution_rating: np.ndarray | None = None
+    h_over_c: float | None = None
     _gap_warned: bool = field(default=False, init=False, repr=False)
     _cached_a0: float | None = field(default=None, init=False, repr=False)
     _cached_alpha_L0: float | None = field(default=None, init=False, repr=False)
@@ -335,6 +343,7 @@ class TabulatedAirfoil:
             gap_mask=None if self.gap_mask is None else np.array(self.gap_mask, dtype=bool),
             two_solution_rating=(None if self.two_solution_rating is None
                                  else np.array(self.two_solution_rating, dtype=object)),
+            h_over_c=self.h_over_c,
         )
         inst._cached_a0 = self._cached_a0
         inst._cached_alpha_L0 = self._cached_alpha_L0
@@ -2673,15 +2682,17 @@ def _airfoil_to_dict(af: AirfoilType) -> dict:
         "gap_mask": None if af.gap_mask is None else np.asarray(af.gap_mask, dtype=bool).tolist(),
         "two_solution_rating": (None if af.two_solution_rating is None
                                 else [None if v is None else str(v) for v in af.two_solution_rating]),
+        "h_over_c": None if af.h_over_c is None else float(af.h_over_c),
     }
 
 
 def _airfoil_from_dict(d: dict) -> AirfoilType:
     """Deserialise an airfoil from a plain dict.
 
-    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"`` and
-    ``"two_solution_rating"`` existed gives a polar without circulation lift
-    data, without a gap mask and without two-solution flags.
+    A file written before the keys ``"Cl_circulation"``, ``"gap_mask"``,
+    ``"two_solution_rating"`` and ``"h_over_c"`` existed gives a polar without
+    circulation lift data, without a gap mask, without two-solution flags and
+    without a ground height.
     """
     if d["type"] == "linear":
         return LinearAirfoil(
@@ -2706,6 +2717,7 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
         Cl_circulation_data=_table_from_json(d.get("Cl_circulation")),
         gap_mask=None if gap is None else np.asarray(gap, dtype=bool),
         two_solution_rating=None if rating is None else np.asarray(rating, dtype=object),
+        h_over_c=d.get("h_over_c"),
     )
 
 

@@ -653,7 +653,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 unsettled[first:] = True
     g, alpha_u, W = out["g"], out["alpha"], out["W"]
     vinf = prep["Vinf"]
-    if "section" in md:
+    if prep["separate_force"]:
         vp_sub = engine.llt_force_velocity(dl, md, cs, g)
     else:
         vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])

@@ -32,6 +32,8 @@ import numpy as np
 
 from ventorum.aero.loads import group_strips_by_airfoil, stretched_wake_direction
 from ventorum.aero.section_speed import (
+    image_velocity,
+    polar_ground_heights,
     residual_direction,
     section_axis,
     section_flow,
@@ -555,6 +557,54 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
     return sd
 
 
+def polar_image_velocity(lattice: VortexLattice, umap: UnknownMap, ground: GroundPlane | None) -> np.ndarray | None:
+    """Return the image velocity that the section polars of a case hold.
+
+    A strip whose polar was made at a ground height has the velocity of the
+    2D image of its bound vortex in the polar
+    (:func:`ventorum.aero.section_speed.image_velocity`). The distance of this
+    image is that of the polar, not that of the strip. The other strips have
+    zero. The section relation of the nonlinear lifting line removes this
+    velocity, so it counts the 2D ground effect once.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Velocity at the section points per unit circulation of the strip
+        [1/m], shape (n_unknowns, 3). None in free air and without such a polar.
+    """
+    if ground is None:
+        return None
+    from ventorum.core.trust import _llt_weissinger_mask
+
+    strips = _llt_strip_data(lattice, umap)["strip"]
+    heights = polar_ground_heights([lattice.airfoils[s] for s in strips])
+    if heights is None:
+        return None
+    on = np.isfinite(heights)
+    s, chord = strips[on], lattice.chord[strips[on]]
+    out = np.zeros((umap.n, 3))
+    out[on] = image_velocity(lattice.chord_dir[s], lattice.normal[s], ground.normal,
+                             0.5 * chord * _llt_weissinger_mask(lattice)[s], heights[on] * chord, np)
+    return out
+
+
+def remove_polar_images(
+    tensors: list[np.ndarray], lattice: VortexLattice, umap: UnknownMap, grounds: list[GroundPlane | None],
+) -> list[np.ndarray]:
+    """Remove the image velocity of the section polars from the tensors of :func:`llt_velocity_tensors`.
+
+    The change is in place, on the diagonal (:func:`polar_image_velocity`).
+    Only the nonlinear lifting line uses such tensors.
+    """
+    for tensor, ground in zip(tensors, grounds):
+        images = polar_image_velocity(lattice, umap, ground)
+        if images is not None:
+            i = np.arange(umap.n)
+            tensor[i, i] -= images
+    return tensors
+
+
 def _llt_force_velocity(lattice, umap, wd, ground, g):
     """Induced velocity [m/s] at the physical bound vortices for circulation g [m^2/s]."""
     up = umap.unknown_panels
@@ -882,7 +932,10 @@ def _llt_velocity_blocks(
     wake_dir: np.ndarray,
     ground: GroundPlane | None,
 ) -> _LLTInfluenceBlocks:
-    """Return the blockwise velocity-tensor influence of one lifting-line case.
+    """Return the blockwise velocity-tensor influence of one case of the nonlinear lifting line.
+
+    The diagonal has the section self correction and leaves out the image
+    velocity of the section polars (:func:`polar_image_velocity`).
 
     Parameters
     ----------
@@ -901,9 +954,11 @@ def _llt_velocity_blocks(
         The influence object that yields blocks of the velocity tensor [1/m].
     """
     sd = _llt_strip_data(lattice, umap)
-    if "section" in sd:
-        return _LLTInfluenceBlocks(lattice, umap, wake_dir, ground, sd["section"], sd["self"])
-    return _LLTInfluenceBlocks(lattice, umap, wake_dir, ground, lattice.cp[umap.unknown_panels], None)
+    own, images = sd.get("self"), polar_image_velocity(lattice, umap, ground)
+    if images is not None:
+        own = -images if own is None else own - images
+    points = sd["section"] if "section" in sd else lattice.cp[umap.unknown_panels]
+    return _LLTInfluenceBlocks(lattice, umap, wake_dir, ground, points, own)
 
 
 # Smallest number of unknowns for which the contractions of a batch run on
@@ -1292,7 +1347,8 @@ def solve_llt_nonlinear(
     the section lift coefficient.
 
     *Vt* is the velocity tensor per unknown of this case, shape (n, n, 3),
-    if the caller has it (from :func:`llt_velocity_tensors`), or the
+    if the caller has it (from :func:`llt_velocity_tensors` and
+    :func:`remove_polar_images`), or the
     blockwise influence of :func:`_llt_velocity_blocks`. If *Vt* is None,
     *low_memory* selects the influence: False (default) builds the full
     velocity tensor (the fast path); True builds the blockwise influence.
@@ -1333,7 +1389,8 @@ def solve_llt_nonlinear(
         if low_memory:
             Vt = _llt_velocity_blocks(lattice, umap, wd, ground)
         else:
-            Vt = llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
+            Vt, = remove_polar_images(llt_velocity_tensors(lattice, umap, wd[None, :], [ground]),
+                                      lattice, umap, [ground])
     chord, n_vec, s_vec = sd["chord"], sd["normal"], sd["axis"]
     strips = sd["strip"]
     groups = llt_strip_groups(lattice, umap)
@@ -1387,6 +1444,10 @@ def solve_llt_nonlinear(
             cl[idx] = _cl(af, alpha[idx])
             dcl[idx] = _dcl(af, alpha[idx])
         return cl, dcl
+
+    # The forces act on the quarter chord. The tensor of the section relation
+    # gives their velocity only when both points and both velocities are equal.
+    separate_force = "section" in sd or polar_image_velocity(lattice, umap, ground) is not None
 
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
@@ -1570,7 +1631,7 @@ def solve_llt_nonlinear(
             left = np.flatnonzero(~lattice.strip_is_right)
             alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
         info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
-        if "section" in sd:
+        if separate_force:
             info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
         else:
             info.v_control = _panel_velocity(lattice, umap, W - Vinf_rows)
@@ -1653,7 +1714,7 @@ def solve_llt_nonlinear(
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
     info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
-    if "section" in sd:
+    if separate_force:
         info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
     else:
         info.v_control = _panel_velocity(lattice, umap, W - Vinf_rows)

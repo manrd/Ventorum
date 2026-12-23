@@ -52,6 +52,7 @@ import weakref
 import numpy as np
 import torch
 
+from ventorum.aero.section_speed import image_velocity, polar_ground_heights
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
@@ -1519,6 +1520,22 @@ def _project(Vt: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     return torch.einsum("kjic,ic->kji", Vt, direction.to(Vt.dtype)).contiguous()
 
 
+def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
+    """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``)."""
+    from ventorum.core.trust import _llt_weissinger_mask
+
+    strips = md["strip_np"]
+    heights = polar_ground_heights([lattice.airfoils[s] for s in strips]) if cs.n_img else None
+    if heights is None:
+        return None
+    on = np.isfinite(heights)
+    chord = lattice.chord[strips]
+    images = image_velocity(md["chord_dir"], md["normal"], cs.GK[:, None, :],
+                            _f64(0.5 * chord * _llt_weissinger_mask(lattice)[strips]),
+                            _f64(np.where(on, heights, 1.0) * chord), torch)
+    return images * _f64(on.astype(float))[:, None]
+
+
 def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Tensor,
                           V: torch.Tensor, omega: torch.Tensor | None = None, ref_point=None) -> dict:
     """Return the data of the Newton solves of a batch: velocity tensor, projections, polars, linear start.
@@ -1532,6 +1549,11 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     k = dl.k
     Vt, An = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     strips = md["strip_np"]
+    images = _polar_images(md, cs, lattice)
+    if images is not None:
+        # The polars hold this part of the ground images (one diagonal term per strip).
+        Vt.diagonal(dim1=1, dim2=2).sub_(images.transpose(1, 2).to(Vt.dtype))
+        An.diagonal(dim1=1, dim2=2).sub_((images * md["normal"]).sum(-1).to(An.dtype))
     pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips],
                               role=("unknowns", md["symmetric"]), circulation=True)
     vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)[3]
@@ -1542,7 +1564,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     g_lin = batched_solve(_project(Vt, md["zero_lift"]), (onset * md["zero_lift"]).sum(-1), diag64=diag, kern=k)
     As = _project(Vt, md["axis"])
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
-            "Vinf": vinf, "scale": scale, "g_lin": g_lin}
+            "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
 
 
 # The GPU hands the cases that are still not converged after this many Newton

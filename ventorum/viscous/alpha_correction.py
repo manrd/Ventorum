@@ -176,6 +176,7 @@ from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
+from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG
 from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
@@ -298,14 +299,6 @@ SOURCE_Y_HINGE = 0.5
 #: Chordwise panels of the converged 2D discrete-vortex section that gives
 #: the ground factor of the thin-airfoil flap shift [-].
 GROUND_FLAP_REFERENCE_PANELS = 256
-
-#: Largest angle [deg] between the span axis of a strip and the ground plane
-#: for which a polar with a height axis is read in ground effect. A steeper
-#: strip (a fin, a strongly bent wing tip) uses free-air section data and a
-#: section relation without ground images: its 2D section is not a section
-#: above a parallel ground, so a 2D ground polar does not describe it. This
-#: limit is a code setting, not a value from a source.
-STEEP_STRIP_LIMIT_DEG = 60.0
 
 #: Trust and runtime warning when a thick section polar runs with a flap in ground effect.
 _THICK_GROUND_FLAP_NOTE = (

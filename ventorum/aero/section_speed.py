@@ -44,6 +44,18 @@ quarter-chord line.
 
 from __future__ import annotations
 
+import math
+
+import numpy as np
+
+#: Largest angle [deg] between the span axis of a strip and the ground plane
+#: for which the strip is a section above a parallel ground. A steeper strip (a
+#: fin, a strongly bent wing tip) is not, so a 2D ground polar does not describe
+#: it: the viscous coupling reads free-air section data there, without ground
+#: images in the section relation, and :func:`image_velocity` is zero. This
+#: limit is a code setting, not a value from a source.
+STEEP_STRIP_LIMIT_DEG = 60.0
+
 
 def section_axis(chord_dir, dl):
     """Return the chord axis ``a_s`` of the section relation of each strip [-].
@@ -124,3 +136,59 @@ def residual_direction(chord, flow, cl, slope, normal, axis, xp):
     factor = chord / xp.where(speed > 0.0, speed, xp.ones_like(speed))
     return ((factor * (cl * normal_speed + slope * chord_speed))[:, None] * normal
             + (factor * (cl * chord_speed - slope * normal_speed))[:, None] * axis)
+
+
+def polar_ground_heights(airfoils):
+    """Return the ground height of the section polar of each strip [chord], or None without such a polar.
+
+    *airfoils* are the airfoils of the strips. A strip with another airfoil
+    has NaN. See :attr:`ventorum.core.datatypes.TabulatedAirfoil.h_over_c`.
+    """
+    heights = [getattr(airfoil, "h_over_c", None) for airfoil in airfoils]
+    if all(height is None for height in heights):
+        return None
+    return np.array([np.nan if height is None else float(height) for height in heights])
+
+
+def image_velocity(chord_dir, normal, ground_normal, offset, distance, xp):
+    """Return the velocity of the 2D image of the bound vortex of a section [1/m], shape (..., 3).
+
+    The bound vortex has unit circulation. Its image lies on the other side
+    of the ground line of the section plane, with the opposite circulation
+    (method of images; J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd
+    ed., Cambridge University Press, 2001). The velocity is that at the
+    section point, *offset* [m] aft of the vortex on the chord line.
+
+    A section polar of a ground height holds this velocity. The ground images
+    of a wing hold it too. The nonlinear lifting line removes it from the
+    velocity of a strip with such a polar.
+
+    A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG` to
+    the ground plane is not a section above a parallel ground. Its result is
+    zero.
+
+    Parameters
+    ----------
+    chord_dir, normal : (n, 3) arrays
+        Unit chord direction and unit normal of the strips [-].
+    ground_normal : (3,) or (K, 1, 3) array
+        Unit normal of the ground [-].
+    offset : (n,) array
+        Distance of the section point from the bound vortex [m].
+    distance : (n,) array
+        Distance of the bound vortex from the ground line in the section
+        plane [m]. The height of a section polar is this distance.
+    xp : module
+        numpy or torch.
+    """
+    along = (chord_dir * ground_normal).sum(-1)
+    across = (normal * ground_normal).sum(-1)
+    # Length of the ground normal in the section plane: the cosine of the
+    # angle between the span axis of the strip and the ground plane.
+    length = xp.sqrt(along * along + across * across)
+    flat = length >= math.cos(math.radians(STEEP_STRIP_LIMIT_DEG))
+    twice = 2.0 * distance / xp.where(flat, length, xp.ones_like(length))
+    x, z = offset + twice * along, twice * across
+    square = xp.where(flat, x * x + z * z, xp.ones_like(length))
+    strength = flat / (2.0 * math.pi * square)
+    return (strength * x)[..., None] * normal - (strength * z)[..., None] * chord_dir

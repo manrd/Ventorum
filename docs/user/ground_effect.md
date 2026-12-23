@@ -146,11 +146,21 @@ free-air polar, the wing model gives the ground effect alone. For the equations
 and the measured lift increments, see
 [Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
 
-Use a polar of a ground height only with a coupling. When the sections of a wing
-have such a polar (for example from `PolarTable.at(..., h_over_c=...)`), the
-nonlinear lifting line counts the 2D ground effect twice and gives no warning.
-The vortex lattice and the linear lifting line have the same error, because they
-take the lift slope from the polar.
+Use polars of a ground height with a coupling, and give it the polar table with
+the height axis, or a source with ground support. The coupling reads them at the
+height of each strip. It reads one single polar (for example from
+`PolarTable.at(..., h_over_c=...)`) as a polar of free air, and then it counts
+the 2D ground effect of this polar twice.
+
+A polar in a wing section has one fixed height. Without a coupling, the vortex
+lattice and the linear lifting line count the 2D ground effect of such a
+polar twice, because they take the lift slope from it. The nonlinear lifting line
+counts it once: it removes the image velocity of the polar (see
+[Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
+Each of these solvers gives a warning that names the number of such strips and
+the two alternatives: free-air section polars, or the viscous coupling. The
+solvers find these polars by `TabulatedAirfoil.h_over_c`. When you make a polar
+of a ground height yourself, set this field.
 
 ### Rating of a thick wing at low lift
 

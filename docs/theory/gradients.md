@@ -105,8 +105,11 @@ the total derivative is the gradient of `f_j(G*, x) - lambda_j . R(G*, x)`. The 
 copy gives `R` with its graph in the inputs and `J` without a graph. The induced velocity
 `W_i - U_i` comes from the kernel products, so both paths of the partials apply. The axis
 `a_s,i` has its graph in the edge nodes, thus the gradients with the nodes and with the
-planform include its change. Both solves call the functions of
-`ventorum.aero.section_speed`. A test
+planform include its change. In ground effect, `v_ii` leaves out the image velocity of a
+section polar of a ground height (see
+[Section polars of a ground height](numerical_lifting_line.md#section-polars-of-a-ground-height)).
+The polar and its height are data, so a derivative with respect to `h` moves the wing and
+keeps the polar. Both solves call the functions of `ventorum.aero.section_speed`. A test
 compares `J` with the automatic derivative of `R` (1e-12). The converged state has a
 residual of the order of the solver tolerance, and the gradient has an error of the same
 order. For a nonlinear lifting line, `check_gradients` limits the Newton

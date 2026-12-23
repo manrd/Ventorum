@@ -170,6 +170,8 @@ class _Iteration:
             self.sd = core._llt_strip_data(lat, self.umap)
             self.section = self.sd.get("section", lat.cp)
             self.base = core.llt_velocity_tensors(lat, self.umap, self.e[None], [self.ground])[0]
+            if self.method == "nonlinear":
+                core.remove_polar_images([self.base], lat, self.umap, [self.ground])
 
         points = [lat.force_points]
         if self.method == "vlm":
