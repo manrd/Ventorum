@@ -87,12 +87,16 @@ def test_uniform_upwash_gives_the_munk_moment():
 
 @pytest.mark.parametrize("roll", [0.0, 0.4])
 def test_uniform_upwash_on_sections_that_change_along_the_body(roll):
-    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area."""
+    """The couple is that of the isolated body: the square of the local width sets the added mass, not the section area.
+
+    A closed body has no force, also with a blunt front face.
+    """
     from ventorum.bodies import isolated_loads
 
     condition = vt.FlightCondition(alpha=1e-4)
-    for height in ([0.0, 1.0, 0.35, 0.0], [0.0, 0.35, 1.0, 0.0], [0.0, 0.6, 0.6, 0.0]):
-        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [0.0, 1.0, 0.8, 0.0], height, roll=roll)
+    for front, height in ((0.0, [0.0, 1.0, 0.35, 0.0]), (0.0, [0.0, 0.35, 1.0, 0.0]), (0.0, [0.0, 0.6, 0.6, 0.0]),
+                          (0.7, [0.4, 1.0, 0.35, 0.0]), (0.7, [0.0, 0.6, 0.6, 0.0]), (0.0, [0.5, 1.0, 1.0, 0.0])):
+        body = SlenderBody([-3.0, -1.0, 3.0, 5.0], [front, 1.0, 0.8, 0.0], height, roll=roll)
         weights = induced.axis_rule(body, 1000)[1]
         isolated = isolated_loads(body, condition, 1.0, 1.0, 1.0).moment[1]
         assert abs(weights[:, 0].sum()) < 1e-14
@@ -130,13 +134,46 @@ def test_fuselage_with_a_flat_or_a_thin_rear_below_a_wing(width, height):
     assert value == pytest.approx(reference, abs=0.03)
 
 
+@pytest.mark.slow
+def test_blunt_nose_below_a_wing():
+    """The moment in the field of a wing is within 0.015 per rad of the 3D panel solver.
+
+    The panel solver refuses a flat nose with a wing, so its body has a
+    short elliptic cap on the front face. With the momentum of the front face
+    as at an open end, the difference is 0.02.
+    """
+    angle = np.linspace(0.0, 0.5 * np.pi, 9)
+    x = np.concatenate(([0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0], 5.0 + 3.0 * np.sin(angle[1:]))) - 2.0
+    size = np.concatenate(([0.6, 0.8, 1.0, 1.0, 1.0, 1.0, 1.0], np.cos(angle[1:])))
+    size[-1] = 0.0
+    cap = np.concatenate((-2.0 - 0.15 * np.cos(angle[:-1]), x)), np.concatenate((0.6 * np.sin(angle[:-1]), size))
+    wing = vt.LiftingSurface(name="Wing", semi_span=3.0, position=np.array([0.0, 0.0, 1.0]),
+                             sections=[vt.WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)])
+    panel = vt.SolverSettings(solver_type="panel3d", n_panels=14, n_chord=16, panel_body_n_rings=20, panel_body_n_circ=24)
+
+    def slope(surfaces, body, settings, pick):
+        aircraft = vt.Aircraft(surfaces=surfaces, bodies=[body], S_ref=6.0, b_ref=6.0, c_ref=1.0,
+                               ref_point=np.array([0.25, 0.0, 0.0]))
+        low, high = (pick(vt.analyze(aircraft, vt.FlightCondition(alpha=a), settings)) for a in (-0.05, 0.05))
+        return np.array([high.CL - low.CL, high.Cm - low.Cm]) / 0.1
+
+    def pressure(result):
+        return next(load for load in result.details["component_loads"] if load.kind == "body")
+
+    capped = SlenderBody(cap[0], cap[1], cap[1])
+    reference = slope([wing], capped, panel, pressure) - slope([], capped, panel, pressure)
+    lift, moment = slope([wing], SlenderBody(x, size, size), _settings(), lambda result: result.details["body_induced_loads"][0])
+    assert lift == pytest.approx(reference[0], abs=0.005) and moment == pytest.approx(reference[1], abs=0.015)
+
+
 @pytest.mark.parametrize("profile", ["spheroid", "linear"])
 @pytest.mark.parametrize("end", [None, 1.5])
 def test_open_ends_match_the_momentum_flux(profile, end):
     """The end terms give the load of the two-term model on the part ahead of the base.
 
     Integrate the load per unit length for a quadratic upwash directly. The
-    square of the local width sets the added mass.
+    square of the local width sets the added mass. The linear body has a
+    solid front face: the momentum starts there in one step.
     """
     if profile == "spheroid":
         body = _spheroid(0.4, 0.5, 3.0, separation_x=end)
@@ -163,10 +200,29 @@ def test_open_ends_match_the_momentum_flux(profile, end):
         load = (kz - k1) * (change * w + added * slope) + (1.0 + k1) * body.area(x) * slope
         force += 0.5 * (b - a) * weight @ load
         moment -= 0.5 * (b - a) * weight @ (x * load)
+    start = (kz - k1) * np.max(body.height) / np.max(body.width) * np.pi / 4.0 * body.width[0]**2 * upwash(body.x[0])[0]
+    force, moment = force + start, moment - body.x[0] * start
     points, weights = induced.axis_rule(body, 2000)
     w = upwash(points[:, 0])[0]
     assert -weights[:, 0] @ w == pytest.approx(force, rel=1e-5)
     assert weights[:, 1] @ w == pytest.approx(moment, rel=1e-5)
+
+
+@pytest.mark.parametrize("front", [(0.6, 0.6), (0.5, 0.3), (0.6, 0.0), (0.0, 0.5)])
+@pytest.mark.parametrize("crosses, height", [(True, 0.1), (False, 0.9)])
+def test_blunt_front_is_the_limit_of_a_short_nose(front, crosses, height):
+    """A solid front face has no transverse momentum ahead of it, in the field of the vortices and of their images."""
+    lattice, gamma = _solve(_wing(height=height))
+    plane, loads = GroundPlane([0.0, 0.0, 1.0], -2.0), []
+    for step in (0.0, 1e-7):
+        x, sizes = [-3.0, -1.5, 2.0, 5.0], [[size, 1.0, 1.0, 0.4] for size in front]
+        if step:
+            x, sizes = [x[0] - step, *x], [[0.0, *size] for size in sizes]
+        outer = _outer(SlenderBody(x, *sizes, roll=0.2), lattice, [crosses])
+        rows = induced.direct_rows(outer), induced.image_rows(outer, plane)
+        loads.append([value @ gamma for row in rows for value in (row.force, row.moment)])
+    assert np.count_nonzero(loads[0]) == (2 if crosses else 4)
+    np.testing.assert_allclose(loads[0], loads[1], rtol=1e-6)
 
 
 # --- vortex field ------------------------------------------------------------
@@ -828,6 +884,119 @@ def test_left_fin_does_not_need_a_mirror_copy():
     np.testing.assert_allclose(rows[1], rows[0], rtol=1e-9)
 
 
+def _twin_fins(cant=0.0, offset=0.2, station=3.1):
+    """Return two fins with their roots inside the body, *offset* [m] beside its axis, and *cant* [deg] outward."""
+    fin = _upright("Fin", 1.2, 0.7, [station, offset, 0.0], dihedral=np.radians(90.0 - cant))
+    return [fin, fin.mirrored()]
+
+
+def _polygon_load(body, lattice, gamma):
+    """Return the force and the moment about the origin of a round body, from polygons and the kernels of the lattice.
+
+    This is the complete two-term model with gain one: the field of the
+    exposed vortices and of the vortices around the body on its skin, and the
+    force of the stream (1 + k1) V on the latter. The body is on the x axis,
+    and the wake is parallel to it. A bound vortex starts or ends in the body
+    at most once.
+    """
+    points, weights = induced.axis_rule(body)
+    k1, ahead = induced.inertia_factors(body)[0], np.array([[1.0, 0.0, 0.0]])
+    inside = 0.25 * np.pi * np.interp(np.stack((lattice.a, lattice.b))[..., 0], body.x, body.width)**2 > np.pi * np.sum(
+        np.stack((lattice.a, lattice.b))[..., 1:]**2, axis=2)
+    force = moment = 0.0
+    for j, circulation in enumerate(gamma):
+        ends, aft, wash = [lattice.a[j], lattice.b[j]], [lattice.a_te[j], lattice.b_te[j]], 0.0
+        for side, sign in ((0, -1.0), (1, 1.0)):
+            if not inside[side, j]:
+                wash = wash + sign * (segment_velocity(points, ends[side][None], aft[side][None], 0.0)[:, 0, 2]
+                                      + ray_velocity(points, aft[side][None], ahead, 0.0)[:, 0, 2])
+        if inside[:, j].all():
+            continue
+        if inside[:, j].any():
+            # Bisect for the skin point, then go on the skin to the crown or to the keel.
+            side = int(inside[1, j])
+            low, high = ends[side], ends[1 - side]
+            for _ in range(60):
+                middle = 0.5 * (low + high)
+                in_body = np.hypot(middle[1], middle[2]) < 0.5 * np.interp(middle[0], body.x, body.width)
+                low, high = (middle, high) if in_body else (low, middle)
+            skin, radius = 0.5 * (low + high), np.hypot(middle[1], middle[2])
+            ends[side] = skin
+            angle = np.linspace(np.arctan2(skin[2], skin[1]), np.copysign(0.5 * np.pi, skin[2]), 801)
+            arc = np.column_stack((np.full(801, skin[0]), radius * np.cos(angle), radius * np.sin(angle)))
+            arc = arc if side == 1 else arc[::-1]
+            wash = wash + segment_velocity(points, arc[:-1], arc[1:], 0.0).sum(axis=1)[:, 2]
+            slope = np.interp(skin[0] + 1e-6, body.x, body.width) - np.interp(skin[0] - 1e-6, body.x, body.width)
+            slope, middle, line = slope / 4e-6, 0.5 * (arc[1:] + arc[:-1]), np.diff(arc, axis=0)
+            stream = np.column_stack((np.ones(800), slope * middle[:, 1:] / radius)) * (1.0 + k1) / (1.0 + slope**2)
+            lift = np.cross(stream, line)
+            force += circulation * lift[:, 2].sum()
+            moment += circulation * np.cross(middle, lift)[:, 1].sum()
+        wash = wash + segment_velocity(points, ends[0][None], ends[1][None], 0.0)[:, 0, 2]
+        force -= circulation * (weights[:, 0] @ wash)
+        moment += circulation * (weights[:, 1] @ wash)
+    return force, moment
+
+
+@pytest.mark.parametrize("cant", [0.0, 15.0, 29.0])
+def test_fins_beside_the_axis_give_the_load_of_the_model(cant):
+    """The strips of two fins do not span the body between them, so the body gets the force that they do not carry.
+
+    The load is that of the complete two-term model minus the lift of the
+    covered strips at their bound vortices. The tail plane on the fins keeps
+    its own load.
+    """
+    body = SlenderBody([-3.2, 0.0, 2.0, 4.8], [0.0, 1.0, 1.0, 0.1], [0.0, 1.0, 1.0, 0.1])
+    top = 0.2 + 1.2 * np.sin(np.radians(cant))
+    tail = _wing(top, 0.7, 1.2 * np.cos(np.radians(cant)), name="Tail")
+    tail.position[0] = 3.1
+    lattice, gamma = _solve([*_twin_fins(cant), tail], _settings(8, 3))
+    outer = _outer(body, lattice, [True, True, False])
+    assert len(set(lattice.strip_core_group)) == 1 and not outer.carries.any()
+    np.testing.assert_array_equal(outer.upright, [True, True, False])
+    rows = induced.direct_rows(outer)
+    force, moment = _polygon_load(body, lattice, gamma)
+    t = (np.arange(2000) + 0.5) / 2000
+    points = lattice.a[:, None] + t[:, None] * (lattice.b - lattice.a)[:, None]
+    covered = np.hypot(points[..., 1], points[..., 2]) < 0.5 * np.interp(points[..., 0], body.x, body.width)
+    lift = (gamma * (lattice.b - lattice.a)[:, 1])[:, None] * covered / 2000
+    fins = lattice.strip_surface[lattice.panel_strip] < 2
+    assert abs(rows.force[fins] @ gamma[fins]) > 0.01 and (abs(lift.sum()) > 0.005) == (cant > 0.0)
+    assert rows.force @ gamma == pytest.approx(force - lift.sum(), abs=2e-4)
+    assert rows.moment @ gamma == pytest.approx(moment + (lift * points[..., 0]).sum(), abs=5e-4)
+
+
+@pytest.mark.parametrize("dihedral", [45.0, 65.0, 80.0])
+def test_strips_of_a_v_tail_carry_the_lift_of_the_body(dihedral):
+    """The covered strips of a V-tail meet at the axis and span the body, for each inclination: a couple, no force."""
+    tail = _wing(1.2, 0.7, dihedral=np.radians(dihedral), name="V-tail", position=np.array([3.1, 0.0, 0.0]))
+    lattice, gamma = _solve([tail], _settings(8, 3))
+    outer = _outer(_spheroid(0.5, 0.75), lattice, [True])
+    rows = induced.direct_rows(outer)
+    assert not outer.upright.any() and not rows.force.any() and outer.gain[0] > 1.2
+    assert abs(rows.moment @ gamma) > 0.0
+
+
+@pytest.mark.parametrize("method", ("vlm", "linear", "nonlinear"))
+def test_force_of_twin_fins_is_a_part_of_the_totals(method):
+    """The force has an arm to the reference point. The side force and the lateral moments of the body stay zero."""
+    settings, case = _settings(8, 3 if method == "vlm" else 1, method), vt.FlightCondition(alpha=0.05)
+    surfaces, records = [_wing(), *_twin_fins(20.0)], []
+    for point in ([0.25, 0.0, 0.0], [-1.0, 0.3, 0.4]):
+        aircraft = _aircraft(surfaces=surfaces, bodies=[_spheroid(0.5, 0.75)], ref_point=np.array(point))
+        clean = vt.analyze(replace(aircraft, bodies=[]), case, settings).totals
+        result = vt.analyze(aircraft, case, settings)
+        load, = result.details["body_induced_loads"]
+        assert load.CL > 0.001 and load.CY == load.Cl == load.Cn == 0.0
+        assert result.totals.CL == pytest.approx(clean.CL + load.CL, rel=1e-12)
+        records.append(load)
+    assert records[0].CL == records[1].CL
+    assert records[1].Cm == pytest.approx(records[0].Cm - 1.25 * records[0].CL / np.cos(case.alpha), rel=1e-12)
+    # The wing alone gives a couple.
+    wing = vt.analyze(_aircraft(surfaces=surfaces[:1], bodies=[_spheroid(0.5, 0.75)]), case, settings)
+    assert wing.details["body_induced_loads"][0].CL == 0.0
+
+
 # --- ground ------------------------------------------------------------------
 
 #: Radius [m], station of the body centre [m], height [m] and K M(P) [1/rad].
@@ -1150,6 +1319,10 @@ def test_notes_name_each_value_outside_the_comparison():
     assert outside(bodies=[_spheroid(0.5, 0.25, position=[0.0, 0.4, 0.0])]).startswith("a body beside the plane")
     assert outside(bodies=[_spheroid(0.5, 0.25, yaw=0.02)]).startswith("a body beside the plane")
     assert outside(bodies=[_spheroid(0.5, 0.25, separation_x=3.0)]) == "an open end or a separation station."
+    for front, end, expected in ((0.5, 0.0, "a blunt nose."), (0.0, 0.5, "an open end or a separation station."),
+                                 (0.5, 0.5, "a blunt nose; an open end or a separation station.")):
+        sizes = [front, 1.0, 1.0, end]
+        assert outside(bodies=[SlenderBody([-3.0, -1.0, 1.5, 4.0], sizes, sizes)]) == expected
     long_nose = SlenderBody([-7.0, 0.0, 1.0, 4.0], [0.0, 1.6, 1.6, 0.0], [0.0, 1.6, 1.6, 0.0])
     assert outside(bodies=[long_nose]) == "a long nose and a short tail at 'Wing' with a large body radius."
     pod = SlenderBody([0.5, 2.5, 7.0], [0.0, 0.9, 0.0], [0.0, 0.9, 0.0])
@@ -1163,6 +1336,18 @@ def test_notes_name_each_value_outside_the_comparison():
     # Bodies with the same name give one note.
     notes, _ = _field_notes(_aircraft(bodies=[replace(body, name="Pod") for body in twins]))
     assert len(notes) == 1
+
+
+def test_note_of_fins_beside_the_axis():
+    """The comparison has no vertical surface, so each one beside the axis gets a note and not the ranges of a wing."""
+    notes, _ = _field_notes(_aircraft(surfaces=[_wing(), *_twin_fins(15.0)], bodies=[_spheroid(0.5, 0.75)]))
+    assert len(notes) == 1 and notes[0].endswith(
+        "[Body] is outside the comparison: the vertical surface 'Fin' beside the body axis; "
+        "the vertical surface 'Fin (mirror)' beside the body axis.")
+    # A V-tail has its root on the axis, so the ranges of a wing apply to it.
+    tail = _wing(1.4, 0.7, dihedral=np.radians(65.0), name="V-tail", position=np.array([3.1, 0.0, 0.0]))
+    notes, _ = _field_notes(_aircraft(surfaces=[_wing(), tail], bodies=[_spheroid(0.4, 0.75)]))
+    assert len(notes) == 1 and "outside the comparison: height / body radius 0.906 at 'V-tail'" in notes[0]
 
 
 def test_pylons_do_not_change_the_notes():

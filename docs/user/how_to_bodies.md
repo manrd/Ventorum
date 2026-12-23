@@ -8,7 +8,8 @@ at the wing roots.
 
 Give the local nose-to-tail stations, full widths and full heights in m.
 The body has elliptic sections. A zero width and height at each end
-close the body.
+close the body. A first station with a size is a solid front face, and a
+last station with a size is an open end.
 
 ```python
 import numpy as np
@@ -92,7 +93,9 @@ input order:
   body, also gives a force along the lift direction. This force is a part of
   `CL`, and it is negative for a surface with positive lift above or below
   the body. A fin or a pylon that holds the surface and passes through the
-  body does not change this.
+  body does not change this. Twin fins with their roots in the body beside
+  its axis also give a force, because their strips do not span the body
+  between them.
 
 Each entry is a `BodyLoads` record. Its `force` [N] and `moment` [N m] use
 geometry axes. The moment is about the solver reference point. The
@@ -186,6 +189,9 @@ including when it checks the final surface mesh.
   with the number of spanwise panels, because the skin of the body cuts the
   strips at other places. So `numerical_error_bars` can give no interval for
   `Cm`.
+- Put the roots of a V-tail on the body axis. If the roots are apart and the
+  inclination of the panels is below 60 deg, the lattice has a gap without
+  lift in the body, and the body does not get the missing force.
 - The side force, the rolling moment and the yawing moment of a body do not
   contain the field of the surfaces.
 - Give a body an open end, or set `separation_x`, only where the flow leaves
@@ -193,9 +199,9 @@ including when it checks the final surface mesh.
   pressure of the stream, so there is no base drag. The lift is too large if
   the end is directly behind a short nose, and too small behind a tail that
   becomes thinner toward the end.
-- Give the nose a first station with zero width and zero height. A first
-  station with a size is an open end too, and the model has no front face.
-  So the lift of a body with a blunt nose is too small.
+- A first station with a size is a solid front face with attached flow
+  behind it. A real flow separates at a sharp rim, and the model does not
+  have this effect. See [blunt nose](../theory/bodies.md#blunt-nose).
 - The body is inviscid. The model does not predict afterbody separation,
   apply body wash to the wing or add an induced drag term for the body.
   The tail circulation can change the induced drag. Span efficiency
@@ -224,7 +230,8 @@ including when it checks the final surface mesh.
   the derivatives of the body image terms. The flight inputs work for all
   outputs. The input `"nodes"` does not work for the outputs that contain
   the load of a body in the field of the surfaces: `"Cm"`, also `"CL"` if a
-  surface clears a body, and also `"Cl"` with `axes="wind"` in sideslip.
+  surface clears a body or a fin crosses it beside its axis, and also `"Cl"`
+  with `axes="wind"` in sideslip.
   These calls raise `GradientScopeError`, and the message names the outputs
   that work. Use central differences of the solver for the others. Keep the
   body geometry fixed. Check that

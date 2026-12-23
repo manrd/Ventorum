@@ -110,6 +110,9 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 | elliptic nose 1.5, cylinder 3.5, conical tail 2 to 0.5 D | 7.0 | 0.897 | 1.134 | +1.178 | +1.228 | +4.3 % |
 | elliptic nose 1, cylinder 4, pointed tail 3, separation at 60 % | 8.0 | 0.915 | 0.993 | +0.806 | +0.839 | +4.1 % |
 | elliptic nose 1, cylinder 4, pointed tail 3, separation at 80 % | 8.0 | 0.915 | 1.153 | +1.025 | +1.106 | +7.9 % |
+| front face 0.3 D, ogive nose 2, cylinder 4 | 6.0 | 0.872 | 0.996 | +0.657 | +0.662 | +0.8 % |
+| front face 0.6 D, cone nose 1, cylinder 7 | 8.0 | 0.915 | 1.000 | +0.813 | +0.836 | +2.9 % |
+| front face 1 D, cylinder 6 | 6.0 | 0.872 | 0.996 | +0.790 | +0.872 | +10.4 % |
 <!-- body-open-end:end -->
 
 <!-- body-field:start -->

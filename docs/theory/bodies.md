@@ -103,17 +103,18 @@ The force per unit length is $d\mathbf P/dx$ in N/m (Munk, Jones and
 Spreiter). Integration by parts gives the force in N and moment in N m,
 
 $$
-\mathbf F=[\mathbf P]_0^B,\qquad
-\mathbf M=[\mathbf r\times\mathbf P]_0^B
+\mathbf F=\mathbf P_B,\qquad
+\mathbf M=\mathbf r_B\times\mathbf P_B
           -\int_0^B\frac{d\mathbf r}{dx}\times\mathbf P\,dx .
 $$
 
-The limits denote the nose and the effective base. By default the effective
-base is the geometric tail. Set `separation_x` in local m to end the
-integral earlier. This input prescribes a separation station. The model
-does not predict it. Simpson integration on each interval is exact for
-the cubic momentum. A change in camber slope uses the slope on each side
-of the joint.
+The integral starts at the nose. $B$ is the effective base. There is no
+transverse momentum ahead of the nose, so the nose gives no end term, also
+if it is [blunt](#blunt-nose). By default the effective base is the
+geometric tail. Set `separation_x` in local m to end the integral earlier.
+This input prescribes a separation station. The model does not predict it.
+Simpson integration on each interval is exact for the cubic momentum. A
+change in camber slope uses the slope on each side of the joint.
 
 ### Uniform flow and the finite length
 
@@ -216,23 +217,35 @@ the comparison below tests it. The same rule holds for an end that is an
 edge, such as a flat tail with a width and no height. Its force is that of a
 slender wing with this trailing edge (Jones 1946).
 
-A first station with a size is an open end too: the force is the flux at the
-end minus the flux at this station. That is not the flow about a solid
-front face, which has no transverse momentum ahead of the body. So start a
-body with a pointed nose.
-
 Allen and Perkins (1951, equation 2) give the linear potential cross force
 per unit length. Jorgensen (1977, equation 2.1) writes this force with the
 factor $k_2-k_1$, and then takes the value one.
 
-`validation/open_end.py` compares this rule with a boundary solution for
+### Blunt nose
+
+A first station with a size is a solid front face, or an edge if its width
+or its height is zero. It is not an open end: the air ahead of the body has
+no transverse momentum. So $\mathbf P$ starts at this station in one step,
+and the step is a force on the face and its rim. The lift does not depend on
+the size of the face. A closed body with a blunt nose has no lift. The loads
+are the limit for a very short pointed nose in front of the face.
+
+The flow of the model stays on the skin behind the face. At a sharp rim a
+real flow separates and attaches again on the side of the body (see
+[blunt ends in the 3D panel method](../user/how_to_panel3d.md#slender-bodies)).
+The model does not have this separation.
+
+### Comparison with a boundary solution
+
+`validation/open_end.py` compares these rules with a boundary solution for
 round bodies, which has no slender-body assumption. The solution has sources
 on the skin (Hess and Martin 1974, the base method). A long cylinder with the
 section of the end is the model of the dead water. The table gives the lift
 of the solution divided by the slender limit $2QS_B\alpha$. The moments are
 the slopes of the moment coefficient about the middle of the body, with the
 largest section area and the length of the body. The first row is a closed
-spheroid, so its difference is the error of the solution.
+spheroid, so its difference is the error of the solution. The last three
+bodies have a flat front face.
 
 :::{include} ../_measured.inc
 :start-after: <!-- body-open-end:start -->
@@ -242,7 +255,10 @@ spheroid, so its difference is the error of the solution.
 The lift is nearer to the slender limit than to $k_2-k_1$ times this limit
 for each body. It is close to the slender limit if a cylinder is ahead of the
 end. A tail that becomes thinner toward the end gives more lift. A cone with
-its base as the end gives less lift, and its moment has the largest error.
+its base as the end gives less lift, and its moment has the largest error. A
+front face does not change the lift. The moment of a cylinder with a flat
+front is too large: the lift is not on the face, but a part of the diameter
+behind it.
 
 ### Coefficients
 
@@ -336,8 +352,11 @@ M(x_P)=\rho V\int w\left[(1+k_2)\,S+(1+k_1)(x-x_P)\,S'\right]dx .
 $$
 
 An open end or `separation_x` adds the end terms of this integration. A
-constant upwash gives a closed body no force and the couple
-$\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. If the shape of the
+blunt nose has no term of the added mass, because there is no momentum ahead
+of it. Its face with the area $S_0$ is a step of $S$. So it adds
+$-\rho V w_0(1+k_1)S_0$ to $F$ and the moment of this force to $M(x_P)$, with
+the upwash $w_0$ at the face. A constant upwash gives a closed body no force
+and the couple $\rho V w(k_2-k_1)\mathcal V$, as for the isolated body. If the shape of the
 section changes along the body, $\kappa_z A_z$ replaces $(k_2-k_1)S$ in the
 first term and in the moment: the square of the local width sets the added
 mass, as for the isolated body. There is one difference from the isolated
@@ -422,6 +441,31 @@ outer panels of a gull wing on the body changes from up (a wing beside the
 body) to down (a wing above the body). A fin in the plane of the body axis
 gives no upwash on the axis, so it adds no load.
 
+#### Fins beside the body axis
+
+Twin fins with their roots in the body carry circulation because of their
+cant, or because of the tail plane that they hold. The covered parts of their
+vortices go around the body on its skin, from one fin to the other. So the
+body between the fins has lift. The covered strips of the fins are beside
+this part and do not span it. Thus the lattice adds the force and the moment
+of the model minus those of the covered strips, with $K=1$:
+
+$$
+\Delta F=F-L_c,\qquad \Delta M(x_P)=M(x_P)-M_c(x_P).
+$$
+
+$L_c$ is the lift of the covered strips. It is zero for a fin without cant.
+This rule applies to each vertical surface with all of its covered strips on
+one side of the body axis. The covered strips of a V-tail with its root on
+the axis meet there and span the body, so a V-tail keeps the couple of a wing
+at each inclination.
+
+The comparison below has no vertical surface, and a trust note names each fin
+beside the axis. Two surfaces with separate roots in the body and an
+inclination below 60 deg are a wing with a gap. The lattice has no lift in
+the gap, and the body does not get the missing force. So the load of such
+surfaces has a step at 60 deg.
+
 #### Ground effect and lateral flow
 
 With a ground plane, the upwash contains the field of the images of all
@@ -447,15 +491,15 @@ Some vortices come close to the axis, where their field is singular. A
 straight leg of the lattice can run inside the body where the body becomes
 wider aft of the surface, or if the nose of the body is inside the chord. In
 the flow the body moves this vortex outward to its skin. If the body has an
-open end, a bound vortex can pass close behind the centre of the end, where
-the end terms use the upwash. These vortices have the section as a core: at
-the fraction $s<1$ of the section radius, the upwash has the factor $s^2$, as
-in a vortex with a constant vorticity. So the load is finite for each place
+open end or a blunt nose, a bound vortex can pass close to the centre of this
+end face, where the end terms use the upwash. These vortices have the section
+as a core: at the fraction $s<1$ of the section radius, the upwash has the
+factor $s^2$, as in a vortex with a constant vorticity. So the load is finite for each place
 of the surface, and it converges with the spanwise mesh.
 
-A swept row can leave the body through the face of an open end. Let $s<1$ be
-the distance of this point from the centre of the end, divided by the radius
-of the section in this direction. A vortex on the face can go out to the rim
+A swept row can leave the body through an end face. Let $s<1$ be the distance
+of this point from the centre of the face, divided by the radius of the
+section in this direction. A vortex on the face can go out to the rim
 and then around the section, or straight to the plane of the body axis. The
 part $s^2$ takes the first path, and the part $1-s^2$ the second one. The
 vortex on the face has the force of the stream $(1+k_1)V$, because the
@@ -703,7 +747,7 @@ exact for a complete ellipsoid in uniform flow. Their use for another
 profile, with rates, or for a body with an open end or a separation
 station is an approximation. The force at an open end needs a body behind
 the nose: directly behind a short nose, the slender limit gives too much
-lift.
+lift. The flow is attached, also behind the rim of a blunt nose.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing and interactions
 between bodies. The field of the lifting surfaces acts on the vertical
@@ -797,10 +841,10 @@ loads = [
 body-free results. `tests/test_slender_body.py` compares the loads with
 the closed forms, including the ellipsoid coefficients in
 `ventorum.reference.analytic3d`. It also checks the factor limits, the open
-ends, elliptic sections against the 3D panel method, the cylinder upwash
-and wall images. `tests/test_open_end_validation.py` checks the boundary
-solution of the open ends. These tests check the equations. They do not
-establish accuracy against experiments.
+ends, the blunt noses, elliptic sections against the 3D panel method, the
+cylinder upwash and wall images. `tests/test_open_end_validation.py` checks
+the boundary solution of the open ends and of the blunt noses. These tests
+check the equations. They do not establish accuracy against experiments.
 
 ## References
 

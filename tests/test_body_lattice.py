@@ -222,12 +222,14 @@ def test_sweep_and_batch_match_single(method):
 
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("shape", [dict(x=[-4, -1, 6, 7.5], width=[0, 0.4, 0.4, 0.2], height=[0, 0.6, 0.6, 0.3]),
+                                   dict(x=[-4, -1, 6, 7.5], width=[0.3, 0.4, 0.4, 0.2], height=[0.5, 0.6, 0.6, 0.3]),
                                    dict(x=[-4, -1, 6, 9], width=[0, 0.4, 0.4, 0], height=[0, 0.6, 0.6, 0], separation_x=7.5)])
 def test_open_end_has_the_slender_lift_in_every_solve(method, shape):
     """An open end and a separation station give the slender lift of the section there, with body rates too.
 
     The wing passes through the body, so its field gives the body a couple
-    and no force. The fineness of the body has no effect on the lift.
+    and no force. The fineness of the body and a blunt front face have no
+    effect on the lift.
     """
     st, body = _settings(method), SlenderBody(**shape)
     ac = vt.Aircraft(bodies=[body], S_ref=15, c_ref=1.25, b_ref=11, ref_point=[1., 0., 0.])
