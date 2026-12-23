@@ -200,6 +200,8 @@ def test_wake_of_the_other_strips_is_that_of_the_exposed_wing():
     tail = tail[np.argmax(tail[:, 0])]
     normal = ground_normal(np.radians(6.0))
     assert inner[0][1] == 0.0 and inner[0] @ normal == pytest.approx(tail @ normal, abs=1e-12)
+    # It is at the station of the root trailing edge along the wake, so the trace lies in one plane there.
+    assert inner[0] @ direction == pytest.approx(np.asarray(mesh.nodes)[mesh.cut_edges[0, 0]] @ direction, abs=1e-12)
 
 
 # --------------------------------------------------------------------------
@@ -490,11 +492,24 @@ def test_body_that_touches_the_ground_is_refused_with_advice():
 
 
 def test_wake_that_ends_beside_the_body_is_refused_in_ground_effect():
-    """The wake must reach behind the tail at the attitude of the condition."""
+    """The wake must reach behind the tail at the attitude of the condition.
+
+    The straight outboard edge needs more length than the path along the
+    body: its distance to the station of the tail grows with the incidence.
+    """
     mesh = _mesh(half=True)
-    with pytest.raises(InputError, match="ends on the body.*panel_wake_length"):
-        build_wake(mesh.nodes, mesh.panels, mesh.wake_edges, _solver(mesh).normals, wake_length=3.0,
-                   cut_edges=mesh.cut_edges, wake_dir=freestream_direction(0.1, 0.0))
+    normals = _solver(mesh).normals
+
+    def wake(length: float):
+        return build_wake(mesh.nodes, mesh.panels, mesh.wake_edges, normals, wake_length=length,
+                          cut_edges=mesh.cut_edges, wake_dir=freestream_direction(np.radians(8.0), 0.0))
+
+    behind = float(np.max(mesh.nodes[:, 0])) - 4.5
+    inner, outer = behind * np.cos(np.radians(8.0)), behind / np.cos(np.radians(8.0))
+    for length in (0.8 * behind, 0.5 * (inner + outer)):
+        with pytest.raises(InputError, match="ends on the body.*panel_wake_length"):
+            wake(length)
+    assert np.max(wake(1.01 * outer).panels[..., 0]) > np.max(mesh.nodes[:, 0])
     assert _solver(mesh, wake_length=6.0).solve(_condition(h=1.0)).CL > 0.0
 
 

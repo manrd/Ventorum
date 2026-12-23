@@ -560,19 +560,17 @@ def balance_table(rows: list[dict]) -> str:
 def centre_table(rows: list[dict]) -> str:
     """Return the two centres of each ratio and clearance, with their change between the levels, as Markdown."""
     lines = ["| r/s | clearance [chords] | centre | levels | wing on the body [m] | joined exposed wing [m] "
-             "| change from level 4 to level 6 [m] | extrapolated [m] |", "| " + " | ".join(["---"] * 8) + " |"]
+             "| change from level 4 to level 6 [m] |", "| " + " | ".join(["---"] * 7) + " |"]
     shifts = {(s["tau"], s["clearance"]): s for s in centre_shifts(rows)}
     for tau in sorted({r["tau"] for r in rows}):
         for clearance in CLEARANCES:
             group = sorted((r for r in rows if (r["tau"], r["clearance"]) == (tau, clearance)), key=lambda r: r["level"])
             for key, name in (("x_np", "neutral point"), ("x_h", "height centre")):
                 shift = shifts.get((tau, clearance), {}).get(key, math.nan)
-                _, value, _ = free.extrapolate([r["level"] for r in group], [r[key] for r in group])
                 texts = [" / ".join(f"{r[column]:.4f}" for r in group) for column in (key, f"{key}_joined")]
                 change = "-" if math.isnan(shift) else f"{shift:+.4f}" + (" (over)" if abs(shift) > CENTRE_LIMIT else "")
-                limit = "-" if math.isnan(value) else f"{value:.3f}"
                 lines.append(f"| {free._name(tau)} | {clearance:g} | {name} | {' / '.join(str(r['level']) for r in group)} "
-                             f"| {texts[0]} | {texts[1]} | {change} | {limit} |")
+                             f"| {texts[0]} | {texts[1]} | {change} |")
     return "\n".join(lines)
 
 
