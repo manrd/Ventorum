@@ -740,7 +740,9 @@ def check_tenuon_parity(families=None, device=None, record: bool = True) -> dict
     ----------
     families : sequence of str or None, optional
         Kernel families to check (subset of :data:`ventorum.gpu.tenuon_parity.FAMILIES`);
-        None checks all families.
+        None checks all families. A partial check that passes is not
+        recorded: a complete record stays as it is. A partial check that
+        fails is recorded, and Tenuon stops.
     device : str or None, optional
         PyTorch device of the cases. None uses the current CUDA device.
     record : bool, optional

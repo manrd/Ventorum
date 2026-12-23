@@ -713,6 +713,10 @@ a minor version can change a public interface.
   be written, a failed new check did not stop Tenuon, and a passed one did
   not clear a failed record. A write of one record no longer loses a newer
   record of the other backend.
+- `ventorum.gpu.check_tenuon_parity(families=...)` with some families only
+  no longer replaces a complete parity record when it passes. Before, the
+  incomplete record counted as failed and refused Tenuon. A partial check
+  that fails is recorded and stops Tenuon.
 - The Tenuon parity records also hold the date of the check (UTC, key
   `date`). A refusal from a saved failed record now gives this date, says
   that no new check ran, names the place of the record (the file, the

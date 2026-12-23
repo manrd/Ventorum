@@ -784,11 +784,18 @@ def record_tenuon_parity(report: dict) -> dict:
     the parity result, the version, the GPU name, the capability set, the
     Ventorum version, the check-suite version, the tolerances, the worst
     errors, the family results, the errors and the run time.
+
+    A partial check (some families only) that passes says nothing about the
+    other families. It is not stored: a complete record stays as it is, and
+    without one the next selection runs every family. A partial check that
+    fails is a failed check: it is stored and stops Tenuon.
     """
     from ventorum.hardware import profile as prof
     from ventorum.utils import tenuon_parity_store as store
 
     record = parity_record(report)
+    if report.get("ok") and record["parity"] != "ok":
+        return record
     entry = _store_entry(record)
     if prof.active_profile() is None:
         store.save_entry("gpu", entry)

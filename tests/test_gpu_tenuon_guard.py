@@ -1264,6 +1264,79 @@ def test_a_new_gpu_check_wins_over_the_record_of_the_profile(profile_env, monkey
     assert checks == [None]
 
 
+def _partial_check(monkeypatch, meta, checks, *, ok=True):
+    """Replace the GPU check by one that reports the families of the call; a partial check has the result *ok*."""
+    from ventorum.gpu import tenuon_parity
+
+    def check(families=None, device=None):
+        checks.append(families)
+        report = _ok_report(meta, ok=ok or families is None)
+        if families is not None:
+            report["families"] = {name: report["families"][name] for name in families}
+        return report
+
+    monkeypatch.setattr(tenuon_parity, "check_tenuon_parity", check)
+
+
+@pytest.mark.parametrize("place", ["profile", "file", "memory"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_partial_check_that_passes_keeps_the_complete_record(profile_env, monkeypatch, tmp_path, deny_file_creation,
+                                                               place, ok):
+    """``check_tenuon_parity(families=...)`` says nothing about the other families: it changes no complete record."""
+    from ventorum.gpu import tenuon_parity
+
+    meta = profile_env
+    if place == "profile":
+        old = _current_profile(meta, ok=ok)
+    else:
+        if place == "memory":
+            deny_file_creation(tmp_path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            old = tenuon_parity.record_tenuon_parity(_ok_report(meta, ok=ok))
+        if place == "file":
+            profile_mod.reset_profile_cache()
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    checks = []
+    _partial_check(monkeypatch, meta, checks)
+    report = gpu.check_tenuon_parity(families=("dense", "vjp"))
+    assert report["ok"] is True and set(report["families"]) == {"dense", "vjp"}
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert gpu._tenuon_record_state()[::2] == ("ok" if ok else "failed", old)
+    if ok:
+        gpu.set_kernel_backend("tenuon")
+    else:
+        with pytest.raises(ValueError, match="no new check ran"):
+            gpu.set_kernel_backend("tenuon")
+    assert checks == [("dense", "vjp")]
+
+
+def test_a_partial_check_that_passes_is_no_record(profile_env, monkeypatch, tmp_path):
+    """Without a complete record, a partial check that passes leaves none: the first selection runs every family."""
+    checks = []
+    _partial_check(monkeypatch, profile_env, checks)
+    gpu.check_tenuon_parity(families=("lattice",))
+    assert gpu._tenuon_record_state()[0] == "missing" and list(tmp_path.iterdir()) == []
+    gpu.set_kernel_backend("tenuon")
+    assert checks == [("lattice",), None] and gpu._tenuon_record_state()[0] == "ok"
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_partial_check_that_fails_stops_tenuon(profile_env, monkeypatch, saved):
+    """A failed family of a partial check is a failed check: it is recorded, also over a complete passed record."""
+    if saved:
+        _current_profile(profile_env, ok=True)
+    checks = []
+    _partial_check(monkeypatch, profile_env, checks, ok=False)
+    report = gpu.check_tenuon_parity(families=("lattice",))
+    assert report["ok"] is False
+    assert gpu._tenuon_record_state()[0] == "failed"
+    assert gpu.kernel_backend("lattice") == "warp"
+    with pytest.raises(ValueError, match="no new check ran.*lattice.normal_free"):
+        gpu.set_kernel_backend("tenuon")
+    assert checks == [("lattice",)]
+
+
 def test_a_write_of_another_record_keeps_the_newer_gpu_record(profile_env, monkeypatch):
     """A failed GPU record that could not be saved stays when the CPU record or a profile is written after it."""
     from ventorum.gpu import tenuon_parity
