@@ -369,9 +369,10 @@ class _BodyModel:
 
         *gamma* is the circulation of each panel [m^2/s]. A wing that crosses
         the body gives a pitching moment only. A surface that clears the
-        body and a fin beside its axis also give a force. The model has the
-        vertical part only: the force is along the lift direction, and there
-        is no side force, rolling moment or yawing moment.
+        body, a fin beside its axis and a surface at an end of the body also
+        give a force. The model has the vertical part only: the force is
+        along the lift direction, and there is no side force, rolling moment
+        or yawing moment.
         """
         direction = lift_direction(condition.alpha)
         momentum = condition.rho * condition.V_inf

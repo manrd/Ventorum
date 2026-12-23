@@ -56,9 +56,9 @@ Optional keys are `name`, `position_m`, `roll_deg`, `pitch_deg`, `yaw_deg`,
 `body_loads` gives the isolated loads in input order, with the ground
 image in ground effect. `body_induced_loads` gives the load of each body in
 the field of the lifting surfaces, with the same keys. Its side force,
-rolling moment and yawing moment are zero. Its lift is zero if no surface
-clears the body and no fin crosses it beside its axis. The totals contain
-both. Each row gives
+rolling moment and yawing moment are zero. Its lift is zero if each surface
+is a wing or a V-tail that passes through the body with its complete chord.
+The totals contain both. Each row gives
 `force_N` and `moment_N_m` in geometry axes, `CL` and `CY` in wind axes,
 and `Cl`, `Cm` and `Cn` in body axes for every choice of `axes`.
 `body_wash` names the surfaces that receive wash. Sweeps and batches

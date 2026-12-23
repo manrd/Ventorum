@@ -1070,6 +1070,15 @@ a minor version can change a public interface.
   ground effect and the gradients use this rule. A closed body without
   `separation_x` keeps every digit, and the load of a body in the field of
   the lifting surfaces keeps its factors.
+- A tail plane, a canard or a wing with an end of a slender body inside its
+  chord gives the body a part of the force of the model in the lattice
+  solvers: the part of the chord outside the body, times the force minus the
+  lift of the covered strips. The factor of the couple decreases to one in
+  the same way. Before, the body got no force until the surface was
+  completely clear, so the slope of `Cm` had a step of up to 0.5 per rad
+  when a surface left the body. The step of the lift of a tail plane that
+  starts to receive the body wash there stays. A surface that passes through
+  the body with its complete chord keeps every digit.
 - Vertical surfaces that pass through a slender body beside its axis, such
   as twin fins or canted fins with their roots in the body, give the body a
   force in the lattice solvers. Before, the body got a couple only, as from a
@@ -1229,6 +1238,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The load of a slender body in the field of a tail plane is steady if the
+  body ends in a horizontal edge (a flat tail) or in a thin section and the
+  tail plane is close to this end. Before, the vortex around the body passed
+  through the centre of the edge, where its field is singular, and `Cm` had
+  peaks: its slope changed by up to 0.6 per rad when the tail plane moved by
+  2 mm. Behind a thin end the load was too large, without a limit for a
+  height that tends to zero. The core of the vortices near an end now has at
+  least the difference of the two radii of the end as its radius. Ends with a
+  ratio of height to width between 0.5 and 2 keep every digit.
 - `ventorum-tune` runs also while a manual Tenuon selection is refused (the
   setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
   Tenuon absent or after a failed parity check). Before, the tuner stopped
