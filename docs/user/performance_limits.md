@@ -191,7 +191,7 @@ measured lattice (`min_cases`), stored since profile schema 3. The cost
 model decides whenever the panel count is known; the thresholds only decide
 when it is not known.
 
-The 3D panel method has a separate schema-4 entry,
+The 3D panel method has a separate profile entry,
 `settings.gpu.panel3d.<precision>`. A full tuner run measures cold Numba and
 GPU solves, checks each GPU winner again, and stores the per-size winners
 and the crossover panel count. The GPU must beat the CPU by more than 5 %.
@@ -343,28 +343,37 @@ be shown on ROCm and on CUDA before the port can replace the float64 product.
 
 **Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
 tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
-backend and stores one choice, `gpu.kernels`. The optional Tenuon kernel set
-is a third candidate when its capability probe passes and the machine
-parity check passes. The choice applies to the lattice, ring, vjp and
-panel3d families.
+backend and stores one choice per precision, `gpu.kernels.<precision>`. The
+optional Tenuon kernel set is a third candidate at float64 only, when its
+capability probe passes and the machine parity check passes. The choice
+applies to the lattice, ring, vjp and panel3d families; a Tenuon choice
+applies to the lattice and vjp families only.
 
 **What Ventorum does now.** The ring, vjp and panel3d families follow the
-backend that the lattice sweeps select. Tenuon must beat the incumbent
-(Warp, or PyTorch where Warp cannot run) by more than the 3 % tie margin;
-on a tie the incumbent stays. Tenuon runs the float64 lattice steps it
+backend that the lattice sweeps select for the current precision. Tenuon
+must beat the incumbent (Warp, or PyTorch where Warp cannot run) by more
+than the 3 % tie margin; on a tie the incumbent stays. A float32 run never
+selects Tenuon from the tuned entry. Tenuon runs the float64 lattice steps it
 covers (influence, tensor, induced, trefftz) without leg chains. The loads
 and the Newton residual and trial kernels stay on Warp when it can run,
 else PyTorch. With Tenuon selected, the Newton step solves and the large
 float32 direct solves use Tenuon DenseLU; the batched preconditioner and
 the float64 and small direct solves stay on PyTorch (`torch.linalg`).
+The 3D panel method uses Tenuon only after a manual selection, until the
+tuner times its GPU path with Tenuon. A float64 GPU system of 256 rows or
+more then uses the mixed-precision Tenuon DenseLU (a float32 factor with
+float64 refinement);
+the dispatch record names the dense solver that ran (`"tenuon_mixed"` with
+its refinement steps, `"tenuon"`, or `"torch"` without Tenuon).
 Tenuon has no ring kernels and its ROCm backend does not work yet; a batch
 is one Tenuon call per case and ground images are mirrored sources.
 `VENTORUM_GPU_KERNELS` sets the backend of all families for a process.
 
 **Cost.** On a GPU where the backends rank differently for another family
 (for example the 3D panel assembly), that family can run on the slower
-backend. The 2D panel and the body paths are manual choices and are not
-timed. Without Warp and without a working Tenuon build (AMD GPUs today)
+backend. The 3D panel, the 2D panel and the body paths use Tenuon only after
+a manual kernel backend selection, not by the tuned choice, and are not
+timed with Tenuon. Without Warp and without a working Tenuon build (AMD GPUs today)
 there is no choice and no cost.
 
 **How to remove the limit.** Time each family with a case of its own and

@@ -681,6 +681,40 @@ def test_profile_old_schema_loads(monkeypatch, tmp_path, _profile_cache) -> None
     assert K.resolve("auto", "cpu", 160) == ("kernels", K.default_backend("cpu"))
 
 
+def test_tuned_gpu_backend_is_per_precision(monkeypatch, tmp_path, _profile_cache) -> None:
+    """The GPU entry holds one backend per precision; one name of an older profile still loads."""
+    from ventorum import gpu
+
+    def write(entry):
+        _write_profile(monkeypatch, tmp_path, {"grad_vjp": {"small": {"cpu": "numba", "gpu": entry}}})
+
+    write({"float32": "torch_kernels", "float64": "tenuon"})
+    assert K.tuned_backend("cuda", 160, "float32") == "torch_kernels"
+    assert K.tuned_backend("cuda", 160, "float64") == "tenuon"
+    assert K.tuned_backend("cpu", 160, "float64") == "numba"
+    # Without a precision, the GPU precision setting selects the entry.
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    assert K.tuned_backend("cuda", 160) == "tenuon"
+    monkeypatch.setattr(gpu, "_precision", "float32")
+    assert K.tuned_backend("cuda", 160) == "torch_kernels"
+    # A profile without an entry for one precision gives the default there.
+    write({"float32": "warp"})
+    assert K.tuned_backend("cuda", 160, "float32") == "warp"
+    assert K.tuned_backend("cuda", 160, "float64") is None
+    # Tenuon runs in float64 only, also when a profile names it for float32.
+    write({"float32": "tenuon", "float64": "tenuon"})
+    assert K.tuned_backend("cuda", 160, "float32") is None
+    # An older profile has one name for both precisions; Tenuon applies to float64 only.
+    for name in ("warp", "torch_kernels", "torch"):
+        write(name)
+        assert K.tuned_backend("cuda", 160, "float32") == K.tuned_backend("cuda", 160, "float64") == name
+    write("tenuon")
+    assert K.tuned_backend("cuda", 160, "float32") is None
+    assert K.tuned_backend("cuda", 160, "float64") == "tenuon"
+    write(["warp"])
+    assert K.tuned_backend("cuda", 160, "float32") is None
+
+
 def test_default_backends() -> None:
     """Without a profile: Numba on the CPU; on the GPU the kernels of the selected GPU kernel backend."""
     from ventorum import gpu
@@ -732,7 +766,7 @@ def test_quick_tuner_writes_grad_vjp(monkeypatch, tmp_path, _profile_cache) -> N
 @pytest.mark.slow
 @pytest.mark.gpu
 def test_full_grad_vjp_measures_gpu(monkeypatch) -> None:
-    """The full-mode gradient step times the GPU backends and chooses Warp or PyTorch."""
+    """The full-mode gradient step times the GPU backends per precision and chooses Warp or PyTorch."""
     pytest.importorskip("torch")
     from ventorum import gpu
     from ventorum.hardware import tuner
@@ -743,8 +777,10 @@ def test_full_grad_vjp_measures_gpu(monkeypatch) -> None:
     ac, st = tuner._wing(6, 2)
     choice, times = tuner._measure_grad_vjp("small", ac, st, 2, lambda _msg: None, quick=False)
     assert set(choice) == {"cpu", "gpu"}
-    assert choice["gpu"] in ("warp", "torch")
-    assert set(times["gpu"]) >= {"warp"}
+    assert set(choice["gpu"]) == set(times["gpu"]) == {"float32", "float64"}
+    for precision in ("float32", "float64"):
+        assert choice["gpu"][precision] in ("warp", "torch_kernels", "torch")
+        assert set(times["gpu"][precision]) >= {"warp", "torch_kernels"}
 
 
 def _collinear_targets(A: np.ndarray, B: np.ndarray, seed: int) -> np.ndarray:

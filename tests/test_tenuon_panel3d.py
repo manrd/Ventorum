@@ -11,8 +11,10 @@ import numpy as np
 import pytest
 
 from ventorum import gpu
+from ventorum.gpu import tenuon_parity as gtp
 from ventorum.gpu import tenuon_support as ts
 from ventorum.hardware import profile as profile_mod
+from ventorum.utils.tenuon_parity_store import ventorum_version
 
 
 def _need_tenuon():
@@ -31,7 +33,8 @@ def tenuon_backend(monkeypatch):
     families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
     record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
               "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
-              "worst": {}, "families": families, "errors": []}
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
     real = profile_mod.tuned_setting
 
     def fake(*keys, default=None):
@@ -46,6 +49,11 @@ def tenuon_backend(monkeypatch):
     monkeypatch.setattr(gpu, "_precision", gpu._precision)
     gpu.set_kernel_backend("tenuon")
     yield
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon
+
+    panel_cache.clear_cache()
+    kernels_tenuon.release_geometry()
 
 
 def _sphere_arrays():
@@ -217,8 +225,180 @@ def test_tenuon_panel3d_dispatch_names_the_kernel_backend(tenuon_backend):
     disp = res.details["dispatch"]
     assert disp["device"] == "gpu" and disp["backends"]["kernel"] == "gpu"
     assert disp["backends"]["kernel_backend"] == "tenuon"
+    assert disp["backends"]["solve"] == "tenuon"
+    assert "refinement_steps" not in disp["backends"] and "refinement_fallback" not in disp["backends"]
     assert res.totals.CL == pytest.approx(cpu.totals.CL, rel=1.0e-9, abs=1.0e-12)
     assert res.totals.Cm == pytest.approx(cpu.totals.Cm, rel=1.0e-9, abs=1.0e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ground", [False, True], ids=["free_air", "ground_effect"])
+def test_tenuon_panel3d_mixed_dense_solve_record_and_agreement(tenuon_backend, ground):
+    """A float64 GPU solve with 256 rows or more uses Tenuon mixed DenseLU and records the refinement."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)), h=0.5 if ground else None)
+    st_cpu = SolverSettings(solver_type="panel3d", n_panels=16, n_chord=12, panel_backend="numpy",
+                            panel_cache=False)
+    st_gpu = SolverSettings(solver_type="panel3d", n_panels=16, n_chord=12, panel_backend="gpu")
+    old_prec = gpu._precision
+    panel_cache.clear_cache()
+    try:
+        cpu = PanelMethodSolver().solve(ac, cond, st_cpu)
+        panel_cache.clear_cache()
+        gpu.set_precision("float64")
+        res = PanelMethodSolver().solve(ac, cond, st_gpu)
+        cond2 = FlightCondition(V_inf=30.0, alpha=float(np.radians(5.0)), h=0.5 if ground else None)
+        res_cached = PanelMethodSolver().solve(ac, cond2, st_gpu)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_precision(old_prec)
+    disp = res.details["dispatch"]
+    assert disp["device"] == "gpu" and disp["precision"] == "float64"
+    assert disp["backends"]["kernel_backend"] == "tenuon"
+    assert disp["backends"]["solve"] == "tenuon_mixed"
+    assert isinstance(disp["backends"]["refinement_steps"], int)
+    assert 1 <= disp["backends"]["refinement_steps"] <= 10
+    assert disp["backends"]["refinement_fallback"] is False
+    assert res.totals.CL == pytest.approx(cpu.totals.CL, rel=1.0e-9, abs=1.0e-12)
+    assert res.totals.Cm == pytest.approx(cpu.totals.Cm, rel=1.0e-9, abs=1.0e-12)
+    disp_cached = res_cached.details["dispatch"]
+    assert disp_cached["cached_solver"] is True
+    if not ground:
+        assert disp_cached["factorization_count"] == 0
+    assert disp_cached["backends"]["solve"] == "tenuon_mixed"
+    assert 1 <= disp_cached["backends"]["refinement_steps"] <= 10
+
+
+@pytest.mark.gpu
+def test_tenuon_panel3d_plain_dense_solve_record_for_float32_and_cached_solve(tenuon_backend):
+    """A Tenuon float32 or small float64 solve records plain Tenuon, also on a cached solver call."""
+    pytest.importorskip("torch")
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)))
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+    old_prec = gpu._precision
+    panel_cache.clear_cache()
+    try:
+        gpu.set_precision("float32")
+        res32 = PanelMethodSolver().solve(ac, cond, st)
+        gpu.set_precision("float64")
+        res64 = PanelMethodSolver().solve(ac, cond, st)
+        res_cached = PanelMethodSolver().solve(
+            ac, FlightCondition(V_inf=30.0, alpha=float(np.radians(5.0))), st)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_precision(old_prec)
+    for res in (res32, res64, res_cached):
+        backends = res.details["dispatch"]["backends"]
+        assert backends["kernel_backend"] == "tenuon"
+        assert backends["solve"] == "tenuon"
+        assert "refinement_steps" not in backends and "refinement_fallback" not in backends
+    assert res_cached.details["dispatch"]["cached_solver"] is True
+
+
+@pytest.mark.gpu
+def test_tenuon_panel3d_solver_cache_follows_the_kernel_backend(monkeypatch):
+    """The 3D panel solver cache key contains the kernel backend and the record names only the backend that ran."""
+    _need_tenuon()
+    pytest.importorskip("torch")
+    from tenuon import ops as tops
+    from ventorum.hardware import profile as prof
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+    from ventorum.panel3d import cache as panel_cache
+    from ventorum.panel3d import kernels_tenuon as KT
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    meta = ts.tenuon_metadata()
+    families = {name: True for name in ("lattice", "trefftz", "vjp", "panel3d", "panel2d", "bodies", "dense")}
+    record = {"parity": "ok", "version": meta["version"], "gpu": meta["gpu"],
+              "capabilities": meta["capabilities"], "tolerances": {"float64": 1.0e-11},
+              "worst": {}, "families": families, "errors": [],
+              "ventorum_version": ventorum_version(), "check_suite": gtp.CHECK_SUITE_VERSION}
+    real_tuned = profile_mod.tuned_setting
+
+    def fake_tuned(*keys, default=None):
+        if keys == ("gpu", "tenuon"):
+            return record
+        return real_tuned(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake_tuned)
+    old_k, old_dev, old_prec = gpu.get_kernel_backend(), gpu.get_device(), gpu.get_precision()
+    monkeypatch.setattr(gpu, "_kernels", old_k)
+    monkeypatch.setattr(gpu, "_device", old_dev)
+    monkeypatch.setattr(gpu, "_precision", old_prec)
+    first_backend = "warp" if gpu.warp_available() else "torch"
+    wing = LiftingSurface(
+        name="wing", semi_span=1.5,
+        sections=[WingSection(y_frac=0.0, chord=1.0, shape="0012"),
+                  WingSection(y_frac=1.0, chord=0.7, shape="0012")],
+    )
+    ac = Aircraft(name="w", surfaces=[wing])
+    cond = FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)))
+    st = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="gpu")
+    panel_cache.clear_cache()
+    try:
+        gpu.set_precision("float64")
+        gpu.set_kernel_backend(first_backend)
+        res_first = PanelMethodSolver().solve(ac, cond, st)
+        disp_first = res_first.details["dispatch"]
+        assert disp_first["cached_solver"] is False
+        assert "kernel_backend" not in disp_first["backends"]
+        # Switch to Tenuon: a new solver is built, the kernel operators run and the record names them.
+        calls = []
+        for name in ("laplace_polygon_matrices", "laplace_polygon_double_sets",
+                     "laplace_polygon_single_matvec", "laplace_polygon_pair_system"):
+            real_op = getattr(tops, name)
+
+            def counted(*args, _real=real_op, **kwargs):
+                calls.append(1)
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(tops, name, counted)
+        gpu.set_kernel_backend("tenuon")
+        res_tenuon = PanelMethodSolver().solve(ac, cond, st)
+        disp_tenuon = res_tenuon.details["dispatch"]
+        assert disp_tenuon["cached_solver"] is False
+        assert disp_tenuon["backends"]["kernel_backend"] == "tenuon"
+        assert calls
+        # Switch back: a fresh solver of the first backend runs with no Tenuon call and no kernel_backend key.
+        calls.clear()
+        gpu.set_kernel_backend(first_backend)
+        res_back = PanelMethodSolver().solve(ac, cond, st)
+        disp_back = res_back.details["dispatch"]
+        assert calls == []
+        assert "kernel_backend" not in disp_back["backends"]
+        assert res_back.totals.CL == res_first.totals.CL
+        assert res_tenuon.totals.CL == pytest.approx(res_first.totals.CL, rel=1.0e-9, abs=1.0e-12)
+    finally:
+        panel_cache.clear_cache()
+        KT.release_geometry()
+        gpu.set_kernel_backend(old_k)
+        gpu.set_device(old_dev)
+        gpu.set_precision(old_prec)
+        prof.reset_profile_cache()
 
 
 @pytest.mark.gpu
@@ -255,3 +435,165 @@ def test_tenuon_panel3d_viscous_source_response_matches_cpu(tenuon_backend, monk
     for key in ("CL", "CDi", "CDp", "Cm"):
         assert getattr(device.totals, key) == pytest.approx(getattr(cpu.totals, key), rel=1.0e-9, abs=1.0e-12)
     np.testing.assert_allclose(device.details["cp"], cpu.details["cp"], rtol=0, atol=1.0e-8)
+
+
+@pytest.mark.gpu
+def test_the_measurement_script_supports_the_sentence_of_the_guides():
+    """The script that measures the mixed solve runs here and its result agrees with the stored sentence."""
+    _need_tenuon()
+    pytest.importorskip("torch")
+    import re
+    from pathlib import Path
+
+    from validation import document_numbers as numbers
+    from validation import panel3d_tenuon_solve as measurement
+
+    old = (gpu.get_kernel_backend(), gpu.get_device(), gpu._precision)
+    rows = measurement.measure()
+    assert (gpu.get_kernel_backend(), gpu.get_device(), gpu._precision) == old
+    assert [row["height_m"] for row in rows] == [None, 0.5]
+    for row in rows:
+        assert row["solver"] == "tenuon_mixed" and row["unknowns"] >= 256
+        assert row["refinement_steps"] >= 1 and row["refinement_fallback"] is False
+        assert max(row["CL"], row["CDi"], row["Cm"]) < 1.0e-9
+    # The stored bounds hold here too (the measured values depend on the GPU, so the test does not compare the text).
+    stored = (Path(numbers.ROOT) / "docs" / "_measured.inc").read_text(encoding="utf-8")
+    for row, place in zip(rows, ("free air", "ground effect")):
+        bound = float(re.search(rf"less than (\S+) relative in {place}", stored).group(1))
+        assert max(row["CL"], row["CDi"], row["Cm"]) < bound
+
+
+def _march_case(ground: bool):
+    """Return the arguments of a short time march of a wing with more than 256 panels on its half mesh."""
+    from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
+
+    wing = LiftingSurface(name="wing", semi_span=1.5, sections=[
+        WingSection(y_frac=0.0, chord=1.0, shape="0012"), WingSection(y_frac=1.0, chord=0.7, shape="0012")])
+    settings = SolverSettings(solver_type="panel3d", n_panels=12, n_chord=12, panel_backend="gpu", panel_cache=False)
+    return (Aircraft(name="w", surfaces=[wing]),
+            FlightCondition(V_inf=30.0, alpha=float(np.radians(4.0)), h=0.6 if ground else None), settings)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,ground", [("float64", False), ("float64", True), ("float32", False)])
+def test_panel_time_march_names_the_tenuon_dense_solver(tenuon_backend, precision, ground):
+    """The execution note of the march names Tenuon DenseLU, its mixed mode and the refinement steps."""
+    pytest.importorskip("torch")
+    import warnings
+
+    import ventorum as vt
+
+    if not gpu.warp_available():
+        pytest.skip("The panel march needs Warp for the wake.")
+    results = {}
+    for backend in ("tenuon", "warp"):
+        gpu.set_kernel_backend(backend)
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            results[backend] = vt.time_response(*_march_case(ground), n_steps=3, motion={"pitch": lambda t: 0.5 * t})
+    new, ref = results["tenuon"], results["warp"]
+    assert (new.device, new.precision) == (ref.device, ref.precision) == ("gpu", precision)
+    note = next(text for text in new.notes if text.startswith("The source-doublet march ran on the GPU"))
+    assert "Tenuon DenseLU" in note
+    if precision == "float64":
+        assert "mixed precision" in note and "refinement" in note
+        steps = int(note.split(" refinement step")[0].rsplit(" ", 1)[1])
+        assert 1 <= steps <= 10
+    else:
+        assert "mixed precision" not in note
+    assert not any("Tenuon" in text for text in ref.notes)
+    tolerance = 1.0e-9 if precision == "float64" else 1.0e-5
+    np.testing.assert_allclose(new.CL, ref.CL, rtol=tolerance)
+    np.testing.assert_allclose(new.Cm, ref.Cm, rtol=tolerance)
+
+
+def test_dense_solve_record_keeps_one_summary_of_many_solves():
+    """The record of the Tenuon dense solves is one summary: a long march does not store one entry per solve."""
+    from types import SimpleNamespace
+
+    from ventorum.panel3d.solver import PanelSolver
+
+    solver = object.__new__(PanelSolver)
+    solver._full_solver = None
+    solver._tenuon_solve_last = None
+    solver.reset_dense_solve_record()
+    assert solver.dense_solve_record() is None
+    for steps in (1, 4, 2):
+        solver._record_tenuon_solve(SimpleNamespace(mixed=True, last_refinement_iterations=steps, refinement_fallback=False))
+    solver._record_tenuon_solve(SimpleNamespace(mixed=False, last_refinement_iterations=0, refinement_fallback=False))
+    assert solver.dense_solve_record() == {"solve": "tenuon_mixed", "refinement_steps": 4, "refinement_fallback": False}
+    held = [value for value in vars(solver).values() if isinstance(value, list)]
+    assert all(len(value) <= 1 for value in held)
+    # A call that uses cached solutions names the last solve that served the solver.
+    solver.reset_dense_solve_record()
+    assert solver.dense_solve_record() == {"solve": "tenuon", "refinement_steps": 0, "refinement_fallback": False}
+
+
+@pytest.mark.gpu
+def test_tuned_tenuon_choice_does_not_switch_the_gpu_panel_path(tenuon_backend, monkeypatch):
+    """A tuned float64 Tenuon choice switches the lattice, not the 3D panel solve and its time march."""
+    pytest.importorskip("torch")
+    import warnings
+    from collections import Counter
+
+    from tenuon import ops as tops
+
+    import ventorum as vt
+    from ventorum.panel3d import cache as panel_cache
+
+    if not gpu.warp_available():
+        pytest.skip("The panel march needs Warp for the wake.")
+    record_lookup = profile_mod.tuned_setting
+    tuned = {"on": False}
+
+    def fake(*keys, default=None):
+        if keys == ("gpu", "kernels") and tuned["on"]:
+            return {"float32": "warp", "float64": "tenuon"}
+        return record_lookup(*keys, default=default)
+
+    monkeypatch.setattr(profile_mod, "tuned_setting", fake)
+    counts = Counter()
+    for name in ("laplace_polygon_matrices", "laplace_polygon_double_sets", "laplace_polygon_single_matvec",
+                 "laplace_polygon_pair_system", "precompute_polygons_3d"):
+        real_op = getattr(tops, name)
+
+        def counted(*args, _real=real_op, **kwargs):
+            counts["panel"] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(tops, name, counted)
+
+    class CountingLU(tops.DenseLU):
+        def factorize(self, *args, **kwargs):
+            counts["dense"] += 1
+            return super().factorize(*args, **kwargs)
+
+    monkeypatch.setattr(tops, "DenseLU", CountingLU)
+    gpu.set_precision("float64")
+    ac, cond, st = _march_case(False)
+    st.panel_cache = True
+
+    def run():
+        panel_cache.clear_cache()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return (vt.analyze(ac, cond, st),
+                    vt.time_response(ac, cond, st, n_steps=2, motion={"pitch": lambda t: 0.5 * t}))
+
+    gpu.set_kernel_backend("auto")
+    ref, ref_march = run()
+    tuned["on"] = True
+    assert gpu.kernel_backend("lattice") == "tenuon"
+    new, new_march = run()
+    assert counts == {}
+    assert new.details["dispatch"]["backends"] == ref.details["dispatch"]["backends"] == {"kernel": "gpu", "solve": "torch"}
+    assert new_march.notes == ref_march.notes
+    assert new.totals.CL == pytest.approx(ref.totals.CL, rel=1.0e-13)
+    np.testing.assert_allclose(new_march.CL, ref_march.CL, rtol=1.0e-12)
+    # A manual selection switches the same path to Tenuon.
+    gpu.set_kernel_backend("tenuon")
+    manual, manual_march = run()
+    assert counts["panel"] > 0 and counts["dense"] > 0
+    assert manual.details["dispatch"]["backends"]["kernel_backend"] == "tenuon"
+    assert "Tenuon DenseLU" in manual_march.notes[0]

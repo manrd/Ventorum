@@ -31,6 +31,7 @@ References
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,7 +69,7 @@ CPU_KERNELS_FLOAT64_NOTE = (
 
 
 def _cpu_kernels_in_float64(partials: str) -> bool:
-    """Return True when *partials* names a CPU VJP kernel (it evaluates each pair in float64).
+    """Return True when *partials* of a float32 gradient names a CPU VJP kernel (it evaluates each pair in float64).
 
     Parameters
     ----------
@@ -76,7 +77,8 @@ def _cpu_kernels_in_float64(partials: str) -> bool:
         Path and backend of the partials, ``"<path>:<backend>"``.
     """
     path, _, backend = partials.partition(":")
-    return path == "kernels" and backend in ("numba", "cython", "numpy")
+    # Float32 partials name Tenuon only on the CPU: its GPU VJP kernels run in float64 only.
+    return path == "kernels" and backend in ("numba", "cython", "tenuon", "numpy")
 
 
 def _gradient_device(result: Any) -> str:
@@ -1038,10 +1040,9 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         The layout. Treat its arrays as read-only.
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
-    from ventorum.aero.system import make_unknown_map, panel_targets
+    from ventorum.aero.system import make_unknown_map
     from ventorum.geometry.lattice import _wake_nodes
 
-    n_p = int(lattice.n_panels)
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
     use_sym = bool(symmetric)
@@ -1063,8 +1064,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
         "strip_of_unknown": strip_of_unknown,
         "strip_groups": strip_groups,
         "src_group": strip_groups[panel_strip],
-        "tg_u_group": np.asarray(panel_targets(lattice, unknown_panels).group, dtype=np.int64),
-        "tg_p_group": np.asarray(panel_targets(lattice, np.arange(n_p)).group, dtype=np.int64),
+        # The core group of a target is the group of its strip, as in
+        # ventorum.aero.system.panel_targets.
+        "tg_u_group": strip_groups[strip_of_unknown],
+        "tg_p_group": strip_groups[panel_strip],
         "xi": _recover_xi(lattice, aircraft),
     }
     # Per-surface defining edges and global strip edge indices.
@@ -1144,6 +1147,7 @@ def build_reference(
     accum: str = "sequential",
     local_origin: bool = False,
     layout: dict | None = None,
+    section_rows: bool | None = None,
 ) -> tuple[TorchReference, dict]:
     """Build the torch reference model and the base input values.
 
@@ -1158,6 +1162,16 @@ def build_reference(
     layout, or None, makes a new one. A layout is a snapshot of these
     objects: do not use it after an edit of one of them (the gradient
     functions make it and use it in one call).
+
+    The control points of the reference copy follow the rule of the
+    lattice: the fixed control points (three quarters of each panel) when
+    ``lattice.fixed_control_points`` is True, else the control-point shift
+    ``CLAF = a0 / (2 pi)``. *section_rows* sets whether the vortex-lattice
+    system also has the section slope rows of the fixed control points
+    (:mod:`ventorum.aero.section_slope`). None (the default) adds them when
+    the lattice has fixed control points, as the inviscid solve does. The
+    V1 coupling assembles the raw influence matrix at the fixed control
+    points, without these rows, so its gradient passes False.
     """
     import torch
 
@@ -1199,7 +1213,10 @@ def build_reference(
         "device": torch.device(device),
         "dtype": dtype,
         "collocation": collocation,
+        # The control-point rule of the lattice and, separately, the section
+        # slope rows of the system (see the docstring).
         "fixed_control_points": lattice.fixed_control_points,
+        "section_rows": bool(lattice.fixed_control_points if section_rows is None else section_rows),
         "axes": axes,
         "n_strips": n_s,
         "n_panels": n_p,
@@ -1516,8 +1533,12 @@ class GradientResult:
         Always ``"adjoint"``.
     partials : str
         Path and backend of the partial derivatives: ``"kernels:<backend>"``
-        (compiled VJP kernels: ``numba``, ``cython``, ``numpy`` or ``warp``)
-        or ``"reference:torch"`` (the PyTorch reference copy).
+        (compiled VJP kernels: ``numba``, ``cython``, ``tenuon`` or ``numpy``
+        on the CPU, ``warp``, ``torch_kernels`` or ``tenuon`` on the GPU) or
+        ``"reference:torch"`` (the PyTorch reference copy). It names the
+        kernels that ran: the Tenuon kernels of the GPU run in float64 only,
+        so a float32 gradient names ``warp`` or ``torch_kernels``, and a note
+        gives the reason.
     forward_mismatch : float
         Largest relative difference between the differentiated reference
         copy and the production result (see :func:`gradients`).
@@ -1595,7 +1616,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         validate_solver_settings,
     )
 
-    from ventorum.sensitivity.kernels import METHODS, resolve
+    from ventorum.sensitivity.kernels import METHODS, _resolve
 
     if "controls" in wrt and not control_names(geometry if not isinstance(geometry, LiftingSurface)
                                                else Aircraft(name="SingleWing", surfaces=[geometry])):
@@ -1654,7 +1675,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
                                   layout=layout)
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
-    path, backend = resolve(method, device, int(lattice.n_panels))
+    path, backend, backend_note = _resolve(method, device, int(lattice.n_panels), precision)
     model.b["vjp_backend"] = backend if path == "kernels" else None
     gamma_panel = np.asarray(result.details["gamma"], dtype=float)
     col = np.asarray(model.b["panel_column_full"].cpu())
@@ -1669,7 +1690,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "g_unknown": g_unknown, "axes": axes, "partials": f"{path}:{backend}",
-        "reference_layout": layout,
+        "backend_note": backend_note, "reference_layout": layout,
     }
 
 
@@ -2407,6 +2428,18 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
     return notes
 
 
+def _backend_notes(prep: dict) -> list[str]:
+    """Return the notes of the VJP backend after a pass: other kernels than the selected Tenuon kernels ran."""
+    from ventorum.sensitivity.kernels import tenuon_leg_node_note
+
+    notes = [prep["backend_note"]] if prep.get("backend_note") else []
+    # The forward pass of the model sets the topology of the legs.
+    source_ids = prep["model"].b.get("_src_ids") or {}
+    if prep["partials"] == "kernels:tenuon" and prep["device"] == "cuda" and source_ids.get("kink") is not None:
+        notes.append(tenuon_leg_node_note())
+    return notes
+
+
 def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
     """Return the notes of the configuration: controls, nonlinear lifting line, tables, node caveat."""
     model: TorchReference = prep["model"]
@@ -2689,8 +2722,11 @@ def gradients(
         depend on beta. With body rates the correction column uses the local
         strip onset, so the ``"reference"`` gradient includes the rotation centre
         (the moment reference point). The 3D panel solver is refused too. A
-        vortex lattice with ``fixed_control_points=True`` and a section lift
-        slope other than 2 pi is refused.
+        vortex lattice with ``fixed_control_points=True`` gives the gradient
+        for every section lift slope: the coupling and the reference copy keep
+        the fixed control points (three quarters of each panel) without the
+        section slope rows (the modified alpha method, see the theory page of
+        the V1 coupling).
     polars : object, optional
         Section polars of the V1 coupling (see :func:`~ventorum.viscous.alpha_correction.solve_viscous`).
         Used only with ``coupling='v1'``; a non-None value without a coupling raises
@@ -2717,6 +2753,11 @@ def gradients(
     ValueError
         For an unknown output or input name, a refused configuration, a
         non-finite input, or a V1 coupling keyword given without a coupling.
+        With ``coupling="v1"`` also
+        :class:`~ventorum.sensitivity.errors.GradientScopeError` (a
+        ``ValueError``) when the production state does not solve the
+        lattice system of the reference copy (the backward-error check of
+        the V1 state).
     RuntimeError
         When the reference copy differs from the production result above
         the tolerance: the gradient would not match the reported result.
@@ -2798,6 +2839,7 @@ def gradients(
             "this tolerance by default for float32 gradients.")
         if _cpu_kernels_in_float64(prep["partials"]):
             notes.append(CPU_KERNELS_FLOAT64_NOTE)
+    notes.extend(_backend_notes(prep))
     from ventorum.gpu.memory import combined_memory_notes
 
     notes.extend(combined_memory_notes([prep["result"].details.get("notes", ())]))
@@ -2883,6 +2925,11 @@ def gradient_vjp(
     _, ins = _check_names(tuple(seeds), wrt)
     prep = _prepare_case(geometry, condition, settings, axes, ins, tuple(seeds), method)
     _check_seed_shapes(prep, seeds)
+    from ventorum.sensitivity.kernels import get_forced_backend
+
+    if prep["backend_note"] and get_forced_backend() == "tenuon":
+        # This function returns no notes: tell the user who forced Tenuon that other kernels run.
+        warnings.warn(prep["backend_note"], RuntimeWarning, stacklevel=2)
     import torch
 
     model: TorchReference = prep["model"]

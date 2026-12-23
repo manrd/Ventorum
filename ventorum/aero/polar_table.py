@@ -77,7 +77,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ventorum.aero.xfoil_runner import check_flap
-from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.core.datatypes import TRUST_RATING_ORDER, TabulatedAirfoil
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -194,6 +194,14 @@ class PolarTable:
         of ``Cl`` (optional). None means that the table gives no
         circulation lift. ``Cl`` holds the lift that the source reports
         (for Ventorum-2D, the pressure lift at all heights).
+    two_solution_rating : np.ndarray or None
+        Two-solution trust rating of each (Re, flap, height, alpha) knot,
+        the shape of ``Cl`` (optional). Each entry is None or a trust
+        rating name (see
+        :attr:`ventorum.core.datatypes.TabulatedAirfoil.two_solution_rating`).
+        None (default) means that the table has no two-solution flags.
+        :meth:`at` gives the worst rating of the table knots that the
+        interpolation reads (a corner with a zero weight does not count).
 
     Notes
     -----
@@ -221,6 +229,7 @@ class PolarTable:
     source_info: dict[str, Any] = field(default_factory=dict)
     h_over_c: np.ndarray | None = field(default=None)
     Cl_circulation: np.ndarray | None = field(default=None)
+    two_solution_rating: np.ndarray | None = field(default=None)
     _dropped_local: threading.local = field(
         default_factory=threading.local, init=False, repr=False, compare=False
     )
@@ -302,6 +311,18 @@ class PolarTable:
                     f"Cl_circulation has shape {arr.shape}, expected {shape}."
                 )
             object.__setattr__(self, "Cl_circulation", arr)
+        if self.two_solution_rating is not None:
+            ratings = np.asarray(self.two_solution_rating, dtype=object)
+            if ratings.shape != shape:
+                raise ValueError(
+                    f"two_solution_rating has shape {ratings.shape}, expected {shape}."
+                )
+            for value in ratings.ravel():
+                if value is not None and value not in TRUST_RATING_ORDER:
+                    raise ValueError(
+                        f"two_solution_rating value {value!r} is not one of {TRUST_RATING_ORDER}."
+                    )
+            object.__setattr__(self, "two_solution_rating", ratings)
         object.__setattr__(self, "source_info", _plain_metadata(dict(self.source_info)))
 
     def coverage(self) -> np.ndarray:
@@ -388,10 +409,22 @@ class PolarTable:
             values[..., old] = np.where(valid, before, values[..., old])
             return values
 
+        def merge_ratings(before, after):
+            if before is None and after is None:
+                return None
+            prefix = self.Cl.shape[:-1]
+            values = np.full((*prefix, len(angles)), None, dtype=object)
+            if after is not None:
+                values[..., new] = after
+            if before is not None:
+                values[..., old] = np.where(valid, before, values[..., old])
+            return values
+
         return PolarTable(
             self.Re, self.flap_deg, angles, merge(self.Cl, extra.Cl), merge(self.Cd, extra.Cd),
             merge(self.Cm, extra.Cm), self.source_info, self.h_over_c,
             None if self.Cl_circulation is None else merge(self.Cl_circulation, extra.Cl_circulation),
+            merge_ratings(self.two_solution_rating, extra.two_solution_rating),
         )
 
     def _at_with_dropped(
@@ -425,6 +458,8 @@ class PolarTable:
                 and (dj == 1 or weight_flap < 1.0)
             }
             ok = np.ones(self.alpha_deg.size, dtype=bool)
+            ratings = (np.full(self.alpha_deg.size, None, dtype=object)
+                       if self.two_solution_rating is not None else None)
             for di, dj, ii, jj in rows:
                 if (di, dj) not in used_rows:
                     continue
@@ -435,6 +470,8 @@ class PolarTable:
                 )
                 if self.Cl_circulation is not None:
                     ok &= np.isfinite(self.Cl_circulation[ii, jj, :])
+                if ratings is not None:
+                    _merge_worst_rating(ratings, self.two_solution_rating[ii, jj, :])
             cl = _bilinear(self.Cl, i_re, j_flap, weight_re, weight_flap)
             cd = _bilinear(self.Cd, i_re, j_flap, weight_re, weight_flap)
             cm = _bilinear(self.Cm, i_re, j_flap, weight_re, weight_flap)
@@ -472,6 +509,8 @@ class PolarTable:
                 and (dk == 1 or weight_h < 1.0)
             }
             ok = np.ones(self.alpha_deg.size, dtype=bool)
+            ratings = (np.full(self.alpha_deg.size, None, dtype=object)
+                       if self.two_solution_rating is not None else None)
             for di, dj, dk, ii, jj, kk in rows_3d:
                 if (di, dj, dk) not in used_3d:
                     continue
@@ -482,6 +521,8 @@ class PolarTable:
                 )
                 if self.Cl_circulation is not None:
                     ok &= np.isfinite(self.Cl_circulation[ii, jj, kk, :])
+                if ratings is not None:
+                    _merge_worst_rating(ratings, self.two_solution_rating[ii, jj, kk, :])
             cl = _trilinear(
                 self.Cl, i_re, j_flap, k_h, weight_re, weight_flap, weight_h
             )
@@ -514,6 +555,11 @@ class PolarTable:
         # mask of TabulatedAirfoil is per interval of the sorted table, and
         # the alpha axis can be in any order, so the mask uses the sorted axis.
         bridged = np.diff(np.flatnonzero(ok[np.argsort(self.alpha_deg, kind="stable")])) > 1
+        rating_keep = None
+        if ratings is not None:
+            chosen = np.asarray([ratings[i] for i in keep], dtype=object)
+            if any(value is not None for value in chosen):
+                rating_keep = chosen
         return (
             TabulatedAirfoil(
                 name=name,
@@ -526,6 +572,7 @@ class PolarTable:
                     None if cl_circ is None else np.asarray(cl_circ[keep], dtype=float)
                 ),
                 gap_mask=bridged if bool(np.any(bridged)) else None,
+                two_solution_rating=rating_keep,
             ),
             dropped,
         )
@@ -534,7 +581,9 @@ class PolarTable:
         """Store the table in a numpy ``.npz`` file (no pickle).
 
         The array ``Cl_circulation`` is stored only when the table has it,
-        so a table without it gives the same file as before.
+        so a table without it gives the same file as before. The array
+        ``two_solution_rating`` is stored only when the table has it, as a
+        string array with an empty string for None.
 
         Parameters
         ----------
@@ -571,6 +620,11 @@ class PolarTable:
             save_dict["h_over_c"] = np.asarray(self.h_over_c, dtype=float)
         if self.Cl_circulation is not None:
             save_dict["Cl_circulation"] = np.asarray(self.Cl_circulation, dtype=float)
+        if self.two_solution_rating is not None:
+            values = np.asarray(self.two_solution_rating, dtype=object)
+            save_dict["two_solution_rating"] = np.asarray(
+                ["" if v is None else str(v) for v in values.ravel()], dtype=str
+            ).reshape(values.shape)
         np.savez(out, **save_dict)
         return out if str(out).endswith(".npz") else Path(str(out) + ".npz")
 
@@ -579,7 +633,9 @@ class PolarTable:
         """Read a table stored by :meth:`to_npz`.
 
         A file without ``Cl_circulation`` (for example a file of an older
-        version) gives a table without circulation lift.
+        version) gives a table without circulation lift. A file without
+        ``two_solution_rating`` gives a table without two-solution flags
+        (``two_solution_rating`` is None).
 
         Parameters
         ----------
@@ -655,6 +711,14 @@ class PolarTable:
                 if "Cl_circulation" in keys
                 else None
             )
+            rating = None
+            if "two_solution_rating" in keys:
+                raw = np.asarray(stored["two_solution_rating"])
+                rating = np.full(raw.shape, None, dtype=object)
+                for index, value in np.ndenumerate(raw):
+                    text = str(value)
+                    if text:
+                        rating[index] = text
             return cls(
                 Re=np.asarray(stored["Re"], dtype=float),
                 flap_deg=np.asarray(stored["flap_deg"], dtype=float),
@@ -665,6 +729,7 @@ class PolarTable:
                 source_info=info,
                 h_over_c=h_over_c,
                 Cl_circulation=cl_circ,
+                two_solution_rating=rating,
             )
 
 
@@ -749,6 +814,39 @@ def _bracket(
     span = float(scaled[upper] - scaled[lower])
     weight = 0.0 if span == 0.0 else (value - float(scaled[lower])) / span
     return (lower, upper), min(max(weight, 0.0), 1.0)
+
+
+def _merge_worst_rating(target: np.ndarray, values: np.ndarray) -> None:
+    """Keep the worst non-None trust rating of *values* at each index of *target* (object arrays)."""
+    for i, value in enumerate(values):
+        if value is None:
+            continue
+        current = target[i]
+        if current is None or TRUST_RATING_ORDER.index(str(value)) < TRUST_RATING_ORDER.index(str(current)):
+            target[i] = str(value)
+
+
+def _place_ratings(polar: TabulatedAirfoil | None, alpha_rad: np.ndarray,
+                   tolerance_rad: float) -> np.ndarray:
+    """Map the two-solution rating of one source polar onto the requested alpha grid.
+
+    The rule is the one of :func:`_place_on_grid`: a requested angle takes
+    the rating of the nearest tabulated source angle within *tolerance_rad*,
+    otherwise None. A source polar without ratings gives an all-None row.
+    """
+    out = np.full(alpha_rad.shape, None, dtype=object)
+    if polar is None or getattr(polar, "two_solution_rating", None) is None:
+        return out
+    tab_alpha = polar.tables()[0]
+    ratings = polar._prepared_two_solution
+    if ratings is None or tab_alpha.size == 0:
+        return out
+    gap = np.abs(tab_alpha.reshape(-1, 1) - alpha_rad.reshape(1, -1))
+    nearest = np.argmin(gap, axis=0)
+    distance = gap[nearest, np.arange(alpha_rad.size)]
+    hit = distance <= tolerance_rad
+    out[hit] = ratings[nearest[hit]]
+    return out
 
 
 def _bilinear(
@@ -1150,16 +1248,20 @@ def build_polar_table(
         source, section, requested_alpha, grid_items, flaps, workers
     )
 
+    any_rated = any(p is not None and getattr(p, "two_solution_rating", None) is not None for p in polars)
     if h_sorted is None:
         n_re, n_flap, n_alpha = res.size, flap_sorted.size, requested_alpha.size
         cl = np.full((n_re, n_flap, n_alpha), np.nan)
         cd = np.full((n_re, n_flap, n_alpha), np.nan)
         cm = np.full((n_re, n_flap, n_alpha), np.nan)
+        rating = np.full((n_re, n_flap, n_alpha), None, dtype=object) if any_rated else None
         for (i_re, j_flap, _, _, _, _), polar in zip(grid_items, polars):
             row_cl, row_cd, row_cm = _place_on_grid(polar, alpha_rad, tolerance_rad)
             cl[i_re, j_flap, :] = row_cl
             cd[i_re, j_flap, :] = row_cd
             cm[i_re, j_flap, :] = row_cm
+            if rating is not None:
+                rating[i_re, j_flap, :] = _place_ratings(polar, alpha_rad, tolerance_rad)
         cl_circ = _circulation_grid(
             polars, [g[:2] for g in grid_items], cl.shape, alpha_rad, tolerance_rad
         )
@@ -1173,14 +1275,19 @@ def build_polar_table(
         cl = np.full((n_re, n_flap, n_h, n_alpha), np.nan)
         cd = np.full((n_re, n_flap, n_h, n_alpha), np.nan)
         cm = np.full((n_re, n_flap, n_h, n_alpha), np.nan)
+        rating = np.full((n_re, n_flap, n_h, n_alpha), None, dtype=object) if any_rated else None
         for (i_re, j_flap, k_h, _, _, _), polar in zip(grid_items, polars):
             row_cl, row_cd, row_cm = _place_on_grid(polar, alpha_rad, tolerance_rad)
             cl[i_re, j_flap, k_h, :] = row_cl
             cd[i_re, j_flap, k_h, :] = row_cd
             cm[i_re, j_flap, k_h, :] = row_cm
+            if rating is not None:
+                rating[i_re, j_flap, k_h, :] = _place_ratings(polar, alpha_rad, tolerance_rad)
         cl_circ = _circulation_grid(
             polars, [g[:3] for g in grid_items], cl.shape, alpha_rad, tolerance_rad
         )
+    if rating is not None and not any(value is not None for value in rating.ravel()):
+        rating = None
 
     described = _describe_source(source)
     opts: dict[str, Any] = dict(described.get("options", {}))
@@ -1204,6 +1311,7 @@ def build_polar_table(
         source_info=info,
         h_over_c=h_sorted,
         Cl_circulation=cl_circ,
+        two_solution_rating=rating,
     )
     inputs = dict(source=source, section=copy.deepcopy(section), x_hinge=x_hinge,
                   y_hinge=y_hinge, workers=workers)

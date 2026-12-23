@@ -126,6 +126,21 @@ def reference_assembly():
         yield
 
 
+@contextlib.contextmanager
+def own_free_air_cache():
+    """Give the solves inside the context an empty free-air cache of their own.
+
+    The cache of the module can hold the LU factorization of the same section from an earlier test of
+    the process. A test that sets up a case outside the solver (for example with ``prepare_case``)
+    factorizes with several BLAS threads, and the last bits then differ from those of the solver,
+    which uses one thread. A solve that reads such an entry does not keep its bits. The reference
+    assembly already has its own cache.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cp, "_free_air", OrderedDict())
+        yield
+
+
 # ---------------------------------------------------------------------------
 # Sections and comparison
 # ---------------------------------------------------------------------------
@@ -317,13 +332,42 @@ VISCOUS_CASES = {
 }
 
 
+def _assert_case_equals_the_reference(case):
+    """Compare two production solves of a case (the second one reads the cache) with the reference."""
+    with reference_assembly():
+        ref = _viscous_values(VISCOUS_CASES[case]())
+    with own_free_air_cache():
+        _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+        assert case == "ground" or cp._free_air
+        _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+
+
 @pytest.mark.parametrize("case", sorted(VISCOUS_CASES))
 def test_viscous_solutions_equal_the_reference(case):
     """solve_viscous gives the former loads, distributions, transition and counters bit for bit."""
-    with reference_assembly():
-        ref = _viscous_values(VISCOUS_CASES[case]())
-    _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
-    _assert_identical(_viscous_values(VISCOUS_CASES[case]()), ref)
+    _assert_case_equals_the_reference(case)
+
+
+def test_the_parity_does_not_depend_on_an_earlier_test():
+    """An entry that another test left in the free-air cache does not reach the parity solves.
+
+    The parity test failed by 6.7e-16 in Cl when an earlier test of the same process had set up the
+    same section outside the one-thread BLAS context of the solver. The entry of this test differs by
+    1e-13 relative, so the result does not depend on the number of BLAS threads.
+    """
+    coords = np.asarray(AirfoilShape.naca("0012", n_points=161).coords, dtype=np.float64)
+    with own_free_air_cache():
+        cp._free_air_matrices(coords, sv.panel_layout([coords]))
+        key, (lu, psi) = next(iter(cp._free_air.items()))
+    other = ((lu[0] * (1.0 + 1e-13), lu[1]), psi)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cp, "_free_air", OrderedDict({key: other}))
+        changed = solve_viscous(coords, 4.0, 1e6)
+        assert cp._free_air[key] is other, "the solve must read the entry of this section"
+        _assert_case_equals_the_reference("single")
+        assert cp._free_air[key] is other
+    with own_free_air_cache():
+        assert changed.Cl != solve_viscous(coords, 4.0, 1e6).Cl
 
 
 @pytest.mark.slow
@@ -338,7 +382,8 @@ def test_flapped_continuation_equals_the_reference():
 
     with reference_assembly():
         ref, ref_details = run()
-    new, new_details = run()
+    with own_free_air_cache():
+        new, new_details = run()
     _assert_identical(new, ref)
     assert new_details == ref_details
 
@@ -947,7 +992,8 @@ def test_v1_live_polar_equals_the_former_assembly():
     with reference_assembly(), pytest.MonkeyPatch.context() as mp:
         mp.setattr(sv, "_MATRIX_CACHE", False)
         ref, ref_calls = _v1_live_polar_small()
-    new, new_calls = _v1_live_polar_small()
+    with own_free_air_cache():
+        new, new_calls = _v1_live_polar_small()
     assert new_calls == ref_calls
     assert new_calls["newton"] > 0
     _assert_identical(new, ref)
@@ -959,7 +1005,8 @@ def test_v1_live_polar_equals_the_former_assembly():
                            "that produced the pinned values.")
 def test_v1_live_polar_keeps_the_bits_of_the_base_tree():
     """The V1 coupling with live 2D polars gives the bits and the Newton work of the tree before the speed changes."""
-    values, calls = _v1_live_polar_small()
+    with own_free_air_cache():
+        values, calls = _v1_live_polar_small()
     totals = values["totals"]
     for name in ("CL", "Cm", "CD_total"):
         assert float(totals[name]).hex() == float.fromhex(V1_SMALL_PIN[name]).hex(), name

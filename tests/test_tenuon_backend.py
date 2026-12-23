@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -398,7 +400,7 @@ def test_tenuon_full_analyze_and_sweep_parity(fresh_probe, restore_kernel_backen
 
 
 def test_tenuon_not_selected_keeps_results_bit_identical(restore_kernel_backend):
-    """With Tenuon installed and not selected, the numpy and numba paths keep their bits."""
+    """With Tenuon installed and not selected, the numpy and numba paths keep their validated results."""
     ac = _wing_and_tail()
     st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2)
     # Importing the probe must not change any default backend choice.
@@ -412,8 +414,16 @@ def test_tenuon_not_selected_keeps_results_bit_identical(restore_kernel_backend)
     assert all(v == "numpy" for v in V._kernel_backends_for(8).values())
     V.set_kernel_backend("numba")
     assert all(v == "numba" for v in V._kernel_backends_for(8).values())
-    assert out["numba"].totals.CL != out["numpy"].totals.CL or np.array_equal(
-        out["numba"].totals.CL, out["numpy"].totals.CL)
+    expected = {"CL": 0.3639322025552291, "CDi": 0.004978221603335919, "Cm": -0.19015618280129779}
+    for backend in ("numpy", "numba"):
+        totals = out[backend].totals
+        for name, value in expected.items():
+            assert getattr(totals, name) == pytest.approx(value, rel=1.0e-12, abs=1.0e-14), (backend, name)
+        gamma = np.asarray(out[backend].details["gamma"])
+        assert gamma.shape == (32,)
+        assert gamma.sum() == pytest.approx(63.81682435060739, rel=1.0e-12)
+        assert gamma.min() == pytest.approx(0.09719155045736862, rel=1.0e-12)
+        assert gamma.max() == pytest.approx(7.208474482613679, rel=1.0e-12)
 
 
 def test_tenuon_cache_key_includes_backend_and_rejects_stale_results(fresh_probe):
@@ -479,12 +489,15 @@ def test_tenuon_manual_selection_runs_parity_and_records_it(fresh_probe, restore
     assert len(calls) == 1
 
     # A failed parity record refuses the manual selection with the measured errors.
+    # Remove the saved ok record so that the next selection runs the check.
+    (tmp_path / "tenuon_parity.json").unlink()
+    profile.reset_profile_cache()
     tup.reset_cache()
     monkeypatch.setattr(tup, "run_parity_check", lambda: {
         "version": tp.probe().version, "capability_key": tp.probe().capability_key,
         "parity_ok": False, "checks": tup.check_names(), "max_rel": {"vortex.tensor": 1.0},
         "tolerance": {"vortex.tensor": 1e-13}, "failed": {"vortex.induced": "RuntimeError: boom"},
-        "seconds": 0.0,
+        "ventorum_version": vt.__version__, "check_suite": tup.CHECK_SUITE_VERSION, "seconds": 0.0,
     })
     with pytest.raises(ValueError, match="parity check failed"):
         V.set_kernel_backend("tenuon")
@@ -562,6 +575,1000 @@ def test_tenuon_parity_check_reentry_is_refused(fresh_probe, monkeypatch, tmp_pa
             tup.ensure_parity()
     finally:
         profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_panel2d_results_have_empty_details_by_default():
+    """The inviscid and viscous 2D panel results have an empty details dict without Tenuon."""
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.solver import solve_inviscid
+    from ventorum.panel2d.viscous import solve_viscous
+
+    af = airfoil("2412", n_points=41)
+    inv = solve_inviscid(af, np.array([0.0, 4.0]))
+    assert inv.details == {}
+    assert "dispatch" not in inv.details
+    vis = solve_viscous(airfoil("0012", n_points=101), 0.0, 1.0e6,
+                        check_two_solutions=False, check_input=False)
+    assert isinstance(vis.details, dict)
+    assert "dispatch" not in vis.details
+
+
+def _suite_keys():
+    """Return the Ventorum version and the check-suite version that key a CPU parity record."""
+    return {"ventorum_version": vt.__version__, "check_suite": tup.CHECK_SUITE_VERSION}
+
+
+def _ok_record_probe():
+    """Return a small valid ok parity record for the installed Tenuon build."""
+    result = tp.probe()
+    names = tup.check_names()
+    return {
+        "version": result.version,
+        "capability_key": result.capability_key,
+        "parity_ok": True,
+        "checks": names,
+        "max_rel": {name: 0.0 for name in names},
+        "tolerance": {name: 1.0e-12 for name in names},
+        "failed": {},
+        **_suite_keys(),
+        "seconds": 0.0,
+    }
+
+
+def test_tenuon_parity_record_file_without_profile_reads_once(tmp_path, monkeypatch):
+    """Without an active profile the CPU record goes to tenuon_parity.json and is reused."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        record = tup.ensure_parity()
+        assert record["parity_ok"] is True
+        assert len(calls) == 1
+        profile_file = tmp_path / "machine_profile.json"
+        parity_file = tmp_path / "tenuon_parity.json"
+        assert not profile_file.exists()
+        assert profile.active_profile() is None
+        assert parity_file.exists()
+        data = json.loads(parity_file.read_text(encoding="utf-8"))
+        entry = data["cpu"]
+        assert entry["version"] == tp.probe().version
+        assert entry["capability_key"] == tp.probe().capability_key
+        assert entry["fingerprint"] == get_machine_fingerprint()
+        assert entry["record"]["parity_ok"] is True
+        assert entry["record"]["version"] == tp.probe().version
+        assert entry["record"]["capability_key"] == tp.probe().capability_key
+
+        # A new process reads the stored record and does not run the check again.
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        again = tup.ensure_parity()
+        assert again["parity_ok"] is True
+        assert len(calls) == 1
+        assert not profile_file.exists()
+
+        # A stale entry is no record: the check runs again and replaces the file.
+        data["cpu"]["capability_key"] = "0000000000000000"
+        parity_file.write_text(json.dumps(data), encoding="utf-8")
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        tup.ensure_parity()
+        assert len(calls) == 2
+        data = json.loads(parity_file.read_text(encoding="utf-8"))
+        assert data["cpu"]["capability_key"] == tp.probe().capability_key
+
+        # An unreadable file is no record: the check runs again and replaces the file.
+        parity_file.write_text("{not json", encoding="utf-8")
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        tup.ensure_parity()
+        assert len(calls) == 3
+        data = json.loads(parity_file.read_text(encoding="utf-8"))
+        assert data["cpu"]["record"]["parity_ok"] is True
+        assert not profile_file.exists()
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_keeps_dispatch_profile_false(tmp_path, monkeypatch, restore_kernel_backend,
+                                                         fresh_probe):
+    """A manual Tenuon selection without a profile does not create one or set profile True."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    monkeypatch.setattr(tup, "run_parity_check", lambda: _ok_record_probe())
+    try:
+        V.set_kernel_backend("tenuon")
+        assert V.get_kernel_backend() == "tenuon"
+        assert (tmp_path / "tenuon_parity.json").exists()
+        assert not (tmp_path / "machine_profile.json").exists()
+        ac = _wing_and_tail()
+        res = vt.analyze(ac, alpha_deg=4.0, settings=vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2))
+        assert res.details["dispatch"]["profile"] is False
+        assert not (tmp_path / "machine_profile.json").exists()
+    finally:
+        V.set_kernel_backend("numpy")
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_creates_a_missing_config_folder(tmp_path, monkeypatch, restore_kernel_backend,
+                                                            fresh_probe):
+    """A missing configuration folder is created for tenuon_parity.json only; no machine profile is written."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    missing = tmp_path / "user_config" / "Ventorum"
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(missing))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            V.set_kernel_backend("tenuon")
+            res = vt.analyze(_wing_and_tail(), alpha_deg=4.0,
+                             settings=vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2))
+        assert len(calls) == 1
+        assert sorted(p.name for p in missing.iterdir()) == ["tenuon_parity.json"]
+        assert profile.active_profile() is None
+        assert res.details["dispatch"]["profile"] is False
+        assert not [str(w.message) for w in caught
+                    if issubclass(w.category, RuntimeWarning) and "parity record" in str(w.message)]
+        # A new process reads the saved record and does not run the check again.
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 1
+        assert sorted(p.name for p in missing.iterdir()) == ["tenuon_parity.json"]
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_write_failure_warns_once_and_keeps_memory(tmp_path, monkeypatch):
+    """A configuration folder that cannot be created warns once and keeps the record in memory."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    blocker = tmp_path / "not_a_folder"
+    blocker.write_text("A file in the place of the configuration folder.", encoding="utf-8")
+    missing = blocker / "Ventorum"
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(missing))
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            first = tup.ensure_parity()
+            assert first["parity_ok"] is True
+            assert len(calls) == 1
+            # The record stays in memory for this process: no second check.
+            second = tup.ensure_parity()
+            assert second["parity_ok"] is True
+            assert len(calls) == 1
+            # A fresh selection in the same process tries the save again; it warns only once.
+            tup.reset_cache()
+            third = tup.ensure_parity()
+            assert third["parity_ok"] is True
+            assert len(calls) == 2
+        text = [str(w.message).lower() for w in caught
+                if issubclass(w.category, RuntimeWarning) and "tenuon" in str(w.message).lower()]
+        assert len(text) == 1, [str(w.message) for w in caught]
+        assert "tenuon_parity.json" in text[0]
+        assert not missing.exists()
+        assert blocker.read_text(encoding="utf-8") == "A file in the place of the configuration folder."
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_write_is_atomic(tmp_path, monkeypatch):
+    """The parity file is written through a temporary file and os.replace."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    monkeypatch.setattr(tup, "run_parity_check", lambda: _ok_record_probe())
+    replaced = []
+    real_replace = os.replace
+
+    def tracking_replace(src, dst):
+        replaced.append((Path(src), Path(dst)))
+        assert Path(src).parent == Path(dst).parent
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", tracking_replace)
+    try:
+        tup.ensure_parity()
+        target = tmp_path / "tenuon_parity.json"
+        assert any(dst == target for _, dst in replaced)
+        assert target.exists()
+        assert not list(tmp_path.glob("tenuon_parity.*.tmp"))
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def _count_file_opens(monkeypatch, folder: Path) -> list[str]:
+    """Count the os.open calls on files of *folder*; bound the retries of the tempfile module.
+
+    On Windows, tempfile retries a refused file name up to ``TMP_MAX`` times
+    (2**31 - 1) when ``os.access`` says the folder is writable, and
+    ``os.access`` does not read the folder ACL. The bound makes a return to
+    that retry loop fail the test at once instead of hanging the session.
+    """
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "TMP_MAX", 50)
+    opened: list[str] = []
+    real_open = os.open
+
+    def counting_open(path, flags, *args, **kwargs):
+        if Path(path).parent == folder:
+            opened.append(Path(path).name)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", counting_open)
+    return opened
+
+
+def test_parity_file_in_a_write_denied_folder_warns_once_without_retries(tmp_path, monkeypatch,
+                                                                         deny_file_creation):
+    """A folder that refuses new files: one open per write, one warning, the entry stays in memory."""
+    from ventorum.hardware import profile
+    from ventorum.utils import tenuon_parity_store as store
+
+    folder = tmp_path / "cfg"
+    folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    store.reset_cache()
+    deny_file_creation(folder)
+    opened = _count_file_opens(monkeypatch, folder)
+    entry = {"version": "0.7.0", "capability_key": "k", "fingerprint": store.machine_fingerprint(),
+             "ventorum_version": store.ventorum_version(), "check_suite": 1, "record": {"parity_ok": True}}
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert store.save_entry("cpu", entry) is False
+            assert store.save_entry("cpu", entry) is False
+        assert len(opened) == 2, opened
+        text = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert len(text) == 1, text
+        assert "tenuon_parity.json" in text[0] and "PermissionError" in text[0]
+        assert store.load_entry("cpu", "0.7.0", "k", check_suite=1) == {"parity_ok": True}
+        assert sorted(p.name for p in folder.iterdir()) == []
+    finally:
+        store.reset_cache()
+        profile.reset_profile_cache()
+
+
+def test_parity_file_write_keeps_an_entry_that_another_process_wrote(tmp_path, monkeypatch):
+    """A write reads the file again: an entry that another process wrote after the first read stays."""
+    from ventorum.hardware import profile
+    from ventorum.utils import tenuon_parity_store as store
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    store.reset_cache()
+    path = tmp_path / "tenuon_parity.json"
+    fingerprint = store.machine_fingerprint()
+    keys = {"ventorum_version": store.ventorum_version(), "check_suite": 1}
+    cpu = {"version": "0.7.0", "capability_key": "c", "fingerprint": fingerprint, **keys,
+           "record": {"parity_ok": True}}
+    gpu = {"version": "0.7.0", "capability_key": "g", "fingerprint": fingerprint, "gpu": "Test GPU", **keys,
+           "record": {"parity": "ok"}}
+    try:
+        # This process reads the file once: there is no file yet.
+        assert store.load_entry("cpu", "0.7.0", "c", check_suite=1) is None
+        # Another process writes its GPU entry.
+        path.write_text(json.dumps({"schema": 1, "gpu": gpu}), encoding="utf-8")
+        # This process writes its CPU entry: the GPU entry of the other process stays.
+        assert store.save_entry("cpu", cpu) is True
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["cpu"] == cpu
+        assert data["gpu"] == gpu
+        assert store.load_entry("gpu", "0.7.0", "g", check_suite=1, gpu="Test GPU") == {"parity": "ok"}
+    finally:
+        store.reset_cache()
+        profile.reset_profile_cache()
+
+
+@pytest.mark.parametrize("with_profile", [False, True])
+def test_tenuon_selection_in_a_write_denied_folder_keeps_the_record_in_memory(
+        tmp_path, monkeypatch, restore_kernel_backend, fresh_probe, deny_file_creation, with_profile):
+    """A manual CPU selection in a folder that refuses new files ends: one warning, the solve runs."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    folder = tmp_path / "cfg"
+    folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    if with_profile:
+        # A profile without a Tenuon record, as one that an administrator tuned and made read-only.
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {}, "measurements": {}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    deny_file_creation(folder)
+    opened = _count_file_opens(monkeypatch, folder)
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            V.set_kernel_backend("tenuon")
+            V.set_kernel_backend("tenuon")
+            res = vt.analyze(_wing_and_tail(), alpha_deg=4.0,
+                             settings=vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=2))
+        assert len(calls) == 1
+        assert len(opened) == 1, opened
+        assert V.get_kernel_backend() == "tenuon"
+        assert res.details["dispatch"]["backends"]["influence"] == "tenuon"
+        if not with_profile:
+            assert res.details["dispatch"]["profile"] is False
+        text = [str(w.message) for w in caught
+                if issubclass(w.category, RuntimeWarning) and "parity record" in str(w.message)]
+        assert len(text) == 1, text
+        assert "PermissionError" in text[0]
+        assert ("machine_profile.json" if with_profile else "tenuon_parity.json") in text[0]
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def _failed_record_probe():
+    """Return a small failed parity record for the installed Tenuon build."""
+    result = tp.probe()
+    names = tup.check_names()
+    return {
+        "version": result.version,
+        "capability_key": result.capability_key,
+        "parity_ok": False,
+        "checks": names,
+        "max_rel": {name: 0.0 for name in names},
+        "tolerance": {name: 1.0e-12 for name in names},
+        "failed": {"vortex.tensor": "RuntimeError: boom"},
+        **_suite_keys(),
+        "seconds": 0.0,
+    }
+
+
+def test_tenuon_failed_parity_record_file_saved_and_reused(tmp_path, monkeypatch):
+    """A failed check without a profile is saved in tenuon_parity.json and refused without a new check."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    calls = []
+
+    def failing():
+        calls.append(1)
+        return _failed_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", failing)
+    try:
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+        profile_file = tmp_path / "machine_profile.json"
+        parity_file = tmp_path / "tenuon_parity.json"
+        assert not profile_file.exists()
+        assert parity_file.exists()
+        entry = json.loads(parity_file.read_text(encoding="utf-8"))["cpu"]
+        assert entry["version"] == tp.probe().version
+        assert entry["capability_key"] == tp.probe().capability_key
+        assert entry["fingerprint"] == get_machine_fingerprint()
+        record = entry["record"]
+        assert record["parity_ok"] is False
+        assert record["failed"] == {"vortex.tensor": "RuntimeError: boom"}
+        assert "vortex.tensor" in record["reason"] and "RuntimeError: boom" in record["reason"]
+
+        # The matching failed record is reused in this process and in a new process.
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            V.set_kernel_backend("tenuon")
+        assert len(calls) == 1
+        assert not profile_file.exists()
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_failed_parity_record_profile_saved_and_reused(tmp_path, monkeypatch):
+    """With an active profile a failed check is saved in the profile and reused."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    fingerprint = get_machine_fingerprint()
+    profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": fingerprint,
+                          "settings": {}, "measurements": {}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    assert profile.active_profile() is not None
+    calls = []
+
+    def failing():
+        calls.append(1)
+        return _failed_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", failing)
+    try:
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+        raw = profile.read_profile()
+        settings = raw["settings"]["tenuon"]
+        measurements = raw["measurements"]["tenuon"]
+        assert settings["parity_ok"] is False
+        assert settings["failed"] == {"vortex.tensor": "RuntimeError: boom"}
+        assert "RuntimeError: boom" in settings["reason"]
+        assert measurements["parity_ok"] is False
+        assert measurements["failed"] == {"vortex.tensor": "RuntimeError: boom"}
+        assert "RuntimeError: boom" in measurements["reason"]
+        assert not (tmp_path / "tenuon_parity.json").exists()
+
+        # A new process reuses the matching failed profile record without a new check.
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def _session_parity_file() -> Path:
+    """Return the parity file path of the session configuration folder (set in conftest.py)."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    return store.parity_file_path()
+
+
+def test_session_folder_parity_file_a_written_by_a_test():
+    """A record write without a test folder goes to the session folder (the next test checks the cleanup)."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    entry = {"version": "0.7.0", "capability_key": "session", "fingerprint": store.machine_fingerprint(),
+             "ventorum_version": store.ventorum_version(), "check_suite": 1, "record": {"parity_ok": True}}
+    assert store.save_entry("cpu", entry) is True
+    assert _session_parity_file().is_file()
+    assert store.load_entry("cpu", "0.7.0", "session", check_suite=1) == {"parity_ok": True}
+
+
+def test_session_folder_parity_file_b_removed_after_each_test():
+    """The session folder has no parity record of an earlier test, on disk or in the store memory."""
+    from ventorum.utils import tenuon_parity_store as store
+
+    assert not _session_parity_file().exists()
+    assert store.load_entry("cpu", "0.7.0", "session", check_suite=1) is None
+
+
+def test_tenuon_parity_file_entry_of_another_machine_is_not_used(tmp_path, monkeypatch):
+    """An ok or failed entry of another machine fingerprint (a copied folder) is no record: the check runs."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    path = tmp_path / "tenuon_parity.json"
+    calls = []
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe()
+
+    def new_process():
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+    def move_to_another_machine(record=None):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["cpu"]["fingerprint"] = "another-machine"
+        if record is not None:
+            data["cpu"]["record"] = record
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    new_process()
+    try:
+        tup.ensure_parity()
+        assert len(calls) == 1
+        move_to_another_machine()
+        new_process()
+        tup.ensure_parity()
+        assert len(calls) == 2
+        assert json.loads(path.read_text(encoding="utf-8"))["cpu"]["fingerprint"] == get_machine_fingerprint()
+        # A failed entry of another machine does not refuse the selection.
+        move_to_another_machine({**_failed_record_probe(), "reason": "vortex.tensor: RuntimeError: boom"})
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 3
+    finally:
+        new_process()
+
+
+@pytest.mark.parametrize("where", ["file", "profile", "memory"])
+def test_tenuon_refusal_from_a_saved_failed_record_says_so(tmp_path, monkeypatch, where):
+    """The refusal from a saved failed record gives its date, says that no check ran and how to check again."""
+    _require_tenuon()
+    import re
+
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    if where == "memory":
+        blocker = tmp_path / "not_a_folder"
+        blocker.write_text("A file in the place of the configuration folder.", encoding="utf-8")
+        folder = blocker / "Ventorum"
+    else:
+        folder = tmp_path / "cfg"
+        folder.mkdir()
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(folder))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    if where == "profile":
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {}, "measurements": {}})
+    profile.reset_profile_cache()
+    tup.reset_cache()
+
+    def boom():
+        raise RuntimeError("boom")
+
+    # The real check function with fast fixed checks, one of which fails.
+    monkeypatch.setattr(tup, "_CHECKS", {**{name: (lambda: 0.0) for name in tup._CHECKS}, "vortex.tensor": boom})
+    calls = []
+    real_run = tup.run_parity_check
+
+    def counting_run():
+        calls.append(1)
+        return real_run()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    iso = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with pytest.raises(ValueError, match="parity check failed") as fresh:
+                tup.ensure_parity()
+            assert len(calls) == 1
+            assert "RuntimeError: boom" in str(fresh.value)
+            assert "no new check ran" not in str(fresh.value)
+            if where == "file":
+                record = json.loads((folder / "tenuon_parity.json").read_text(encoding="utf-8"))["cpu"]["record"]
+                assert re.fullmatch(iso, record["date"])
+            if where == "profile":
+                raw = profile.read_profile()
+                assert re.fullmatch(iso, raw["settings"]["tenuon"]["date"])
+                assert raw["measurements"]["tenuon"]["date"] == raw["settings"]["tenuon"]["date"]
+            if where != "memory":
+                # A new process reads the saved record.
+                profile.reset_profile_cache()
+                tup.reset_cache()
+            with pytest.raises(ValueError, match="parity check failed") as saved:
+                tup.ensure_parity()
+        assert len(calls) == 1
+        text = str(saved.value)
+        assert "no new check ran" in text and "RuntimeError: boom" in text
+        assert re.search("on " + iso, text), text
+        assert "ventorum-tune" in text
+        # This process keeps the failed record: a deleted file or a new tuner run helps a new process only.
+        assert "start a new process" in text
+        if where == "file":
+            assert str(folder / "tenuon_parity.json") in text
+        if where == "profile":
+            assert "machine profile" in text
+        if where == "memory":
+            assert "memory of this process" in text
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_parallel_first_tenuon_selections_run_one_parity_check(tmp_path, monkeypatch):
+    """Threads that need the first CPU parity check at the same time run it once and keep the kernel backend."""
+    _require_tenuon()
+    import threading
+    import time
+
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    monkeypatch.setattr(V, "_kernel_backend", "auto")
+    profile.reset_profile_cache()
+    tup.reset_cache()
+    runs = []
+
+    def slow_check():
+        # As the vortex checks: numpy for the reference, then the old value again.
+        old = V._kernel_backend
+        V._kernel_backend = "numpy"
+        time.sleep(0.05)
+        V._kernel_backend = old
+        return 0.0
+
+    monkeypatch.setattr(tup, "_CHECKS", {name: slow_check for name in tup._CHECKS})
+    real_run = tup.run_parity_check
+
+    def counting_run():
+        runs.append(1)
+        return real_run()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    start = threading.Barrier(3)
+    results = []
+
+    def select():
+        start.wait(timeout=30.0)
+        results.append(tup.ensure_parity()["parity_ok"])
+
+    threads = [threading.Thread(target=select) for _ in range(3)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60.0)
+        assert results == [True] * 3
+        assert runs == [1]
+        assert V._kernel_backend == "auto"
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_parity_file_records_follow_the_ventorum_version_and_check_suite(tmp_path, monkeypatch):
+    """A Ventorum update, a new check suite or an entry without these keys makes a saved record stale."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    path = tmp_path / "tenuon_parity.json"
+    calls = []
+    outcome = {"ok": True}
+
+    def counting_run():
+        calls.append(1)
+        return _ok_record_probe() if outcome["ok"] else _failed_record_probe()
+
+    def new_process():
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+    monkeypatch.setattr(tup, "run_parity_check", counting_run)
+    new_process()
+    try:
+        tup.ensure_parity()
+        assert len(calls) == 1
+        entry = json.loads(path.read_text(encoding="utf-8"))["cpu"]
+        for node in (entry, entry["record"]):
+            assert node["ventorum_version"] == vt.__version__
+            assert node["check_suite"] == tup.CHECK_SUITE_VERSION
+        new_process()
+        tup.ensure_parity()
+        assert len(calls) == 1
+
+        # A Ventorum update: the saved ok record is stale and the check runs again.
+        monkeypatch.setattr(vt, "__version__", vt.__version__ + ".post1")
+        new_process()
+        tup.ensure_parity()
+        assert len(calls) == 2
+        assert json.loads(path.read_text(encoding="utf-8"))["cpu"]["ventorum_version"] == vt.__version__
+
+        # A saved failed record is reused for the same keys ...
+        outcome["ok"] = False
+        new_process()
+        path.unlink()
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 3
+        new_process()
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 3
+        # ... but not by a new check suite: the check runs again and passes.
+        outcome["ok"] = True
+        monkeypatch.setattr(tup, "CHECK_SUITE_VERSION", tup.CHECK_SUITE_VERSION + 1)
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 4
+
+        # An entry without the two keys (from an older Ventorum) is stale.
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for node in (data["cpu"], data["cpu"]["record"]):
+            del node["ventorum_version"], node["check_suite"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_process()
+        tup.ensure_parity()
+        assert len(calls) == 5
+    finally:
+        new_process()
+
+
+def test_tenuon_profile_record_follows_the_ventorum_version_and_check_suite(tmp_path, monkeypatch):
+    """A profile record of another Ventorum version or check suite, or without these keys, is not valid."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    record = _ok_record_probe()
+    summary = {key: record[key] for key in ("parity_ok", "capability_key", "version", "checks",
+                                            "ventorum_version", "check_suite")}
+
+    def valid_with(settings_tenuon):
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {"tenuon": settings_tenuon}, "measurements": {}})
+        profile.reset_profile_cache()
+        return tup.profile_record_valid()
+
+    try:
+        assert valid_with(summary) is True
+        assert valid_with({**summary, "ventorum_version": "0.0.1"}) is False
+        assert valid_with({**summary, "check_suite": tup.CHECK_SUITE_VERSION + 1}) is False
+        old = {key: value for key, value in summary.items() if key not in ("ventorum_version", "check_suite")}
+        assert valid_with(old) is False
+    finally:
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_refusal_from_a_tuner_record_names_the_failure_once(tmp_path, monkeypatch):
+    """The refusal from a failed record that the tuner saved in the profile does not repeat the failure prefix."""
+    _require_tenuon()
+    from ventorum.hardware import profile
+    from ventorum.hardware import tuner
+    from ventorum.hardware.detector import get_machine_fingerprint
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    monkeypatch.setattr(tup, "run_parity_check", lambda: _failed_record_probe())
+    tuner.reset_tenuon_gate()
+    try:
+        gate = tuner._tenuon_gate(refresh=True)
+        assert gate["reason"].startswith("Tenuon parity check failed: ")
+        settings_entry, measurements_entry = tuner._tenuon_profile_keys(gate)
+        profile.save_profile({"schema": profile.SCHEMA_VERSION, "fingerprint": get_machine_fingerprint(),
+                              "settings": {"tenuon": settings_entry}, "measurements": {"tenuon": measurements_entry}})
+        profile.reset_profile_cache()
+        tup.reset_cache()
+        with pytest.raises(ValueError, match="RuntimeError: boom") as info:
+            tup.ensure_parity()
+        text = str(info.value)
+        assert text.lower().count("parity check failed") == 1, text
+        assert "no new check ran" in text and "machine profile" in text
+    finally:
+        tuner.reset_tenuon_gate()
+        profile.reset_profile_cache()
+        tup.reset_cache()
+
+
+def test_tenuon_tune_machine_removes_the_parity_file_entry_it_replaced(tmp_path, monkeypatch):
+    """A saved tuner run removes the CPU entry of tenuon_parity.json, so the old record never applies again."""
+    _require_tenuon()
+    import itertools
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.hardware import tuner
+    from ventorum.utils import parallel as par
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    tup.reset_cache()
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test")
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=itertools.count().__next__))
+
+    def measure_kernels(*args, **kwargs):
+        gate = tuner._tenuon_gate()
+        return {"tensor": "numpy"}, {"tenuon": gate.get("reason")}
+
+    monkeypatch.setattr(tuner, "_measure_kernels", measure_kernels)
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a, **kw: (None, {"skipped": "test"}))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+    monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    calls = []
+    outcome = {"ok": False}
+
+    def run():
+        calls.append(1)
+        return _ok_record_probe() if outcome["ok"] else _failed_record_probe()
+
+    def new_process():
+        prof.reset_profile_cache()
+        tup.reset_cache()
+
+    monkeypatch.setattr(tup, "run_parity_check", run)
+    path = tmp_path / "tenuon_parity.json"
+    tuner.reset_tenuon_gate()
+    try:
+        # A failed CPU record in the file, and a GPU entry that the tuner run does not measure.
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["gpu"] = {"version": "0.7.0", "capability_key": "k", "fingerprint": "test", "gpu": "Test GPU",
+                       **_suite_keys(), "record": {"parity": "ok"}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        new_process()
+        # The check passes now. A run without save does not touch the file.
+        outcome["ok"] = True
+        tuner.tune_machine(quick=True, save=False, verbose=False)
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"schema", "cpu", "gpu"}
+        new_process()
+        tuner.reset_tenuon_gate()
+        tuner.tune_machine(quick=True, save=True, verbose=False)
+        assert len(calls) == 3
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"schema", "gpu"}
+        assert prof.read_profile()["settings"]["tenuon"]["parity_ok"] is True
+        # With the profile ignored, the old failed CPU record does not apply again: the check runs.
+        monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+        new_process()
+        assert tup.ensure_parity()["parity_ok"] is True
+        assert len(calls) == 4
+    finally:
+        tuner.reset_tenuon_gate()
+        new_process()
+
+
+def test_tenuon_tune_machine_remeasures_and_replaces_failed_record(tmp_path, monkeypatch):
+    """A tuner run runs the parity check again and replaces a saved failed record."""
+    _require_tenuon()
+    from types import SimpleNamespace
+
+    import ventorum as vt
+    from ventorum.hardware import detector
+    from ventorum.hardware import profile as prof
+    from ventorum.hardware import tuner
+    from ventorum.utils import parallel as par
+
+    monkeypatch.setenv("VENTORUM_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
+    prof.reset_profile_cache()
+    tup.reset_cache()
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
+        fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "get_machine_fingerprint", lambda: "test")
+    monkeypatch.setattr(par, "cpu_cores", lambda: 1)
+    monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=iter(range(200)).__next__))
+
+    def measure_kernels(*args, **kwargs):
+        gate = tuner._tenuon_gate()
+        return {"tensor": "numpy"}, {"tenuon": gate.get("reason")}
+
+    monkeypatch.setattr(tuner, "_measure_kernels", measure_kernels)
+    monkeypatch.setattr(tuner, "_measure_plans", lambda *a, **kw: None)
+    monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(tuner, "_measure_kernel_backend", lambda *a, **kw: (None, {"skipped": "test"}))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_panel3d", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_measure_chunks", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(tuner, "_gpu_info", lambda: {})
+    monkeypatch.setattr(tuner, "_grad_available", lambda: False)
+    monkeypatch.setattr(tuner, "_torch_device", lambda: None)
+    monkeypatch.setattr(tuner, "_cython_threads", lambda: None)
+    monkeypatch.setattr(vt, "analyze", lambda ac, alpha_deg, settings: alpha_deg)
+    monkeypatch.setattr(vt, "analyze_sweep", lambda ac, alphas, settings, n_jobs: n_jobs)
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)
+    calls = []
+
+    def failing():
+        calls.append(1)
+        return _failed_record_probe()
+
+    monkeypatch.setattr(tup, "run_parity_check", failing)
+    tuner.reset_tenuon_gate()
+    try:
+        # A failed record is saved first; the next tuner run must measure again.
+        with pytest.raises(ValueError, match="RuntimeError: boom"):
+            tup.ensure_parity()
+        assert len(calls) == 1
+        assert (tmp_path / "tenuon_parity.json").exists()
+        prof.reset_profile_cache()
+        tup.reset_cache()
+        # Also seed an old ok gate cache to check that tune_machine forgets it.
+        tuner._tenuon_gate_cache = {
+            "available": True, "version": tp.probe().version, "capabilities": {},
+            "capability_key": tp.probe().capability_key, "parity_ok": True, "checks": tup.check_names(),
+            "max_rel": {}, "tolerance": {}, "failed": {}, "seconds": 0.0, "reason": None,
+        }
+        data = tuner.tune_machine(quick=True, save=True, verbose=False)
+        assert len(calls) == 2
+        assert data["settings"]["tenuon"]["parity_ok"] is False
+        assert data["measurements"]["tenuon"]["parity_ok"] is False
+        assert "RuntimeError: boom" in data["settings"]["tenuon"]["reason"]
+        saved = prof.read_profile()
+        assert saved["schema"] == prof.SCHEMA_VERSION
+        assert saved["settings"]["tenuon"]["parity_ok"] is False
+        assert saved["settings"]["tenuon"]["failed"] == {"vortex.tensor": "RuntimeError: boom"}
+        assert "RuntimeError: boom" in saved["settings"]["tenuon"]["reason"]
+        assert "RuntimeError: boom" in saved["measurements"]["tenuon"]["reason"]
+    finally:
+        tuner.reset_tenuon_gate()
+        prof.reset_profile_cache()
         tup.reset_cache()
 
 
@@ -1231,6 +2238,122 @@ def panel2d_backend_state():
     V._kernel_backend = old_kernel
 
 
+def test_tenuon_panel2d_inviscid_dispatch_record(panel2d_backend_state, monkeypatch):
+    """The inviscid 2D panel result names the Tenuon backend only when its kernels ran."""
+    _require_tenuon()
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d import solver as sv
+
+    ktn = panel2d_backend_state
+    monkeypatch.setattr(sv, "_MATRIX_CACHE", False)
+    af = airfoil("2412", n_points=61)
+    ktn.set_enabled(False)
+    ref = sv.solve_inviscid(af, np.array([0.0, 4.0]))
+    assert ref.details == {}
+    ktn.set_enabled(True)
+    out = sv.solve_inviscid(af, np.array([0.0, 4.0]))
+    assert out.details == {"dispatch": {"backend": "tenuon"}}
+    for name in ("Cl", "Cl_pressure", "Cm"):
+        assert getattr(out, name) == pytest.approx(getattr(ref, name), rel=2e-11, abs=1e-12)
+
+
+def _assert_same_numbers(new, ref, names) -> None:
+    """Assert that the named result fields are equal bit for bit."""
+    for name in names:
+        np.testing.assert_array_equal(np.asarray(getattr(new, name)), np.asarray(getattr(ref, name)), err_msg=name)
+
+
+def test_tenuon_panel2d_caches_keep_the_backend_of_each_entry(panel2d_backend_state, monkeypatch):
+    """With the 2D matrix caches on, a cached Tenuon entry keeps its record and the default never reuses it."""
+    _require_tenuon()
+    from collections import OrderedDict
+
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d import coupling
+    from ventorum.panel2d import solver as sv
+    from ventorum.panel2d.viscous import solve_viscous
+
+    ktn = panel2d_backend_state
+    assert sv._MATRIX_CACHE and coupling._FAST
+    monkeypatch.setattr(sv, "_matrices", OrderedDict())
+    monkeypatch.setattr(sv, "_matrix_counts", {"hits": 0, "builds": 0})
+    monkeypatch.setattr(coupling, "_free_air", OrderedDict())
+    af = airfoil("4412", n_points=101)
+    inviscid = ("Cl", "Cl_circulation", "Cm", "Cp", "gamma")
+    viscous = ("Cl", "Cd", "Cm")
+    kw = {"check_two_solutions": False, "check_input": False}
+
+    # Default references, computed with empty caches.
+    ktn.set_enabled(False)
+    ref_inv = sv.solve_inviscid(af, 4.0)
+    ref_vis = solve_viscous(af, 4.0, 1.0e6, **kw)
+    sv._matrices.clear()
+    coupling._free_air.clear()
+
+    # Tenuon: the second solve hits the cached Tenuon matrix and keeps the Tenuon record.
+    ktn.set_enabled(True)
+    first = sv.solve_inviscid(af, 4.0)
+    counts = dict(sv._matrix_counts)
+    second = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts == {"hits": counts["hits"] + 1, "builds": counts["builds"]}
+    assert first.details == {"dispatch": {"backend": "tenuon"}}
+    assert second.details == {"dispatch": {"backend": "tenuon"}}
+    _assert_same_numbers(second, first, inviscid)
+    tv = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert tv.details.get("dispatch") == {"backend": "tenuon"}
+    again = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert again.details.get("dispatch") == {"backend": "tenuon"}
+    _assert_same_numbers(again, tv, viscous)
+    n_free_air = len(coupling._free_air)
+    assert n_free_air >= 1
+
+    # Back to the default kernels: new entries, the default numbers bit for bit, no record.
+    ktn.set_enabled(False)
+    counts = dict(sv._matrix_counts)
+    d1 = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts["builds"] == counts["builds"] + 1
+    assert d1.details == {}
+    _assert_same_numbers(d1, ref_inv, inviscid)
+    dv = solve_viscous(af, 4.0, 1.0e6, **kw)
+    assert "dispatch" not in dv.details
+    _assert_same_numbers(dv, ref_vis, viscous)
+    assert len(coupling._free_air) == 2 * n_free_air
+    # A repeated default solve hits its own entry.
+    counts = dict(sv._matrix_counts)
+    d2 = sv.solve_inviscid(af, 4.0)
+    assert sv._matrix_counts == {"hits": counts["hits"] + 1, "builds": counts["builds"]}
+    assert d2.details == {}
+    _assert_same_numbers(d2, ref_inv, inviscid)
+
+
+def test_tenuon_panel2d_viscous_dispatch_record(panel2d_backend_state):
+    """The viscous 2D panel result names the Tenuon backend only when its kernels ran."""
+    _require_tenuon()
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.viscous import solve_viscous
+
+    ktn = panel2d_backend_state
+    af = airfoil("0012", n_points=101)
+    ktn.set_enabled(False)
+    ref = solve_viscous(af, 0.0, 1.0e6, check_two_solutions=False, check_input=False)
+    assert ref.converged
+    assert isinstance(ref.details, dict) and "dispatch" not in ref.details
+    ktn.set_enabled(True)
+    out = solve_viscous(af, 0.0, 1.0e6, check_two_solutions=False, check_input=False)
+    assert out.converged
+    assert out.details.get("dispatch") == {"backend": "tenuon"}
+    for name in ("Cl", "Cd", "Cm"):
+        assert getattr(out, name) == pytest.approx(getattr(ref, name), rel=2e-11, abs=1e-12)
+
+    ktn.set_enabled(False)
+    ref_arr = solve_viscous(af, np.array([0.0]), 1.0e6, check_two_solutions=False, check_input=False)
+    assert isinstance(ref_arr.details, list) and all("dispatch" not in d for d in ref_arr.details)
+    ktn.set_enabled(True)
+    out_arr = solve_viscous(af, np.array([0.0]), 1.0e6, check_two_solutions=False, check_input=False)
+    assert isinstance(out_arr.details, list)
+    assert all(d.get("dispatch") == {"backend": "tenuon"} for d in out_arr.details)
+
+
 def _panel2d_sections():
     from ventorum.airfoil import airfoil
 
@@ -1531,6 +2654,18 @@ def test_tenuon_tuner_gate_and_pick_order(fresh_probe):
     # More than 3 % faster selects Tenuon; Cython stays before Tenuon too.
     assert tuner._pick_backend({"numba": 1.04, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
     assert tuner._pick_backend({"numba": 2.0, "cython": 1.8, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
+    # Cython wins inside the 3 % tie window: Tenuon must beat Cython too.
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.02, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.0, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+
+
+def test_tuner_pick_backend_cython_wins_the_tie_with_tenuon():
+    """Cython stays before Tenuon inside the 3 % tie window, also without Tenuon installed."""
+    from ventorum.hardware import tuner
+
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.02, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 4.0, "cython": 1.0, "tenuon": 1.0, "numpy": 10.0}) == "cython"
+    assert tuner._pick_backend({"numba": 1.04, "tenuon": 1.0, "numpy": 10.0}) == "tenuon"
 
 
 def test_tenuon_tuner_gate_failure_excludes_tenuon(fresh_probe, monkeypatch):
@@ -1549,6 +2684,8 @@ def test_tenuon_tuner_gate_failure_excludes_tenuon(fresh_probe, monkeypatch):
             "max_rel": {**{name: 0.0 for name in names}, "vortex.tensor": 1.0},
             "tolerance": {name: 1e-12 for name in names},
             "failed": {"panel3d.kernels": "RuntimeError: boom"},
+            "ventorum_version": vt.__version__,
+            "check_suite": tup.CHECK_SUITE_VERSION,
             "seconds": 0.0,
         }
 
@@ -1614,6 +2751,35 @@ def test_tenuon_panel3d_cpu_choice_uses_tie_rule(monkeypatch):
     choice2, _ = tuner._measure_panel3d_cpu(False, lines.append)
     assert choice2 == "numba"
     assert tuner._measure_panel3d_cpu(True, lines.append) == (None, {"skipped": "quick mode"})
+
+
+def test_tenuon_panel3d_cpu_choice_requires_every_mesh(monkeypatch):
+    """The panel3d CPU tuner step chooses Tenuon only when it beats Numba on every mesh."""
+    from types import SimpleNamespace
+
+    from ventorum.hardware import tuner
+
+    monkeypatch.setattr(tuner, "_tenuon_ok", lambda: True)
+    monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2), (3, 2)])
+    monkeypatch.setattr(tuner, "_PANEL3D_REPEATS", 1)
+
+    def fake_workload(n_span, n_chord, backend, precision):
+        mesh = SimpleNamespace(panels=list(range(n_span * n_chord)))
+
+        def run():
+            return backend
+
+        run.backend = backend
+        run.span = n_span
+        return mesh, run
+
+    monkeypatch.setattr(tuner, "_panel3d_workload", fake_workload)
+    # Tenuon is more than 3 % faster on the first mesh and slower on the second mesh.
+    table = {(2, "numba"): 1.0, (2, "tenuon"): 0.5, (3, "numba"): 1.0, (3, "tenuon"): 1.2}
+    monkeypatch.setattr(tuner, "_time", lambda fn, repeats: table[(fn.span, fn.backend)])
+    choice, meas = tuner._measure_panel3d_cpu(False, [].append)
+    assert choice == "numba" and meas["choice"] == "numba"
+    assert meas["numba_s"] == [1.0, 1.0] and meas["tenuon_s"] == [0.5, 1.2]
 
 
 def test_tenuon_stale_profile_entry_without_parity_record_falls_back(fresh_probe, monkeypatch, tmp_path):

@@ -955,6 +955,31 @@ def test_2d_hysteresis_merges_an_existing_two_solution_pair():
     assert two["note"] in down_reason
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("options", [{"tol": 1e-4}, {"check_two_solutions": False}])
+def test_2d_hysteresis_pair_has_one_record_without_the_two_solution_check(options):
+    """A pair of the descending pass is a second solution: its row does not say that it was not checked.
+
+    Closed NACA 4412, 160 panels, 0 to 8 deg. The two-solution check does not run: the Newton tolerance
+    is too large, or the option is off. The descending pass finds the second solution at 4 deg. The row
+    had the MODERATE record of the pair and also the note that the angle was not checked for a second
+    solution. The other angles have no pair and keep that note.
+    """
+    sharp = airfoil("4412", n_points=161, closed_te=True).repanel(n_panels=160)
+    res = _quiet(solve_viscous_2d, sharp, [0.0, 2.0, 4.0, 6.0, 8.0], 1e6, hysteresis=True, **options)
+    unchecked = "not checked for a second converged solution"
+    for alpha, details, reason in zip(res.alpha, res.details, res.reason):
+        pair = details.get("two_solutions")
+        assert details["hysteresis"]["differ"] is (pair is not None)
+        assert (unchecked in reason) is (pair is None), (alpha, reason)
+        assert ("hysteresis: the descending pass found a different solution" in reason) is (pair is not None)
+    two = res.details[2]["two_solutions"]
+    assert two["trust_rating"] == "MODERATE"
+    assert two["other"]["Cl"] == pytest.approx(0.8927761060095654, abs=1e-6)
+    assert two["selected_route"] == "hysteresis ascending pass"
+    assert res.details[2]["hysteresis"]["other_result"]["details"]["two_solutions"]["trust_rating"] == "MODERATE"
+
+
 def _synthetic_2d_row(alpha, cl, reason="converged", details=None):
     """Return a minimal result row for the 2D hysteresis merge tests."""
     row = {"alpha": alpha, "Cl": cl, "Cd": 0.02, "Cm": -0.1, "converged": True,

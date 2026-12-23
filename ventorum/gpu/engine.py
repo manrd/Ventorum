@@ -614,7 +614,8 @@ class DeviceLattice:
                 return None
             src_of = order.reshape(umap.n, int(counts[0]))   # sources of each unknown, in panel order
             up = np.asarray(umap.unknown_panels)
-            tg = panel_targets(lattice, up)
+            # Only the cores: vlm_system adds the section slope rows itself.
+            tg = panel_targets(lattice, up, section_rows=False)
             if lattice.collocation == "llt":
                 from ventorum.solvers.core import _llt_strip_data
 
@@ -1867,7 +1868,7 @@ def load_points(dl: DeviceLattice, lattice, fold: bool) -> dict:
         geo = _symmetric_fold(lattice, np.ones(lattice.n_panels), points, swap, leg_forces=True) if fold else None
         eval_panels = np.arange(lattice.n_panels) if geo is None else geo[0]
         P = np.vstack([pk[eval_panels] for pk in points])
-        tg = panel_targets(lattice, np.tile(eval_panels, len(points)))
+        tg = panel_targets(lattice, np.tile(eval_panels, len(points)), section_rows=False)
         data = {"pts": PointSet(dl, P, None, tg.group, tg.rc, dl.use_tg), "n_e": int(eval_panels.size),
                 "eval": _tensor(eval_panels), "swap": swap, "folded": geo is not None}
         if geo is not None:

@@ -197,7 +197,10 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
         "type": "boolean",
         "default": True,
         "description": "Check each converged angle of a closed sharp trailing edge for a second "
-                       "converged solution (default true). False saves that work; the result then "
+                       "converged solution (default true). When it finds one, the values are those of "
+                       "the solution with the higher lift (magnitude of Cl, provisional) and 'warnings' "
+                       "names both. With hysteresis they stay those of the first pass. The check solves "
+                       "at tolerance 1e-6 instead of 1e-4. False saves that work; the result then "
                        "says that it was not checked. Only source 'ventorum2d'.",
     },
     "hysteresis": {
