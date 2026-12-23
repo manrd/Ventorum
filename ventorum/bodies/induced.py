@@ -395,7 +395,8 @@ class OuterVortices:
     chain, strip : numpy.ndarray
         Leg chains and strips of the panels, as in :class:`SurfaceVortices`.
     skin : numpy.ndarray
-        Skin points of the cut panels [m], on the left, then on the right.
+        Points where the cut panels leave the body [m], on the left, then on
+        the right. They are on the skin or on the face of an open end.
     left, right : numpy.ndarray
         Panels [-] of the left and the right skin points.
     whole : numpy.ndarray
