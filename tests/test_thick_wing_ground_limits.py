@@ -30,6 +30,9 @@ def test_the_rule_describes_the_measured_effect(name):
     flat = study.cases(data)
     # The effect is the largest possible error of a solver: a measured lift is between the two results.
     assert flat["share"][~flat["on"]].max() < 0.07
+    # The band is not smaller than the effect, and it is not much larger either.
+    assert np.mean(flat["beyond"][flat["on"]]) <= 1.0 - study.COVERAGE
+    assert 1.1 < np.median(flat["ratio"][flat["on"]]) < 3.0
     positive = flat["on"] & (flat["CL"] > 0.0)
     assert flat["share"][positive].min() > 0.015
     # Above the height limit of the lattice, only the panel method has the rule. The effect is smaller there.
@@ -164,11 +167,24 @@ def test_check_finds_a_rule_that_misses_the_effect():
     lift = [[-0.2, 0.3, 0.8], [-0.2, 0.3, 0.8]]
     effect = [[0.10, 0.06, 0.02], [0.04, 0.02, 0.01]]
     on = [[True, True, False], [True, True, False]]
-    study.check({"wing": _data(effect, lift, on)})
+    study.check({"wing": _data(effect, lift, on, band=0.1)})
     with pytest.raises(RuntimeError, match="without the rule"):
-        study.check({"wing": _data(effect, lift, [[True, False, False], [True, True, False]])})
+        study.check({"wing": _data(effect, lift, [[True, False, False], [True, True, False]], band=0.1)})
     with pytest.raises(RuntimeError, match="negative lift"):
-        study.check({"wing": _data([[0.10, 0.06, 0.02], [0.01, 0.02, 0.01]], lift, [[True, True, False]] + [[False, True, False]])})
+        study.check({"wing": _data([[0.10, 0.06, 0.02], [0.01, 0.02, 0.01]], lift,
+                                   [[True, True, False]] + [[False, True, False]], band=0.1)})
+
+
+def test_check_finds_a_band_that_does_not_cover_the_effect():
+    """The script stops when the band is smaller than the effect in more than 5 % of the cases with the rule."""
+    lift = np.full((1, 20), 0.3)
+    effect, on = np.full((1, 20), 0.04), np.ones((1, 20), dtype=bool)
+    effect[0, 0] = 0.05
+    # One of 20 lattice cases and one of 20 panel cases: exactly 5 %.
+    study.check({"wing": _data(effect, lift, on, (0.2,), band=0.04)})
+    effect[0, 1] = 0.05
+    with pytest.raises(RuntimeError, match="uncertainty_CL is smaller than the thickness effect in 10.0 %"):
+        study.check({"wing": _data(effect, lift, on, (0.2,), band=0.04)})
 
 
 def test_cases_leave_out_the_heights_above_the_rule():
@@ -194,6 +210,10 @@ def test_summary_compares_the_effect_with_the_band_of_the_trust_score():
     lift, effect = [[0.2, 0.4, 0.9]], [[0.10, 0.02, 0.05]]
     data = {"wing": _data(effect, lift, [[True, True, False]], (0.2,), band=0.03)}
     assert study.summary(data)["beyond"] == pytest.approx(50.0)
+    # The band is 0.3 and 1.5 times the effect. The case without the rule does not count.
+    assert study.summary(data)["ratio"] == pytest.approx(0.9)
+    data = {"wing": _data([[-0.01, 0.02, 0.05]], lift, [[True, True, False]], (0.2,), band=0.03)}
+    assert study.summary(data)["beyond"] == 0.0 and study.summary(data)["ratio"] == math.inf
 
 
 def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
@@ -217,8 +237,8 @@ def test_measurement_runs_on_the_cpu_and_restores_the_device(monkeypatch):
     assert data["vlm"]["h_over_c"] == pytest.approx(0.2, abs=1e-12)
     # The skin of the thick wing is lower than the sheet.
     assert np.all(data["panel3d"]["h_over_c"] < 0.2)
-    # The heuristic band does not hold the effect at these two angles.
-    assert np.all(data["effect"] > np.maximum(data["vlm"]["band"], data["panel3d"]["band"]))
+    # The band of the trust score holds the effect at these two angles.
+    assert np.all(data["effect"] < np.minimum(data["vlm"]["band"], data["panel3d"]["band"]))
     assert data["vlm"]["CL"][0, 0] == pytest.approx(0.0, abs=1e-12) and data["panel3d"]["CL"][0, 0] < -0.1
 
 
@@ -249,6 +269,23 @@ def test_manual_takes_the_rule_from_the_constants():
     assert f"({limit:.2f})" in row.split("|")[4]
     missed = float(re.search(r"the thickness effect is at most (\d+\.\d) % of the lift", limits).group(1))
     assert missed < 150.0 * study.LEVEL
+    covered = float(re.search(r"covers the effect in (\d+\.\d) % of the cases with the rule", limits).group(1))
+    assert covered >= 100.0 * study.COVERAGE
+
+
+def test_pages_give_the_estimate_of_the_band():
+    """The formula of the two pages is the one of the code."""
+    formula = (r"$$\Delta C_L = 0.05\,C_{L,\mathrm{lim}} + r\,(C_{L,\mathrm{lim}} - C_L), "
+               r"\qquad r = \frac{t/2}{\bar h - t/2}$$")
+    for page in ("user/ground_effect.md", "theory/trust_score.md"):
+        assert formula in _page(page), page
+    lift, limit, half = 0.1, 0.6, 0.06 / 0.3
+    wing = {"CL": lift, "CL_limit": limit, "half_thickness": half, "area_ratio": 1.0}
+    slope = 0.06 / (0.3 - 0.06)
+    assert rule.thickness_effect("vlm", wing) == pytest.approx(0.05 * limit + slope * (limit - lift))
+    # The clearance of the skin is h - t/2, and the slope of the panel method is r / (1 + r).
+    wing["half_thickness"] = 0.06 / (0.3 - 0.06)
+    assert rule.thickness_effect("panel3d", wing) == pytest.approx(0.05 * limit + slope / (1 + slope) * (limit - lift))
 
 
 def test_pages_name_the_note_and_the_advice():

@@ -11,7 +11,7 @@ with every field and short instructions is
 Run the cases with:
 
 ```bash
-python validation/run_validation.py --db FOLDER --out REPORT.md [--solver vlm]
+python validation/run_validation.py --db FOLDER --out REPORT.md [--solver vlm] [--panels 40]
 ```
 
 The folder can also come from the environment variable
@@ -21,6 +21,12 @@ every value to its source. Synthetic cases are marked and never counted.
 Cases above Mach 0.3 are listed as outside the envelope and not run.
 A `theory` case has no `grade`: it is verification, so the runner shows it
 in its own section and never counts it in the summary statistics.
+
+`--panels N` sets the panels per semi-span of all cases (default 40). Use a
+smaller number when the 3D panel solver refuses a case with too many panels.
+Each case section ends with the trust notes of the solves that gave its
+values, each note once. When a solver refuses each angle of the sweep that
+finds a lift coefficient, the report gives the error of the solver.
 
 A result can also hold a static derivative (`quantity = "<C>_<v>"`, for
 example `Cl_beta`, with `derivative_unit` and, for moments, `axes`), use
@@ -42,8 +48,8 @@ slender-body loads in free air with a lattice solver, and the report names the
 method. For `--solver panel3d` give the section shape of each surface
 (`shape`): without it this solver uses a NACA 0012 section.
 
-`load_database` ignores a `README.md` in the folder. Any other Markdown file
-must be a case.
+`load_database` and the runner ignore a `README.md` in the folder. Any other
+Markdown file must be a case.
 
 Reference cases are private until their licence is clear: they never enter
 this repository.

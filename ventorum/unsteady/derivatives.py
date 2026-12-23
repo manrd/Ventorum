@@ -102,7 +102,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import isa_speed_of_sound
+from ventorum.core.trust import _GROUND_POLAR_END, _rating_from_score, isa_speed_of_sound
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.unsteady.harmonic import _HarmonicResponse, _HarmonicRingSystem, _ey_cross
 
@@ -750,7 +750,8 @@ def _build_unsteady_trust(
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
     if viscous and trust_copy is not None:
         label = "Uncorrected steady reference. "
-        trust_copy.warnings = [label + msg for msg in trust_copy.warnings]
+        # The ground text of polars at the strip height describes the coupled state.
+        trust_copy.warnings = [msg if msg.endswith(_GROUND_POLAR_END) else label + msg for msg in trust_copy.warnings]
         trust_copy.recommendations = [label + msg for msg in trust_copy.recommendations]
 
     if int(n_chord) < MIN_UNSTEADY_N_CHORD:
@@ -794,9 +795,6 @@ def _build_unsteady_trust(
 
     if history_time is not None:
         from ventorum.core.trust import (
-            RATING_SCORE_HIGH,
-            RATING_SCORE_LOW,
-            RATING_SCORE_MODERATE,
             _rated_bands,
             _section_stall_outcome,
             polar_limits,
@@ -886,21 +884,14 @@ def _build_unsteady_trust(
                         value for name, value in trust_copy.factors.items() if name != "error_model"
                     )))
                     trust_copy.score = min(trust_copy.score, cap)
-                    if trust_copy.score >= RATING_SCORE_HIGH:
-                        trust_copy.rating = "HIGH"
-                    elif trust_copy.score >= RATING_SCORE_MODERATE:
-                        trust_copy.rating = "MODERATE"
-                    elif trust_copy.score >= RATING_SCORE_LOW:
-                        trust_copy.rating = "LOW"
-                    else:
-                        trust_copy.rating = "UNRELIABLE"
+                    trust_copy.rating = _rating_from_score(trust_copy.score)
                     if base_totals is not None:
                         # The bands follow the score (same rule as the steady trust).
                         (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
                          trust_copy.uncertainty_LD) = _rated_bands(
                             float(base_totals.CL), float(base_totals.CDi),
                             getattr(base_totals, "CD_total", None), float(trust_copy.score),
-                            trust_copy._drag_limited)
+                            trust_copy._drag_limited, trust_copy._lift_effect)
                 trust_copy.recommendations.extend(
                     msg for msg in worst_recommendations if msg not in trust_copy.recommendations
                 )
@@ -915,13 +906,7 @@ def _build_unsteady_trust(
 def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time):
     """Apply the peak local Mach number [-] and its time [s] to a history."""
     if peak_local_mach >= MACH_LIMIT_INCOMPRESSIBLE:
-        from ventorum.core.trust import (
-            RATING_SCORE_HIGH,
-            RATING_SCORE_LOW,
-            RATING_SCORE_MODERATE,
-            _compressibility_penalty,
-            _rated_bands,
-        )
+        from ventorum.core.trust import _compressibility_penalty, _rated_bands
 
         message = (
             f"Peak local onset Mach = {peak_local_mach:.6g} at t = {peak_local_mach_time:.6g} s "
@@ -942,20 +927,13 @@ def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mac
                     value for name, value in trust_copy.factors.items() if name != "error_model"
                 )))
                 trust_copy.score = min(trust_copy.score, cap)
-                if trust_copy.score >= RATING_SCORE_HIGH:
-                    trust_copy.rating = "HIGH"
-                elif trust_copy.score >= RATING_SCORE_MODERATE:
-                    trust_copy.rating = "MODERATE"
-                elif trust_copy.score >= RATING_SCORE_LOW:
-                    trust_copy.rating = "LOW"
-                else:
-                    trust_copy.rating = "UNRELIABLE"
+                trust_copy.rating = _rating_from_score(trust_copy.score)
                 if base_totals is not None:
                     (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
                      trust_copy.uncertainty_LD) = _rated_bands(
                         float(base_totals.CL), float(base_totals.CDi),
                         getattr(base_totals, "CD_total", None), float(trust_copy.score),
-                        trust_copy._drag_limited)
+                        trust_copy._drag_limited, trust_copy._lift_effect)
 
 
 def dynamic_derivatives(

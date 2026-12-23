@@ -308,6 +308,9 @@ class _FreeFlightResponse:
         Viscous angle [rad] of each strip and accepted step.
     viscous_airfoils : list or None
         Initial section polars for the history stall check.
+    viscous_height : numpy.ndarray or None
+        True for each strip whose initial section polar is at the height of
+        the strip above the ground.
     device : str
         Execution device: ``"cpu"`` or ``"gpu"``.
     precision : str
@@ -408,6 +411,7 @@ class _FreeFlightResponse:
     viscous_notes: list[str] = field(default_factory=list)
     viscous_alpha: np.ndarray | None = None
     viscous_airfoils: list[Any] | None = None
+    viscous_height: np.ndarray | None = None
 
 
 _FreeFlightResult = _FreeFlightResponse
@@ -1970,6 +1974,7 @@ def _run_free_flight_march(
         viscous_notes=[] if is_panel else stepper.viscous_notes(last_valid_step),
         viscous_alpha=None if is_panel or stepper.viscous_alpha is None else stepper.viscous_alpha[:end_idx].copy(),
         viscous_airfoils=None if is_panel else stepper.viscous_airfoils,
+        viscous_height=None if is_panel else stepper.viscous_height,
         steady_force_imbalance=None if steady_imb is None else steady_imb[0],
         steady_moment_imbalance=None if steady_imb is None else steady_imb[1],
         steady_force_imbalance_body=None if steady_imb is None else steady_imb[2],

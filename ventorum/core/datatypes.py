@@ -2222,6 +2222,8 @@ class TrustScore:
     warnings: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
     _drag_limited: bool = field(default=False, repr=False)
+    #: Smallest ``uncertainty_CL`` [-] from the thick-wing ground rule.
+    _lift_effect: float = field(default=0.0, repr=False)
 
     @property
     def drag_rating(self) -> Literal["HIGH", "MODERATE", "LOW", "UNRELIABLE"]:
@@ -2240,6 +2242,7 @@ class TrustScore:
             warnings=list(self.warnings),
             recommendations=list(self.recommendations),
             _drag_limited=self._drag_limited,
+            _lift_effect=self._lift_effect,
         )
 
     def __copy__(self) -> TrustScore:

@@ -23,10 +23,11 @@ import os
 import platform
 import threading
 import time
-import uuid
 import warnings
 from pathlib import Path
 from typing import Any
+
+from ventorum.utils.files import write_text_atomic
 
 PROFILE_FILENAME = "machine_profile.json"
 SCHEMA_VERSION = 5
@@ -61,6 +62,9 @@ _RETRY_REFUSED_READS = os.name == "nt"
 _READ_PAUSES = (0.001, 0.002, 0.005, 0.01, 0.02, 0.04)
 
 _lock = threading.Lock()
+#: Refused writes that gave a warning in this process: file and effect. Python
+#: itself forgets the shown warnings when a program uses ``warnings.catch_warnings``.
+_refused_writes: set[tuple[str, str]] = set()
 _cached: dict[str, Any] | None = None
 _cached_loaded = False
 _loaded_mtime_ns: int | None = None
@@ -100,77 +104,45 @@ def autotune_disabled() -> bool:
     return os.environ.get("VENTORUM_DISABLE_AUTOTUNE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _remove_quietly(path: Path) -> None:
-    """Remove the file *path*; ignore an error."""
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    """Write *text* to *path* through a new temporary file in the same folder and a rename.
-
-    The temporary file gets a unique name (the process id and a random UUID)
-    and is opened once with ``O_CREAT | O_EXCL``. An error of this open goes
-    to the caller at once, without a new try under another name. Thus a
-    folder in which the user cannot create files gives ``PermissionError``
-    at once. (The ``tempfile`` module tries other names after a refused name
-    on Windows while ``os.access`` says that the folder is writable, and
-    ``os.access`` does not read the folder ACL there. With ``TMP_MAX`` =
-    2**31 - 1 such a folder kept the write in that loop for days.) The
-    temporary file is removed when the write or the rename fails.
-
-    Parameters
-    ----------
-    path : Path
-        File to write.
-    text : str
-        Text to write, encoded as UTF-8.
-
-    Raises
-    ------
-    OSError
-        If the temporary file cannot be created or written, or the rename
-        fails (for example ``PermissionError`` in a folder that refuses new
-        files).
-    """
-    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-             | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0))
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        handle = open(fd, "w", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        _remove_quietly(tmp)
-        raise
-    try:
-        with handle:
-            handle.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        _remove_quietly(tmp)
-        raise
-
-
-def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> Path:
+def save_profile(profile: dict[str, Any], path: str | Path | None = None, *,
+                 effect: str = "The new profile is not saved, and a former profile stays. "
+                               "VENTORUM_CONFIG_DIR sets another folder.") -> Path | None:
     """Write *profile* to the profile file and make it the active profile of this process.
 
     The write goes through a temporary file in the same folder and an atomic
-    rename (see :func:`_write_text_atomic`).
+    rename, with one attempt (see
+    :func:`ventorum.utils.files.write_text_atomic`). When the system refuses
+    it, for example in a folder that denies new files, a former profile file
+    stays as it was and a warning gives the reason. A process gives this
+    warning once for each file and *effect*.
 
-    Raises
-    ------
-    OSError
-        If the folder or the file cannot be written, for example
-        ``PermissionError`` in a folder that refuses new files. The old
-        profile file then stays as it was.
+    Parameters
+    ----------
+    profile : dict
+        The profile.
+    path : str, Path or None
+        File to write. None (default) is the profile file of the user.
+    effect : str
+        Last part of the warning: what the refused write means for the user.
+
+    Returns
+    -------
+    Path or None
+        The written file, or None when the system refused the write.
     """
     p = Path(path) if path is not None else profile_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(profile, indent=2, sort_keys=True)
-    _write_text_atomic(p, text)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(p, text)
+    except OSError as error:
+        with _lock:
+            known = (str(p), effect) in _refused_writes
+            _refused_writes.add((str(p), effect))
+        if not known:
+            warnings.warn(f"Ventorum cannot write the machine profile to {p} ({type(error).__name__}: {error}). {effect}",
+                          RuntimeWarning, stacklevel=2)
+        return None
     # The Tenuon parity records in the memory of this process stay: a write of
     # one record must not lose a newer record of the other backend.
     _forget_loaded_profile()

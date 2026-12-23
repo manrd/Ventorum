@@ -426,6 +426,9 @@ _GROUND_POLAR_LIMIT = (
     "Three-dimensional viscous flow in the gap is not modelled."
 )
 
+#: End of each ground proximity text of a lattice with polars at the strip height [-].
+_GROUND_POLAR_END = "Three-dimensional viscous flow in the gap is not modelled."
+
 #: The same text when only some of the strips read their polar at their height [-].
 _MIXED_GROUND_POLAR_LIMIT = (
     "Some strips read their section polar at the strip height, with 2D thickness and viscous effects. "
@@ -4159,15 +4162,25 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _without_round_off(score: float) -> float:
+    """Return a score [-] for the comparison with a rating limit.
+
+    A sum of penalties has round-off: 1 - (0.20 + 0.40) is 0.3999999999999999.
+    This is the limit 0.40 of the rating LOW.
+    """
+    return round(score, 12)
+
+
 def _lower_rating_one_step(score, penalties, name):
     """Lower a score by one rating band and record the change in *penalties* [name].
 
     Use the lower limit of the next band on the existing score scale [-].
     Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
     """
+    level = _without_round_off(score)
     for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
                          (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if score >= limit:
+        if level >= limit:
             penalties[name] = score - lower
             return lower
     return score
@@ -4186,20 +4199,26 @@ def _lower_band_keep_order(score: float) -> float:
     rule uses it, so its band step does not make the score rise with the
     incidence.
     """
-    if score >= RATING_SCORE_HIGH:
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return RATING_SCORE_MODERATE
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return RATING_SCORE_LOW
     return score * (RATING_SCORE_LOW / RATING_SCORE_MODERATE)
 
 
 def _rating_from_score(score: float) -> str:
-    """Return the trust rating name of a score [-]."""
-    if score >= RATING_SCORE_HIGH:
+    """Return the trust rating name of a score [-]. All results use this function.
+
+    A score of exactly a limit gets the higher rating, also when the sum of
+    the penalties has round-off (see :func:`_without_round_off`).
+    """
+    level = _without_round_off(score)
+    if level >= RATING_SCORE_HIGH:
         return "HIGH"
-    if score >= RATING_SCORE_MODERATE:
+    if level >= RATING_SCORE_MODERATE:
         return "MODERATE"
-    if score >= RATING_SCORE_LOW:
+    if level >= RATING_SCORE_LOW:
         return "LOW"
     return "UNRELIABLE"
 
@@ -4290,12 +4309,72 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
     rec = "Treat post-stall aerodynamic forces with caution; compare both solution branches."
     if rec not in recommendations:
         recommendations.append(rec)
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
         warnings=warnings, recommendations=recommendations,
     )
+
+
+def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict | None, uses_height: Sequence[bool],
+                          CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Return the trust of a steady lattice result with the ground rules of its viscous coupling.
+
+    An unsteady run of the lattice with section polars starts from the trust of
+    the steady solve without them. Polars at the strip height hold the 2D
+    thickness and viscous effects of the gap. The ground text and the
+    thick-wing rule are then those of the coupled steady state. All other
+    rules stay.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the steady solve near the ground, without the polars.
+    h_over_c : float
+        Clearance ratio of the ground proximity rule [-].
+    thick_wing : dict or None
+        Result of :func:`ventorum.core._thick_wing.case` for the strips whose
+        polar does not hold the height, or None.
+    uses_height : sequence of bool
+        True for each strip whose section polar is at the strip height.
+    CL, CDi : float
+        Lift and induced-drag coefficients of the steady solve [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The changed copy.
+    """
+    thick = _thick_wing.outcome("viscous_vlm", h_over_c, thick_wing)
+    factors = {name: value for name, value in trust.factors.items() if name != "thick_wing_ground"}
+    if thick is not None:
+        factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
+    warnings = []
+    for text in trust.warnings:
+        if text.startswith(("Strong ground effect", "Extreme ground proximity")):
+            text = f"{text.partition(').')[0]}). {_thin_wing_ground_limit(uses_height, thick is not None)}"
+        elif text.startswith(_thick_wing.LABEL):
+            text = None if thick is None else thick[1]
+        if text is not None:
+            warnings.append(text)
+    if "thick_wing_ground" not in trust.factors:
+        return dataclasses.replace(trust, factors=factors, warnings=warnings, recommendations=list(trust.recommendations))
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(1.0 - factors.get("error_model", 0.0), cap)
+    rating = _rating_from_score(score)
+    # The rules of the lattice that leave the score unchanged.
+    if any("The VLM rating is UNRELIABLE" in text for text in warnings):
+        rating = "UNRELIABLE"
+    elif rating == "HIGH" and any(note in warnings for note in (_WAKE_FOLD_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE)):
+        rating = "MODERATE"
+    effect = 0.0 if thick is None else thick[2]
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, effect)
+    return dataclasses.replace(trust, score=score, rating=rating, factors=factors, warnings=warnings,
+                               recommendations=list(trust.recommendations), uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld, _lift_effect=effect)
 
 
 def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CDi: float,
@@ -4335,7 +4414,7 @@ def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CD
         rating = _rating_from_score(score)
         if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
             rating = trust.rating
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(
         trust, score=score, rating=rating, factors=factors,
         uncertainty_CL=unc_cl, uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
@@ -4484,7 +4563,7 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
         return trust
     score = min(trust.score, limit)
     factors = {**trust.factors, "float32_refinement": trust.score - score}
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
@@ -4522,21 +4601,14 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
     cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
     score = min(trust.score, cap)
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     # Keep a lower rating that a rule set without a change of score.
     if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
         rating = trust.rating
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, False, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=[*trust.warnings, NONCONVERGENCE_WARNING],
@@ -4705,10 +4777,14 @@ def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: floa
     return _rated_bands(CL, CDi, CD_total, score, False)
 
 
-def _rated_bands(CL, CDi, CD_total, score, drag_limited):
-    """Return the bands [-]. Use zero score for drag alone at the clearance limit."""
+def _rated_bands(CL, CDi, CD_total, score, drag_limited, lift_effect=0.0):
+    """Return the bands [-]. Use zero score for drag alone at the clearance limit.
+
+    The lift band is not smaller than *lift_effect* [-], the estimate of the
+    thickness effect of the thick-wing ground rule (:mod:`ventorum.core._thick_wing`).
+    """
     fidelity_factor = 1.0 - score
-    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    unc_cl = max(0.015, lift_effect, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
     if drag_limited:
         fidelity_factor = 1.0
     unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
@@ -4726,6 +4802,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
     cdi = np.array([cases[k].get("CDi", 0.0) for k in indices])
     cd_total = np.array([cases[k].get("CD_total") or 0.0 for k in indices])
     fidelity = 1.0 - np.array([results[k].score for k in indices])
+    floor = np.array([max(0.015, results[k]._lift_effect) for k in indices])
     # Separate ufuncs keep the scalar order. np.where keeps the first
     # argument of max(floor, value) when value is NaN, as Python does.
     with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
@@ -4735,7 +4812,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
         cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
         ld_ratio = cl / cd_tot
         unc_ld = np.abs(ld_ratio) * (0.05 + 0.30 * fidelity)
-    bands = np.stack((np.where(unc_cl > 0.015, unc_cl, 0.015),
+    bands = np.stack((np.where(unc_cl > floor, unc_cl, floor),
                       np.where(unc_cdi > 0.0004, unc_cdi, 0.0004),
                       np.where(unc_ld > 0.2, unc_ld, 0.2)), axis=1).tolist()
     for k, (u_cl, u_cdi, u_ld) in zip(indices, bands):
@@ -5621,14 +5698,7 @@ def _evaluate_aerodynamic_trust_case(
             score = min(score, RATING_SCORE_LOW)
         if score < start:
             penalties["body_incidence"] = start - score
-    if score >= RATING_SCORE_HIGH:
-        rating = "HIGH"
-    elif score >= RATING_SCORE_MODERATE:
-        rating = "MODERATE"
-    elif score >= RATING_SCORE_LOW:
-        rating = "LOW"
-    else:
-        rating = "UNRELIABLE"
+    rating = _rating_from_score(score)
     if non_finite_result or negative_drag:
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
     if unreliable_vlm:
@@ -5640,14 +5710,16 @@ def _evaluate_aerodynamic_trust_case(
         rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
+    lift_effect = 0.0 if thick is None else thick[2]
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits))
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits), lift_effect)
 
     return TrustScore(
         score=score,
         rating=rating,
         _drag_limited=bool(limits),
+        _lift_effect=lift_effect,
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,
         uncertainty_LD=unc_ld,

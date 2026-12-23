@@ -193,6 +193,16 @@ def test_tuner_options_reach_the_run(monkeypatch):
         __main__.main(["--max-threads", "one"])
 
 
+def test_the_command_fails_when_the_profile_is_not_saved(monkeypatch):
+    """A script that runs ``ventorum-tune`` must not take a lost profile for a saved one."""
+    import ventorum.hardware as hardware
+
+    monkeypatch.setattr(hardware, "tune_machine", lambda **kw: {"settings": {}, "saved": False})
+    assert __main__.main(["--quick"]) == 1
+    monkeypatch.setattr(hardware, "tune_machine", lambda **kw: {"settings": {}})
+    assert __main__.main(["--quick"]) == 0
+
+
 @pytest.mark.parametrize("bad", [0, -1, True, 1.5])
 def test_bad_load_cap_stops_before_tuning(monkeypatch, bad):
     monkeypatch.setattr(detector, "scan_hardware", lambda **kw: pytest.fail("started tuning"))

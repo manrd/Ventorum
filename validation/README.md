@@ -29,7 +29,9 @@
   derivatives such as Cl_beta, and slopes against CL. A result can hold the
   loads of all lifting surfaces or of all slender bodies of a configuration,
   and a case can have bodies without a surface. `--solver` selects the solver:
-  a lattice solver (`vlm` is the default), `fourier` or `panel3d`.
+  a lattice solver (`vlm` is the default), `fourier` or `panel3d`. `--panels N`
+  sets the panels per semi-span (default 40). The report lists the trust notes
+  of each case once.
 
 * **Body load in the field of a wing**: `python validation/body_field.py`
   compares the pitching moment that a wing causes on a slender body in the

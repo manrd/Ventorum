@@ -279,12 +279,13 @@ _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
-#: Smallest absolute correction [rad] on a strip that the one-variable mode
-#: refuses (90 deg). A strip needs a correction of about its own incidence to
-#: lose all its lift, so a state with a larger turn closes the strip equations
-#: without a physical meaning. An attached wing with a polar table that is too
-#: short keeps its result (see :func:`_refuse_large_correction`). A code limit,
-#: not from a source. The turn of the two-variable mode has the same limit value.
+#: Smallest absolute correction [rad] on a strip that the coupling refuses
+#: (90 deg). A strip needs a correction of about its own incidence to lose all
+#: its lift, so a state with a larger turn closes the strip equations without a
+#: physical meaning. An attached wing with a polar table that is too short keeps
+#: its result (see :func:`_refuse_large_correction`). A code limit, not from a
+#: source. In the two-variable mode the correction of a strip is its largest
+#: turn on the chord (see :func:`_decambering_turn`).
 _CORRECTION_LIMIT = 0.5 * np.pi
 
 #: Smallest part of the span [-] of a surface that must read inside its polar
@@ -2927,7 +2928,7 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
 
 def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarray, outside: np.ndarray,
                              width: np.ndarray, surfaces: Sequence[slice]) -> bool:
-    """Report a one-variable state with a correction of 90 deg or more as not converged.
+    """Report a state with a correction of 90 deg or more as not converged.
 
     The Newton solve can close the strip equations with a turn that has no
     physical meaning. The rule reads the final state only: the iteration and
@@ -2953,7 +2954,8 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
         strips and True when the strip equations were closed. A kept state
         of the exception gets ``short_table`` with the first three values.
     delta : np.ndarray
-        The corrections [rad] of all strips of the lattice.
+        The corrections [rad] of all strips of the lattice. In the
+        two-variable mode, the largest turn on the chord of each strip.
     past_stall : np.ndarray
         The mask of :func:`_past_lift_peak` for all strips.
     outside : np.ndarray
@@ -3350,7 +3352,11 @@ def _solve_condition(
             sol["cm"] = wing_cm - wing_dm @ delta
             sol["cm_expected"] = base[n_ind:] - D[n_ind:] @ delta
             sol["cm_target"] = sol["cm_expected"] - r[n_ind:]
-            sol["large_turn"] = np.any(_decambering_turn(delta) >= 0.5 * np.pi - 4 * np.finfo(float).eps)
+            # The limit of the trial turns scales a strip to 90 deg with round-off. Such a strip counts as 90 deg.
+            turn = _decambering_turn(delta)
+            turn[np.abs(turn - 0.5 * np.pi) <= 4 * np.finfo(float).eps] = 0.5 * np.pi
+            sol["turn"] = turn
+            sol["large_turn"] = np.any(turn >= 0.5 * np.pi)
             sol["forward_only"] = forward_only
         return sol
 
@@ -3427,12 +3433,13 @@ def _solve_condition(
         return out
 
     def refused(sol: dict) -> bool:
-        # The limit of the one-variable mode applies to a final state only.
-        if two_variable or not np.any(np.abs(sol["delta"]) >= _CORRECTION_LIMIT):
+        # The correction limit applies to a final state only.
+        size = sol["turn"] if two_variable else sol["delta"]
+        if not np.any(np.abs(size) >= _CORRECTION_LIMIT):
             return False
         _, outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], alpha0, use_circ)
-        return _refuse_large_correction(sol, full(sol["delta"]), full(past, dtype=bool), full(outside, dtype=bool),
+        return _refuse_large_correction(sol, full(size), full(past, dtype=bool), full(outside, dtype=bool),
                                         lattice.width, [s.strips for s in lattice.surfaces])
 
     if model == "llt" and not primary["converged"]:
@@ -4170,9 +4177,11 @@ def solve_viscous(
         section at the strip lift. The wing keeps its 3D moment.
         Supply section Cm data and use ``model="vlm"`` with at least
         two panels along the chord.
-        A turn outside the principal range triggers a 90 deg limit.
-        If the limit prevents a match, the result reports the residual
-        and does not converge.
+        The rule for a correction of 90 deg or more also applies here, to
+        the largest turn on the chord of each strip,
+        ``abs(delta) + abs(delta2) / 2``. A trial turn above 180 deg
+        limits the later turns of the solve to 90 deg. If this prevents a
+        match, the result reports the residual and does not converge.
         With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
         pressure solution. Apply only the quarter-chord moment increment
         at the inviscid effective angle [rad]. Skip the lift iteration

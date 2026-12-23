@@ -824,6 +824,21 @@ a minor version can change a public interface.
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
   extend the table past the zero-lift angle.
+- The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
+  the same limit. A final state with a turn of 90 deg or more on a strip is
+  reported as not converged. The turn is the largest change of angle on the
+  chord: the absolute `delta` plus one half of the absolute `delta2`. Before,
+  such a state had a note only and `converged=True`. The exception for a polar
+  table that is too short, its note and its UNRELIABLE rating also apply. The
+  iteration does not change, and a state below 90 deg on all strips is
+  bit-identical.
+- `validation/run_validation.py` has the option `--panels N` for the panels per
+  semi-span of all cases (default 40, as before). Each case section of the
+  report now ends with the trust notes of the solver, each note once. When a
+  solver refuses each angle of the sweep that finds a lift coefficient, the
+  report gives the error of the solver. Before, it said "not reached (nan to
+  nan)" for each solver but `panel3d`. The runner ignores a `README.md` in the
+  folder, as `load_database` does.
 - The 3D panel solver closes a blunt body end with a radially resolved base
   disk: rings clustered at the rim, at least 8, half the axial count by
   default. The former fan of triangles kept the stagnation pressure and gave a
@@ -1255,6 +1270,36 @@ a minor version can change a public interface.
   valid. A former run with Tenuon stored its polars under this same key. If
   you ran the 2D solver with Tenuon before this change, clear the cache once:
   `ventorum.aero.polar_cache.PolarCache().clear()`.
+- The band `uncertainty_CL` of a result with the ground rule for a thick wing
+  is not smaller than an estimate of the thickness effect. The effect does not go
+  to zero with the lift, so the former band was too small at low lift. The
+  estimate comes from the lift limit of the rule and from the half thickness in
+  the gap. `validation/thick_wing_ground.py` shows the part of its cases that the
+  band covers, and it stops below 95 %. The loads and the ratings do not change.
+- An unsteady run of the lattice (`time_response`, `indicial_response`,
+  `free_flight`) with section polars at the strip height has the thick-wing
+  ground rule and the ground warning of its coupled steady state. Such polars
+  hold the thickness effect, so the rule does not apply. Before, the run had the
+  rule of the steady solve without the polars, and its rating was too low. The
+  rule stays with free-air polars. The loads do not change.
+- A trust score of exactly a rating limit gets the rating of the manual. The
+  penalties 0.20 and 0.40 (for example a strong ground effect and a saw-tooth
+  in the circulation) give the score 0.40, the lowest LOW score. Before, the
+  round-off of the sum gave 0.3999999999999999 and the rating UNRELIABLE. The
+  same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
+  No other sum of the fixed penalties changes its rating, and the scores do not
+  change.
+- Machine profile: when the system refuses the file (a folder that denies new
+  files, a full disk, a folder that cannot be made), the tuner now gives one
+  warning after one attempt and returns the measured profile with the entry
+  `saved` set to `False`. The former profile stays. `ventorum-tune` then ends
+  with exit code 1, and the agent tool says that the profile is not saved.
+  Before, the run lost its measurements: the writer tried new file names
+  practically without end on Windows, or gave an error.
+  `ventorum.hardware.profile.save_profile` returns `None` for a refused write.
+  The profile, the record file of the Tenuon parity checks and the disk cache
+  of the section polars now use one writer. Its temporary file has a shorter
+  name, so on Windows the path of the configuration folder can be longer.
 - Disk cache of the section polars: when an entry cannot be written (a
   folder that denies new files, a full disk) or when the cache folder cannot
   be made, the solve now gives a warning after one attempt and returns the

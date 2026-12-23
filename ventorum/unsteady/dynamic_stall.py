@@ -506,6 +506,8 @@ class _StripCoupling:
                 self.resolver, lattice, march.condition, ground, velocity,
                 references=march.viscous_airfoils if march.step == 0 else None,
             )
+            if march.step == 0:
+                march.viscous_height = data["uses_height"]
             self.has_cm = bool(data["has_cm"].all())
             notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
             if np.any(data["uses_height"] & ~data["use_circ"]):

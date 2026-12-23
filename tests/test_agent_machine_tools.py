@@ -92,6 +92,18 @@ def test_tune_tool_reports_only_the_file_name(config_dir, monkeypatch):
     assert "profile_path" not in call_tool("ventorum_tune_machine", {"save": False})
 
 
+def test_tune_tool_says_when_the_profile_is_not_saved(config_dir, monkeypatch):
+    """The payload has the measured settings, but no file name and no claim of a saved profile."""
+    monkeypatch.setattr(tuner, "tune_machine", lambda **kwargs: {"settings": {}, "tuning_seconds": 0.0, "saved": False})
+    p = call_tool("ventorum_tune_machine", {})
+    assert p["status"] == "success" and "profile_path" not in p
+    assert "saved=False" in p["executive_summary"] and "The system refused the profile file" in p["executive_summary"]
+    monkeypatch.setattr(tuner, "tune_machine", lambda **kwargs: {"settings": {}, "tuning_seconds": 0.0})
+    assert "saved=True" in call_tool("ventorum_tune_machine", {})["executive_summary"]
+    summary = call_tool("ventorum_tune_machine", {"save": False})["executive_summary"]
+    assert "saved=False" in summary and "refused" not in summary
+
+
 def test_tune_tool_refuses_disabled_autotune(config_dir, monkeypatch):
     monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "yes")
     monkeypatch.setattr(detector, "scan_hardware", lambda **kwargs: pytest.fail("The tuner started."))

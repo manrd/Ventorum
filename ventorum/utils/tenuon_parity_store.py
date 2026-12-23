@@ -34,10 +34,14 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from ventorum.utils.files import write_text_atomic
+
 #: Name of the parity record file in the Ventorum configuration folder.
 PARITY_FILENAME = "tenuon_parity.json"
 #: Schema number of the parity record file.
 SCHEMA = 1
+#: Last part of the warning when the system refuses the write of a record.
+KEPT_IN_MEMORY = "The Tenuon parity record stays in memory for this process."
 
 #: One Tenuon parity check (CPU or GPU) runs at a time in a process. A thread
 #: that waits for the lock uses the new record. A check uses the numpy
@@ -254,12 +258,10 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
 
     The write reads the file again from disk and merges the other backend
     entry, so an entry that another process wrote after the first read of
-    this process stays. It uses a temporary file in the same folder followed
-    by ``os.replace``. A missing
+    this process stays. It has one attempt, through a temporary file and a
+    rename (see :func:`ventorum.utils.files.write_text_atomic`). A missing
     configuration folder is created first (for this file only; no machine
-    profile is written). The temporary file is opened once with a unique
-    name: a folder that refuses new files (``PermissionError``) is a failed
-    write at once, with no new try under another name. The entry is kept in
+    profile is written). The entry is kept in
     memory even when the folder cannot be created or the write fails. A
     failed write warns once per path and never raises.
 
@@ -277,8 +279,6 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
     bool
         True when the file was written.
     """
-    from ventorum.hardware import profile
-
     path = parity_file_path()
     key = str(path)
     parent = path.parent
@@ -296,7 +296,7 @@ def save_entry(backend: str, entry: dict[str, Any]) -> bool:
             try:
                 text = json.dumps(merged, indent=2, sort_keys=True)
                 parent.mkdir(parents=True, exist_ok=True)
-                profile._write_text_atomic(path, text)
+                write_text_atomic(path, text)
                 _file_cache[key] = merged
                 ok = True
             except (OSError, TypeError, ValueError) as exc:
@@ -328,8 +328,6 @@ def remove_entries(backends) -> bool:
     bool
         True when the file holds none of these entries now.
     """
-    from ventorum.hardware import profile
-
     names = set(backends)
     path = parity_file_path()
     key = str(path)
@@ -349,7 +347,7 @@ def remove_entries(backends) -> bool:
                 path.unlink(missing_ok=True)
                 rest = {}
             else:
-                profile._write_text_atomic(path, json.dumps(rest, indent=2, sort_keys=True))
+                write_text_atomic(path, json.dumps(rest, indent=2, sort_keys=True))
             _file_cache[key] = rest
             ok = True
         except OSError as exc:

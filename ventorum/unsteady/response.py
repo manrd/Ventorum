@@ -69,6 +69,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError
+from ventorum.core.trust import _rating_from_score
 from ventorum.unsteady.derivatives import (
     MIN_TRUST_WAKE_CHORDS,
     _build_unsteady_trust,
@@ -281,6 +282,26 @@ def _history_section_inputs(resp, lattice, condition):
     return dict(alpha_eff=alpha, airfoils=lattice.airfoils)
 
 
+def _mean_state_trust(base: SolverResult, resp: Any) -> TrustScore | None:
+    """Return the steady trust that an unsteady run of the lattice starts from.
+
+    This is the trust of the steady solve *base* without the section polars.
+    When strips of the march *resp* read their polar at their height above the
+    ground, the ground text and the thick-wing ground rule are those of the
+    coupled steady state (:func:`ventorum.core.trust._coupled_ground_trust`).
+    """
+    trust = base.totals.trust
+    if trust is None or resp.viscous_height is None or not np.any(resp.viscous_height):
+        return trust
+    from ventorum.core.trust import _coupled_ground_trust
+    from ventorum.solvers.lattice_base import _ground_chord, _thick_wing_input
+
+    totals, lattice = base.totals, base.details["lattice"]
+    h_over_c = base.details["h_min"] / _ground_chord(lattice)
+    thick = _thick_wing_input(lattice, base.details["ground"], h_over_c, totals, base.b_ref, resp.viscous_height)
+    return _coupled_ground_trust(trust, h_over_c, thick, resp.viscous_height, totals.CL, totals.CDi, totals.CD_total)
+
+
 def _add_viscous_notes(
     trust: TrustScore | None, trust_notes: list[str], notes: list[str], base_totals: Any = None,
     peak_local_mach: float = 0.0,
@@ -294,14 +315,7 @@ def _add_viscous_notes(
     ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
     the penalty of the steady local-Mach envelope rule.
     """
-    from ventorum.core.trust import (
-        NOT_CONVERGED_PENALTY,
-        RATING_SCORE_HIGH,
-        RATING_SCORE_LOW,
-        RATING_SCORE_MODERATE,
-        _compressibility_penalty,
-        uncertainty_bands,
-    )
+    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, _rated_bands
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
 
     for note in notes:
@@ -329,18 +343,11 @@ def _add_viscous_notes(
         value for name, value in trust.factors.items() if name != "error_model"
     )))
     trust.score = min(trust.score, cap)
-    if trust.score >= RATING_SCORE_HIGH:
-        trust.rating = "HIGH"
-    elif trust.score >= RATING_SCORE_MODERATE:
-        trust.rating = "MODERATE"
-    elif trust.score >= RATING_SCORE_LOW:
-        trust.rating = "LOW"
-    else:
-        trust.rating = "UNRELIABLE"
+    trust.rating = _rating_from_score(trust.score)
     if base_totals is not None:
-        trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = uncertainty_bands(
+        trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = _rated_bands(
             float(base_totals.CL), float(base_totals.CDi),
-            getattr(base_totals, "CD_total", None), float(trust.score))
+            getattr(base_totals, "CD_total", None), float(trust.score), False, trust._lift_effect)
 
 
 def _pack_panel_fields(result, out):
@@ -923,7 +930,7 @@ def _build_time_response_result(
     dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
     dx_te_ratio = dx_te / resp.dx_w
     trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
+        _mean_state_trust(base, resp),
         n_chord=resp.n_chord,
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),
@@ -1783,7 +1790,7 @@ def indicial_response(
     dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
     dx_te_ratio = dx_te / resp_pert.dx_w
     trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
+        _mean_state_trust(base, resp_pert),
         n_chord=resp_pert.n_chord,
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),

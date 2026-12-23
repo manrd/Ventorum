@@ -749,12 +749,7 @@ def _save_active_profile(record: dict[str, Any]) -> bool:
         summary["reason"] = _failed_reason(payload)
     settings["tenuon"] = summary
     measurements["tenuon"] = payload
-    try:
-        profile.save_profile(raw)
-    except OSError as exc:
-        _store.warn_write_failed(profile.profile_path(), exc)
-        return False
-    return True
+    return profile.save_profile(raw, effect=_store.KEPT_IN_MEMORY) is not None
 
 
 def _save_parity_file(record: dict[str, Any]) -> bool:

@@ -33,11 +33,12 @@ def main(argv: list[str] | None = None) -> int:
         print("Matches this machine:", active_profile() is not None)
         return 0
     try:
-        tune_machine(quick=args.quick, max_threads=args.max_threads, no_gpu=args.no_gpu)
+        profile = tune_machine(quick=args.quick, max_threads=args.max_threads, no_gpu=args.no_gpu)
     except InputError as exc:
         print(f"ventorum-tune: {exc}", file=sys.stderr)
         return 1
-    return 0
+    # A warning gave the reason of a profile that is not saved.
+    return 1 if profile and profile.get("saved") is False else 0
 
 
 if __name__ == "__main__":

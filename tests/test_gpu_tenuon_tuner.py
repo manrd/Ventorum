@@ -7,6 +7,8 @@ without a GPU and without Tenuon. The profile is a temporary folder.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ventorum import gpu
@@ -573,6 +575,37 @@ def test_tune_machine_with_a_gpu_request_and_no_gpu_saves_its_profile(short_tune
     data = tuner.tune_machine(quick=True, save=True, verbose=False)
     assert data["settings"]["gpu"]["available"] is False
     assert prof.read_profile() is not None and gpu._device == "gpu"
+
+
+def test_tune_machine_returns_the_profile_when_the_folder_denies_writes(short_tuner, monkeypatch, config_dir,
+                                                                        deny_file_creation, capsys):
+    """The run ends with one warning, the caller gets the settings, and the former profile and records stay.
+
+    Regression: the write tried new file names without end after minutes of measurements.
+    """
+    monkeypatch.setattr(gpu, "_status", (False, "PyTorch finds no GPU (CUDA or ROCm)."))
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not installed."))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": False}, {}))
+    monkeypatch.setattr(tuner, "_forget_replaced_parity_entries", lambda profile: pytest.fail("The records must stay."))
+    before = {p.name: p.read_bytes() for p in config_dir.iterdir()}
+    deny_file_creation(config_dir)
+    with pytest.warns(RuntimeWarning, match="cannot write the machine profile") as caught:
+        data = tuner.tune_machine(quick=True, save=True, verbose=True)
+    assert len([w for w in caught if "machine profile" in str(w.message)]) == 1
+    assert data["saved"] is False and set(data["settings"]["kernels"]) == {"small", "medium"}
+    out = capsys.readouterr().out
+    assert "The profile is not saved." in out and "Profile saved" not in out
+    assert {p.name: p.read_bytes() for p in config_dir.iterdir()} == before
+
+
+def test_tune_machine_adds_no_key_to_a_saved_profile(short_tuner, monkeypatch):
+    """The returned profile is the profile of the file."""
+    monkeypatch.setattr(gpu, "_status", (False, "PyTorch finds no GPU (CUDA or ROCm)."))
+    monkeypatch.setattr(gpu, "tenuon_available", lambda: (False, "Tenuon is not installed."))
+    monkeypatch.setattr(tuner, "_measure_gpu", lambda *a, **kw: ({"available": False}, {}))
+    data = tuner.tune_machine(quick=True, save=True, verbose=False)
+    assert "saved" not in data and prof.read_profile() == json.loads(json.dumps(data))
+    assert "saved" not in tuner.tune_machine(quick=True, save=False, verbose=False)
 
 
 def test_tuner_grad_vjp_tie_keeps_the_gpu_incumbent(monkeypatch):
