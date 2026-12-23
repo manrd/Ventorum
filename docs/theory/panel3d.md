@@ -839,7 +839,7 @@ The next tables give the change with the mesh. The observed order, the extrapola
 
 ### A larger body
 
-The mesh builder and `PanelSolver` have no limit on $r/s$, so the script can also measure $r/s = 0.3$ (without `--analysis`). Two checks fail there, and an analysis refuses such a body: the jump of the panel doublets behind the wing beyond one chord (check 2b, on the coarsest level of this check) and the near-field drag against that of the joined exposed wing (check 6a, on the two coarse levels). The first compares panel values, which are half a panel from the line; the jump at the line itself agrees better. The second leaves out the load on the rigid wake, which grows with the body; with this load the two drags agree better. The script prints both values. Read its table before you use the loads of such a mesh.
+The mesh builder and `PanelSolver` have no limit on $r/s$, so the script can also measure a larger body (without `--analysis`). Two checks fail at $r/s = 0.3$, and an analysis refuses such a body: the jump of the panel doublets behind the wing beyond one chord (check 2b, on the coarsest level of this check) and the near-field drag against that of the joined exposed wing (check 6a, on the two coarse levels). The first compares panel values, which are half a panel from the line; the jump at the line itself agrees better. The second leaves out the load on the rigid wake, which grows with the body; with this load the two drags agree better. The script prints both values. Read its table before you use the loads of such a mesh.
 
 ## Six Unit-Onset Superposition
 
