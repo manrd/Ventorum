@@ -260,6 +260,14 @@ a minor version can change a public interface.
   float64 production solve, or 2e-5 for a float32 one, the call raises
   `GradientScopeError`. The notes of the result give the two values.
   `validation/v1_backward_error.py` measures them.
+- Reference cases: a result can hold the loads of a part of the
+  configuration (`component = "surfaces"` or `"bodies"`), and a geometry can
+  have slender bodies without a lifting surface. The validation runner
+  compares the component loads of the solver, accepts `--solver panel3d`, and
+  uses the isolated slender-body loads for bodies alone with a lattice solver.
+  The report names the method and what a component contains, and it refuses,
+  with the reason, what the solver does not give. The case template describes
+  every field of a body. Existing cases and their reports do not change.
 - 3D panel body trust rules, body mesh counts and a small wing-body gap note.
   `SolverSettings.panel_body_n_rings` and `SolverSettings.panel_body_n_circ`
   set the body surface mesh counts; `None` keeps the default 32 x 32 mesh,
@@ -1084,6 +1092,8 @@ a minor version can change a public interface.
   tried again, practically without end. The name of the temporary file is
   now shorter than the name of the entry. Thus a long folder path that can
   hold the entry can also hold the temporary file.
+- `load_database` ignores a `README.md` in the folder of the reference cases
+  (upper or lower case). Before, this file stopped the load of all cases.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and
