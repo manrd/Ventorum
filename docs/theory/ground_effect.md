@@ -94,12 +94,15 @@ vortices changes along the chord, and the lift of a wing moves aft. One bound
 vortex per strip cannot follow this change. The shift is missing at every
 height, also above the height where the lifting lines give their ground note.
 
-- For a wing alone with a straight, unswept quarter-chord line, $x_\alpha$ and
-  $x_h$ of a lifting line are at the quarter chord. The margin is always zero.
+- For a flat, unswept wing alone, $x_\alpha$ and $x_h$ of a lifting line are at
+  the quarter chord. The margin is zero, or a very small number when the pivot
+  is not on the quarter-chord line.
 - With sweep, the change of the span load moves $x_h$. The shift on each section
   is still missing.
 - A tail moves $x_h$, because the lift of each surface changes in a different way
-  with the height. The shift on each surface is still missing.
+  with the height. The shift on each surface is still missing. The nonlinear line
+  has a second error with a tail: its lift increment is too large near the ground
+  (see [Lift increment near the ground](numerical_lifting_line.md#lift-increment-near-the-ground)).
 
 The script `validation/lifting_line_ground.py` compares the Irodov margin of the
 solvers.
@@ -109,8 +112,9 @@ solvers.
 :end-before: <!-- lifting-line-irodov:end -->
 :::
 
-The margin of a lifting line is thus not on the safe side. Each lifting-line
-result with $C_{mh}$, $x_h$ or the margin rates these quantities UNRELIABLE (see
+The margin of a lifting line is thus usually not on the safe side. With 45 deg of
+sweep or more, it can also be too small. Each lifting-line result with $C_{mh}$,
+$x_h$ or the margin rates these quantities UNRELIABLE (see
 [Height stability of the lifting lines](trust_score.md#height-stability-of-the-lifting-lines)).
 Use the vortex lattice for them.
 

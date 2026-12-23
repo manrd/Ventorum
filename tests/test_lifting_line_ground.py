@@ -104,6 +104,13 @@ def test_margin_of_the_lifting_lines_is_not_on_the_safe_side():
     assert "-0.000" not in table
 
 
+def test_margin_of_the_lifting_lines_can_be_too_small_with_strong_sweep():
+    """With 45 deg of sweep or more, the margin of a lifting line can also be smaller than that of the lattice."""
+    wings = (("45 deg", 45.0, None), ("60 deg", 60.0, None))
+    low, high = measurement.margin_excess(measurement.irodov_margins(wings, gaps=(4.0,), mesh=(8, 4)))
+    assert low < high < -0.001
+
+
 def test_margin_text_needs_the_stated_trend(monkeypatch):
     """The text of the manual is refused when a lifting line gives the smaller margin."""
     from validation import document_numbers

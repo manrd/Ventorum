@@ -34,7 +34,9 @@ Cases
   zero. The lattice moves the lift aft near the ground.
 * Irodov margin: ``(x_alpha - x_h) / c`` of ``ventorum.height_derivatives``
   for a straight wing, a swept wing and a straight wing with a tail. The
-  missing shift of the lift makes the margin of the lifting lines larger.
+  missing shift of the lift makes the margin of the lifting lines larger in
+  these cases. With the tail, the too large lift increment of the nonlinear
+  solver near the ground makes its margin larger again.
 * Mesh: the same strips per semi-span for all solvers, and chordwise panels
   for the lattice only. The lifting lines use the default section points.
 * Device: the CPU. The script restores the device setting.

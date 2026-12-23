@@ -229,9 +229,11 @@ vortex. The lattice and the linear solver include this decrease in the circulati
 and in the force. The section lift of the nonlinear solver does not include it.
 
 A lifting line keeps the section lift at the quarter chord. Near the ground the
-lattice moves the lift aft. A lifting line therefore puts the height centre $x_h$
-of the [Irodov criterion](ground_effect.md#irodov-criterion) at the quarter chord.
-This error is not on the safe side, and it is present at every height (see
+lattice moves the lift aft. A lifting line does not model this shift, at any
+height. For a flat, unswept wing alone, its height centre $x_h$ stays at the
+quarter chord. The margin of the [Irodov criterion](ground_effect.md#irodov-criterion)
+is thus usually not on the safe side. With 45 deg of sweep or more, it can also be
+too small (see
 [Lifting lines: the missing shift of the lift](ground_effect.md#lifting-lines-the-missing-shift-of-the-lift)).
 The height derivative of $C_m$, $x_h$ and the Irodov margin of a lifting line
 therefore have the rating UNRELIABLE. Use the vortex lattice for the pitching
