@@ -20,7 +20,7 @@ surfaces above the sweep threshold. See
 
 ## Equations
 
-Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the chord $c_i$ [m], the area $dA_i$ [m^2], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the section influence defined below, per unit circulation of strip $j$. The local velocity [m/s] is
+Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the chord $c_i$ [m], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the section influence defined below, per unit circulation of strip $j$. The local velocity [m/s] is
 
 ```{math}
 \mathbf W_i = V_\infty \hat{\mathbf u} + \sum_j \mathbf v_{ij}\, \Gamma_j .

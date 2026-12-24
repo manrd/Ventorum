@@ -137,6 +137,26 @@ def test_a_correction_of_the_coupling_turns_the_onset(rates):
     np.testing.assert_allclose(column, -(rhs(step) - rhs(-step)) / (2.0 * step), rtol=1e-9)
 
 
+@pytest.mark.parametrize("sweep, beta", [(0.0, 20.0), (30.0, 10.0), (30.0, 20.0)])
+def test_the_coupling_agrees_with_the_nonlinear_solver_in_sideslip(sweep, beta):
+    """With one polar, the viscous coupling of the linear line and the nonlinear line have the same loads.
+
+    With the former relation, the lift differed by up to 7 %, and the rolling
+    moment of the swept wing had a third of the value of the nonlinear line.
+    """
+    polar = measurement.stall_section()
+    section = vt.LinearAirfoil(a0=float(polar.a0), alpha_L0=float(polar.alpha_L0))
+    nonlinear = measurement._solve(measurement.straight_wing(8.0, sweep, airfoil=polar), 4.0, beta, n_panels=14)
+    condition = nonlinear.condition
+    coupled = alpha_correction.solve_viscous(
+        measurement.straight_wing(8.0, sweep, airfoil=section), condition,
+        vt.SolverSettings(solver_type="linear", n_panels=14), polar, model="llt", tol=1e-9)
+    assert coupled.converged and nonlinear.converged
+    assert coupled.totals.CL == pytest.approx(nonlinear.totals.CL, rel=1e-3)
+    assert coupled.totals.Cl == pytest.approx(nonlinear.totals.Cl, abs=5e-5)
+    assert coupled.totals.CDp == pytest.approx(nonlinear.totals.CDp, rel=2e-2)
+
+
 # ----------------------------------------------------------------------------------------------- gradients
 @pytest.mark.parametrize("inputs", [("alpha", "beta", "h", "sections"), ("nodes",), ("planform",)], ids=str)
 def test_gradients_agree_with_differences(inputs):
