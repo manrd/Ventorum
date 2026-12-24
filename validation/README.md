@@ -54,7 +54,7 @@
   `--compare TREE_A TREE_B` times two source trees side by side,
   alternating (see `docs/design/performance_architecture.md`).
 
-* **Section relation of the nonlinear lifting line**:
+* **Section relation of the lifting lines**:
   `python -m validation.nonlinear_line_speed` compares the two lifting lines with
   exact and independent results, and prints the measured value and the limit of
   each check. The checks of both solvers are the circulation of very long wings
