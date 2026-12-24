@@ -735,7 +735,9 @@ def _linear_llt_matrix(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarr
     The other arguments are those of :func:`_linear_llt_terms`.
     """
     M = np.einsum("ijk,ik->ij", Vt, -direction)
-    M.reshape(-1)[::len(M) + 1] += diagonal   # M is contiguous
+    # The memory order of M follows that of Vt, so index the diagonal.
+    i = np.arange(len(M))
+    M[i, i] += diagonal
     return M
 
 
