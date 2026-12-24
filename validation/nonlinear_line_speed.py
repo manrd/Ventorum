@@ -16,9 +16,9 @@ small angles::
 
     2 G / (a0 c) = W . (n - alpha_L0 a_s)
 
-The checks ``long_wings``, ``ground``, ``ground_camber`` and ``former`` have
-one row for each solver. ``two_solvers`` compares the two. The other checks are
-for the nonlinear solver.
+The checks ``long_wings``, ``ground``, ``ground_camber``, ``sweep_effect`` and
+``former`` have one row for each solver. ``two_solvers`` compares the two. The
+other checks are for the nonlinear solver.
 
 The script prints one table with the measured value and the limit of each
 check. Arguments select checks by the name in ``CHECKS``. The status is
@@ -591,10 +591,10 @@ def roll_due_to_yaw(sweep_deg: float, solver: str = "nonlinear", ar: float = 5.1
 
 def sweep_effect() -> list[Row]:
     """Check the effect of 45 deg of sweep on the rolling moment due to yaw."""
-    values = {solver: roll_due_to_yaw(45.0, solver) - roll_due_to_yaw(0.0, solver) for solver in ("nonlinear", "vlm")}
+    values = {solver: roll_due_to_yaw(45.0, solver) - roll_due_to_yaw(0.0, solver) for solver in (*SOLVERS, "vlm")}
     name = "Effect of 45 deg of sweep on d(Cl_psi)/d(CL), AR 5.16 [1/deg]"
-    return [Row(name, f"{values['nonlinear']:.4f}", f"{SWEEP_EFFECT:g} +- {SWEEP_EFFECT_WIDTH:g}",
-                abs(values["nonlinear"] - SWEEP_EFFECT) <= SWEEP_EFFECT_WIDTH),
+    return [*(Row(f"{name}, {solver}", f"{values[solver]:.4f}", f"{SWEEP_EFFECT:g} +- {SWEEP_EFFECT_WIDTH:g}",
+                  abs(values[solver] - SWEEP_EFFECT) <= SWEEP_EFFECT_WIDTH) for solver in SOLVERS),
             Row(f"{name}, vortex lattice", f"{values['vlm']:.4f}", "none", None)]
 
 
