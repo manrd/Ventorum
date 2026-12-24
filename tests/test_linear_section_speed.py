@@ -8,6 +8,7 @@ import pytest
 import ventorum as vt
 from validation import nonlinear_line_speed as measurement
 from ventorum import gpu
+from ventorum.aero import vortex
 from ventorum.aero.system import freestream_direction, ground_plane_from_condition
 from ventorum.solvers import core
 from ventorum.solvers.factory import make_solver
@@ -108,6 +109,31 @@ def test_a_batch_gives_the_single_solves(section_point):
         single, single_info = core.solve_llt_linear(lattice, condition, None, False, ref_point=ref_point)
         np.testing.assert_array_equal(gamma, single)
         np.testing.assert_array_equal(info.v_control, single_info.v_control)
+
+
+@pytest.mark.parametrize("name", ["free", "ground"])
+@pytest.mark.parametrize("backend", ["numba", "cython", "torch", "tenuon"])
+def test_each_kernel_backend_takes_the_zero_lift_direction(backend, name):
+    """The influence kernels get a direction that is not a unit vector. All agree with the numpy reference."""
+    old = vortex._kernel_backend   # the setting ("auto" stays "auto")
+    lattice, condition, ground, ref_point = _case(**CASES[name])
+    # In free air, a cache selects the kernels of the normal influence. They add no velocity tensor.
+    cache = {} if ground is None else None
+    results = []
+    try:
+        for kernels in ("numpy", backend):
+            try:
+                vortex.set_kernel_backend(kernels)
+            except ValueError as error:
+                pytest.skip(str(error))
+            lattice.kernel_cache = None if cache is None else {}
+            matrix, _, _ = core.assemble_llt_linear(lattice, condition, ground, False, ref_point=ref_point)
+            results.append((matrix, core.solve_llt_linear(lattice, condition, ground, False, ref_point=ref_point)[0]))
+    finally:
+        vortex.set_kernel_backend(old)
+    (reference, expected), (matrix, gamma) = results
+    np.testing.assert_allclose(matrix, reference, rtol=0.0, atol=1e-12 * np.max(np.abs(reference)))
+    np.testing.assert_allclose(gamma, expected, rtol=1e-11)
 
 
 @pytest.mark.parametrize("rates", [(), (0.4, 0.2, -0.3)])
