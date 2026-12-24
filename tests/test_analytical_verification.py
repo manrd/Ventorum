@@ -217,7 +217,7 @@ def test_camber_shifts_the_zero_lift_angle_exactly(solver, sweep_deg):
     for a_deg in (0.0, 2.0, 5.0):
         a = np.radians(a_deg)
         g = vt.analyze(w, settings=sett, alpha_deg=a_deg).spanwise[0].gamma
-        rhs = np.sin(a - aL0) if solver == "vlm" else (np.sin(a) - aL0)
+        rhs = np.sin(a - aL0) if solver == "vlm" else (np.sin(a) - aL0 * np.cos(a))
         ratios.append(g / rhs)
     np.testing.assert_allclose(ratios[1], ratios[0], rtol=1e-10)
     np.testing.assert_allclose(ratios[2], ratios[0], rtol=1e-10)
@@ -249,8 +249,8 @@ def test_section_moment_at_zero_lift_equals_cm0(solver):
     aL0, cm0 = np.radians(-4.0), -0.093
     af = vt.LinearAirfoil(alpha_L0=aL0, Cm0=cm0)
     w = vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(0, 1.0, airfoil=af), vt.WingSection(1, 1.0, airfoil=af)])
-    # Zero lift: alpha = alpha_L0 (VLM, Fourier) or sin(alpha) = alpha_L0 (lifting line).
-    a = aL0 if solver != "linear" else np.arcsin(aL0)
+    # Zero lift: alpha = alpha_L0 (VLM, Fourier) or tan(alpha) = alpha_L0 (lifting line).
+    a = aL0 if solver != "linear" else np.arctan(aL0)
     sett = vt.SolverSettings(solver_type=solver, n_panels=20, wake_alignment="body")
     res = vt.analyze(w, condition=vt.FlightCondition(V_inf=30.0, alpha=a), settings=sett)
     assert abs(res.totals.CL) < 1e-10

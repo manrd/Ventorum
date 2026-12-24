@@ -107,7 +107,7 @@ class _Response:
             rhs0 = engine._f64(_vlm_rhs(self.lattice, self.umap, self.condition, self.ref_point))
         else:
             self.velocity, mt = engine.llt_tensors(dl, md, self.cases, 0, 1)
-            diag, rhs, _, _ = engine.llt_terms(dl, md, self.data["D"], self.data["V"], self.omega, self.ref_point)
+            diag, rhs, _ = engine.llt_terms(dl, md, self.data["D"], self.data["V"], self.omega, self.ref_point)
             matrix = engine._system64(mt, diag)[0]
             rhs0 = rhs[0]
         factorized = fact.device_matrix is None or not torch.equal(fact.device_matrix, matrix)

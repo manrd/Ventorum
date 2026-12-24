@@ -74,14 +74,31 @@ Here `Q_i` is the point [m] on the quarter chord, `c_i` is the chord [m],
 term removes the two-dimensional downwash (Cayon, Gaunaa and Schmehl,
 2023, equation 3). It occurs once, including in a folded or ground-effect
 system. A change of the nodes moves the receiver and changes the chord
-and normal in this term. The linear system uses the normal component of
-`v_ij`. The nonlinear residual and its Newton Jacobian use the vector.
-The force calculation uses the velocity at `Q_i` without the correction.
+and normal in this term. The linear system uses the component of `v_ij`
+along the zero-lift direction. The nonlinear residual and its Newton
+Jacobian use the vector. The force calculation uses the velocity at `Q_i`
+without the correction.
+
+### Linear lifting line
+
+The row of strip `i` is that of the
+[linear system](numerical_lifting_line.md#linear-system):
+
+```text
+2 G_i / (a0_i c_i) - sum_j v_ij . z_i G_j = U_i . z_i
+z_i = n_i - alpha_L0_i a_s,i,   a_s,i = a_i - e_i (dl_i . a_i) / (dl_i . e_i),   e_i = n_i x a_i
+```
+
+with `U_i` the free stream, or the local onset with body rates (below), `a0_i` the lift
+slope and `alpha_L0_i` the zero-lift angle of the section, and `dl_i` the bound vortex of
+the strip. The direction `z_i` has its graph in the edge nodes and in `alpha_L0_i`. Thus
+the gradients with the nodes, the planform and the section data include its change. The
+diagonal does not depend on the flight condition.
 
 ### Nonlinear lifting line
 
 The residual of strip `i` is that of the
-[section relation](numerical_lifting_line.md#section-relation-of-the-nonlinear-solver):
+[section relation](numerical_lifting_line.md#section-relation):
 
 ```text
 R_i = 2 G_i - c_i q_i Cl_i(alpha_i)

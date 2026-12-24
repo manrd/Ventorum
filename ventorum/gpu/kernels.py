@@ -1858,43 +1858,32 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             Dn[k] = tvec(d)
 
     @wp.kernel(module=module)
-    def llt_rhs(D: wp.array(dtype=wp.vec3d), V: wp.array(dtype=wp.float64), dl: wp.array(dtype=wp.vec3d),
-                nrm: wp.array(dtype=wp.vec3d), area: wp.array(dtype=wp.float64), a0: wp.array(dtype=wp.float64),
-                aL0: wp.array(dtype=wp.float64), diag: wp.array2d(dtype=wp.float64),
-                rhs: wp.array2d(dtype=wp.float64), scale: wp.array2d(dtype=wp.float64),
+    def llt_rhs(D: wp.array(dtype=wp.vec3d), V: wp.array(dtype=wp.float64), direction: wp.array(dtype=wp.vec3d),
+                chord: wp.array(dtype=wp.float64), a0: wp.array(dtype=wp.float64),
+                diag: wp.array2d(dtype=wp.float64), rhs: wp.array2d(dtype=wp.float64),
                 vinf: wp.array(dtype=wp.vec3d)):
         # The terms of the linear lifting line of strip i for case k
-        # (solve_llt_linear): the diagonal 2 |u x dl| / (a0 dA), the
-        # right-hand side V (u . n - alpha_L0), the scale V^2 dA of the
-        # nonlinear residual, and the free-stream velocity V u.
+        # (solve_llt_linear): the diagonal 2 / (a0 c), the free-stream velocity
+        # V u, and its component along the direction n - alpha_L0 a_s (the
+        # right-hand side).
         k, i = wp.tid()
-        d = D[k]
-        v = V[k]
-        diag[k, i] = wp.float64(2.0) * wp.length(wp.cross(d, dl[i])) / (a0[i] * area[i])
-        rhs[k, i] = v * (wp.dot(d, nrm[i]) - aL0[i])
-        scale[k, i] = (v * v) * area[i]
+        u = V[k] * D[k]
+        diag[k, i] = wp.float64(2.0) / (a0[i] * chord[i])
+        rhs[k, i] = wp.dot(u, direction[i])
         if i == 0:
-            vinf[k] = v * d
+            vinf[k] = u
 
     @wp.kernel(module=module)
     def llt_rhs_rates(D: wp.array(dtype=wp.vec3d), V: wp.array(dtype=wp.float64),
-                      omega: wp.array(dtype=wp.vec3d), rp: wp.vec3d,
-                      p34: wp.array(dtype=wp.vec3d), dl: wp.array(dtype=wp.vec3d),
-                      nrm: wp.array(dtype=wp.vec3d), area: wp.array(dtype=wp.float64),
-                      a0: wp.array(dtype=wp.float64), aL0: wp.array(dtype=wp.float64),
-                      diag: wp.array2d(dtype=wp.float64), rhs: wp.array2d(dtype=wp.float64),
-                      scale: wp.array2d(dtype=wp.float64), onset: wp.array2d(dtype=wp.vec3d)):
+                      omega: wp.array(dtype=wp.vec3d), rp: wp.vec3d, p34: wp.array(dtype=wp.vec3d),
+                      direction: wp.array(dtype=wp.vec3d), chord: wp.array(dtype=wp.float64),
+                      a0: wp.array(dtype=wp.float64), diag: wp.array2d(dtype=wp.float64),
+                      rhs: wp.array2d(dtype=wp.float64), onset: wp.array2d(dtype=wp.vec3d)):
         # The terms of the linear lifting line of strip i for case k with body rates.
         k, i = wp.tid()
-        d = D[k]
-        v = V[k]
-        om = omega[k]
-        u = v * d - wp.cross(om, p34[i] - rp)
-        spd = wp.length(u)
-        unit_u = u / wp.max(spd, wp.float64(1e-300))
-        diag[k, i] = wp.float64(2.0) * wp.length(wp.cross(unit_u, dl[i])) / (a0[i] * area[i])
-        rhs[k, i] = wp.dot(u, nrm[i]) - spd * aL0[i]
-        scale[k, i] = (spd * spd) * area[i]
+        u = V[k] * D[k] - wp.cross(omega[k], p34[i] - rp)
+        diag[k, i] = wp.float64(2.0) / (a0[i] * chord[i])
+        rhs[k, i] = wp.dot(u, direction[i])
         onset[k, i] = u
 
     # The variants for arrays whose case stride passes 2^31 bytes: the batched

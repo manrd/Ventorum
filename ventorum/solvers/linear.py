@@ -1,12 +1,21 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """
-Linear numerical lifting line (Phillips & Snyder 2000).
+Linear numerical lifting line, after Phillips and Snyder (2000).
 
 One horseshoe per spanwise strip, on the quarter-chord line.
 The Kutta-Joukowski force is set equal to the section lift
-``a0 (alpha - alpha_L0)``::
+``a0 (alpha - alpha_L0)``. Both use the local velocity ``W_i = V_inf + sum_j
+v_ij G_j`` in the section plane. At small angles this gives the linear system::
 
-    [2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)
+    [2 / (a0_i c_i)] G_i - sum_j (v_ij . z_i) G_j = V_inf . z_i
+    z_i = n_i - alpha_L0_i a_s,i
+
+The axis ``a_s,i`` lies in the plane of the strip, normal to its bound vortex.
+:mod:`ventorum.aero.section_speed` defines it and gives the sources of the
+relation. The nonlinear lifting line (:mod:`ventorum.solvers.nonlinear`) has
+the same relation for a section polar, so the two solvers agree for a linear
+section at small angles, also in sideslip and near the ground. Phillips and
+Snyder use the free-stream speed in the section lift.
 
 The option ``LLTSettings.section_point`` selects where the solver
 evaluates the induced velocity for the section equation:
@@ -122,7 +131,7 @@ class _NumericalLLTSolver(LatticeSolver):
 
 
 class LinearLLTSolver(_NumericalLLTSolver):
-    """Linear numerical lifting line (Phillips & Snyder)."""
+    """Linear numerical lifting line, after Phillips and Snyder (2000)."""
 
     name = "linear"
 

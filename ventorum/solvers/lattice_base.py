@@ -139,12 +139,10 @@ LLT_GE_WARN_H_OVER_C = 2.0
 
 #: Largest difference of the ground lift increment of the lifting lines from
 #: the vortex lattice [% of the free-air CL]. The values hold for sections
-#: without camber. With camber, one vortex per strip puts the lift of the
-#: camber at the quarter chord, and both differences can be larger. The ground
-#: images lower the streamwise speed. The nonlinear solver includes this in
-#: the section lift. The linear solver leaves it out in the term of the
-#: zero-lift angle. validation/lifting_line_ground.py measures and checks the
-#: values.
+#: without camber. The ground images lower the speed along the chord, and both
+#: solvers include this in the section lift. With camber, one vortex per strip
+#: puts the lift of the camber at the quarter chord, and both differences can
+#: be larger. validation/lifting_line_ground.py measures and checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of

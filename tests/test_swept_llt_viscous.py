@@ -74,10 +74,9 @@ def test_swept_viscous_section_and_force_points(monkeypatch):
     u34 = onset(p34)
     induced = induced_velocity(p34, sources, gamma, targets)
     normal = u34[:, 2] + induced[:, 2] + gamma / (np.pi * lattice.chord)
-    # On this flat wing a unit correction lowers the normal velocity by U_qc,x.
-    unit = u34 / np.linalg.norm(u34, axis=1)[:, None]
-    force_length = np.linalg.norm(np.cross(unit, lattice.dl), axis=1)
-    lhs = 2 * force_length * gamma / (lattice.a0 * lattice.area)
+    # The section has no camber, so the relation is 2 G / (a0 c) = W . n. On this
+    # flat wing a unit correction lowers the normal velocity by U_qc,x.
+    lhs = 2 * gamma / (lattice.a0 * lattice.chord)
     np.testing.assert_allclose(lhs, normal - qc[:, 0] * data["delta"], rtol=1e-12, atol=1e-14)
 
     velocity = onset(lattice.cp) + induced_velocity(lattice.cp, sources, gamma, targets)

@@ -1085,28 +1085,21 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             Dn.copy_(d.to(Dn.dtype))
 
     @_torch_kernel
-    def llt_rhs(dim, D, V, dl, nrm, area, a0, aL0, diag, rhs, scale, vinf):
+    def llt_rhs(dim, D, V, direction, chord, a0, diag, rhs, vinf):
         # The terms of the linear lifting line of strip i for case k (solve_llt_linear).
         with torch.no_grad():
-            d = D[:, None, :]
-            v = V[:, None]
-            diag.copy_(2.0 * torch.linalg.vector_norm(_cross(d, dl[None]), dim=-1) / (a0 * area)[None])
-            rhs.copy_(v * (_dot(d, nrm[None]) - aL0[None]))
-            scale.copy_((v * v) * area[None])
             vinf.copy_(V[:, None] * D)
+            diag.copy_((2.0 / (a0 * chord))[None])
+            rhs.copy_(_dot(vinf[:, None, :], direction[None]))
 
     @_torch_kernel
-    def llt_rhs_rates(dim, D, V, omega, rp, p34, dl, nrm, area, a0, aL0, diag, rhs, scale, onset):
+    def llt_rhs_rates(dim, D, V, omega, rp, p34, direction, chord, a0, diag, rhs, onset):
         # The terms of the linear lifting line of strip i for case k with body rates.
         with torch.no_grad():
             rp = _as_vec(rp, D.device)
-            u = (V[:, None] * D)[:, None, :] - _cross(omega[:, None, :], (p34 - rp)[None])
-            spd = torch.linalg.vector_norm(u, dim=-1)
-            unit_u = u / torch.clamp(spd, min=1e-300)[..., None]
-            diag.copy_(2.0 * torch.linalg.vector_norm(_cross(unit_u, dl[None]), dim=-1) / (a0 * area)[None])
-            rhs.copy_(_dot(u, nrm[None]) - spd * aL0[None])
-            scale.copy_((spd * spd) * area[None])
-            onset.copy_(u)
+            onset.copy_((V[:, None] * D)[:, None, :] - _cross(omega[:, None, :], (p34 - rp)[None]))
+            diag.copy_((2.0 / (a0 * chord))[None])
+            rhs.copy_(_dot(onset, direction[None]))
 
     vec = VEC3D if precision == "float64" else VEC3F
     # The folded variants: the kernels accept the 2-D (K n, n) matrices and

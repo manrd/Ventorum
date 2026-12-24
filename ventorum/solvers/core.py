@@ -4,10 +4,12 @@ Solver kernels shared by the public solver classes.
 
 * :func:`solve_vlm`: vortex-lattice method. Flow tangency at the control
   points: ``(V_inf + v) . n_bc = 0``.
-* :func:`solve_llt_linear`: linear numerical lifting line of Phillips &
+* :func:`solve_llt_linear`: linear numerical lifting line after Phillips &
   Snyder (2000). The Kutta-Joukowski lift equals the section lift
-  ``a0 (alpha - alpha_L0)``. Swept surfaces use the three-quarter-chord
-  point of Weissinger with the section correction of Cayon et al.
+  ``a0 (alpha - alpha_L0)`` at the local velocity in the section plane
+  (:mod:`ventorum.aero.section_speed`). Swept surfaces use the
+  three-quarter-chord point of Weissinger with the section correction of
+  Cayon et al.
 * :func:`solve_llt_nonlinear`: the lifting line with the section lift taken
   from the polar at the local speed and angle in the section plane
   (:mod:`ventorum.aero.section_speed`), solved by Newton's method with a line
@@ -66,7 +68,6 @@ from ventorum.core.errors import ValidityError
 from ventorum.core.trust import check_mach_scope
 from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slope
 from ventorum.utils import memory
-from ventorum.utils.vec import cross3
 
 
 @dataclass
@@ -539,7 +540,7 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
             "a0": np.maximum(lattice.a0[s], 1e-6),
             "alpha_L0": lattice.alpha_L0[s],
         }
-        # Section relation of the nonlinear solver (ventorum.aero.section_speed).
+        # Section relation of the two solvers (ventorum.aero.section_speed).
         sd["axis"] = section_axis(sd["chord_dir"], sd["dl"])
         sd["zero_lift"] = zero_lift_direction(sd["normal"], sd["axis"], sd["alpha_L0"])
         swept = _llt_weissinger_mask(lattice)[s]
@@ -633,14 +634,14 @@ def assemble_llt_linear(
     wake_dir: np.ndarray | None = None,
     ref_point: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, UnknownMap]:
-    """Linear Phillips & Snyder system ``M G = r``.
+    """Return the system ``M G = r`` of the linear lifting line, and its unknown map.
 
-    ``[2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)``
-
-    With body rates, ``V u`` becomes the local onset ``U_i`` of each strip
-    (see :func:`llt_onset`): ``[2 |e_i x dl_i| / (a0_i dA_i)] G_i -
-    sum_j (v_ij . n_i) G_j = U_i . n_i - |U_i| alpha_L0_i``, with ``e_i``
-    the unit vector of ``U_i``.
+    ``[2 / (a0_i c_i)] G_i - sum_j (v_ij . z_i) G_j = U_i . z_i``, with the
+    zero-lift direction ``z_i = n_i - alpha_L0_i a_s,i``
+    (:func:`ventorum.aero.section_speed.zero_lift_direction`). ``U_i`` is the
+    free stream. With body rates it is the local onset of the strip (see
+    :func:`llt_onset`). The structure is that of Phillips and Snyder (2000);
+    the section lift uses the local velocity on both sides.
     """
     M, rhs, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point)
     return M, rhs, umap
@@ -701,40 +702,68 @@ def llt_onset(
     return condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :] + w_rot
 
 
-def _linear_llt_matrix(lattice, condition, sd, A_ind, onset=None):
-    """Matrix and right-hand side of the linear lifting line from the normal influence *A_ind*.
+def _linear_llt_terms(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the terms of the linear section relation of a lifting line.
 
-    *onset* is the local onset velocity of each unknown [m/s] with body
-    rates (:func:`llt_onset`), or None for the free stream.
+    ``2 G_i / (a0_i c_i) = W_i . (n_i - alpha_L0_i a_s,i)`` with ``W_i = U_i +
+    sum_j v_ij G_j`` (:func:`ventorum.aero.section_speed.zero_lift_direction`).
+    The linear lifting line solves this system. The nonlinear lifting line
+    starts from its solution.
+
+    Returns
+    -------
+    direction : numpy.ndarray
+        ``n_i - alpha_L0_i a_s,i`` [-], shape (n, 3).
+    diagonal : numpy.ndarray
+        ``2 / (a0_i c_i)`` [1/m], shape (n,).
+    rhs : numpy.ndarray
+        Onset ``U_i`` along the direction [m/s], shape (n,).
     """
-    if onset is not None:
-        diag, rhs = _llt_onset_terms(sd, onset)
-        return np.diag(diag) - A_ind, rhs
-    d = freestream_direction(condition.alpha, condition.beta)
-    diag = 2.0 * np.linalg.norm(cross3(d[None, :], sd["dl"]), axis=1) / (sd["a0"] * sd["area"])
-    M = np.diag(diag) - A_ind
-    rhs = condition.V_inf * (sd["normal"] @ d - sd["alpha_L0"])
-    return M, rhs
+    sd = _llt_strip_data(lattice, umap)
+    onset = llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
+    direction = sd["zero_lift"]
+    return direction, 2.0 / (sd["a0"] * sd["chord"]), np.sum(onset * direction, axis=1)
 
 
-def _llt_onset_terms(sd: dict, onset: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return the diagonal and the right-hand side of the linear lifting line for a local onset (n, 3) [m/s]."""
-    speed = np.linalg.norm(onset, axis=1)
-    unit = onset / speed[:, None]
-    diag = 2.0 * np.linalg.norm(cross3(unit, sd["dl"]), axis=1) / (sd["a0"] * sd["area"])
-    rhs = np.sum(sd["normal"] * onset, axis=1) - speed * sd["alpha_L0"]
-    return diag, rhs
+def _linear_llt_matrix(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarray) -> np.ndarray:
+    """Return the matrix of the linear lifting line [1/m], shape (n, n), from the velocity tensor *Vt*.
+
+    The other arguments are those of :func:`_linear_llt_terms`.
+    """
+    M = np.einsum("ijk,ik->ij", Vt, -direction)
+    M.reshape(-1)[::len(M) + 1] += diagonal   # M is contiguous
+    return M
+
+
+def linear_llt_system(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, Vt: np.ndarray,
+    ref_point: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the matrix [1/m] and the right-hand side [m/s] of the linear lifting line.
+
+    *Vt* is the velocity tensor per unknown of the case
+    (:func:`llt_velocity_tensors`). *ref_point* [m] is the centre of the body
+    rates (see :func:`llt_onset`).
+    """
+    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
+    return _linear_llt_matrix(Vt, direction, diagonal), rhs
 
 
 def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point=None):
     """Linear lifting-line system, and the velocity tensor per unknown when it was computed.
 
     Return a reusable force tensor only when the section points coincide
-    with the bound vortices. In sweeps use the cached normal influence.
+    with the bound vortices. In sweeps use the cached influence along the
+    zero-lift direction.
     """
     wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
+    i = np.arange(umap.n)
     src = build_sources(lattice, wd, umap, ground)
     P = sd["section"] if "section" in sd else lattice.cp[umap.unknown_panels]
     tg = panel_targets(lattice, umap.unknown_panels)
@@ -742,20 +771,15 @@ def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref
     if cache is None:
         Vt = velocity_tensor_unknowns(P, src, umap.n, tg)
         if "section" in sd:
-            i = np.arange(umap.n)
             Vt[i, i] += sd["self"]
-        A_ind = np.einsum("ijk,ik->ij", Vt, sd["normal"])
-        if "section" in sd:
-            Vt = None
-    else:
-        Vt = None
-        A_ind = influence_matrix(P, sd["normal"], src, umap.n, tg, cache=cache, cache_key=("llt", umap.symmetric))
-        if "section" in sd:
-            A_ind = A_ind.copy()
-            i = np.arange(umap.n)
-            A_ind[i, i] += np.sum(sd["self"] * sd["normal"], axis=1)
-    M, rhs = _linear_llt_matrix(lattice, condition, sd, A_ind, llt_onset(lattice, umap, condition, ref_point))
-    return M, rhs, umap, Vt
+        M, rhs = linear_llt_system(lattice, condition, umap, Vt, ref_point)
+        return M, rhs, umap, None if "section" in sd else Vt
+    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
+    M = -influence_matrix(P, direction, src, umap.n, tg, cache=cache, cache_key=("llt", umap.symmetric))
+    if "section" in sd:
+        M[i, i] -= np.sum(sd["self"] * direction, axis=1)
+    M[i, i] += diagonal
+    return M, rhs, umap, None
 
 
 def solve_llt_linear(
@@ -1132,15 +1156,10 @@ def solve_llt_linear_batch(
     K, n = len(conditions), umap.n
     memory.check_case_fits(_llt_batch_case_bytes(n), n, "lifting-line batch")
 
-    D = np.array([freestream_direction(c.alpha, c.beta) for c in conditions]).reshape(K, 3)
-    diag = 2.0 * np.linalg.norm(cross3(D[:, None, :], sd["dl"]), axis=-1) / (sd["a0"] * sd["area"])
     rhs = np.empty((K, n))
     for k, c in enumerate(conditions):
-        onset = llt_onset(lattice, umap, c, ref_point)
-        if onset is None:
-            rhs[k] = c.V_inf * (sd["normal"] @ D[k] - sd["alpha_L0"])
-        else:
-            diag[k], rhs[k] = _llt_onset_terms(sd, onset)
+        # The direction and the diagonal are the same for all cases.
+        direction, diagonal, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point)
 
     # The cases are solved in chunks: the velocity tensors and the dense
     # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
@@ -1156,7 +1175,7 @@ def solve_llt_linear_batch(
             Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
 
             def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
-                return np.diag(diag[k0 + j]) - np.einsum("ijk,ik->ij", Vts[j], sd["normal"])
+                return _linear_llt_matrix(Vts[j], direction, diagonal)
 
             M = np.empty((k1 - k0, n, n))
             for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):
@@ -1184,33 +1203,6 @@ def solve_llt_linear_batch(
     return out
 
 
-def _linear_start_terms(
-    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the linear form of the section relation of the nonlinear lifting line.
-
-    ``2 G_i / (a0_i c_i) = W_i . (n_i - alpha_L0_i a_s,i)`` with ``W_i = U_i +
-    sum_j v_ij G_j`` (:func:`ventorum.aero.section_speed.zero_lift_direction`).
-    The solver :func:`solve_llt_linear` has a different equation: it uses the
-    free-stream speed in the term of ``alpha_L0``.
-
-    Returns
-    -------
-    direction : numpy.ndarray
-        ``n_i - alpha_L0_i a_s,i`` [-], shape (n, 3).
-    diagonal : numpy.ndarray
-        ``2 / (a0_i c_i)`` [1/m], shape (n,).
-    rhs : numpy.ndarray
-        Onset ``U_i`` along the direction [m/s], shape (n,).
-    """
-    sd = _llt_strip_data(lattice, umap)
-    onset = llt_onset(lattice, umap, condition, ref_point)
-    if onset is None:
-        onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
-    direction = sd["zero_lift"]
-    return direction, 2.0 / (sd["a0"] * sd["chord"]), np.sum(onset * direction, axis=1)
-
-
 def linear_llt_from_tensor(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, Vt: np.ndarray,
     ref_point: np.ndarray | None = None,
@@ -1218,13 +1210,10 @@ def linear_llt_from_tensor(
     """Return the linear start of the nonlinear lifting line from the velocity tensor *Vt*.
 
     The result is the circulation of the unknowns [m^2/s], shape (n,), for
-    the linear form of the section relation (:func:`_linear_start_terms`).
+    the linear form of the section relation (:func:`_linear_llt_terms`).
     *ref_point* [m] is the centre of the body rates (see :func:`llt_onset`).
     """
-    direction, diagonal, rhs = _linear_start_terms(lattice, condition, umap, ref_point)
-    M = np.einsum("ijk,ik->ij", Vt, -direction)
-    M.reshape(-1)[::umap.n + 1] += diagonal   # M is contiguous
-    return np.linalg.solve(M, rhs)
+    return np.linalg.solve(*linear_llt_system(lattice, condition, umap, Vt, ref_point))
 
 
 def _linear_llt_from_blocks(
@@ -1259,7 +1248,7 @@ def _linear_llt_from_blocks(
     numpy.ndarray
         Circulation of the unknowns [m^2/s], shape (n,).
     """
-    direction, diagonal, rhs = _linear_start_terms(lattice, condition, umap, ref_point)
+    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
     M = np.empty((umap.n, umap.n))
 
     def fill(i0: int, i1: int, block: np.ndarray) -> None:

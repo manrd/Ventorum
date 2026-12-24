@@ -17,9 +17,8 @@ line search, starting from the linear form of the relation. Convergence is
 tested on the error of the section lift coefficient
 (``SolverSettings.tolerance``).
 
-The linear lifting line (:mod:`ventorum.solvers.linear`) keeps the free-stream
-speed in its section lift. The two solvers therefore differ in sideslip, and
-near the ground with camber.
+The linear lifting line (:mod:`ventorum.solvers.linear`) solves the linear form
+of this relation. The two solvers agree for a linear section at small angles.
 
 By default (``section_point="weissinger"``) the section equations use
 the three-quarter-chord point of J. Weissinger (1947) on every surface.

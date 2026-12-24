@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Check the section relation of the nonlinear lifting line against exact and independent results.
+"""Check the section relation of the two lifting lines against exact and independent results.
 
 Run from the repository root::
 
@@ -10,6 +10,15 @@ The nonlinear lifting line takes the section lift at the local speed and
 angle in the section plane (``ventorum.aero.section_speed``)::
 
     G = 1/2 c |W_s| Cl(alpha_s)
+
+The linear lifting line has the form of this relation for a linear section and
+small angles::
+
+    2 G / (a0 c) = W . (n - alpha_L0 a_s)
+
+The checks ``long_wings``, ``ground``, ``ground_camber`` and ``former`` have
+one row for each solver. ``two_solvers`` compares the two. The other checks are
+for the nonlinear solver.
 
 The script prints one table with the measured value and the limit of each
 check. Arguments select checks by the name in ``CHECKS``. The status is
@@ -31,6 +40,10 @@ long_wings
     strip. The error is the difference from this value in per cent. A part
     of it is the finite aspect ratio. The second line compares the ratio of
     the two halves, which has no such part.
+two_solvers
+    Largest difference of CL between the two solvers at 2 deg, for a linear
+    section, on the wings of the check ``former``, with and without camber and
+    sideslip. The two relations have the same form at small angles.
 linear_section
     With ``Cl = a0 sin(alpha - alpha_L0)`` the relation is linear in the
     circulation. The solution of the solver is compared with the solution
@@ -63,10 +76,12 @@ sweep_effect
 former
     Change of CL in free air without sideslip from the relation of
     W. F. Phillips and D. O. Snyder (2000), eq. 15, which uses the
-    free-stream speed in the section lift. The script solves that relation
-    itself. A swept wing with dihedral has a flow along the span also
-    without sideslip, so its change is larger. It has a limit only with
-    camber. The script also gives its difference from the vortex lattice.
+    free-stream speed in the section lift, and from its linear form. The
+    script solves these relations itself. A swept wing with dihedral has a
+    flow along the span also without sideslip, so its change is larger. The
+    nonlinear solver has a limit for it only with camber. The script also
+    gives its difference from the vortex lattice. The change of the linear
+    solver has no limit.
 convergence
     Number of cases without convergence for a section with a lift loss
     after the maximum lift, from 2 to 30 deg.
@@ -92,6 +107,8 @@ from ventorum.solvers.factory import make_solver
 
 #: Free-stream speed [m/s].
 V_INF = 30.0
+#: The two solvers.
+SOLVERS = ("linear", "nonlinear")
 #: Aspect ratio of the long wings [-] and strips per semi-span of the uniform mesh.
 LONG_AR, LONG_STRIPS = 160.0, 40
 #: Limits [%] of the error of the long wings and of the ratio of the two halves.
@@ -108,6 +125,8 @@ GROUND_POLAR_LIMIT, GROUND_POLAR_LONG_LIMIT = 0.6, 0.15
 GROUND_POLAR_TABLE = (8.0, 4.0)
 #: Interval of the effect of 45 deg of sweep on the roll due to yaw [1/deg].
 SWEEP_EFFECT, SWEEP_EFFECT_WIDTH = 0.0043, 0.0002
+#: Largest difference of CL between the two solvers at a small angle [%], and this angle of attack [deg].
+TWO_SOLVERS_LIMIT, TWO_SOLVERS_ALPHA_DEG = 0.1, 2.0
 #: Largest change of CL [%] from the former relation: (angle of attack [deg], without camber, with camber).
 FORMER_LIMITS = ((4.0, 0.25, 0.6), (10.0, 0.7, 1.7))
 #: Cases without convergence of the former relation in the cases of :func:`convergence`.
@@ -292,23 +311,45 @@ def long_wing_table(cases: tuple[LongWing, ...]) -> str:
 
 
 def long_wings() -> list[Row]:
-    """Check the circulation of the long wings and the ratio of their halves."""
-    print("| sweep | sideslip | alpha_L0 | twist | dihedral | left half [%] | right half [%] | exact right / left |")
-    print("|" + " ---: |" * 8)
-    worst, halves = 0.0, 0.0
-    for case in LONG_CASES:
-        value, exact = long_wing_circulation(case)
-        left, right = (100.0 * (a / b - 1.0) for a, b in zip(value, exact))
-        worst = max(worst, abs(left), abs(right))
-        halves = max(halves, abs(100.0 * (value[1] / value[0] * exact[0] / exact[1] - 1.0)))
-        print(f"| {case.sweep:g} | {case.sideslip:g} | {case.alpha_L0:g} | {case.twist:g} | {case.dihedral:g} | "
-              f"{left:+.2f} | {right:+.2f} | {exact[1] / exact[0]:.3f} |")
-    print()
-    return [
-        Row(f"Long wing, circulation against the exact value, {len(LONG_CASES)} cases [%]", f"{worst:.2f}",
-            f"{LONG_LIMIT:g}", worst <= LONG_LIMIT),
-        Row("Long wing, right half over left half against the exact ratio [%]", f"{halves:.2f}",
-            f"{HALVES_LIMIT:g}", halves <= HALVES_LIMIT)]
+    """Check the circulation of the long wings and the ratio of their halves for both solvers."""
+    rows = []
+    for solver in SOLVERS:
+        print(f"| sweep | sideslip | alpha_L0 | twist | dihedral | {solver}, left half [%] | right half [%] "
+              "| exact right / left |")
+        print("|" + " ---: |" * 8)
+        worst, halves = 0.0, 0.0
+        for case in LONG_CASES:
+            value, exact = long_wing_circulation(case, solver)
+            left, right = (100.0 * (a / b - 1.0) for a, b in zip(value, exact))
+            worst = max(worst, abs(left), abs(right))
+            halves = max(halves, abs(100.0 * (value[1] / value[0] * exact[0] / exact[1] - 1.0)))
+            print(f"| {case.sweep:g} | {case.sideslip:g} | {case.alpha_L0:g} | {case.twist:g} | {case.dihedral:g} | "
+                  f"{left:+.2f} | {right:+.2f} | {exact[1] / exact[0]:.3f} |")
+        print()
+        rows += [
+            Row(f"Long wing, {solver}: circulation against the exact value, {len(LONG_CASES)} cases [%]", f"{worst:.2f}",
+                f"{LONG_LIMIT:g}", worst <= LONG_LIMIT),
+            Row(f"Long wing, {solver}: right half over left half against the exact ratio [%]", f"{halves:.2f}",
+                f"{HALVES_LIMIT:g}", halves <= HALVES_LIMIT)]
+    return rows
+
+
+def two_solvers() -> list[Row]:
+    """Compare CL of the two solvers at a small angle for a linear section."""
+    rows = []
+    for camber in (0.0, zero_lift_angle_deg(0.04, 0.4)):
+        differences = {}
+        for (name, aircraft), beta in itertools.product(
+                free_air_wings(vt.LinearAirfoil(alpha_L0=math.radians(camber))).items(), (0.0, 10.0)):
+            lift = [float(_solve(aircraft, TWO_SOLVERS_ALPHA_DEG, beta, solver=solver, n_panels=20).totals.CL)
+                    for solver in SOLVERS]
+            differences[f"{name}, sideslip {beta:g} deg"] = 100.0 * (lift[0] / lift[1] - 1.0)
+        name = max(differences, key=lambda key: abs(differences[key]))
+        rows.append(Row(f"CL of the linear solver minus the nonlinear solver at {TWO_SOLVERS_ALPHA_DEG:g} deg, "
+                        f"alpha_L0 {camber + 0.0:.2f} deg, {len(differences)} cases ({name}) [%]",
+                        f"{differences[name]:+.3f}", f"{TWO_SOLVERS_LIMIT:g}",
+                        abs(differences[name]) <= TWO_SOLVERS_LIMIT))
+    return rows
 
 
 # --------------------------------------------------------------------------------------- linear section, derivatives
@@ -430,16 +471,20 @@ def derivatives() -> list[Row]:
 
 
 # --------------------------------------------------------------------------------------- ground effect
-def _range_row(name: str, rows: list[dict], limits: tuple[float, float] | None) -> Row:
-    low, high = ground_script.difference_range(rows, "nonlinear")
+def _range_rows(name: str, rows: list[dict], limits: tuple[float, float] | None) -> list[Row]:
+    """Return one row for each solver."""
     text = "none" if limits is None else f"{limits[0]:+g} to {limits[1]:+g}"
-    return Row(f"{name}, {len(rows)} cases [% of CL]", f"{low:+.2f} to {high:+.2f}", text,
-               None if limits is None else limits[0] <= low and high <= limits[1])
+    out = []
+    for solver in SOLVERS:
+        low, high = ground_script.difference_range(rows, solver)
+        out.append(Row(f"{name}, {solver}, {len(rows)} cases [% of CL]", f"{low:+.2f} to {high:+.2f}", text,
+                       None if limits is None else limits[0] <= low and high <= limits[1]))
+    return out
 
 
 def ground() -> list[Row]:
     """Compare the ground lift increment with the lattice for sections without camber."""
-    return [_range_row("Ground lift increment minus lattice, no camber", ground_script.measure(), GROUND_LIMITS)]
+    return _range_rows("Ground lift increment minus lattice, no camber", ground_script.measure(), GROUND_LIMITS)
 
 
 def ground_camber() -> list[Row]:
@@ -448,10 +493,10 @@ def ground_camber() -> list[Row]:
     turned = ground_script.measure(airfoil=vt.LinearAirfoil(alpha_L0=math.radians(-4.0)), **cases)
     angle = zero_lift_angle_deg(0.04, 0.4)
     line = ground_script.measure(airfoil=vt.LinearAirfoil(alpha_L0=math.radians(angle)), shape="4402", **cases)
-    return [_range_row("Ground lift increment minus lattice with a turned normal, alpha_L0 -4 deg", turned,
-                       GROUND_CAMBER_LIMITS),
-            _range_row(f"Ground lift increment minus lattice on the mean line, NACA 4402, alpha_L0 {angle:.2f} deg",
-                       line, None)]
+    return [*_range_rows("Ground lift increment minus lattice with a turned normal, alpha_L0 -4 deg", turned,
+                         GROUND_CAMBER_LIMITS),
+            *_range_rows(f"Ground lift increment minus lattice on the mean line, NACA 4402, alpha_L0 {angle:.2f} deg",
+                         line, None)]
 
 
 def plate_sections(height: float) -> dict[str, vt.TabulatedAirfoil]:
@@ -581,6 +626,20 @@ def free_air_wings(airfoil: vt.LinearAirfoil) -> dict[str, vt.Aircraft]:
     }
 
 
+def former_linear_circulation(case: _Case) -> np.ndarray:
+    """Return the circulation [m^2/s] of the linear form of the relation of Phillips and Snyder.
+
+    ``2 |u x dl| / (a0 dA) G - sum_j (v_ij . n) G_j = V (u . n - alpha_L0)``
+    with the free-stream direction ``u``.
+    """
+    lattice, umap = case.lattice, case.umap
+    s = lattice.panel_strip[umap.unknown_panels]
+    direction = freestream_direction(case.condition.alpha, case.condition.beta)
+    diagonal = 2.0 * np.linalg.norm(np.cross(direction, lattice.dl[s]), axis=1) / (lattice.a0[s] * lattice.area[s])
+    matrix = np.diag(diagonal) - np.einsum("ijk,ik->ij", case.tensor, lattice.normal[s])
+    return np.linalg.solve(matrix, V_INF * (lattice.normal[s] @ direction - lattice.alpha_L0[s]))[umap.panel_column]
+
+
 def former_circulation(case: _Case) -> np.ndarray:
     """Return the circulation [m^2/s] of the relation of Phillips and Snyder for linear sections.
 
@@ -610,11 +669,12 @@ def former_circulation(case: _Case) -> np.ndarray:
     raise RuntimeError("The former relation did not converge.")
 
 
-def former_lift(aircraft: vt.Aircraft, alpha_deg: float) -> tuple[float, float]:
-    """Return CL [-] of the nonlinear lifting line and CL of the former relation, without sideslip."""
-    new = _solve(aircraft, alpha_deg, n_panels=20)
+def former_lift(aircraft: vt.Aircraft, alpha_deg: float, solver: str = "nonlinear") -> tuple[float, float]:
+    """Return CL [-] of a lifting line and CL of its former relation, without sideslip."""
+    new = _solve(aircraft, alpha_deg, solver=solver, n_panels=20)
     case = _tensor_case(aircraft, alpha_deg, 0.0, 20, symmetric=True)
-    old = vt.compute_loads(case.lattice, former_circulation(case), case.condition, aircraft.S_ref, aircraft.b_ref,
+    circulation = former_circulation if solver == "nonlinear" else former_linear_circulation
+    old = vt.compute_loads(case.lattice, circulation(case), case.condition, aircraft.S_ref, aircraft.b_ref,
                            aircraft.c_ref, ref_point=aircraft.moment_reference())
     return float(new.totals.CL), float(old.totals.CL)
 
@@ -639,6 +699,13 @@ def former() -> list[Row]:
             new, old = (100.0 * (value / lattice - 1.0) for value in lift[both])
             rows.append(Row(f"The same for {both}: change; difference from the lattice, former and new relation [%]",
                             f"{changes[both]:+.2f}; {old:+.2f}, {new:+.2f}", "none", None))
+            linear = {name: former_lift(aircraft, limits[0], "linear") for name, aircraft in wings.items()}
+            changes = {name: 100.0 * (new / old - 1.0) for name, (new, old) in linear.items()}
+            for names, text in (([key for key in changes if key != both], f"{len(changes) - 1} wings"), ([both], both)):
+                name = max(names, key=lambda key: abs(changes[key]))
+                rows.append(Row(f"CL of the linear solver in free air at {limits[0]:g} deg, {section}: largest change from "
+                                f"the former relation, {text}" + (f" ({name})" if name != text else "") + " [%]",
+                                f"{changes[name]:+.2f}", "none", None))
     return rows
 
 
@@ -660,9 +727,9 @@ def convergence() -> list[Row]:
 
 #: Checks of the script, in the order of the report.
 CHECKS = {
-    "long_wings": long_wings, "linear_section": linear_section, "derivatives": derivatives, "ground": ground,
-    "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect, "former": former,
-    "convergence": convergence,
+    "long_wings": long_wings, "two_solvers": two_solvers, "linear_section": linear_section, "derivatives": derivatives,
+    "ground": ground, "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect,
+    "former": former, "convergence": convergence,
 }
 
 

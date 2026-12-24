@@ -167,8 +167,7 @@ class _Iteration:
         if self.method == "vlm":
             self.base, self.rhs, _ = core.assemble_vlm(lat, self.flow, self.ground, use_symmetry=False)
         else:
-            self.sd = core._llt_strip_data(lat, self.umap)
-            self.section = self.sd.get("section", lat.cp)
+            self.section = core._llt_strip_data(lat, self.umap).get("section", lat.cp)
             self.base = core.llt_velocity_tensors(lat, self.umap, self.e[None], [self.ground])[0]
             if self.method == "nonlinear":
                 core.remove_polar_images([self.base], lat, self.umap, [self.ground])
@@ -289,8 +288,7 @@ class _Iteration:
                     raw[idx[:, :, None], idx[:, None, :]] -= rows[:, :, None]
                     check_ground(raw, rows)
             else:
-                normal = np.einsum("ijk,ik->ij", self.base + change, self.sd["normal"])
-                mat, rhs = core._linear_llt_matrix(lat, self.flow, self.sd, normal)
+                mat, rhs = core.linear_llt_system(lat, self.flow, self.umap, self.base + change)
             g, cond = core.lu_solve_with_condition(mat, rhs)
             if not np.isfinite(cond) or cond * np.finfo(float).eps >= 1 or np.max(abs(mat @ g - rhs)) > 1e-10 * self.flow.V_inf:
                 raise ValueError("Singular or inaccurate bound solve.")

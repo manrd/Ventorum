@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Section relation of the nonlinear lifting line: one definition for all its paths.
+"""Section relation of the numerical lifting lines: one definition for all their paths.
 
 A strip of the lifting line is a two-dimensional airfoil in the flow of its
 section plane. The Kutta-Joukowski law gives the lift per unit span as
@@ -23,8 +23,14 @@ polar therefore needs this chordwise speed in every flow. Without sweep,
 the strip, so the relation holds for each strip also with sideslip,
 dihedral, twist, body rates and ground images.
 
-The solver on the CPU, the low-memory solver and the gradients call these
-functions. *xp* is numpy or torch. The GPU kernels
+The linear lifting line uses the relation for a linear section and small
+angles, which is linear in the circulation
+(:func:`zero_lift_direction`)::
+
+    2 G / (a0 c) = W . (n - alpha_L0 a_s)
+
+The solvers on the CPU, the low-memory solver, the viscous coupling and the
+gradients call these functions. *xp* is numpy or torch. The GPU kernels
 (:mod:`ventorum.gpu.kernels` and :mod:`ventorum.gpu.kernels_torch`) have the
 same equations, and the tests compare them with this module.
 
@@ -86,8 +92,9 @@ def zero_lift_direction(normal, axis, alpha_L0):
     """Return ``n - alpha_L0 a_s`` of each strip [-], shape (n, 3).
 
     For small angles the relation of a linear section is
-    ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``. The nonlinear solver starts
-    from the solution of this linear system.
+    ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``. The linear solver solves this
+    linear system, and the nonlinear solver starts from its solution. A lower
+    speed along the chord lowers the lift of the camber too.
     """
     return normal - alpha_L0[:, None] * axis
 
@@ -161,7 +168,8 @@ def image_velocity(chord_dir, normal, ground_normal, offset, distance, xp):
 
     A section polar of a ground height holds this velocity. The ground images
     of a wing hold it too. The nonlinear lifting line removes it from the
-    velocity of a strip with such a polar.
+    velocity of a strip with such a polar. The viscous coupling of the linear
+    lifting line removes it in the slope of the section.
 
     A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG` to
     the ground plane is not a section above a parallel ground. Its result is

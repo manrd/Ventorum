@@ -44,14 +44,14 @@ The Kutta-Joukowski force on each bound vortex and on each on-surface leg uses t
 
 The section equation of each strip uses the onset at the three-quarter-chord point of the strip, at the span fraction of the control point. In thin-airfoil theory the lift of a normal velocity that changes linearly along the chord equals the lift of its value at the three-quarter chord (the collocation point of the lumped-vortex element, Katz and Plotkin 2001). A pitch rate q about the quarter chord gives the normal velocity q (x - c/4), so the section lift is that of the angle q c / (2 V): the lift of the equal change of the angle of attack.
 
-The linear lifting line of Phillips and Snyder (2000) becomes, with the local onset U_i and its unit vector e_i,
+The linear lifting line becomes, with the local onset U_i and the zero-lift direction z_i of the strip (see [Linear system](numerical_lifting_line.md#linear-system)),
 
 $$
-\frac{2\,|\mathbf e_i \times \mathbf{dl}_i|}{a_{0,i}\,dA_i}\,\Gamma_i - \sum_j (\mathbf v_{ij}\cdot \mathbf n_i)\,\Gamma_j
-= \mathbf U_i\cdot \mathbf n_i - |\mathbf U_i|\,\alpha_{L0,i}.
+\frac{2}{a_{0,i}\,c_i}\,\Gamma_i - \sum_j (\mathbf v_{ij}\cdot \mathbf z_i)\,\Gamma_j
+= \mathbf U_i\cdot \mathbf z_i ,\qquad \mathbf z_i = \mathbf n_i - \alpha_{L0,i}\,\mathbf a_{s,i} .
 $$
 
-With no rates, U_i = V d and the equation is the original one. The nonlinear lifting line uses the local velocity W_i = U_i + sum_j v_ij Gamma_j in its section relation (see [Section relation of the nonlinear solver](numerical_lifting_line.md#section-relation-of-the-nonlinear-solver)). The residual is 2 Gamma_i - c_i W_s,i Cl_i(alpha_i), with the speed W_s,i and the angle alpha_i of W_i in the section plane.
+With no rates, U_i = V d. The body rates change only the right-hand side. The nonlinear lifting line uses the local velocity W_i = U_i + sum_j v_ij Gamma_j in the [section relation](numerical_lifting_line.md#section-relation). The residual is 2 Gamma_i - c_i W_s,i Cl_i(alpha_i), with the speed W_s,i and the angle alpha_i of W_i in the section plane.
 
 ### Section moment with one chordwise panel
 

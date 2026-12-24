@@ -242,13 +242,13 @@ The limit of the lift coefficient falls with the height. It is zero when the mea
 | Sweep [deg] | Sideslip [deg] | Dihedral [deg] | Zero-lift angle [deg] | Linear solver, left / right [%] | Nonlinear solver, left / right [%] |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 0 | 0 | 0 | -0.80 / -0.80 | -0.80 / -0.80 |
-| 0 | 20 | 0 | 0 | +5.62 / +5.25 | -0.70 / -1.02 |
-| 30 | 10 | 0 | 0 | +10.10 / -7.42 | -0.62 / -0.66 |
-| 45 | 10 | 0 | 0 | +14.29 / -10.50 | -0.47 / -0.47 |
-| 0 | 20 | 0 | -4 | +9.32 / +8.94 | -0.70 / -1.02 |
-| 30 | 10 | 0 | -4 | +17.25 / -10.98 | -0.51 / -0.65 |
-| 45 | 10 | 0 | -4 | +26.70 / -16.89 | -0.27 / -0.43 |
-| 45 | 0 | 20 | -4 | +2.56 / +2.56 | -0.35 / -0.35 |
+| 0 | 20 | 0 | 0 | -0.70 / -1.02 | -0.70 / -1.02 |
+| 30 | 10 | 0 | 0 | -0.62 / -0.66 | -0.62 / -0.66 |
+| 45 | 10 | 0 | 0 | -0.47 / -0.47 | -0.47 / -0.47 |
+| 0 | 20 | 0 | -4 | -0.54 / -0.86 | -0.70 / -1.02 |
+| 30 | 10 | 0 | -4 | -0.38 / -0.53 | -0.51 / -0.65 |
+| 45 | 10 | 0 | -4 | -0.18 / -0.35 | -0.27 / -0.43 |
+| 45 | 0 | 20 | -4 | -0.26 / -0.26 | -0.35 / -0.35 |
 
 The table gives the difference of the circulation from the exact value, at the middle of the left and of the right half. The wing has an aspect ratio of 160, a constant chord and 40 strips per semi-span. The angle of attack is 4 deg.
 <!-- lifting-line-long-wing:end -->

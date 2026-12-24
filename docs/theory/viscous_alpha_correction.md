@@ -48,7 +48,7 @@ The norm of $\mathbf{u}_j$ is that of $\mathbf{d}_{p,j}$, and $\mathbf{u}_j$ lie
 
 ## Inviscid response of the strips
 
-The circulation $\boldsymbol{\Gamma}$ of the lattice satisfies $A \boldsymbol{\Gamma} = \mathbf{b}$. A correction $\delta_k$ of strip $k$ turns the in-plane onset of the boundary conditions of that strip by $-\delta_k$ about its span axis: the onset direction changes by $-\delta_k \mathbf{u}_k$. To first order the right-hand side of the strip changes by $\delta_k \, \partial \mathbf{b} / \partial \delta_k$, with $\partial \mathbf{b}/\partial \delta_k = V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (vortex lattice, boundary normals $\mathbf{n}$) or $-V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (linear lifting line, whose right-hand side has the opposite sign). The strip lift coefficient $C_{l,\text{inv},j} = 2 \Gamma_j / (V_\infty c_j)$, with $\Gamma_j$ the total circulation of the strip, is therefore linear in the corrections:
+The circulation $\boldsymbol{\Gamma}$ of the lattice satisfies $A \boldsymbol{\Gamma} = \mathbf{b}$. A correction $\delta_k$ of strip $k$ turns the in-plane onset of the boundary conditions of that strip by $-\delta_k$ about its span axis: the onset direction changes by $-\delta_k \mathbf{u}_k$. To first order the right-hand side of the strip changes by $\delta_k \, \partial \mathbf{b} / \partial \delta_k$, with $\partial \mathbf{b}/\partial \delta_k = V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (vortex lattice, boundary normals $\mathbf{n}$) or $-V_\infty \, \mathbf{z} \cdot \mathbf{u}_k$ (linear lifting line, whose right-hand side is the onset along the zero-lift direction $\mathbf z$ of the strip, see [Linear system](numerical_lifting_line.md#linear-system)). The strip lift coefficient $C_{l,\text{inv},j} = 2 \Gamma_j / (V_\infty c_j)$, with $\Gamma_j$ the total circulation of the strip, is therefore linear in the corrections:
 
 $$\mathbf{C}_{l,\text{inv}}(\boldsymbol{\delta}) = \mathbf{C}_{l,\text{inv}}(\mathbf{0}) - D \boldsymbol{\delta}.$$
 
@@ -139,22 +139,26 @@ $x_P$ [m] behind the bound vortex: $x_P = c_j/2$ with `section_point="weissinger
 **What the lifting line holds.** Take an unswept wing of infinite span without sideslip, with the same circulation
 $\Gamma$ [m^2/s] on all strips. The trailing vortices then have no effect, and the bound vortex and its image are straight
 lines of infinite length. In free air, the velocity correction of the section point takes out the velocity of the bound
-vortex. Near the ground, the velocity of its image stays in the equation. The linear lifting line gives for each strip
+vortex. Near the ground, the velocity of its image stays in the equation. The [linear
+system](numerical_lifting_line.md#linear-system) gives for each strip at small angles
 
-$$\left(\frac{2}{a_0 c_j} - K_j\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
+$$\left(\frac{2}{a_0 c_j} - K_j + \alpha_{L0} K_{a,j}\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
 
-$K_j$ [1/m] is the velocity of the image vortex at $P_j$ along the strip normal, per unit circulation. The image is at the
-distance $2 h_s$ [m] from the bound vortex, normal to the ground line of the section plane, with
-$h_s = h/\cos\Gamma_g$. The strip has the angle $\theta_j$ [rad] from the ground line, positive for nose up. The
+$K_j$ and $K_{a,j}$ [1/m] are the velocities of the image vortex at $P_j$ along the strip normal and along the chord, per
+unit circulation. The image is at the distance $2 h_s$ [m] from the bound vortex, normal to the ground line of the section
+plane, with $h_s = h/\cos\Gamma_g$. The strip has the angle $\theta_j$ [rad] from the ground line, positive for nose up. The
 Biot-Savart law gives
 
-$$K_j = \frac{r_x}{2\pi\,(r_x^2 + r_z^2)}, \qquad r_x = x_P - 2 h_s \sin\theta_j, \qquad r_z = 2 h_s \cos\theta_j .$$
+$$K_j = \frac{r_x}{2\pi\,(r_x^2 + r_z^2)}, \qquad K_{a,j} = \frac{-r_z}{2\pi\,(r_x^2 + r_z^2)}, \qquad
+r_x = x_P - 2 h_s \sin\theta_j, \qquad r_z = 2 h_s \cos\theta_j .$$
 
 The section of the strip is thus $C_l = a_j(\alpha - \alpha_{L0})$ with the slope
 
-$$a_j = \frac{a_0}{1 - \tfrac12\, a_0\, c_j K_j},$$
+$$a_j = \frac{a_0}{1 - \tfrac12\, a_0\, c_j\,(K_j - \alpha_{L0} K_{a,j})},$$
 
-and the zero-lift angle does not change. Let $H = h_s/c_j$. With the section point at the three-quarter chord and
+and the zero-lift angle does not change. $K_{a,j}$ is negative: the image lowers the speed along the chord, and with it
+the lift of the camber. With camber ($\alpha_{L0} < 0$), the slope is thus smaller than without it. The numbers below are for
+$\alpha_{L0} = 0$. Let $H = h_s/c_j$. With the section point at the three-quarter chord and
 $\theta_j = 0$, $c_j K_j = 1/(\pi(1 + 16H^2))$. For $a_0 = 2\pi$ the slope is then $2\pi\,(1 + 1/(16H^2))$. A thin flat
 plate near the ground has the same first term: far from the image, its upwash changes linearly along the chord, and the
 velocity at the three-quarter chord gives the lift (E. Pistolesi, 1937, see [](vortex_lattice.md)).
@@ -181,7 +185,8 @@ attitude of the strip, but the plate of the polar pitches with the section angle
 the plate as the section relation, as in the thick-surface coupling. A very long wing would then not have the lift of the
 polar at its geometric angle.
 
-**Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
+**Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$ and
+$K_{a,j} = -\cos\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
 vortex. It only decreases the streamwise speed. The inviscid lifting line with this section point thus has no 2D upwash of
 the ground, and the polar supplies it. The coupled lift near the ground is therefore higher than the inviscid lift of this
 line, and nearer to the lift of the coupled lattice.
