@@ -35,6 +35,8 @@ The default remains `"one_variable"`.
 12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 13. F. Wu, A. Gopalarathnam and S. Kim, [Post-Stall Aerodynamic Modeling and Gain-Scheduled Control Design](https://ntrs.nasa.gov/citations/20050207439), AIAA 2005-6169, NASA NTRS 20050207439, pp. 2-3, Fig. 2 (trajectory residual and stall tags).
 14. V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau, [A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for Rotor Blades Aerodynamic Simulations](https://doi.org/10.3390/fluids7020081), *Fluids* 7(2), 81, 2022, sections 2.1 and 2.7 (collocation points at three quarters of the panel chord; the modified alpha method).
+15. E. L. Allgower and K. Georg, *Numerical Continuation Methods: An Introduction*, Springer, 1990 (the continuation of the 3D panel coupling past the ends of the polar tables).
+16. L. Qi and J. Sun, "A nonsmooth version of Newton's method", *Mathematical Programming* 58, 1993, pp. 353-367 (full Newton steps for piecewise smooth equations).
 
 ## Section plane of a strip
 
@@ -1902,6 +1904,31 @@ the Newton step fails. At a sharp stall turnover, the attached and
 stalled seeds can restart a failed primary iteration within its remaining
 iteration budget. Only converged solutions form reported branches.
 `recovery_runs` and `branch_search_runs` report the two kinds of attempts.
+
+**Strips past their polar tables.** A strip past an end of its table holds the
+end lift of its polar. Its target keeps the section correction
+$C_{l,\mathrm{mesh},j} - C_{l,\mathrm{conv},j}$ at $\alpha_v$. The lift slope of
+the same-mesh section is lower than that of the converged section, so this
+target falls slowly as the angle of the strip rises. At the table end, its slope
+jumps from that of the polar to this small negative value. The strip equations
+are then not monotone. A solution can have strips that hold and do not hold
+their end values in turn, and the line search of the Newton iteration can stop
+at a table end, at a minimum of the residual norm that is not a solution. When a
+solve with strips past their tables fails, the coupling continues (Allgower and
+Georg 1990) in a share of the correction past the end. With the share $s$,
+
+$$c_{l,\mathrm{target},j}(\alpha_v)=C_{l,\mathrm{visc},j}(\alpha_v)
++e_j(\alpha_{\mathrm{end},j})+s\,\left[e_j(\alpha_v)-e_j(\alpha_{\mathrm{end},j})\right],
+\qquad e_j=C_{l,\mathrm{mesh},j}-C_{l,\mathrm{conv},j},$$
+
+past the end $\alpha_{\mathrm{end},j}$ of the table. $s = 0$ gives a flat target,
+and $s = 1$ the equation above. Each increment of $s$ takes full Newton steps,
+the local method for piecewise smooth equations (Qi and Sun 1993), so a step can
+cross a table end although the residual rises for one step. A failed increment
+is halved. The continuation takes at most `max_iter` steps. A converged result
+has a note, and it does not change the start of a later angle of a sweep. When
+the continuation fails, the result keeps the state of the failed solve, and its
+note says that the strip equations can have no solution.
 
 With `panel_kutta="pressure"`, the body doublets are
 

@@ -5488,7 +5488,7 @@ def _attach_hysteresis(up_results: list, down_results: list, start: str = "top")
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
                     zero, slope, polars, offset, up, lo, pressure, onset_sq=None, curves=None,
-                    references=None, *, surface=None):
+                    references=None, *, surface=None, past_end=None):
     """Return the coupled residual and its analytic Jacobian.
 
     Body velocities and their columns are in m/s; speed is in m/s. The
@@ -5511,6 +5511,12 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
     the defect-corrected polar lift
     ``cl_visc(alpha_v) - cl_conv(alpha_v) + cl_mesh(alpha_v)``. The
     Jacobian uses ``dalpha_e / dcl = 1 / cl_mesh'(alpha_e)``.
+
+    *past_end* holds the first and last angle [rad] of each polar table and a
+    share [-] of the section correction ``cl_mesh - cl_conv``. Past an end of
+    its table, a strip then has the correction of the end plus this share of
+    its change from there (:func:`_continue_past_table_ends`). None keeps the
+    full correction, and so does a share of 1.
     """
     ns = len(area)
     n = len(weights)
@@ -5546,6 +5552,13 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
         cl_conv = conv[:, 0]
         target = clv - cl_conv + cl_mesh
         target_slope = m - conv[:, 1] + mesh_slope
+        if past_end is not None:
+            first, last, share = past_end
+            end = np.clip(alpha_v, first, last)
+            for j in np.flatnonzero(end != alpha_v):
+                at_end = curves[j].lift(end[j]) - references[j].evaluate(end[j])[0]
+                target[j] = clv[j] + at_end + share * (cl_mesh[j] - cl_conv[j] - at_end)
+                target_slope[j] = m[j] + share * (mesh_slope[j] - conv[j, 1])
     residual = cl - target + offset
     # At the limit use the derivative on the constant side of the inverse.
     ratio = np.divide(target_slope, local_slope, out=np.zeros_like(local_slope), where=local_slope != 0)
@@ -5559,6 +5572,78 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
     return dict(r=residual, jac=jac, dc=dc, cl=cl, alpha_e=alpha_e, alpha_v=alpha_v, m=m,
                 cp=cp, velocity=velocity, jump=jump, curve_outside=outside, local_slope=local_slope, cl_polar=clv,
                 cl_mesh=cl_mesh, cl_conv=cl_conv)
+
+
+#: Newton steps of one increment of :func:`_continue_past_table_ends` and its smallest increment of the share of
+#: the section correction [-]. A failed increment is halved. Code settings.
+_END_STEP_ITERATIONS = 8
+_SMALLEST_END_STEP = 1.0 / 16.0
+
+
+def _continue_past_table_ends(newton: Callable, evaluate: Callable, polars: Sequence[Any], size: int, budget: int):
+    """Solve a failed panel coupling with strips past their polar tables by continuation.
+
+    Past an end of its table, a strip holds the end lift of its polar. The
+    section correction ``cl_mesh - cl_conv`` of the 3D panel method still
+    changes with the angle, so the target lift of the strip can fall as its
+    angle rises. The strip equations are then not monotone, and the slope of
+    the target jumps at the table end. The line search of the Newton iteration can stop there at
+    a minimum of the residual norm that is not a solution. This function
+    continues (E. L. Allgower and K. Georg, *Numerical Continuation Methods*,
+    Springer, 1990) in the share of the change of the correction past the end.
+    A share of 0 holds the correction at its value at the end, so the target is
+    flat there. A share of 1 is the equation. Each increment starts from the
+    solution of the increment before and takes full Newton steps, the local
+    method for piecewise smooth equations (L. Qi and J. Sun, *A nonsmooth
+    version of Newton's method*, Math. Programming 58, 1993). A full step can
+    cross a table end although the residual rises for one step. A failed
+    increment is halved.
+
+    Parameters
+    ----------
+    newton : callable
+        ``newton(start, budget, residual, full_steps)`` of the coupling.
+    evaluate : callable
+        ``evaluate(x, past_end=...)`` of the coupling (:func:`_panel_residual`).
+    polars : sequence
+        Polar of each solved strip.
+    size : int
+        Number of unknowns.
+    budget : int
+        Newton steps of all increments together.
+
+    Returns
+    -------
+    state : dict or None
+        The converged state at a share of 1, which solves the equations of the coupling, or None.
+    steps : int
+        Newton steps of all increments.
+    history : list of float
+        Largest residual of each step.
+    """
+    tables = [_polar_lift_table(p) for p in polars]
+    first = np.array([-np.inf if t is None else t[0][0] for t in tables])
+    last = np.array([np.inf if t is None else t[0][-1] for t in tables])
+
+    def at(share: float) -> Callable:
+        return evaluate if share == 1.0 else functools.partial(evaluate, past_end=(first, last, share))
+
+    state = newton(np.zeros(size), budget, at(0.0))
+    history = list(state["hist"])
+    steps = len(history) - 1
+    share, step = 0.0, 0.5
+    while state["converged"] and share < 1.0 and steps < budget:
+        target = min(1.0, share + step)
+        trial = newton(state["x"], min(_END_STEP_ITERATIONS, budget - steps), at(target), True)
+        history += trial["hist"]
+        steps += len(trial["hist"]) - 1
+        if trial["converged"]:
+            state, share, step = trial, target, 2.0 * (target - share)
+        else:
+            step = 0.5 * (target - share)
+            if step < _SMALLEST_END_STEP:
+                break
+    return (state if share == 1.0 and state["converged"] else None), steps, history
 
 
 def _ground_curve_note(count: int, total: int) -> str:
@@ -5924,14 +6009,15 @@ class _PanelCoupling:
 
         device_options = {} if surface is None else {"surface": surface}
 
-        def evaluate(x):
+        def evaluate(x, past_end=None):
+            kept = {} if past_end is None else {"past_end": past_end}  # The continuation only.
             return _panel_residual(x, velocity0, dv, speed, self.incidence, weights, residual_area,
                                    zero, slope, polars, offset, up, lo, solver.kutta == "pressure",
-                                   onset_sq, curves, references, **device_options)
+                                   onset_sq, curves, references, **device_options, **kept)
 
-        def newton(start, budget=None):
+        def newton(start, budget=None, residual=evaluate, full_steps=False):
             x = start.copy()
-            state = evaluate(x)
+            state = residual(x)
             hist = [float(np.max(np.abs(state["r"])))]
             target_tol = min(self.tol, 1e-9) if solver.kutta == "pressure" else self.tol
             for _ in range(self.max_iter if budget is None else budget):
@@ -5957,8 +6043,10 @@ class _PanelCoupling:
                     f0 = float(state["r"] @ state["r"])
                     lam = 1.0
                     while lam >= 1 / 1024:
-                        trial = evaluate(x + lam * step)
-                        if float(trial["r"] @ trial["r"]) <= (1 - 1e-4 * lam) * f0:
+                        if full_steps and not np.all(np.abs(x[:ns] + step[:ns]) < _CORRECTION_LIMIT):
+                            break
+                        trial = residual(x + lam * step)
+                        if full_steps or float(trial["r"] @ trial["r"]) <= (1 - 1e-4 * lam) * f0:
                             x += lam * step
                             state = trial
                             accepted = True
@@ -6051,6 +6139,16 @@ class _PanelCoupling:
                 if recovered["converged"]:
                     primary = recovered
                     break
+        # A failed solve with strips past their polar tables continues from a flat target past the table ends.
+        if not primary["converged"] and np.any(_strip_stall_state(polars, primary["alpha_v"], primary["m"])[1]):
+            continued, steps, history = _continue_past_table_ends(
+                newton, evaluate, polars, response.shape[1], self.max_iter)
+            recovery_histories.append(history)
+            recovery_runs += 1
+            used += steps
+            if continued is not None:
+                primary = continued
+                primary["continuation"] = True
         primary["recovery_runs"] = recovery_runs
         primary["recovery_residual_histories"] = recovery_histories
         primary["primary_iterations"] = used
@@ -6075,9 +6173,11 @@ class _PanelCoupling:
         branches = []
         branch_runs = 0
         if primary["converged"]:
-            self.previous = primary["x"][:ns].copy()
-            if condition.alpha >= 0 and self.first_positive is None:
-                self.first_positive = self.previous.copy()
+            if not primary.get("continuation"):
+                # A continuation does not change the start of a later angle of a sweep.
+                self.previous = primary["x"][:ns].copy()
+                if condition.alpha >= 0 and self.first_positive is None:
+                    self.first_positive = self.previous.copy()
             if np.any(_strip_stall_state(polars, primary["alpha_v"], primary["m"])[0]):
                 for sign in (1, -1):
                     seed = branch_seed(primary, sign)
@@ -6350,8 +6450,19 @@ class _PanelCoupling:
             outside = np.count_nonzero(state["curve_outside"])
             if outside:
                 res.details["notes"].append(_ground_curve_note(outside, len(self.maps)))
+            if state.get("continuation"):
+                res.details["notes"].append(
+                    "The panel coupling converged with a continuation past the ends of the polar tables. "
+                    "The angles of neighbouring strips can differ much. Extend the polar tables to contain the angles "
+                    "of all strips.")
             if not res.converged:
-                res.details["notes"].append(_not_converged_note(state, self.max_iter, self.tol))
+                note = _not_converged_note(state, self.max_iter, self.tol)
+                if np.any(held):
+                    note += (f" {np.count_nonzero(held)} of {held.size} strips are outside their polar table. Past a "
+                             "table end, the target lift of a strip can fall as its angle rises, and the strip "
+                             "equations can then have no solution. Extend the polar table to contain the angles "
+                             "of all strips.")
+                res.details["notes"].append(note)
             if branches:
                 res.details["notes"].append("Non-unique post-stall solution; see details['branches'].")
             limits = polar_limits(list(self.full(np.asarray(polars, dtype=object))))
