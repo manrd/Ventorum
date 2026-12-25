@@ -273,6 +273,45 @@ def test_the_penalty_covers_the_error_of_the_slit(options):
         assert "joint_slit" not in one.totals.trust.factors
 
 
+def _with_winglets(deflection, angles, end=1.0):
+    """Return a wing with a flap up to *end* of its semi-span and winglets at the tip with the dihedral *angles* [deg]."""
+    ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+    wing = vt.LiftingSurface("wing", semi_span=3.0, sections=ends, controls=[_flap(deflection, start=0.5, end=end)])
+    winglets = [vt.LiftingSurface(f"winglet {k}", semi_span=0.8, sections=ends, is_symmetric=False, dihedral=angle * RAD,
+                                  position=np.array([0.0, 3.0, 0.0])) for k, angle in enumerate(angles)]
+    return vt.Aircraft(surfaces=[wing, *winglets, *(w.mirrored() for w in winglets)], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+
+@pytest.mark.parametrize("angles, deflections, over", [
+    ((80.0, -80.0), (3.0, 6.0, -6.0, 12.0), True),   # Each direction leads along one of the winglets.
+    ((90.0, 0.0), (-6.0, -12.0), True),
+    ((90.0, 0.0), (6.0, 12.0), False),               # Away from the winglet.
+    ((45.0, -45.0), (6.0, 12.0), False),
+])
+@pytest.mark.parametrize("n_panels", [16, 24])
+def test_an_edge_that_moves_over_another_surface(n_panels, angles, deflections, over):
+    """The trailing vortex of the deflected edge then lies on the other surface, and the induced drag can be negative.
+
+    The reference is the same flap with its edge sealed just before the joint. The rating is never better than the band
+    of the true error.
+    """
+    end, rest = 1.0 - 0.05 / 3.0, []
+    for stop in (1.0, end):
+        rest.append(_solve(_with_winglets(0.0, angles, stop), n_panels))
+    for deflection in deflections:
+        slit, sealed = (_solve(_with_winglets(deflection, angles, stop), n_panels) for stop in (1.0, end))
+        lattice = slit.details["lattice"]
+        opened = [item for item in lattice.geom_cache["flap_field"]["slits"] if item.gap > 0.01]
+        assert any(item.over for item in opened) is over
+        change = [[getattr(a.totals, key) - getattr(b.totals, key) for a, b in zip((slit, sealed), rest)] for key in ("CL", "CDi", "Cm")]
+        scale = abs(sealed.totals.CL), 2.0 * sealed.totals.CDi, abs(sealed.totals.CL)
+        true = max(abs(a - b) / c for (a, b), c in zip(change, scale))
+        order = trust.TRUST_RATING_ORDER
+        assert order.index(slit.totals.trust.rating) <= order.index(trust.error_band(true)), (deflection, true)
+        if over and max(item.gap for item in opened) > 0.26:
+            assert slit.totals.trust.rating == "UNRELIABLE"
+
+
 @pytest.mark.usefixtures("open_slit")
 def test_the_warning_and_the_note():
     result = _solve(_wing(2, 5.0, offset=1e-4))
@@ -355,7 +394,8 @@ def test_a_moving_flap_has_the_penalty_of_its_largest_deflection():
 def test_the_slits_of_moved_trailing_edges():
     lattice = _solve(_wing(2, 5.0)).details["lattice"]
     slits = joint_slits(lattice, lattice.te_left, lattice.te_right)
-    stored = [slit for slit in lattice.geom_cache["flap_field"]["slits"]]
+    stored = lattice.geom_cache["flap_field"]["slits"]
+    assert not any(slit.over for slit in stored)
     assert [slit[:4] for slit in slits] == [slit[:4] for slit in stored] and len(slits) == 2
     for slit, other in zip(slits, stored):
         assert slit[4] == pytest.approx(other[4], rel=1e-12)

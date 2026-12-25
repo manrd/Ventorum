@@ -1352,8 +1352,10 @@ a minor version can change a public interface.
 - At a joint of three or more surfaces the slit of a deflected control stays. The
   trust score now has the penalty `joint_slit` for it, also in the viscous
   coupling and for a control that moves in a time history. The penalty follows the
-  error that such a slit makes on a wing in two parts. The theory manual gives the
-  reason, a table and a way to close the edge.
+  error that such a slit makes on a wing in two parts. It is larger when the
+  deflected edge moves along another surface, for example along a winglet: the
+  induced drag can be far off there, and even negative. The theory manual gives
+  the reason, a table and a way to close the edge.
 - The vortex lattice gives the right load for two surfaces with a joint that is
   slightly off, for example with joint coordinates of three decimals. The
   chordwise legs of the strips at a joint are one vortex, so the forces between

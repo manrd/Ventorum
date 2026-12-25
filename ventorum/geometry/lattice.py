@@ -65,7 +65,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -4461,8 +4461,8 @@ def _build_lattice(
             # of _common_leg_node_set, also at the hinge.
             if common_off is not None:
                 hinge_off |= common_off
-            turned = np.stack([te_l - undeflected[2], te_r - undeflected[3]], axis=1)
-            slits = _open_slits(edge_hinge, angle, strip_surf, strip_joint, turned, width)
+            rest = np.stack(undeflected[2:4], axis=1)
+            slits = _open_slits(edge_hinge, angle, strip_surf, strip_joint, rest, np.stack([te_l, te_r], axis=1) - rest, width)
             _slit_notes(slits, strip_surf, le_l, le_r, surfaces, strip_flap_name_all, strip_flap_nominal_all,
                         mesh_warnings)
             flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "built": built, "slits": slits,
@@ -4655,13 +4655,44 @@ _SLIT_ROUNDOFF_RAD = 1e-9
 _SLIT_MIN_GAP = 0.01
 
 
-def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, turned: np.ndarray,
-                width: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+class OpenSlit(NamedTuple):
+    """Two strip edges at one place whose trailing edges a deflection moves apart.
+
+    Attributes
+    ----------
+    strip, side : int
+        The first strip and its edge, 0 left and 1 right.
+    other, other_side : int
+        The second strip and its edge. At a joint it is on another surface.
+    gap : float
+        Gap of the trailing edges that the deflection opens, over the
+        smaller strip width [-].
+    over : bool
+        True when one of the two edges moves along the span of the other
+        strip. Its trailing vortex then lies on the other surface.
+    """
+
+    strip: int
+    side: int
+    other: int
+    other_side: int
+    gap: float
+    over: bool = False
+
+
+#: Smallest cosine [-] of the angle between the motion of a trailing edge and
+#: the span direction of another surface at the joint for a trailing vortex
+#: that lies on this surface (:attr:`OpenSlit.over`). It is a code setting.
+_SLIT_OVER_COSINE = 0.9
+
+
+def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.ndarray, turned: np.ndarray,
+                width: np.ndarray) -> list[OpenSlit]:
     """Return the gaps that a deflection opens at the joints of two surfaces.
 
-    The parameters and the result are those of :func:`_open_slits`, with all
-    pairs of edges at a joint, also without a gap. A joint at an inner edge
-    of a surface, for example a fin below a tail, is not in the result.
+    The parameters are those of :func:`_open_slits`. The result has all pairs
+    of edges at a joint, also without a gap. A joint at an inner edge of a
+    surface, for example a fin below a tail, is not in the result.
     """
     edges = np.argwhere(strip_joint >= 0)
     number = strip_joint[edges[:, 0], edges[:, 1]]
@@ -4670,15 +4701,22 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, turned: np.n
     inner = np.triu(at_one_joint & (surface[:, None] == surface), 1)
     end = ~np.isin(number, number[np.any(inner, axis=1)])
     met = np.triu(at_one_joint & (surface[:, None] != surface)) & end[:, None]
+
+    def along(motion: np.ndarray, strip: int, side: int) -> bool:
+        # The wake goes downstream, so compare the directions in the y-z plane.
+        span = (rest[strip, 1 - side] - rest[strip, side])[1:]
+        return bool(motion[1:] @ span > _SLIT_OVER_COSINE * np.linalg.norm(motion[1:]) * np.linalg.norm(span))
+
     out = []
     for i, k in zip(*np.nonzero(met)):
         (s, side), (q, jq) = edges[i].tolist(), edges[k].tolist()
-        out.append((s, side, q, jq, float(np.linalg.norm(turned[s, side] - turned[q, jq]) / min(width[s], width[q]))))
+        motion = turned[s, side] - turned[q, jq]
+        out.append(OpenSlit(s, side, q, jq, float(np.linalg.norm(motion) / min(width[s], width[q])),
+                            along(motion, q, jq) or along(-motion, s, side)))
     return out
 
 
-def joint_slits(lattice: VortexLattice, te_left: np.ndarray,
-                te_right: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+def joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarray) -> list[OpenSlit]:
     """Return the slits at the joints of two surfaces for moved trailing edges.
 
     Parameters
@@ -4691,21 +4729,21 @@ def joint_slits(lattice: VortexLattice, te_left: np.ndarray,
 
     Returns
     -------
-    list of tuple
-        ``(strip, side, other strip, other side, gap)``, with the gap of the
-        trailing edges that the deflection opens, over the smaller strip
-        width [-]. A joint at an inner edge of a surface is not in the result.
+    list of OpenSlit
+        All pairs of edges at the joints, also without a gap. A joint at an
+        inner edge of a surface is not in the result.
     """
     if lattice.strip_joint.max(initial=-1) < 0:
         return []
     # The surface edges keep the geometry before the flap turn.
-    left = te_left - np.concatenate([surface.edge_te[:-1] for surface in lattice.surfaces])
-    right = te_right - np.concatenate([surface.edge_te[1:] for surface in lattice.surfaces])
-    return _joint_gaps(np.asarray(lattice.strip_surface), lattice.strip_joint, np.stack([left, right], axis=1), lattice.width)
+    rest = np.stack([np.concatenate([surface.edge_te[part] for surface in lattice.surfaces])
+                     for part in (slice(None, -1), slice(1, None))], axis=1)
+    return _joint_gaps(np.asarray(lattice.strip_surface), lattice.strip_joint, rest,
+                       np.stack([te_left, te_right], axis=1) - rest, lattice.width)
 
 
 def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.ndarray, strip_joint: np.ndarray,
-                turned: np.ndarray, width: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+                rest: np.ndarray, turned: np.ndarray, width: np.ndarray) -> list[OpenSlit]:
     """Return the deflected strip edges that are an open slit.
 
     At an edge between two strips with different hinges (a control and a
@@ -4729,25 +4767,25 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
         Surface index of each strip, shape (n_strips,).
     strip_joint : numpy.ndarray
         Joint number of each strip edge (``VortexLattice.strip_joint``).
+    rest : numpy.ndarray
+        Trailing-edge points at the two edges of each strip before the
+        deflection [m], shape (n_strips, 2, 3).
     turned : numpy.ndarray
-        Displacement [m] of the trailing edge at the two edges of each strip
-        by the deflection, shape (n_strips, 2, 3).
+        Displacement [m] of these points by the deflection.
     width : numpy.ndarray
         Strip widths [m], shape (n_strips,).
 
     Returns
     -------
-    list of tuple
-        ``(strip, side, other strip, other side, gap)`` of each pair of
-        edges, side 0 left and 1 right, with the gap of the trailing edges
-        that the deflection opens, over the smaller strip width [-]. At a
-        joint the strips are on different surfaces.
+    list of OpenSlit
+        The pairs of edges.
     """
     same = np.flatnonzero(strip_surface[:-1] == strip_surface[1:])
     gaps = np.linalg.norm(turned[same, 1] - turned[same + 1, 0], axis=1) / np.minimum(width[same], width[same + 1])
-    pairs = [(int(s), 1, int(s) + 1, 0, float(gap)) for s, gap in zip(same, gaps)]
+    pairs = [OpenSlit(int(s), 1, int(s) + 1, 0, float(gap)) for s, gap in zip(same, gaps)]
     found = []
-    for s, side, q, jq, gap in pairs + _joint_gaps(strip_surface, strip_joint, turned, width):
+    for slit in pairs + _joint_gaps(strip_surface, strip_joint, rest, turned, width):
+        s, side, q, jq, gap = slit[:5]
         h_s, h_q = edge_hinge[s, side], edge_hinge[q, jq]
         if np.isnan(h_s) and np.isnan(h_q):
             continue
@@ -4760,12 +4798,12 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
             opened = (opened or abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD) and gap > _SLIT_ROUNDOFF_RAD
             opened = opened or gap > _SLIT_MIN_GAP
         if opened:
-            found.append((s, side, q, jq, gap))
+            found.append(slit)
     return found
 
 
 def _slit_notes(
-    slits: list[tuple[int, int, int, int, float]],
+    slits: list[OpenSlit],
     strip_surf: np.ndarray,
     le_l: np.ndarray,
     le_r: np.ndarray,
@@ -4786,7 +4824,7 @@ def _slit_notes(
 
     Parameters
     ----------
-    slits : list of tuple
+    slits : list of OpenSlit
         The edges of :func:`_open_slits`.
     strip_surf : numpy.ndarray
         Surface index of each strip, shape (n_strips,).
@@ -4808,7 +4846,7 @@ def _slit_notes(
         return f"control {names[s]!r} (hinge x/c = {float(hinges[s]):.4g})"
 
     found: dict[tuple[str, str, str, bool], list[float]] = {}
-    for s, side, q, _, _ in slits:
+    for s, side, q, *_ in slits:
         joint = bool(strip_surf[s] != strip_surf[q])
         where = " and ".join(dict.fromkeys(surfaces[int(strip_surf[x])].name for x in (s, q)))
         first, second = sorted((label(s), label(q)))

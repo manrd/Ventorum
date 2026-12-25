@@ -677,7 +677,7 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
     infer strip indices from the rounded coordinates in its notes.
     """
     slits = lattice.geom_cache.get("flap_field", {}).get("slits", ())
-    return np.asarray(sorted({strip for s, _, q, _, _ in slits for strip in (s, q)}), dtype=int)
+    return np.asarray(sorted({strip for slit in slits for strip in (slit.strip, slit.other)}), dtype=int)
 
 
 def _build_unsteady_trust(
