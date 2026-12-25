@@ -1030,10 +1030,10 @@ a minor version can change a public interface.
 - A GPU sweep or batch of a lattice solver that does not fit in the free
   device memory runs on the GPU in parts, each with as many cases as fit. A
   nonlinear sweep starts each part from the last case of the part before it.
-  An out-of-memory error halves the number of cases of a part. Before, the
-  CPU solved the whole batch; now it does so only when one case alone does
-  not fit. The dispatch reason gives the number of parts. A batch that fits
-  is not divided, so its results do not change.
+  A part that runs out of memory twice is halved. Before, the CPU solved the
+  whole batch; now it does so only when one case alone does not fit. The
+  dispatch reason gives the number of parts. A batch that fits is not
+  divided, so its results do not change.
 - The tuner adds the one-time PyTorch import to the time of the PyTorch LU
   of the 3D panel solver when the import has no other use: on a machine
   without a GPU driver and in a `--no-gpu` run. It measures the import in a
