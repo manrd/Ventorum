@@ -111,7 +111,7 @@ def test_increment_is_that_of_the_free_air_polar(section, ar, alpha_deg):
 
     Before, it was up to 2.9 % of CL larger and up to 1.5 % smaller. When only
     the image is removed from the influence and the line of the polar stays, it
-    is up to 4.8 % smaller.
+    is up to 5.3 % smaller.
     """
     for row in measurement.ground_polar_rows((ar,), (alpha_deg,), (1.0, 1.5, 2.0), section, solver="linear"):
         assert abs(row["ground"] - row["free"]) < measurement.GROUND_POLAR_LIMIT, row
