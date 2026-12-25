@@ -599,7 +599,9 @@ gives the warning `Body mesh error` and the body mesh advice.
   stations has short rings also with few base intervals. The Munk moment goes
   like $k_2-k_1$, which is small for a short body, so the same corner gives a
   larger relative error there. At a concave corner the exact speed is zero,
-  and the error is small.
+  and the error is small. The largest turn around a section counts for the
+  whole section. The predicted error of a body with elliptic sections is thus
+  usually too large.
   To make the sum smaller, give more axial intervals, or more stations with a
   smaller corner at each if the real body is round there.
   `validation/panel3d_body_mesh.py --corner-table` measures the moment error of
