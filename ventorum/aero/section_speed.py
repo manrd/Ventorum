@@ -222,12 +222,13 @@ def ground_polar_points(airfoil):
         The angles of attack [rad] and the circulation lift coefficients
         ``2 G / (V c)`` [-], shape (m,). None for an airfoil that is not a
         polar of a ground height, and for a polar without circulation lift:
-        its velocity of the image is not known.
+        its velocity of the image is not known. A polar whose lift does not
+        change has no line to correct.
     """
     if getattr(airfoil, "h_over_c", None) is None or not airfoil.has_circulation_lift:
         return None
     alpha, _, lift = airfoil._linear_points()
-    return None if alpha.size < 2 else (alpha, lift)
+    return None if alpha.size < 2 or np.ptp(lift) == 0.0 else (alpha, lift)
 
 
 def line_without_image(alpha, lift, height, offset, xp):

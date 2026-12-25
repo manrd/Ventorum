@@ -158,6 +158,23 @@ def test_lift_changes_with_the_height_as_with_a_free_air_polar():
         assert slope(_polar(1.5), h) == pytest.approx(slope(_polar(None), h), rel=0.02)
 
 
+@pytest.mark.parametrize("section", [PLATE, CAMBER])
+def test_blend_along_the_span(section):
+    """With a ground polar at the root and another polar at the tip, the lift is that of free-air polars."""
+    height = 1.1
+    near, high = ideal_sections(height, section), ideal_sections(2.0 * height, section)
+
+    def lift(root, tip):
+        level = measurement.straight_wing(8.0)
+        for station, polar in zip(level.surfaces[0].sections, (root, tip), strict=True):
+            station.airfoil = polar
+        return _lift(level, _condition(height))
+
+    free = lift(near["free"], near["free"])
+    for tip in (near["free"], high["ground"]):
+        assert lift(near["ground"], tip) == pytest.approx(free, rel=0.004)
+
+
 def test_flap_in_section_mode():
     """The polar of a deflected control loses the image of the same points, so the flap has its lift once."""
     flap = [vt.ControlSurface(name="flap", eta_start=0.2, eta_end=0.7, hinge_x_c=0.75, deflection=math.radians(8.0))]
@@ -215,18 +232,19 @@ def test_points_of_the_line():
     # New data give new points.
     flap.alpha = flap.alpha + 0.01
     assert ground_polar_points(flap)[0][0] == pytest.approx(alpha[0] - tau * math.radians(20.0) + 0.01, abs=1e-12)
-    # The end points of the fit of the plate are 4 deg below and 6 deg above its zero-lift angle. Round-off does not
-    # remove them from the polar of a deflected flap.
-    plate = _polar(1.3, PLATE)
-    for flap_deg in range(1, 12):
-        flap = deflected_airfoil(plate, math.radians(flap_deg), 0.75)
-        assert ground_polar_points(plate)[0].size == ground_polar_points(flap)[0].size == 11
-        assert ground_polar_points(flap.clone())[0].size == 11
+
+    def part(keep):
+        return vt.TabulatedAirfoil(alpha=polar.alpha[keep], Cl_data=polar.Cl_data[keep], Cd_data=polar.Cd_data[keep] + 0.01,
+                                   Cl_circulation_data=polar.Cl_circulation_data[keep], h_over_c=1.3)
+
+    # Without the zero-lift angle in the table, the range of the fit depends on the angles, and a flap moves them.
+    lifting = part(polar.alpha > math.radians(-3.0))
+    points = ground_polar_points(lifting)
+    flap = deflected_airfoil(lifting, math.radians(20.0), 0.75)
+    for copy in (flap, flap.clone()):
+        np.testing.assert_allclose(ground_polar_points(copy), (points[0] - tau * math.radians(20.0), points[1]), rtol=1e-13)
     # The points of a post-stall completion are those of the input, also when the input ends inside the range of the fit.
-    keep = polar.alpha < math.radians(1.0)
-    short = vt.TabulatedAirfoil(alpha=polar.alpha[keep], Cl_data=polar.Cl_data[keep], Cd_data=polar.Cd_data[keep] + 0.01,
-                                Cl_circulation_data=polar.Cl_circulation_data[keep], h_over_c=1.3)
-    completed = complete_post_stall(short, aspect_ratio=8.0, blend_deg=10.0)
+    completed = complete_post_stall(part(polar.alpha < math.radians(1.0)), aspect_ratio=8.0, blend_deg=10.0)
     for copy in (completed, completed.clone()):
         np.testing.assert_array_equal(ground_polar_points(copy), (alpha[:-1], lift[:-1]))
     polar.Cl_circulation_data = None
@@ -369,6 +387,11 @@ def test_no_note_where_the_count_is_right():
     free = solve(_polar(None))
     assert near.totals.trust.rating == free.totals.trust.rating
     assert near.totals.trust.score == pytest.approx(free.totals.trust.score, rel=0.01)
+    # The height of a polar is in chords of its own section, also between the sections of a tapered wing.
+    tapered = measurement.straight_wing(8.0, taper=0.5)
+    for section, chord in zip(tapered.surfaces[0].sections, (1.0, 0.5), strict=True):
+        section.airfoil = _polar(1.6 / chord)
+    assert not _notes(vt.analyze(tapered, _condition(1.6), _settings()))
 
 
 def test_note_for_a_polar_of_another_height():
@@ -394,9 +417,21 @@ def test_polar_without_circulation_lift_keeps_the_double_count_and_its_note():
     note, = _notes(result)
     assert note.startswith("16 of 16 strips") and "without circulation lift (lowest h/c 1.50)" in note
     assert "a second time" in note and "free-air section polars" in note
-    # A wing with both kinds of polars has both notes.
-    note, = _notes(vt.analyze(_wing(_polar(0.6), blend_tabulated(polar, polar.clone(), 0.5)), _condition(), _settings()))
-    assert "not the height of the strip" in note
+    # A blend of such polars has no circulation lift either. A wing with both kinds of polars has both notes.
+    tail = _wing(blend_tabulated(polar, polar.clone(), 0.5), polar).surfaces[0]
+    tail.name, tail.position = "tail", np.array([5.0, 0.0, 0.0])
+    aircraft = vt.Aircraft(surfaces=[*_wing(_polar(0.6), _polar(0.6)).surfaces, tail])
+    aircraft.compute_reference_values()
+    note, = _notes(vt.analyze(aircraft, _condition(2.2), _settings()))
+    assert note.count("16 of 32 strips") == 2 and "a second time" in note and "not the height of the strip" in note
+
+
+def test_polar_without_lift():
+    """A ground polar without lift gives a wing without lift."""
+    alpha = np.radians(np.arange(-10.0, 11.0))
+    polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=0.0 * alpha, Cd_data=0.01 + 0.0 * alpha,
+                                Cl_circulation_data=0.0 * alpha, h_over_c=1.5)
+    assert abs(_lift(_wing(polar, polar), _condition())) < 1e-5
 
 
 def test_the_tolerance_of_the_height_is_a_small_part_of_the_lift():
@@ -445,9 +480,9 @@ def test_gradients(rule):
 
 
 def test_gradient_of_the_coupling_keeps_the_line_of_the_wing_section():
-    """The gradient of the viscous coupling differentiates its own system, also with ground polars in the wing."""
+    """The gradient of the viscous coupling differentiates its own system, with ground polars in the wing and in the coupling."""
     gpu.set_precision("float64")
-    aircraft, polar = _wing(_polar(1.2, PLATE), _polar(1.2, PLATE)), _polar(None, PLATE)
+    aircraft, polar = _wing(_polar(1.2, PLATE), _polar(1.2, PLATE)), _polar(1.5, PLATE)
     condition, settings = _condition(1.8), _settings()
     result = vt.gradients(aircraft, condition, settings, coupling="v1", polars=polar, outputs=("CL",), wrt=("h",),
                           tol=1e-12)

@@ -107,7 +107,7 @@ Equation {eq}`eq-llt-nonlinear` has the local speed $W_{s,i}$, which is the onse
 
 - On a flat wing in free air, the induced velocity is nearly normal to the onset. The change of the speed is a product of two small angles.
 - A vortex above or below the strip gives a velocity along its chord. Near the ground, the image of the bound vortex lowers the speed by about $\Gamma/(4\pi h)$ at the height $h$ [m]. This is the part $C_l c/(8\pi h)$ of the speed. The linear solver does not have this part in the section angle, so the angle is a little too small near the ground. Use the nonlinear solver for the stall there.
-- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed.
+- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed. For the same reason, $a_0$ and $\alpha_{L0}$ in this equation are those of the polar with its image, also in the linear solver.
 
 Body rates change the onset along the span, and this change is in $\mathbf U_i$. The point on the chord is not important: the velocity of the rotation has the same component along the chord at each point of the chord line.
 
