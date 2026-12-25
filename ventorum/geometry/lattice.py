@@ -803,11 +803,12 @@ JOINT_WIDTH_RATIO_MAX = 4.0
 
 #: Largest relative difference of the strip widths at a joint for equal strips
 #: [-]. Equal strips keep the core of their own width. With this difference
-#: the false vortex at the joint (see :func:`_core_widths`) is only 2 % of the
-#: one that the cores of two neighbour strips can leave in one surface. The
-#: limit is larger than the steps of finite differences, so the loads stay
-#: smooth when a small motion of the mesh makes equal strips unequal. It is a
-#: code setting with no published source.
+#: the rest of the two legs at the joint (see :func:`_core_widths`) is at most
+#: about 0.02 (rc / d)^2 of the circulation at the distance d [m] from the
+#: legs, with rc [m] the core radius. The limit is larger than the steps of
+#: finite differences, so the loads stay smooth when a small motion of the
+#: mesh makes equal strips unequal. It is a code setting with no published
+#: source.
 JOINT_WIDTH_RTOL = 0.01
 
 
