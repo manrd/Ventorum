@@ -383,7 +383,7 @@ moment and for $x_h$ near the ground.
 - `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice. `tests/test_lifting_line_ground.py` checks the values of the ground effect note.
-- `tests/test_linear_section_speed.py` checks the section angle of the linear solver, of the viscous coupling and of the relaxed wake, on the CPU and the GPU.
+- `tests/test_linear_section_speed.py` checks the section angle of the linear solver and of its viscous coupling on the CPU and the GPU, and the profile drag with a relaxed wake.
 - `validation/nonlinear_line_speed.py` checks the section relation of both solvers against exact and independent results (see [Checks of the section relation](#checks-of-the-section-relation)).
 
 ### Checks of the section relation
