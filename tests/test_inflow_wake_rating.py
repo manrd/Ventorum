@@ -155,7 +155,9 @@ def test_wrong_loads_are_unreliable(make, alpha, beta, n):
     assert trust.factors["inflow_wake"] == _INFLOW_WAKE_PENALTY
     message, = _message(trust)
     assert "the stream enters 'Wing' through the trailing edge" in message and "UNRELIABLE" in message
-    assert any("wake_alignment='body'" in r for r in trust.recommendations)
+    # In free air the 3D panel method sheds the same wake, so it is no second check there.
+    advice, = [r for r in trust.recommendations if "wake_alignment='body'" in r]
+    assert "3D panel method sheds the same wake in free air" in advice
     # A wake along the body axis leaves the wing. It gets no such message.
     assert "inflow_wake" not in body.totals.trust.factors and not _message(body.totals.trust)
     assert _INFLOW_EDGE_NOTE not in body.details["notes"] and _INFLOW_EDGE_NOTE not in trust.warnings

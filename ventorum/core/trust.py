@@ -5889,7 +5889,8 @@ def _evaluate_aerodynamic_trust_case(
         )
         recommendations.append(
             "In free air, compare with wake_alignment='body'. This wake does not lie over the surface, but it gives "
-            "an unswept wing too much rolling moment in sideslip. Also compare with the 3D panel method."
+            "an unswept wing too much rolling moment in sideslip. The 3D panel method sheds the same wake in free air, "
+            "so it is not a second check there. Near the ground, compare with the 3D panel method."
         )
 
     # 6c. Float64 residual of the float32 GPU solve (a warning only, no penalty) ----------------

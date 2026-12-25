@@ -863,7 +863,11 @@ each of these errors, because a wrong load can be the same on successive
 meshes. In free air, also compare with `wake_alignment="body"`. This
 wake leaves the wing at every trailing edge. It omits the lateral motion
 of the wake, so the rolling moment of an unswept wing in sideslip is too
-large. Krienes gives the solution of an elliptic wing for comparison.
+large. In free air the 3D panel method sheds the same wake, along the
+body $x$ axis (see [3D panel method](panel3d.md)). Thus it is not a
+second check there. Near the ground, the 3D panel method sheds along the
+free stream. Krienes gives the solution of an elliptic wing for
+comparison.
 
 ### Fold note
 
