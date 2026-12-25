@@ -18,6 +18,7 @@ import pytest
 import ventorum as vt
 from validation import v1_panel_short_table as study
 from ventorum import gpu
+from ventorum.aero.polar_table import PolarTable
 from ventorum.core import trust as trust_rules
 from ventorum.viscous import alpha_correction
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -247,6 +248,26 @@ def test_the_estimate_reads_the_circulation_lift(model, alpha_deg, table, factor
     """
     short, complete = (_solve(model, _wing(), alpha_deg, _polar(*t, circulation=factor)) for t in (table, COMPLETE))
     assert short.converged and abs(short.totals.CL / complete.totals.CL - 1.0) > 0.05
+    assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=0.01)
+
+
+@pytest.mark.parametrize("circulation", [None, 1.08])
+@pytest.mark.parametrize("zero_deg", [0.0, -3.0])
+def test_the_estimate_holds_with_a_ground_polar(zero_deg, circulation):
+    """Near the ground, the section relation of a strip has the images of its vortices, with another slope."""
+    def polar(first_deg, last_deg):
+        angle, height = np.arange(first_deg, last_deg + 0.25, 0.5), np.array([0.2, 0.35, 0.6, 1.0, 2.0, 5.0])
+        # The ground adds lift and slope to the free-air curve of the study.
+        curve = study.section_polar(-30.0, 40.0)
+        lift = np.array([(1.0 + 0.04 / h) * curve.Cl(np.radians((1.0 + 0.05 / h) * angle)) for h in height])
+        lift = np.broadcast_to(lift, (2, 1, *lift.shape)).copy()
+        extra = {} if circulation is None else {"Cl_circulation": circulation * lift}
+        return PolarTable(Re=np.array([1.0e5, 1.0e8]), flap_deg=np.array([0.0]), alpha_deg=angle + zero_deg, Cl=lift,
+                          Cd=0.008 + 0.01 * lift**2, Cm=0.0 * lift, h_over_c=height, **extra)
+
+    short, complete = (_solve("vlm", _wing(zero_deg=zero_deg), 6.0 + zero_deg, polar(*t), h=0.6) for t in ((4.5, 16.0), (-14.0, 20.0)))
+    assert short.converged and complete.converged and not complete.details["outside_table_strips"].any()
+    assert short.totals.CL / complete.totals.CL > 1.06
     assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=0.01)
 
 
