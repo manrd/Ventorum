@@ -5481,11 +5481,12 @@ class _PanelCoupling:
         solver._set_viscous_strips(self.maps, lateral=self.lateral)
         solver._viscous_evaluator = self.evaluate
 
-    def references(self, curves):
+    def references(self, ground, uses_height, curves):
         """Return the converged inviscid 2D reference curve of each strip.
 
         A strip with images has the pitch curve of its converged cut section
-        at the quarter-chord height of its same-mesh pitch curve in *curves* [chord];
+        at the quarter-chord height of its same-mesh pitch curve [chord], also
+        in free air when its polar belongs to a ground height;
         the other strips have the free-air curve. Equal sections share one
         curve for all conditions of the coupling.
         """
@@ -5495,6 +5496,7 @@ class _PanelCoupling:
                                            cache=self._polygon_cache)
         out = []
         for (coords, _), curve in zip(polygons, curves):
+            # Only a pitch curve above a ground line has a height.
             height = getattr(curve, "height", None)
             key = (np.round(coords, 12).tobytes(), None if height is None else round(float(height), 12))
             if key not in self.reference_memo:
@@ -5642,7 +5644,7 @@ class _PanelCoupling:
         # Every strip has the flapped cut section as its converged and
         # same-mesh reference: the flap offset is zero (see prepare).
         offset = np.zeros_like(slope)
-        references = self.references(curves)
+        references = self.references(ground, uses_height, curves)
         # Cp stays on q_inf. Strip Cl uses the local onset dynamic pressure,
         # as in the public panel strip result and the lattice coupling.
         residual_area = self.area if strip_speed is None else self.area * (strip_speed / speed)**2

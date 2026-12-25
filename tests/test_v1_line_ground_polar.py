@@ -313,9 +313,10 @@ def _one_height_polar(height: float) -> PolarTable:
 def test_height_gradient_has_the_image_of_the_section(rule):
     """The derivative with respect to the height agrees with central differences.
 
-    The adjoint keeps the polar data, so the stepped solves read the same
-    data at their own height. The slope of the section changes with the
-    height. Before the change of the gradient, it was a constant there.
+    The table has one height entry, and the section has the image at this
+    height. The stepped solves read the same polar, so the ground images of the
+    wing give the whole change of the lift. With an image that moves with the
+    strip, the derivative had no 2D part.
     """
     wing = _wing()
     condition = FlightCondition(V_inf=30.0, alpha=math.radians(4.0), h=1.1)
@@ -323,7 +324,8 @@ def test_height_gradient_has_the_image_of_the_section(rule):
     gradient = vt.gradients(wing, condition, settings, outputs=("CL", "CD", "Cm"), wrt=("h",), coupling="v1",
                             polars=_one_height_polar(condition.h), tol=1e-13)
     step = 1e-4
-    up, down = (solve_viscous(wing, dataclasses.replace(condition, h=height), settings, _one_height_polar(height),
+    polar = _one_height_polar(condition.h).at(Re=1e6, flap_deg=0.0, h_over_c=condition.h)
+    up, down = (solve_viscous(wing, dataclasses.replace(condition, h=height), settings, polar,
                               model="llt", tol=1e-13).totals for height in (condition.h + step, condition.h - step))
     for output, name in (("CL", "CL"), ("CD", "CD_total"), ("Cm", "Cm")):
         difference = (getattr(up, name) - getattr(down, name)) / (2.0 * step)
