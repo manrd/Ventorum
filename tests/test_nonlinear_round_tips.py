@@ -233,6 +233,17 @@ def test_round_tips_converge_with_body_rates(rates):
     assert result.converged and len(result.details["onset_speed_strips"])
 
 
+def test_the_strips_of_a_case_with_body_rates_use_the_free_stream_of_each_strip():
+    """A yaw and a roll rate change the chordwise speed along the span: the rule takes the speed of each strip.
+
+    With the speed without the rotation, the strip at the other tip (strip 0)
+    would take the free-stream speed too.
+    """
+    result = _solve(SHAPES["round 8"](), 8.0, n_panels=10, p=3.0, r=2.0)
+    assert result.converged
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], [19])
+
+
 # ---------------------------------------------------------------------------------------------- the last solve
 def test_the_solution_satisfies_the_relation():
     """The marked strips have the chordwise speed ``U . a``. The other strips have the full relation."""
@@ -288,6 +299,14 @@ def test_a_strip_at_its_maximum_lift_does_not_stop_the_solve():
     assert np.max(result.spanwise[0].alpha_eff) > math.radians(14.0)
     assert result.totals.trust.rating in ("LOW", "UNRELIABLE")
     assert any("1 of 160 strips are past the stall" in text for text in result.totals.trust.warnings)
+
+
+def test_a_state_can_need_more_than_one_strip_step():
+    """Past the maximum lift, the tip strips of this wing need two strip steps, one after the other."""
+    lattice, condition, _, _, _ = _system(SHAPES["round 8, swept"](_stall_polar()), 16.0, n_panels=10, beta=5.0)
+    info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear"), None)[2]
+    assert info.converged and info.strip_steps >= 2
 
 
 def test_own_circulation_is_the_nearest_solution_of_one_strip():
@@ -361,6 +380,14 @@ def test_a_large_part_of_the_wing_does_not_take_the_onset_speed(monkeypatch):
     result = _solve(wing, 8.0)
     assert not result.converged and result.totals.trust.rating == "UNRELIABLE"
     assert "onset_speed_strips" not in result.details
+
+
+def test_strips_of_a_few_percent_of_the_area_take_the_free_stream_speed():
+    """The area limit is 5 % of a surface. A wing of aspect ratio 1 needs strips with more than 1 % of it."""
+    result = _solve(_ellipse(1.0), 12.0, n_panels=8)
+    assert result.converged
+    strips, lattice = result.details["onset_speed_strips"], result.details["lattice"]
+    assert 0.01 < np.sum(lattice.area[strips]) / np.sum(lattice.area) < 0.05
 
 
 def test_the_result_names_the_strips():
@@ -505,6 +532,15 @@ def test_an_asymmetric_seed_reaches_the_last_solve():
     results = [_solve(wing, 23.0, settings={"asymmetric_seed": seed}) for seed in (0.0, 0.3)]
     assert all(result.converged and "onset_speed_strips" in result.details for result in results)
     assert "asymmetry" in results[1].details and results[1].details["asymmetry"] > 0.05
+
+
+def test_an_asymmetric_seed_reaches_the_last_solve_of_a_direct_call():
+    """A direct solve of the circulation gives its seed also to the last solve."""
+    lattice, condition, _, _, _ = _system(_ellipse(4.0, airfoil=_stall_polar()), 23.0)
+    gamma, _, info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear", asymmetric_seed=0.3), None)
+    assert info.converged and info.onset_speed_strips is not None
+    assert np.max(np.abs(gamma - gamma[lattice.strip_mirror])) > 0.05 * np.max(np.abs(gamma))
 
 
 @pytest.mark.parametrize("path", ["batch", "sweep"])
