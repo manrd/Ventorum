@@ -851,7 +851,7 @@ up to `_INFLOW_CIRCULATION_MAX` (1.3). The limit of the second value is
 `_INFLOW_LIFT_LIMIT` (0.15). Past a limit the rating is UNRELIABLE. The
 rating is at most LOW above two thirds of the first limit, and when the
 inflow strips have more than a quarter of the span
-(`ventorum.core.trust.inflow_wake_load`). The rule applies to the vortex
+(`ventorum.core.trust._inflow_wake_load`). The rule applies to the vortex
 lattice, the lifting lines and their viscous coupling, on the CPU and
 the GPU. The limits are code settings. They come from a comparison with
 lattices whose inflow strips shed no wake.

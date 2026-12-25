@@ -20,9 +20,9 @@ from ventorum.core.trust import (
     _INFLOW_EDGE_NOTE,
     _INFLOW_WAKE_PENALTY,
     _evaluate_aerodynamic_trust_case,
+    _inflow_wake_load,
     _later_score,
     _may_have_inflow_edge,
-    inflow_wake_load,
 )
 from ventorum.geometry.lattice import build_lattice
 from ventorum.reference.analytic import circular_wing_cl_alpha
@@ -220,27 +220,27 @@ def test_measure_uses_each_sheet_and_ignores_a_surface_without_load():
     wing = lat.strip_surface == 0
     assert inflow.any() and not inflow[~wing].any()
     smooth = np.where(wing, np.sqrt(np.maximum(0.0, 1.0 - lat.qc_mid[:, 1] ** 2)), 0.1)
-    assert inflow_wake_load(lat, _spanwise(lat, smooth), d) is None
+    assert _inflow_wake_load(lat, _spanwise(lat, smooth), d) is None
     high = np.where(inflow, -0.9, smooth)
-    hit = inflow_wake_load(lat, _spanwise(lat, high), d)
+    hit = _inflow_wake_load(lat, _spanwise(lat, high), d)
     assert hit["surface"] == "Wing" and hit["strips"] == inflow.sum() and hit["rating"] == "UNRELIABLE"
     assert hit["ratio"] == pytest.approx(0.9 / smooth[~inflow].max())
     assert hit["span"] == pytest.approx(lat.width[inflow].sum() / lat.width[wing].sum())
     # Two thirds of the limit give LOW. The limit follows the elliptic loading on a wider inflow edge.
     assert hit["limit"] == 0.75
     middle = np.where(inflow, 0.6 * smooth[~inflow].max(), smooth)
-    assert inflow_wake_load(lat, _spanwise(lat, middle), d)["rating"] == "LOW"
+    assert _inflow_wake_load(lat, _spanwise(lat, middle), d)["rating"] == "LOW"
     wide = freestream_direction(np.radians(4.0), np.radians(35.0))
     edge = _wake_outflow_width(lat.te_left, lat.te_right, wide, lat.normal) < 0.0
     span = lat.width[edge].sum() / lat.width[wing].sum()
-    limit = inflow_wake_load(lat, _spanwise(lat, np.where(edge, 0.9, smooth)), wide)["limit"]
+    limit = _inflow_wake_load(lat, _spanwise(lat, np.where(edge, 0.9, smooth)), wide)["limit"]
     assert limit == pytest.approx(1.8 * np.sqrt(1.0 - (1.0 - 2.0 * span) ** 2)) and limit > 0.75
     # The limits are relative: the unit of the circulation has no effect.
-    assert inflow_wake_load(lat, _spanwise(lat, 1e-6 * high), d) == pytest.approx(hit)
+    assert _inflow_wake_load(lat, _spanwise(lat, 1e-6 * high), d) == pytest.approx(hit)
     # A sheet with a small load gives no message, and a bad value has its own rule.
-    assert inflow_wake_load(lat, _spanwise(lat, np.where(wing, 1e-3 * high, 1.0)), d) is None
-    assert inflow_wake_load(lat, _spanwise(lat, np.where(inflow, np.nan, smooth)), d) is None
-    assert inflow_wake_load(lat, _spanwise(lat, high), np.array([1.0, 0.0, 0.0])) is None
+    assert _inflow_wake_load(lat, _spanwise(lat, np.where(wing, 1e-3 * high, 1.0)), d) is None
+    assert _inflow_wake_load(lat, _spanwise(lat, np.where(inflow, np.nan, smooth)), d) is None
+    assert _inflow_wake_load(lat, _spanwise(lat, high), np.array([1.0, 0.0, 0.0])) is None
 
 
 def test_joined_surfaces_are_one_sheet_and_the_worst_sheet_counts():
@@ -261,7 +261,7 @@ def test_joined_surfaces_are_one_sheet_and_the_worst_sheet_counts():
     assert (inflow & low).any() and (inflow & ~low).any()
     for lower, upper, name in ((0.9, 0.6, "Outer"), (0.6, 0.9, "Top")):
         sheet = low if name == "Outer" else ~low
-        hit = inflow_wake_load(lat, _spanwise(lat, np.where(inflow, np.where(low, lower, upper), 1.0)), d)
+        hit = _inflow_wake_load(lat, _spanwise(lat, np.where(inflow, np.where(low, lower, upper), 1.0)), d)
         assert hit["surface"].startswith(name) and hit["rating"] == "UNRELIABLE" and hit["ratio"] == 0.9
         assert hit["span"] == pytest.approx(lat.width[inflow & sheet].sum() / lat.width[sheet].sum())
 
@@ -273,12 +273,12 @@ def test_limits_of_a_long_inflow_edge(aspect_ratio):
     onset = np.arctan(0.25 * aspect_ratio * 1.02 / 0.98)
     right = lat.qc_mid[:, 1] > 0.0
     # At the onset the edge is parallel to the stream. The round-off of its width is not an inflow.
-    assert inflow_wake_load(lat, _spanwise(lat, np.where(right, 2.0, 1.0)), freestream_direction(0.0, onset)) is None
+    assert _inflow_wake_load(lat, _spanwise(lat, np.where(right, 2.0, 1.0)), freestream_direction(0.0, onset)) is None
     d = freestream_direction(0.0, onset + 1e-3)
     np.testing.assert_array_equal(_wake_outflow_width(lat.te_left, lat.te_right, d, lat.normal) < 0.0, right)
     # The length of the edge alone gives LOW. The circulation has its highest limit here.
     for peak, rating in ((0.5, "LOW"), (1.25, "LOW"), (1.35, "UNRELIABLE")):
-        hit = inflow_wake_load(lat, _spanwise(lat, np.where(right, peak, 1.0)), d)
+        hit = _inflow_wake_load(lat, _spanwise(lat, np.where(right, peak, 1.0)), d)
         assert (hit["rating"], hit["limit"]) == (rating, 1.3)
         assert hit["span"] == pytest.approx(0.5) and hit["lift"] < 0.15
 

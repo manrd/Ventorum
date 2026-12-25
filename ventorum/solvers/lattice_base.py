@@ -55,13 +55,13 @@ from ventorum.core.trust import (
     _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
     _evaluate_aerodynamic_trust_case,
+    _inflow_wake_load,
     _may_have_inflow_edge,
     _wake_core_warning,
     body_rate_note,
     _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
-    inflow_wake_load,
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
@@ -1200,7 +1200,7 @@ class LatticeSolver(BaseSolver):
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
         margin = _section_margin(lattice, condition, ground, wd, ref_point)
-        inflow = inflow_wake_load(lattice, loads.spanwise, wd)
+        inflow = _inflow_wake_load(lattice, loads.spanwise, wd)
         if inflow is not None and inflow["rating"] == "LOW":
             notes.append(_INFLOW_EDGE_NOTE)
         trust_inputs = dict(

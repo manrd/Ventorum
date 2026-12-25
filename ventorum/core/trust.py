@@ -168,7 +168,7 @@ _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 _SHORT_TABLE_PENALTY = 0.35
 
 #: Limits of the rule for a wake over the surface that sheds it
-#: (:func:`inflow_wake_load`). An inflow strip lets the stream in through its
+#: (:func:`_inflow_wake_load`). An inflow strip lets the stream in through its
 #: trailing edge, so its free-stream wake lies over the surface. The flow
 #: equations do not determine the circulation of such strips
 #: (docs/theory/vortex_lattice.md, "Wake outflow in sideslip"). The limit of
@@ -1581,7 +1581,7 @@ _WAKE_FOLD_NOTE = (
 )
 
 #: Trust note of a wake over the surface that sheds it, within the limits of
-#: :func:`inflow_wake_load`. With this note a HIGH or MODERATE rating becomes LOW.
+#: :func:`_inflow_wake_load`. With this note a HIGH or MODERATE rating becomes LOW.
 _INFLOW_EDGE_NOTE = (
     "The stream enters a lifting surface through its trailing edge, and the free-stream wake of these strips "
     "lies over the surface. The strips are a long part of the edge or have a large circulation, so the loads "
@@ -2086,7 +2086,7 @@ def _may_have_inflow_edge(lattice: VortexLattice, direction: np.ndarray) -> bool
     return not known[1][0] * abs(dy) + known[1][1] * abs(dz) < (1.0 - 1e-9) * dx
 
 
-def inflow_wake_load(
+def _inflow_wake_load(
     lattice: VortexLattice, spanwise_list: Sequence[SpanwiseResult], direction: np.ndarray,
 ) -> dict | None:
     """Measure the load of the strips whose trailing edge lets the stream in.
@@ -5515,7 +5515,7 @@ def _evaluate_aerodynamic_trust_case(
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose held tip strips need a correction of 90 deg
     or more, because the polar table is too short. *inflow_wake* is the result of
-    :func:`inflow_wake_load` for a lattice with a wake over one of its surfaces.
+    :func:`_inflow_wake_load` for a lattice with a wake over one of its surfaces.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))

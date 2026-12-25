@@ -212,6 +212,7 @@ from ventorum.core.trust import (
     _SAW_TOOTH_RUN,
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
+    _inflow_wake_load,
     _strip_spike_note,
     _apply_post_stall_branch_trust,
     _cap_ground_flap_trust,
@@ -219,7 +220,6 @@ from ventorum.core.trust import (
     _llt_sweep_notes,
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
-    inflow_wake_load,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -3783,7 +3783,7 @@ def _solve_condition(
                                      "hard_lift": coverage.get("two_lift", 0.0),
                                      "flagged_reads": int(two_flags.sum()),
                                      "note": two_note}
-        inflow = inflow_wake_load(lattice, loads.spanwise, wd)
+        inflow = _inflow_wake_load(lattice, loads.spanwise, wd)
         if inflow is not None and inflow["rating"] == "LOW":
             res_notes.append(_INFLOW_EDGE_NOTE)
         trust_inputs = dict(
