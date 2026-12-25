@@ -500,6 +500,11 @@ the estimated error is above 5 % of the lift. The trust rating is then UNRELIABL
 note gives $C_L$ and $C_L+\Delta C_L$ and says to extend the table. The result
 keeps `converged`, and its loads do not change. The value of 5 % is a code setting.
 
+The linear step has no meaning as a lift coefficient when the lift falls from a
+table end that a strip holds, or when a strip is past a stall: past a peak of its
+lift curve, or past the end of its table and 30 deg from the zero-lift angle. The
+rating is the same, and the note says that the lift with a longer table is not known.
+
 The script `validation/v1_panel_short_table.py` solves rectangular wings with a
 short table and with the complete table of the same section:
 

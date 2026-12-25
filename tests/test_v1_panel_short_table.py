@@ -32,6 +32,11 @@ LARGE_TURN = (5.0, 12, 8.0, (3.0, 20.0), 16)
 #: The inner strips turn by 2.6 deg and the lift is 8.8 % too small.
 INNER_STRIPS = (8.0, 4, 8.0, (-20.0, 6.0), 16)
 COMPLETE = study.section_polar(*study.COMPLETE_DEG)
+#: Points of the NACA 4412 past its maximum lift, from 16 to 20 deg (the 2D solver of Ventorum).
+PAST_STALL_4412 = vt.TabulatedAirfoil(
+    name="4412 past the stall", alpha=np.radians(np.arange(16.0, 20.1, 0.5)),
+    Cl_data=np.array([1.4556, 1.4473, 1.4476, 1.4169, 1.3853, 1.3523, 1.3188, 1.2924, 1.2674]),
+    Cd_data=np.array([0.0675, 0.0754, 0.0821, 0.0941, 0.1068, 0.1200, 0.1335, 0.1465, 0.1591]), Cm_data=np.zeros(9))
 
 
 def _solve(case, table=None):
@@ -48,7 +53,7 @@ def _without_rule(monkeypatch, solve, *args):
 
 
 def _notes(result) -> list[str]:
-    return [note for note in result.details["notes"] if "An estimate that continues the lift curve" in note]
+    return [note for note in result.details["notes"] if "does not contain their angle (largest correction" in note]
 
 
 def _estimated_lift(result) -> float:
@@ -135,7 +140,7 @@ def test_the_note_with_the_lift_replaces_the_note_of_the_correction_limit(monkey
 def test_the_limit_belongs_to_the_estimated_lift(monkeypatch):
     """The rating changes at the limit. The limit is a part of the lift with the longer table."""
     _, estimate = _solve(LARGE_TURN)
-    for factor, rating in ((0.999, "UNRELIABLE"), (1.001, "LOW")):
+    for factor, rating in ((0.9999, "UNRELIABLE"), (1.0001, "LOW")):
         monkeypatch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", factor * estimate)
         assert _solve(LARGE_TURN)[0].totals.trust.rating == rating
 
@@ -239,6 +244,39 @@ def test_the_side_force_of_a_fin_is_not_lift():
     assert not _notes(short)
 
 
+@pytest.mark.parametrize(("shape", "semi_span", "alpha_deg", "mesh", "polar", "right"), [
+    ("0012", 4.0, 8.0, dict(n_panels=8, n_chord=16), study.section_polar(15.0, 22.0), 0.588),
+    ("0012", 4.0, 8.0, dict(n_panels=8, n_chord=16, panel_kutta="pressure"), study.section_polar(15.0, 22.0), 0.591),
+    ("4412", 4.0, 2.0, dict(n_panels=8, n_chord=32), PAST_STALL_4412, 0.509),
+    ("0012", 2.5, 12.0, dict(n_panels=4, n_chord=10), study.section_polar(10.0, 40.0), 0.755),
+], ids=["0012", "0012 pressure Kutta", "4412", "peak inside the table"])
+def test_an_estimate_past_a_stall_gives_no_lift(monkeypatch, shape, semi_span, alpha_deg, mesh, polar, right):
+    """The Newton step shows that the lift is wrong, but it has no meaning as a lift coefficient. The factor stays.
+
+    The first three tables start past the stall. The last one has a second, higher maximum at its end, so the
+    strip past the first one is not past the stall of the table. *right* is the CL of a complete table.
+
+    Regression: the note gave impossible values, for example a change of CL from 1.08 to 79 at 8 deg.
+    """
+    steps = []
+    original = alpha_correction._held_lift_change
+
+    def record(*args):
+        steps.append(original(*args)[0])
+        return original(*args)
+
+    monkeypatch.setattr(alpha_correction, "_held_lift_change", record)
+    wing = vt.LiftingSurface(name="Wing", semi_span=semi_span, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape=shape) for eta in (0.0, 1.0)])
+    result = _panel(wing, _condition(alpha_deg), dict(mesh, spacing="uniform"), polar)
+    assert result.converged and result.totals.CL > 1.2 * right
+    assert not 0.5 < (result.totals.CL + steps[0] / semi_span) / right < 1.5
+    trust = result.totals.trust
+    assert trust.rating == "UNRELIABLE" and trust.factors["short_polar_table"] == 0.35
+    note, = _notes(result)
+    assert "changes CL" not in note and "so the lift with a longer table is not known. The lift and the drag " in note
+
+
 def _affine_state(slopes, ends):
     """Return a state of two strips with linear equations, its polars and the exact lift without the held value.
 
@@ -256,7 +294,7 @@ def _affine_state(slopes, ends):
     x = np.linalg.solve(matrix, held + active * c0 / section - c0)
     lift = c0 + dc @ x
     state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "section_slope": section,
-             "section_zero": np.zeros(2)}
+             "section_zero": np.zeros(2), "m": active}
     angles = np.linspace(ends, ends + 0.4, 9)
     polars = [vt.TabulatedAirfoil(name=str(k), alpha=angles if k == 0 else np.linspace(-0.4, 0.4, 9),
                                   Cl_data=s * (angles if k == 0 else np.linspace(-0.4, 0.4, 9)),
@@ -270,10 +308,26 @@ def test_the_estimate_is_exact_for_linear_polars():
     assert state["alpha_v"][0] < 0.2 and state["alpha_v"][1] > -0.4
     before = {key: value.copy() for key, value in state.items()}
     area = np.array([0.3, 1.7])
-    change = alpha_correction._held_lift_change(state, polars, area)
-    assert change == pytest.approx(area @ (exact - state["cl"]), rel=1e-12) and abs(change) > 0.05
+    change, known = alpha_correction._held_lift_change(state, polars, area)
+    assert change == pytest.approx(area @ (exact - state["cl"]), rel=1e-12) and abs(change) > 0.05 and known is True
     for key, value in before.items():
         np.testing.assert_array_equal(state[key], value)
+
+
+def test_a_peak_below_the_angle_of_a_strip_leaves_the_lift_unknown():
+    """The lift of the second table falls between two points below the angle of its strip, which is inside the table."""
+    state, polars, exact = _affine_state((5.5, 5.2), 0.2)
+    area, delta, CL = np.array([0.3, 1.7]), np.array([0.3, -0.4]), float(np.array([0.3, 1.7]) @ state["cl"])
+
+    def found():
+        return alpha_correction._wrong_held_lift(state, polars, area, delta, CL, 1.0, np.asarray)
+
+    assert found() == {"largest": 0.3, "strips": 1, "of": 2, "CL": (CL, pytest.approx(area @ exact, rel=1e-12))}
+    lift = polars[1].Cl_data.copy()
+    lift[4] = lift[5] + 0.1
+    polars[1] = vt.TabulatedAirfoil(name="dip", alpha=polars[1].alpha, Cl_data=lift, Cd_data=np.full(9, 0.01))
+    assert polars[1].alpha[4] == 0.0 < state["alpha_v"][1]
+    assert found() == {"largest": 0.3, "strips": 1, "of": 2, "CL": None}
 
 
 def test_an_end_past_a_stall_has_no_longer_curve():
@@ -284,9 +338,9 @@ def test_an_end_past_a_stall_has_no_longer_curve():
     falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=0.2 - angles, Cd_data=np.full(9, 0.01))
     state["section_zero"][0] = -0.7
     area = np.ones(2)
-    assert alpha_correction._held_lift_change(state, [falling, polars[1]], area) == 0.0
-    assert alpha_correction._held_lift_change(state, [polars[1], polars[1]], area) == 0.0
-    assert alpha_correction._held_lift_change(state, [vt.LinearAirfoil(), polars[1]], area) == 0.0
+    assert alpha_correction._held_lift_change(state, [falling, polars[1]], area)[0] == 0.0
+    assert alpha_correction._held_lift_change(state, [polars[1], polars[1]], area) == (0.0, True)
+    assert alpha_correction._held_lift_change(state, [vt.LinearAirfoil(), polars[1]], area) == (0.0, True)
 
 
 @pytest.mark.parametrize("sign", [1.0, -1.0])
@@ -301,8 +355,9 @@ def test_a_table_that_starts_past_a_stall_goes_to_zero_lift(sign):
                                   Cd_data=np.full(9, 0.01))
     area = np.array([0.3, 1.7])
     # The line from the first point to zero lift at zero angle is the linear polar of the exact solution.
-    change = alpha_correction._held_lift_change(state, [falling, polars[1]], area)
+    change, known = alpha_correction._held_lift_change(state, [falling, polars[1]], area)
     assert change == pytest.approx(area @ (sign * exact - state["cl"]), rel=1e-12) and abs(change) > 0.05
+    assert known is False
 
 
 def test_a_table_past_the_maximum_lift_is_too_short():
@@ -341,7 +396,7 @@ def test_each_branch_has_its_own_estimate(monkeypatch):
     lift = attached * 6.0 * np.radians(deg) + (1.0 - attached) * 1.05 * np.sin(2.0 * np.radians(deg))
     plate = vt.TabulatedAirfoil(name="plate", alpha=np.radians(deg), Cl_data=lift, Cd_data=np.full(deg.size, 0.01))
     changes = iter((0.0, 10.0, 0.0, 0.0))
-    monkeypatch.setattr(alpha_correction, "_held_lift_change", lambda *args: next(changes))
+    monkeypatch.setattr(alpha_correction, "_held_lift_change", lambda *args: (next(changes), True))
     monkeypatch.setattr(alpha_correction, "polar_stats", lambda *args: {"n_past_stall": 0})
     monkeypatch.setattr(alpha_correction, "_strip_stall_state", lambda polars, alpha_v, m: (np.asarray(m) <= 0.0, np.asarray(m) <= 1e9))
     captured = []
@@ -401,7 +456,8 @@ def test_the_pages_give_the_limit_of_the_code():
     limit = f"{100.0 * alpha_correction._HELD_LIFT_LIMIT:g} %"
     page = (DOCS / "theory" / "trust_score.md").read_text(encoding="utf-8")
     row, = [line for line in page.splitlines() if line.startswith("| `short_polar_table` |")]
-    assert f"above {limit} of the lift" in row
+    texts = {"theory/trust_score": row}
     for name in ("theory/viscous_alpha_correction", "user/solvers"):
-        text = " ".join((DOCS / f"{name}.md").read_text(encoding="utf-8").split())
+        texts[name] = " ".join((DOCS / f"{name}.md").read_text(encoding="utf-8").split())
+    for name, text in texts.items():
         assert f"above {limit} of the lift" in text, name

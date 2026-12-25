@@ -103,20 +103,20 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
     Returns
     -------
     tuple of (SolverResult, float)
-        The result and the lift minus the estimated lift with a longer table, divided by the
-        latter (NaN for a solve that did not converge).
+        The result and the lift coefficient minus its estimate with a longer table, divided by the
+        latter: zero when no strip is outside its table, and NaN for a solve that did not converge.
     """
     wing = vt.LiftingSurface(name="Wing", semi_span=0.5 * ar, sections=[
         vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
     settings = vt.SolverSettings(solver_type="panel3d", n_panels=strips, n_chord=n_chord, spacing="uniform",
                                  panel_backend="numba")
-    estimates = [math.nan]
+    changes = []
     estimate = alpha_correction._held_lift_change
 
     def record(state, polars, lift_area):
-        change = estimate(state, polars, lift_area)
-        estimates.append(-change / (float(lift_area @ state["cl"]) + change))
-        return change
+        found = estimate(state, polars, lift_area)
+        changes.append(found[0])
+        return found
 
     device = gpu.get_device()
     try:
@@ -127,7 +127,11 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
                 wing, vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg)), settings, polar, model="panel3d")
     finally:
         gpu.set_device(device)
-    return result, estimates[-1]
+    if not result.details["outside_table_strips"].any():
+        return result, 0.0
+    # The solve has one half of the wing, with a reference area of ar in m^2 (chord 1 m).
+    estimated = result.totals.CL + 2.0 * changes[0] / ar if changes else math.nan
+    return result, result.totals.CL / estimated - 1.0
 
 
 def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES) -> list[dict]:
