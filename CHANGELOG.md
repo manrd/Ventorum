@@ -1359,6 +1359,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex-lattice coupling with strips past the stall converges in many
+  cases that did not. Past the lift maximum the strip equations have many
+  roots, and the line search of the Newton iteration can stop at a point that
+  is not one of them. A failed solve now restarts from zero correction with a
+  nonmonotone line search and from the stalled and attached starts. For
+  example, a wing of aspect ratio 8 with a flap of 10 deg on 60 % of the span
+  at 8 deg and h/c 0.5 did not converge (residual 2.7e-6) and now converges to
+  the same tolerance. A state that converged before keeps every digit. A
+  restarted result has a note, and the usual post-stall rules rate it.
 - The 3D panel coupling with strips past a short polar table finds the
   solution of many cases that did not converge, in free air and near the
   ground, also with polar tables with a height axis and with one polar of a

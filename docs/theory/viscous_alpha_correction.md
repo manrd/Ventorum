@@ -37,6 +37,7 @@ The default remains `"one_variable"`.
 14. V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau, [A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for Rotor Blades Aerodynamic Simulations](https://doi.org/10.3390/fluids7020081), *Fluids* 7(2), 81, 2022, sections 2.1 and 2.7 (collocation points at three quarters of the panel chord; the modified alpha method).
 15. E. L. Allgower and K. Georg, *Numerical Continuation Methods: An Introduction*, Springer, 1990 (the continuation of the 3D panel coupling past the ends of the polar tables).
 16. L. Qi and J. Sun, "A nonsmooth version of Newton's method", *Mathematical Programming* 58, 1993, pp. 353-367 (full Newton steps for piecewise smooth equations).
+17. L. Grippo, F. Lampariello and S. Lucidi, "A nonmonotone line search technique for Newton's method", *SIAM Journal on Numerical Analysis* 23(4), 1986, pp. 707-716 (the restarts of the vortex-lattice coupling past the stall).
 
 ## Section plane of a strip
 
@@ -979,6 +980,38 @@ unseeded start once for each condition when it is needed and reuses it
 for the other branch of a seeded sweep. One record and one note stay per
 root, also when a hysteresis pair already exists: the branch list has
 each distinct root once and the note gives the full count.
+
+## Vortex-lattice restart past stall
+
+Past the maximum of a lift curve, two section angles have the same lift. The
+strip equations of the vortex lattice then have many roots, which differ in the
+strips that are before and after the maximum. The Newton iteration with its
+line search can stop between them, where the Jacobian is nearly singular and the
+residual norm has a minimum that is not a root. When a vortex-lattice solve does
+not converge and a strip is past a stall, the coupling restarts, in this order:
+
+1. From zero correction with half Newton steps and the nonmonotone line search of
+   Grippo, Lampariello and Lucidi (1986). It accepts a step when
+   $\frac{1}{2}\|\mathbf{r}\|_2^2$ is below the largest of its last ten values
+   less the Armijo term of the primary search.
+2. The same with full Newton steps.
+3. From the stalled and then the attached start of the branch search (see
+   [Post-stall branches and honesty](#post-stall-branches-and-honesty)), as in the
+   3D panel coupling.
+
+Each restart takes at most `max_iter` steps. The first root that the
+[limit of the correction](#limit-of-the-correction) does not refuse is the
+result. Its note names the restart, and `details["recovery_runs"]`,
+`details["recovery_residual_histories"]` and `details["primary_iterations"]`
+record the restarts. A restart result does not start a later angle of a sweep.
+The descending pass of the hysteresis option and the unseeded comparison of a
+seeded start do not restart. When all restarts fail, the result keeps the state
+of the failed solve.
+
+A root in this range can have strips on both sides of the maximum in turn, and
+other roots can exist. The roots depend on the last bits of the linear solves,
+so different devices and precisions can reach different roots. Check the strip
+angles and repeat with a finer mesh.
 
 ## Lifting-line restart past stall
 

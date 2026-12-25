@@ -2381,7 +2381,8 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
     return None, _cpu_dispatch(n, 1, reason, solver.name)
 
 
-def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, resolver, fact, *args) -> SolverResult:
+def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, resolver, fact, *args,
+                                **kwargs) -> SolverResult:
     """Solve one condition (:func:`_solve_condition`), on the CPU after an out-of-memory error of the GPU.
 
     A device memory that is short at its check sends the case to the CPU
@@ -2394,7 +2395,7 @@ def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, re
     """
     count = fact.count
     try:
-        return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args)
+        return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args, **kwargs)
     except (RuntimeError, MemoryError) as exc:
         from ventorum.gpu.pipeline import is_out_of_memory
 
@@ -2407,7 +2408,8 @@ def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, re
     fact.count, fact.device_matrix, fact.device_lu = count, None, None
     gpu_memory.trim()
     reason = gpu_memory.warn_out_of_memory_fallback(error, "The viscous lattice solve")
-    return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args, cpu_reason=reason)
+    return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args, cpu_reason=reason,
+                            **kwargs)
 
 
 def _memory_fallback_note(result, reason) -> None:
@@ -3335,6 +3337,97 @@ def _recover_llt(
     return primary
 
 
+#: Merit values of the last steps that the nonmonotone line search of a vortex-lattice restart compares with
+#: (:func:`_restart_lattice`). A code setting.
+_NONMONOTONE_MEMORY = 10
+
+
+def _stall_seeds(sol: dict, polars: Sequence[Any], use_circ: np.ndarray) -> list[np.ndarray]:
+    """Return the stalled and the attached start of the corrections [rad] from the state *sol*.
+
+    The stalled start puts every strip past its stall extremum. The attached start moves it towards attachment.
+    Both directions reverse at a negative stall. A strip without an interior extremum keeps its correction.
+    """
+    margin = np.radians(STALL_START_MARGIN_DEG)
+    up_shift = np.zeros_like(sol["delta"])
+    down_shift = np.zeros_like(sol["delta"])
+    for i, p in enumerate(polars):
+        a_v = float(sol["alpha_v"][i])
+        negative = a_v < 0.0
+        a_stall = _alpha_cl_extremum(p, bool(use_circ[i]), negative=negative)
+        if a_stall is not None:
+            if negative:
+                up_shift[i] = -max(0.0, a_v - (a_stall - margin))
+                down_shift[i] = -max(0.0, a_stall + margin - a_v)
+            else:
+                up_shift[i] = max(0.0, a_stall + margin - a_v)
+                down_shift[i] = max(0.0, a_v - (a_stall - margin))
+    return [sol["delta"] + up_shift, sol["delta"] - down_shift]
+
+
+def _restart_lattice(primary: dict, newton: Callable, max_iter: int, polars: Sequence[Any], use_circ: np.ndarray,
+                     refused: Callable[[dict], bool]) -> dict:
+    """Restart a failed vortex-lattice coupling with strips past the stall.
+
+    Past the maximum of a lift curve, two section angles have the same lift.
+    The strip equations then have many roots. The Newton iteration can stop
+    between them, where the Jacobian is nearly singular and the residual norm
+    has a minimum that is not a root. The restarts are, in this order: Newton
+    from zero correction with half and with full steps and the nonmonotone line
+    search of L. Grippo, F. Lampariello and S. Lucidi (*A nonmonotone line
+    search technique for Newton's method*, SIAM J. Numer. Anal. 23(4), 1986,
+    pp. 707-716), which accepts a step below the largest of the last merit
+    values; then the stalled and the attached starts of the branch search, as
+    in the 3D panel coupling. A start from zero correction does not depend on
+    the failed iterate, so it comes first. Each restart takes at most *max_iter*
+    steps. The first root that the correction limit does not refuse is the
+    result.
+
+    Parameters
+    ----------
+    primary : dict
+        State of the failed solve.
+    newton : callable
+        ``newton(start, restart_budget, step_scale=..., memory=...)`` of the coupling.
+    max_iter : int
+        Newton steps of one restart.
+    polars : sequence
+        Polar of each solved strip.
+    use_circ : np.ndarray
+        True on a strip that reads the circulation lift of its polar.
+    refused : callable
+        The correction limit of a final state (True refuses it).
+
+    Returns
+    -------
+    dict
+        The state of the restart that converged, or *primary*, with the record of the restarts.
+    """
+    post = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)[0]
+    if not max_iter or not np.any(post):
+        return primary
+    stalled, attached = _stall_seeds(primary, polars, use_circ)
+    zero = np.zeros_like(primary["delta"])
+    nonmonotone = {"memory": _NONMONOTONE_MEMORY}
+    starts = (("half Newton steps", zero, {"step_scale": 0.5, **nonmonotone}), ("full Newton steps", zero, nonmonotone),
+              ("the stalled start", stalled, {}), ("the attached start", attached, {}))
+    histories, steps = [], len(primary["hist"]) - 1
+    result = primary
+    for method, start, options in starts:
+        if np.allclose(start, primary["delta"], atol=1e-9) and not options:
+            continue
+        trial = newton(start, max_iter, **options)
+        histories.append(trial["hist"])
+        steps += len(trial["hist"]) - 1
+        if trial["converged"] and not refused(trial):
+            result = trial
+            result["recovery_method"] = method
+            break
+    result.update(recovery_residual_histories=histories, primary_iterations=len(primary["hist"]) - 1,
+                  total_iterations=steps)
+    return result
+
+
 def _chord_position(
     lattice: VortexLattice, panels: np.ndarray, points: np.ndarray, *, at_control: bool = False
 ) -> np.ndarray:
@@ -3742,6 +3835,7 @@ def _solve_condition(
     fixed_lift: bool = False,
     state: dict | None = None,
     cpu_reason: str | None = None,
+    lattice_restarts: bool = True,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling.
 
@@ -3921,7 +4015,8 @@ def _solve_condition(
             return -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
         return -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
 
-    def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None, *, lift_shift=None):
+    def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None, *, lift_shift=None,
+               step_scale: float = 1.0, memory: int = 1):
         # A turn beyond the principal range cannot represent a signed
         # rotation. In that case keep this solve in the forward half-plane.
         # Scale the two modes together and test the original residuals.
@@ -3940,6 +4035,7 @@ def _solve_condition(
         conv = hist[-1] < tol
         it = 0
         limit = max_iter if restart_budget is None else restart_budget
+        merits = [0.5 * float(r @ r)]  # The nonmonotone line search of a restart reads the last ones.
         while not conv and it < limit:
             it += 1
             f0 = 0.5 * float(r @ r)
@@ -3952,11 +4048,14 @@ def _solve_condition(
             except np.linalg.LinAlgError:
                 step = None
             if step is not None and np.all(np.isfinite(step)):
+                if step_scale != 1.0:
+                    step = step_scale * step
                 lam = 1.0
                 while lam >= 1.0 / 1024.0:
                     trial_delta, limited = bounded(delta + lam * step, forward_only)
                     trial = evaluate(trial_delta, lift_shift)
-                    if 0.5 * float(trial[0] @ trial[0]) <= (1.0 - 1e-4 * lam) * f0:
+                    bound = (1.0 - 1e-4 * lam) * f0 if memory == 1 else max(merits[-memory:]) - 1e-4 * lam * f0
+                    if 0.5 * float(trial[0] @ trial[0]) <= bound:
                         delta, forward_only = trial_delta, limited
                         r, cm_slope, alpha_v, m = trial
                         accepted = True
@@ -3984,6 +4083,7 @@ def _solve_condition(
                         break
             if not accepted:
                 break
+            merits.append(0.5 * float(r @ r))
             hist.append(float(np.max(np.abs(r))))
             conv = hist[-1] < tol
         if trajectory is not None and conv:
@@ -4112,6 +4212,8 @@ def _solve_condition(
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
                                previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
+    elif model == "vlm" and lattice_restarts and not primary["converged"]:
+        primary = _restart_lattice(primary, newton, max_iter, polars, use_circ, refused)
     refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
@@ -4123,25 +4225,7 @@ def _solve_condition(
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     post_stall = primary.get("restart_post", post_stall)
     if primary["converged"] and np.any(post_stall):
-        # The stalled start puts every strip past its stall extremum.
-        # The attached start moves towards attachment. Reverse both
-        # directions at a negative stall.
-        margin = np.radians(STALL_START_MARGIN_DEG)
-        up_shift = np.zeros_like(start)
-        down_shift = np.zeros_like(start)
-        for i, p in enumerate(polars):
-            a_v = float(primary["alpha_v"][i])
-            negative = a_v < 0.0
-            a_stall = _alpha_cl_extremum(p, bool(use_circ[i]), negative=negative)
-            if a_stall is not None:
-                if negative:
-                    up_shift[i] = -max(0.0, a_v - (a_stall - margin))
-                    down_shift[i] = -max(0.0, a_stall + margin - a_v)
-                else:
-                    up_shift[i] = max(0.0, a_stall + margin - a_v)
-                    down_shift[i] = max(0.0, a_v - (a_stall - margin))
-        seeds = [primary["delta"] + up_shift, primary["delta"] - down_shift]
-        for seed in seeds:
+        for seed in _stall_seeds(primary, polars, use_circ):
             if np.allclose(seed, primary["delta"], atol=1e-9):
                 continue
             other = newton(seed)
@@ -4188,8 +4272,9 @@ def _solve_condition(
         if not sol["converged"]:
             res_notes.append(_not_converged_note(sol, max_iter, tol))
         elif "recovery_residual_histories" in sol:
+            coupling = "The lifting line" if model == "llt" else "The vortex lattice"
             res_notes.append(
-                f"The lifting line converged after a post-stall restart with {sol['recovery_method']} "
+                f"{coupling} converged after a post-stall restart with {sol['recovery_method']} "
                 f"in {sol['total_iterations']} iterations across all passes. "
                 "Other branches can exist. Check the strip angles and repeat with a finer mesh."
             )
@@ -4352,12 +4437,11 @@ def _solve_condition(
         if "recovery_residual_histories" in sol:
             histories = sol["recovery_residual_histories"]
             res.details.update(recovery_runs=len(histories), recovery_residual_histories=histories,
-                               primary_iterations=sol["primary_iterations"], rejected_sawtooth=sol["rejected_sawtooth"],
-                               rejected_spikes=sol["rejected_spikes"])
-            for key in ("continuation_iterations", "continuation_CL"):
+                               primary_iterations=sol["primary_iterations"])
+            for key in ("rejected_sawtooth", "rejected_spikes", "continuation_iterations", "continuation_CL"):
                 if key in sol:
                     res.details[key] = sol[key]
-            if sol["converged"]:
+            if sol["converged"] and model == "llt":
                 res.details["recovery_stall_tags"] = full(sol["tags"], dtype=bool)
             elif "primary_residual_history" in sol:
                 res.details["primary_residual_history"] = sol["primary_residual_history"]
@@ -5198,7 +5282,7 @@ def solve_viscous(
                     solver, model_str, aircraft_obj, cond_list[index], sym_settings, resolver,
                     _Factorization(), rp, main_surface, None, int(max_iter), float(tol),
                     float(relaxation), set(), decambering == "two_variable", len(cond_list),
-                    in_ground, None, None, decambering == "fixed_lift",
+                    in_ground, None, None, decambering == "fixed_lift", lattice_restarts=False,
                 )
         sym = seed_cache[index]
         if sym is None or not sym.converged or _seed_asymmetry_measure(sym) > _ASYMMETRIC_ROOT_LIMIT:
@@ -5207,8 +5291,9 @@ def solve_viscous(
 
     def run(order: list[int], start: np.ndarray | None, neighbour=None,
             out: list | None = None, state: dict | None = None, *,
-            seed: bool = False, seed_first: bool = True) -> np.ndarray | None:
+            seed: bool = False, seed_first: bool = True, lattice_restarts: bool = True) -> np.ndarray | None:
         out = results if out is None else out
+        kept = {} if lattice_restarts else {"lattice_restarts": False}  # The down pass only.
         delta = start
         previous = None
         for k_pos, i in enumerate(order):
@@ -5226,7 +5311,7 @@ def solve_viscous(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
-                previous, neighbour, decambering == "fixed_lift", state,
+                previous, neighbour, decambering == "fixed_lift", state, **kept,
             )
             if seed_on:
                 report_seed(res, i)
@@ -5247,21 +5332,25 @@ def solve_viscous(
             # Down branch: every condition again, from the highest angle
             # downward, started from the result at the highest angle.
             order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
+            def starts_a_solve(r):
+                # A lattice root from a restart does not start another solve.
+                return r is not None and r.converged and not (model_str == "vlm" and r.details.get("recovery_runs"))
+
             top_res = results[order_desc[0]]
-            top_converged = top_res is not None and top_res.converged
+            top_converged = starts_a_solve(top_res)
             start_res = top_res
             if not top_converged:
                 start_res = None
                 for i in order_desc:
                     r = results[i]
-                    if r is not None and r.converged:
+                    if starts_a_solve(r):
                         start_res = r
                         break
-            seeded = start_res is not None and start_res.converged
+            seeded = start_res is not None
             down_results: list = [None] * len(cond_list)
             run(order_desc, _independent(start_res) if seeded else None,
                 start_res if seeded else None, out=down_results,
-                seed=seed_on, seed_first=not top_converged)
+                seed=seed_on, seed_first=not top_converged, lattice_restarts=False)
             _attach_hysteresis(results, down_results, "top" if top_converged else "cold")
     finally:
         if fact.device_matrix is not None:
