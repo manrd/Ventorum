@@ -1528,6 +1528,7 @@ def _wake_outflow_width(
 
 def _check_wake_outflow(
     left: np.ndarray, right: np.ndarray, direction: np.ndarray, normal: np.ndarray | None = None,
+    surface: np.ndarray | None = None,
 ) -> None:
     """Report a projected fold to the case setup for its trust notes.
 
@@ -1538,24 +1539,37 @@ def _check_wake_outflow(
     vertical strip has no width in the plan view, so its fold needs the
     normals. None uses the plan view.
     A change of sign of the width need not be a crossing in 3D.
+
+    A fold is such a change where the right end of one strip is the left
+    end of another strip, in any order of the strips. *surface* is the
+    surface index of each strip [-], shape (n,), or None for one surface.
+    Where the ends of three or more strips meet, only two strips of one
+    surface can form a fold.
     """
     edge = right - left
     width = _wake_outflow_width(left, right, direction, normal)
-    if np.all(width > 0.0):
+    inflow = np.flatnonzero(~(width > 0.0))
+    if not inflow.size:
         return
-    # Only consecutive strips share an end point. Repeated chord
-    # rows and separate surfaces do not form a bend at that point.
+    # A fold needs an inflow strip. Take its neighbours at both ends: strip `first` ends where `second` starts.
+    i, j = np.nonzero(np.all(right[inflow, None] == left, axis=2))
+    k, m = np.nonzero(np.all(left[inflow, None] == right, axis=2))
+    first, second = np.concatenate([inflow[i], m]), np.concatenate([j, inflow[k]])
+    turn = (width[first] > 0.0) != (width[second] > 0.0)
+    first, second = first[turn], second[turn]
+    if surface is not None:
+        ends = np.concatenate([left, right])
+        count = np.count_nonzero(np.all(right[first, None] == ends, axis=2), axis=1)
+        one_edge = (surface[first] == surface[second]) | (count == 2)
+        first, second = first[one_edge], second[one_edge]
     # A sharp apex between opposite sweeps is not a rounded edge.
-    turn = np.flatnonzero((width[:-1] > 0.0) != (width[1:] > 0.0))
-    joined = np.all(right[turn] == left[turn + 1], axis=1)
-    u, v = edge[turn], edge[turn + 1]
-    forward = np.sum(u * v, axis=1) > 0.0
+    forward = np.sum(edge[first] * edge[second], axis=1) > 0.0
     # Two straight tangent strips can have opposite widths at round-off.
     # Include the scale of the end points in the subtraction error [m].
     size = np.maximum(np.abs(left), np.abs(right)).sum(axis=1)
     tol = 8 * np.finfo(float).eps * size
-    resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
-    if np.any(joined & forward & resolved):
+    resolved = (abs(width[first]) > tol[first]) | (abs(width[second]) > tol[second])
+    if np.any(forward & resolved):
         raise ValidityError(_WAKE_FOLD_MESSAGE)
 
 

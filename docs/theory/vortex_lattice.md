@@ -880,7 +880,10 @@ comparison.
 
 The CPU and GPU check the physical trailing edge once in each case
 setup. A resolved change from positive to nonpositive width, or the
-reverse, on connected segments of a curved edge gives a trust note.
+reverse, between two strips that share an end of the trailing edge gives
+a trust note. A sharp apex, where the edge turns by 90 deg or more, does
+not. The order of the surfaces has no effect. Where the ends of three or
+more strips meet, only two strips of one surface count.
 The case keeps the note in `details["notes"]`. The solve proceeds with
 the selected wake. The rigid free-stream wake then crosses the planform.
 This is a limit of the model, so the VLM rating is at most MODERATE,

@@ -318,6 +318,36 @@ def test_straight_tangent_edge_has_no_bend():
     _check_wake_outflow(points[:-1], points[1:], np.array([1., 1., 0.]) / np.sqrt(2.))
 
 
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (2, 0, 1)])
+def test_the_fold_note_at_a_joint_does_not_depend_on_the_order(order):
+    """A pointed winglet as its own surface, with a forward-swept trailing edge, in sideslip to each side."""
+    from ventorum.core.trust import _WAKE_FOLD_NOTE
+
+    wing = vt.LiftingSurface("Wing", semi_span=2.0, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    winglet = vt.LiftingSurface("Winglet", semi_span=0.45, dihedral=np.radians(45.0), is_symmetric=False,
+                                position=np.array([0.0, 2.0, 0.0]),
+                                sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.1)])
+    surfaces = [wing, winglet, winglet.mirrored()]
+    aircraft = vt.Aircraft(surfaces=[surfaces[index] for index in order])
+    for beta in (40.0, -40.0):
+        flow = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(beta))
+        result = vt.analyze(aircraft, flow, VLMSettings(n_panels=12, n_chord=4))
+        assert _WAKE_FOLD_NOTE in result.details["notes"]
+
+
+def test_a_junction_of_three_trailing_edges_is_no_fold():
+    """Where a third trailing edge ends, only two strips of one surface can fold [m]."""
+    d = np.array([1.0, 0.0, 0.0])
+    # Strips a and b of surface 0 and strip c of surface 1 meet at the origin. The stream enters through c.
+    left = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [-1.0, 0.1, 0.0]])
+    right = np.array([[0.0, 0.0, 0.0], [1.0, 0.1, 0.0], [0.0, 0.0, 0.0]])
+    _check_wake_outflow(left, right, d, surface=np.array([0, 0, 1]))
+    with pytest.raises(ValidityError):
+        _check_wake_outflow(left, right, d)
+    with pytest.raises(ValidityError):
+        _check_wake_outflow(left[1:], right[1:], d, surface=np.array([0, 1]))
+
+
 def test_ground_image_is_not_a_second_trailing_edge():
     """Check the physical trailing edge when the second half contains images."""
     flow = _flow()

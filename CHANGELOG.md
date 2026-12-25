@@ -1330,6 +1330,12 @@ a minor version can change a public interface.
   without sideslip. A winglet below the wing with a rounded tip then had no note
   and could have the rating HIGH, but MODERATE at 0.01 deg of sideslip. The
   check now runs for each case. The loads do not change.
+- The check for a wake that turns back over the wing compared only strips that
+  follow each other in the lattice. At a joint of two surfaces, for example a
+  wing and a winglet, the note then depended on the order of the surfaces, and a
+  wing with mirrored winglets could get it for one sign of the sideslip only.
+  The check now takes each pair of strips with a common end of the trailing
+  edge. The loads do not change.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever
