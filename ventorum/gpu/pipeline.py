@@ -376,10 +376,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 todo = todo[size:]
                 parts += 1
                 problems = n_errors = 0
-                if continuation and sub[1] is not None and sub[1][-1].converged:
-                    previous = sub[0]["gamma"][-1]
-                else:
-                    previous = None
+                previous = sub[1][-1].next_start(sub[0]["gamma"][-1]) if continuation and sub[1] is not None else None
                 # The device data of this part stay on the GPU: the next check
                 # must read the free memory again.
                 _forget_free_device_memory()
@@ -675,7 +672,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     """
     import torch
 
-    from ventorum.solvers.core import SolveInfo
+    from ventorum.solvers.core import SolveInfo, _LastSolveStart
 
     K = cs.K
     tol = float(settings.tolerance)
@@ -683,14 +680,15 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     handover = max(1, K // 16)
     prep = engine.llt_nonlinear_prepare(dl, md, cs, lattice, Dfs, V, omega=omega, ref_point=ref_point)
     g_start = None
-    if gamma0 is not None and K == 1:
+    # Only the CPU has the last solve: such a start does not go to the GPU.
+    if gamma0 is not None and K == 1 and not isinstance(gamma0, _LastSolveStart):
         up = md["unknown_panels"]
         g_start = engine._f64(np.asarray(gamma0, dtype=float))[up][None, :]
     out = engine.llt_nonlinear(prep, tol, max_it, g_start, handover=handover)
     ok = out["converged"] & ~out["unresolved"]
     unsettled = torch.zeros(K, dtype=torch.bool, device=ok.device)
     before = None
-    if continuation and previous is not None:
+    if continuation and previous is not None and not isinstance(previous, _LastSolveStart):
         before = engine._f64(np.asarray(previous, dtype=float))[md["unknown_panels"]][None, :]
     if continuation and (K > 1 or before is not None):
         for p in range(MAX_CONTINUATION_PASSES + 1):
@@ -759,11 +757,11 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 cpu_cases[int(k)] = records[_REASON_NL_NOT_CONVERGED if not conv_h[k] else _REASON_NL_NOT_SETTLED]
                 g_prev = None
                 if gamma0 is not None and K == 1:
-                    g_prev = np.asarray(gamma0, dtype=float)
-                elif continuation and k > 0 and infos[k - 1].converged:
-                    g_prev = G[k - 1].cpu().numpy()
-                elif continuation and k == 0 and previous is not None:
-                    g_prev = np.asarray(previous, dtype=float)
+                    g_prev = np.asanyarray(gamma0, dtype=float)
+                elif continuation and k > 0:
+                    g_prev = infos[k - 1].next_start(G[k - 1].cpu().numpy())
+                elif continuation and previous is not None:
+                    g_prev = np.asanyarray(previous, dtype=float)
                 ground = grounds[k]
                 case = lattice
                 if model is not None and ground is not None:

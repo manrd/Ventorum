@@ -34,6 +34,8 @@ import numpy as np
 
 from ventorum.aero.loads import group_strips_by_airfoil, stretched_wake_direction
 from ventorum.aero.section_speed import (
+    _onset_speed_relation,
+    _onset_speed_strips,
     image_velocity,
     polar_ground_heights,
     residual_direction,
@@ -70,6 +72,16 @@ from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slop
 from ventorum.utils import memory
 
 
+class _LastSolveStart(np.ndarray):
+    """Hold a start circulation [m^2/s] that only the last solve of the nonlinear lifting line uses.
+
+    The last solve runs when all other solves of a case do not converge
+    (:meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`).
+    In a sweep, the case after it takes the same first starts as after a case
+    without convergence. Only its own last solve starts from this circulation.
+    """
+
+
 @dataclass
 class SolveInfo:
     """Hold the convergence information of a circulation solve.
@@ -94,6 +106,22 @@ class SolveInfo:
     # (n_panels, 3), when the solver has it (lifting line). The loads then
     # use it instead of a second kernel evaluation at the same points.
     v_control: np.ndarray | None = None
+    # Strips (indices of the lattice) that took the chordwise speed of their
+    # onset in the last solve of the nonlinear lifting line (see
+    # _llt_onset_speed_strips). An empty array: the solution is from the last
+    # solve, and all strips have the full section relation. None: the solution
+    # is not from the last solve.
+    onset_speed_strips: np.ndarray | None = None
+
+    def next_start(self, gamma: np.ndarray) -> np.ndarray | None:
+        """Return the start of the next case of a sweep from the solution *gamma* [m^2/s], or None.
+
+        A case without convergence gives no start. A solution of the last
+        solve is a start of the last solve only (:class:`_LastSolveStart`).
+        """
+        if not self.converged:
+            return None
+        return gamma if self.onset_speed_strips is None else np.asarray(gamma).view(_LastSolveStart)
 
 
 _MIRROR_Y = np.array([1.0, -1.0, 1.0])
@@ -951,6 +979,12 @@ class _LLTInfluenceBlocks:
             action(i0, i1, block)
             del block
 
+    def own_velocity(self, i: int) -> np.ndarray:
+        """Return the velocity at strip *i* per unit circulation of the same strip [1/m], shape (3,)."""
+        row = velocity_tensor_unknowns(self.P[i:i + 1], self.sources, self.n, self.targets.rows(i, i + 1))
+        own = row[0, i]
+        return own if self.self_correction is None else own + self.self_correction[i]
+
 
 def _llt_velocity_blocks(
     lattice: VortexLattice,
@@ -1306,6 +1340,119 @@ def check_asymmetric_seed(asymmetric_seed: float) -> float:
     return seed
 
 
+# Largest part of the area of one surface that can take the onset speed in the
+# last solve of the nonlinear lifting line [-]. Above this limit the case has no
+# last solve: the change of the section relation is then too large. This limit
+# is a code setting.
+_ONSET_SPEED_AREA_LIMIT = 0.05
+# Largest number of strip steps of the last solve (_own_circulation).
+_STRIP_STEPS = 20
+
+
+def _llt_onset_speed_strips(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    Vt: np.ndarray | _LLTInfluenceBlocks,
+    g: np.ndarray,
+    ref_point: np.ndarray | None = None,
+    known: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Return the strips that take the onset speed in the last solve of the nonlinear lifting line.
+
+    At a round wing tip, the outer trailing leg of the last strip leaves the
+    wing upstream of the section point of this strip. The leg then passes
+    over the section point at about one quarter of the strip width. The
+    sweep of the bound vortex turns its spanwise velocity into a negative
+    chordwise speed, and the section relation has no solution
+    (:func:`ventorum.aero.section_speed._onset_speed_strips`).
+
+    *g* [m^2/s] is the circulation that gives the induced velocity of the test,
+    shape (n_unknowns,). The first test takes the linear solution, so the strips
+    depend on the case only, and not on the path of the iteration. *known* is
+    the mask of an earlier test. The result holds its strips too.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Mask of the unknowns, shape (n_unknowns,), bool. None when these
+        strips have more than ``_ONSET_SPEED_AREA_LIMIT`` of the area of one
+        surface.
+    """
+    sd = _llt_strip_data(lattice, umap)
+    onset = llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
+    if isinstance(Vt, _LLTInfluenceBlocks):
+        velocity = np.empty((umap.n, 3))
+
+        def contract(i0: int, i1: int, block: np.ndarray) -> None:
+            velocity[i0:i1] = np.einsum("ijk,j->ik", block, g)
+
+        Vt.for_each(contract)
+    else:
+        velocity = np.einsum("ijk,j->ik", Vt, g)
+    mask = _onset_speed_strips(onset + velocity, onset, sd["axis"])
+    if known is not None:
+        mask = mask | known
+    marked = np.zeros(lattice.n_strips, dtype=bool)
+    marked[_unknown_strips(lattice, umap, mask)] = True
+    for surface in lattice.surfaces:
+        area = lattice.area[surface.strips]
+        if np.sum(area[marked[surface.strips]]) > _ONSET_SPEED_AREA_LIMIT * np.sum(area):
+            return None
+    return mask
+
+
+def _unknown_strips(lattice: VortexLattice, umap: UnknownMap, mask: np.ndarray) -> np.ndarray:
+    """Return the strips of the unknowns *mask*, with the mirror strips of a symmetric map, in ascending order."""
+    strips = lattice.panel_strip[umap.unknown_panels][mask]
+    return np.union1d(strips, lattice.strip_mirror[strips]) if umap.symmetric else np.sort(strips)
+
+
+def _own_circulation(g: float, flow, own, chord: float, lift) -> float | None:
+    """Return the solution of the equation of one strip that is nearest to *g*, or None [m^2/s].
+
+    The circulation of the other strips does not change. The equation is
+    ``2 x = c |W_s(x)| Cl(alpha_s(x))``. The normal speed and the chordwise
+    speed are linear in the circulation *x* of the strip. *flow* holds them
+    [m/s] at *g*, and *own* holds their derivatives [1/m]. *lift* gives the
+    section lift coefficient for an array of angles [rad].
+
+    The function samples the equation at section angles between -90 and 90 deg,
+    and then divides the nearest interval with a change of the sign. A jump of
+    the angle over 180 deg also changes the sign, but it is not a solution.
+    """
+    normal_speed, chord_speed = flow
+    if own[0] == 0.0:
+        return None
+
+    def residual(x: np.ndarray) -> np.ndarray:
+        n = normal_speed + own[0] * (x - g)
+        s = chord_speed + own[1] * (x - g)
+        return 2.0 * x - chord * np.hypot(n, s) * lift(np.arctan2(n, s))
+
+    angles = np.radians(np.arange(-89.5, 90.0, 0.5))
+    reach = max(abs(chord_speed), 1.0e-3 * abs(normal_speed))
+    x = np.sort(g + (np.tan(angles) * reach - normal_speed) / own[0])
+    r = residual(x)
+    changes = np.flatnonzero((r[1:] > 0.0) != (r[:-1] > 0.0))
+    for k in changes[np.argsort(np.minimum(np.abs(x[changes] - g), np.abs(x[changes + 1] - g)))]:
+        ends, left = x[k:k + 2], r[k:k + 2]
+        size = np.max(np.abs(left))
+        for _ in range(5):
+            part = np.linspace(ends[0], ends[1], 33)
+            r_part = residual(part)
+            inside = np.flatnonzero((r_part[1:] > 0.0) != (r_part[:-1] > 0.0))
+            if inside.size == 0:
+                break
+            ends, left = part[inside[0]:inside[0] + 2], r_part[inside[0]:inside[0] + 2]
+        # A continuous residual falls with the interval. A jump keeps its size.
+        if np.max(np.abs(left)) <= 1.0e-3 * size:
+            return 0.5 * float(ends[0] + ends[1])
+    return None
+
+
 def solve_llt_nonlinear(
     lattice: VortexLattice,
     condition: FlightCondition,
@@ -1319,6 +1466,7 @@ def solve_llt_nonlinear(
     ref_point: np.ndarray | None = None,
     asymmetric_seed: float = 0.0,
     low_memory: bool = False,
+    _onset_strips: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
     """Solve the nonlinear lifting line with section polars (Newton's method).
 
@@ -1358,6 +1506,16 @@ def solve_llt_nonlinear(
     seed is not a physical asymmetry: it selects a branch when the
     equations have an asymmetric solution. The size of the seed is a code
     setting, not from a source.
+
+    The private *_onset_strips* makes this solve the last solve of a case. It
+    is the mask of :func:`_llt_onset_speed_strips` (None: not the last solve).
+    The strips of the mask take the chordwise speed of their onset
+    (:func:`ventorum.aero.section_speed._onset_speed_relation`). The last solve
+    also has strip steps: when no Newton step and no fixed-point step lowers
+    the residual, the strip with the largest residual takes the solution of its
+    own equation (:func:`_own_circulation`), and Newton's method goes on.
+    Without this step, one strip at the maximum of its lift curve can stop the
+    solve.
 
     Returns
     -------
@@ -1448,6 +1606,26 @@ def solve_llt_nonlinear(
         Vinf_rows = onset
         scale = np.linalg.norm(onset, axis=1) * chord
 
+    chord_onset = None
+    if _onset_strips is not None and _onset_strips.any():
+        s_vec, chord_onset = _onset_speed_relation(_onset_strips, Vinf_rows, sd["chord_dir"], s_vec, np)
+
+    def strip_step(g: np.ndarray, R: np.ndarray, flow, own_velocity) -> np.ndarray | None:
+        """Return *g* with the strip of the largest residual on the solution of its own equation, or None."""
+        i = int(np.argmax(np.abs(R) / scale))
+        own = own_velocity(i)
+        airfoil = next(af for af, idx in groups if i in idx)
+        x = _own_circulation(float(g[i]), (float(flow[0][i]), float(flow[1][i])),
+                             (float(own @ n_vec[i]), float(own @ s_vec[i])), float(chord[i]),
+                             lambda alpha: _cl(airfoil, alpha))
+        if x is None:
+            return None
+        g = g.copy()
+        g[i] = x
+        return g
+
+    strip_steps = 0 if _onset_strips is None else _STRIP_STEPS
+
     if isinstance(Vt, _LLTInfluenceBlocks):
         influence = Vt
         n = umap.n
@@ -1505,7 +1683,8 @@ def solve_llt_nonlinear(
                         W_b = Vinf_rows + np.einsum("ijk,j->ik", block, g_vec)
                     else:
                         W_b = Vinf_rows[i0:i1] + np.einsum("ijk,j->ik", block, g_vec)
-                    flow_b = section_flow(W_b, n_vec[i0:i1], s_vec[i0:i1], np)
+                    flow_b = section_flow(W_b, n_vec[i0:i1], s_vec[i0:i1], np,
+                                          None if chord_onset is None else chord_onset[i0:i1])
                     state = states[t]
                     state[1][i0:i1] = W_b
                     for full, part in zip(state[2], flow_b):
@@ -1606,6 +1785,13 @@ def solve_llt_nonlinear(
                     g = vec
                     R, W, flow, cl, dcl = out
                     accepted = True
+            if not accepted and strip_steps > 0:
+                strip_steps -= 1
+                vec = strip_step(g, R, flow, influence.own_velocity)
+                if vec is not None:
+                    g = vec
+                    R, W, flow, cl, dcl = complete_state(evaluate_blocks([g])[0][0], g)
+                    accepted = True
             if not accepted:
                 # No step lowers the residual. The state did not change, so a new
                 # iteration repeats the same steps: stop (the caller can restart
@@ -1622,6 +1808,8 @@ def solve_llt_nonlinear(
             left = np.flatnonzero(~lattice.strip_is_right)
             alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
         info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
+        if _onset_strips is not None:
+            info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
         if separate_force:
             info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
         else:
@@ -1630,7 +1818,7 @@ def solve_llt_nonlinear(
 
     def evaluate(g: np.ndarray):
         W = Vinf_rows + np.einsum("ijk,j->ik", Vt, g)
-        flow = section_flow(W, n_vec, s_vec, np)
+        flow = section_flow(W, n_vec, s_vec, np, chord_onset)
         cl, dcl = cl_and_slope(flow[3])
         return section_residual(g, chord, flow[2], cl), W, flow, cl, dcl
 
@@ -1689,6 +1877,13 @@ def solve_llt_nonlinear(
                     R, W, flow, cl, dcl = out
                     accepted = True
                     break
+        if not accepted and strip_steps > 0:
+            strip_steps -= 1
+            g_strip = strip_step(g, R, flow, lambda i: Vt[i, i])
+            if g_strip is not None:
+                g = g_strip
+                R, W, flow, cl, dcl = evaluate(g)
+                accepted = True
         if not accepted:
             # No step lowers the residual. The state did not change, so a new
             # iteration repeats the same steps: stop (the caller can restart
@@ -1705,6 +1900,8 @@ def solve_llt_nonlinear(
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
     info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
+    if _onset_strips is not None:
+        info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
     if separate_force:
         info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
     else:

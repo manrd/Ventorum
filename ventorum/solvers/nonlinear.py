@@ -46,7 +46,7 @@ import warnings
 
 import numpy as np
 
-from ventorum.aero.system import GroundPlane, freestream_direction
+from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
@@ -57,7 +57,9 @@ from ventorum.core.trust import (
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
     SolveInfo,
+    _LastSolveStart,
     _linear_llt_from_blocks,
+    _llt_onset_speed_strips,
     _LLTInfluenceBlocks,
     _llt_velocity_blocks,
     _unknown_map,
@@ -69,7 +71,7 @@ from ventorum.solvers.core import (
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
-from ventorum.solvers.lattice_base import as_aircraft
+from ventorum.solvers.lattice_base import _next_start, as_aircraft
 from ventorum.utils.validation import (
     check_alpha_sweep_values,
     checked_conditions,
@@ -96,6 +98,42 @@ HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 
+def _last_solve(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ground: GroundPlane | None,
+    umap: UnknownMap,
+    g_linear: np.ndarray,
+    starts: list[np.ndarray],
+    options: dict,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo] | None:
+    """Return the converged result of the last solve of a case, or None.
+
+    The last solve (:func:`ventorum.solvers.core.solve_llt_nonlinear` with a
+    mask of strips) runs when the other solves do not converge. At a round
+    wing tip, the section relation can have no solution. The strips there
+    take the chordwise speed of their onset
+    (:func:`ventorum.solvers.core._llt_onset_speed_strips`). The linear
+    solution *g_linear* [m^2/s] gives these strips. When the solve does not
+    converge, its last state can add strips, and the solve runs again.
+
+    *starts* are the start circulations of all panels [m^2/s], in order.
+    *options* are the other arguments of the solver.
+    """
+    influence, ref_point = options["Vt"], options["ref_point"]
+    first = _llt_onset_speed_strips(lattice, condition, umap, influence, g_linear[umap.unknown_panels], ref_point)
+    for start in starts:
+        strips = first
+        while strips is not None:
+            result = solve_llt_nonlinear(lattice, condition, ground, gamma0=start, _onset_strips=strips, **options)
+            if result[2].converged:
+                return result
+            more = _llt_onset_speed_strips(lattice, condition, umap, influence, result[0][umap.unknown_panels],
+                                           ref_point, strips)
+            strips = None if more is None or np.array_equal(more, strips) else more
+    return None
+
+
 class NonlinearLLTSolver(_NumericalLLTSolver):
     """Nonlinear lifting line with tabulated (or linear) section polars."""
 
@@ -116,7 +154,14 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
 
         If the solve does not converge, the method starts again from the
         solution of the linear form of the section relation and from scaled
-        values of it. It keeps the result with the smallest finite residual. The influence (*Vt*, a
+        values of it. It keeps the result with the smallest finite residual.
+
+        A last solve follows when no start converges (:func:`_last_solve`). At
+        a round wing tip, the section relation can have no solution: the strips
+        there then take the chordwise speed of their onset.
+        ``info.onset_speed_strips`` holds these strips. The last solve also
+        moves a single strip that stops the iteration. It starts from *gamma0*
+        and then from the linear solution. The influence (*Vt*, a
         velocity tensor or the blockwise influence, built here if None) is
         shared by all starts. With ``settings.nonlinear_low_memory=True`` the
         built influence is blockwise and no full velocity tensor is kept; the
@@ -141,6 +186,9 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'nonlinear' does not support compressibility (mach > 0). Use solver='vlm'.")
         seed = check_asymmetric_seed(getattr(settings, "asymmetric_seed", 0.0))
+        last_start = gamma0
+        if isinstance(gamma0, _LastSolveStart):
+            gamma0 = None
         lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         if seed > 0.0:
@@ -185,6 +233,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     gamma, alpha_eff, info = g2, a2, i2
                 if info.converged:
                     break
+            if not info.converged:
+                last = _last_solve(lattice, condition, ground, umap, g_lin,
+                                   [g_lin] if last_start is None else [last_start, g_lin],
+                                   dict(kw, asymmetric_seed=seed))
+                if last is not None:
+                    gamma, alpha_eff, info = last
         if not info.converged:
             last = info.residual_history[-1] if info.residual_history else float("nan")
             warnings.warn(
@@ -239,7 +293,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=influence,
                                                  ref_point=ref_point)
-                    g_prev = sol[0] if sol[2].converged else None
+                    g_prev = sol[2].next_start(sol[0])
                     out.append(sol)
             else:
                 Vts = remove_polar_images(llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1]),
@@ -248,7 +302,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=Vts[j],
                                                  ref_point=ref_point)
-                    g_prev = sol[0] if sol[2].converged else None
+                    g_prev = sol[2].next_start(sol[0])
                     out.append(sol)
         return out
 
@@ -284,7 +338,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         local = settings.clone()
         local.use_symmetry = False
         local.asymmetric_seed = 0.0
-        base = None if gamma0 is None else np.asarray(gamma0, dtype=float)
+        base = None if gamma0 is None or isinstance(gamma0, _LastSolveStart) else np.asarray(gamma0, dtype=float)
         if base is None:
             base = self._linear_start_full(lattice, condition, local, ref_point, c_ref, ground)
         gamma = np.asarray(base, dtype=float).copy()
@@ -421,7 +475,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                 gamma0=previous if continuation else None, main_surface=main_surface,
             )
             out.append(res)
-            previous = res.details["gamma"] if continuation and res.converged else None
+            previous = _next_start(res) if continuation else None
         return out
 
     def _linear_start_full(
@@ -515,6 +569,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             for k, cond in enumerate(conds):
                 exempt = k == 0 and seed_exempt_first and previous is not None
                 if asymmetric_seed > 0.0 and not exempt:
+                    if isinstance(previous, _LastSolveStart):
+                        previous = None
                     gamma0 = self._seeded_start(lattice, cond, settings, rp, c, previous, asymmetric_seed)
                 else:
                     gamma0 = previous
@@ -526,7 +582,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                         ref_point=rp, main_surface=main, cache=seed_cache,
                     )
                 out.append(res)
-                previous = res.details["gamma"] if res.converged else None
+                previous = _next_start(res)
         return out
 
     def solve_sweep(
@@ -605,11 +661,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
                                     asymmetric_seed=seed, seed_cache=seed_cache)
         top_converged = bool(up[-1].converged)
-        start_vec = up[-1].details["gamma"] if top_converged else None
+        start_vec = _next_start(up[-1])
         if not top_converged:
             for prev_res in reversed(up[:-1]):
                 if prev_res.converged:
-                    start_vec = prev_res.details["gamma"]
+                    start_vec = _next_start(prev_res)
                     break
         if seed > 0.0:
             down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,

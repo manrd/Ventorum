@@ -1186,6 +1186,7 @@ def build_reference(
     local_origin: bool = False,
     layout: dict | None = None,
     section_rows: bool | None = None,
+    onset_strips: np.ndarray | None = None,
 ) -> tuple[TorchReference, dict]:
     """Build the torch reference model and the base input values.
 
@@ -1210,6 +1211,10 @@ def build_reference(
     the lattice has fixed control points, as the inviscid solve does. The
     V1 coupling assembles the raw influence matrix at the fixed control
     points, without these rows, so its gradient passes False.
+
+    *onset_strips* are the strips of ``details["onset_speed_strips"]`` of a
+    nonlinear lifting-line result, or None. The section relation of the
+    model then takes the chordwise speed of the onset on these strips.
     """
     import torch
 
@@ -1290,6 +1295,9 @@ def build_reference(
                      else torch.as_tensor(np.asarray(lattice.leg_next, dtype=bool), device=device)),
         "accum": accum,
         "origin": None,
+        # Unknowns with the onset speed in the section relation (nonlinear lifting line).
+        "onset_strips": (None if onset_strips is None or len(onset_strips) == 0 else
+                         torch.as_tensor(np.isin(strip_of_unknown, onset_strips), device=device)),
     }
     if "body_model" in lattice.geom_cache:
         build["body_model"] = lattice.geom_cache["body_model"]
@@ -1711,7 +1719,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     # the reference copy again from this lattice: it takes the same layout.
     layout = _reference_layout(ac, st, lattice, symmetric)
     model, base = build_reference(ac, condition, st, lattice, axes, device, precision, symmetric,
-                                  layout=layout)
+                                  layout=layout, onset_strips=result.details.get("onset_speed_strips"))
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
     path, backend, backend_note = _resolve(method, device, int(lattice.n_panels), precision)
@@ -2362,7 +2370,8 @@ def float64_check_system(prep: dict, with_terms: bool = False, layout: dict | No
     if layout is None:
         layout = prep.get("reference_layout")
     model, base = build_reference(prep["aircraft"], prep["condition"], prep["settings"], prep["lattice"],
-                                  prep["axes"], prep["device"], "float64", prep["symmetric"], layout=layout)
+                                  prep["axes"], prep["device"], "float64", prep["symmetric"], layout=layout,
+                                  onset_strips=prep["result"].details.get("onset_speed_strips"))
     model.b["rates"] = bool(prep["model"].b.get("rates", False))
     backend = prep["model"].b.get("vjp_backend") or default_backend(prep["device"])
     model.b["vjp_backend"] = None if backend == "torch" else backend
@@ -2661,6 +2670,10 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
         return []
     notes = ["Nonlinear lifting line: the adjoint uses the Newton Jacobian dR/dG of the section "
              "relation at the converged state (Drela 2006, eq. 16, in the section plane of each strip)."]
+    if b.get("onset_strips") is not None:
+        strips = _unknown_strips(b, np.flatnonzero(b["onset_strips"].cpu().numpy()))
+        notes.append(f"Strip(s) {strips} have the chordwise speed of the onset in the section relation. The gradient "
+                     "keeps this set of strips.")
     slope = b.get("_nl_slope")
     if slope is not None:
         dcl = np.asarray(slope.cpu(), dtype=float)

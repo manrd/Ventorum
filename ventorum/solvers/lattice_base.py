@@ -80,6 +80,7 @@ from ventorum.geometry.lattice import (
     fitted_panel_growth,
 )
 from ventorum.solvers.base import BaseSolver
+from ventorum.solvers.core import SolveInfo
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -188,6 +189,29 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
     return (f"{text} The solver takes the lift slope from this polar, and its ground images add the 2D ground effect "
             "a second time, so the lift increment near the ground is too large. Use free-air section polars, or give "
             "the polar table with its height axis to the viscous coupling (solve_viscous).")
+
+
+#: Start of the note of :func:`_onset_speed_note`.
+_ONSET_SPEED_PREFIX = "Section relation of the nonlinear lifting line"
+
+
+def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
+    """Return the note about the strips that took the onset speed in the section relation.
+
+    *strips* are the strips of ``SolveInfo.onset_speed_strips``. See
+    :func:`ventorum.solvers.core._llt_onset_speed_strips`.
+    """
+    share = 100.0 * float(np.sum(lattice.area[strips]) / np.sum(lattice.area))
+    return (f"{_ONSET_SPEED_PREFIX}: {len(strips)} of {lattice.n_strips} strips ({share:.2g} % of the area) took the "
+            "chordwise speed of the onset, without the induced velocity. On these strips, the bound vortex has a large "
+            "sweep, and the local chordwise speed is too low or negative. The full relation has no solution there. "
+            "The load of these strips is less accurate.")
+
+
+def _next_start(result: SolverResult) -> np.ndarray | None:
+    """Return the start of the next case of a sweep from *result*, or None (``SolveInfo.next_start``)."""
+    info = SolveInfo(converged=result.converged, onset_speed_strips=result.details.get("onset_speed_strips"))
+    return info.next_start(result.details["gamma"])
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -1179,6 +1203,9 @@ class LatticeSolver(BaseSolver):
             notes.append(cst["sweep_note"])
         if ground is not None and cst["polar_heights"] is not None:
             notes.append(_ground_polar_note(self.name, cst["polar_heights"]))
+        onset_strips = getattr(info, "onset_speed_strips", None)
+        if onset_strips is not None and len(onset_strips):
+            notes.append(_onset_speed_note(lattice, onset_strips))
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
@@ -1279,10 +1306,12 @@ class LatticeSolver(BaseSolver):
             res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:
             res.details["section_feedback_margin"] = margin
+        if onset_strips is not None:
+            res.details["onset_speed_strips"] = onset_strips
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
-                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX))):
+                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX, _ONSET_SPEED_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
@@ -1534,7 +1563,7 @@ class LatticeSolver(BaseSolver):
                         case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
                                                     previous, main_surface, setup, time.perf_counter(), gpu_reason)
                         results.append(case)
-                        previous = case.details["gamma"] if continuation and case.converged else None
+                        previous = _next_start(case) if continuation else None
                     return results
                 wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
                 # The record names the kernels that ran as one batched Numba call.
@@ -1653,7 +1682,7 @@ class LatticeSolver(BaseSolver):
         for cond, ground, wd in zip(conditions, grounds, wake_dirs):
             sol = self.solve_circulation(lattice, cond, settings, ground, wd,
                                          gamma0=g_prev if continuation else None, ref_point=ref_point)
-            g_prev = sol[0] if sol[2].converged else None
+            g_prev = sol[2].next_start(sol[0])
             out.append(sol)
         return out
 
