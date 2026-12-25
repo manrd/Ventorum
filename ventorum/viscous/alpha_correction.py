@@ -316,7 +316,7 @@ _CORRECTION_LIMIT = 0.5 * np.pi
 #: from a source: with more held strips the table does not describe the surface.
 _SHORT_TABLE_INSIDE = 0.5
 
-#: Largest lift error [-], relative to the lift, that the 3D panel coupling accepts from
+#: Largest lift error [-], relative to the lift, that the coupling accepts from
 #: strips outside their polar table. The rating of a result with a larger estimate
 #: (:func:`_held_lift_change`) is UNRELIABLE. The value is a decision.
 #: ``validation/v1_panel_short_table.py`` shows that the estimate gives the lift
@@ -2494,6 +2494,22 @@ def _polar_lift_table(polar: Any, circulation: bool = False) -> tuple[np.ndarray
     return alpha, cl
 
 
+def _stall_points(cl: np.ndarray) -> tuple[int | None, int | None]:
+    """Return the points of the positive and of the negative stall of a lift table, or None for a side without a stall.
+
+    A stall is the largest or the smallest lift *cl* [-] at an interior point.
+    The negative stall is below the positive one in angle. A table that does
+    not contain both can have them in the other order: the lift past the
+    positive stall can be smaller than at the first point of a table that
+    starts above its zero-lift angle. Then only the point whose lift has the
+    sign of its stall counts.
+    """
+    top, low, last = int(np.argmax(cl)), int(np.argmin(cl)), len(cl) - 1
+    ordered = low < top
+    return (top if 0 < top < last and (ordered or cl[top] > 0.0) else None,
+            low if 0 < low < last and (ordered or cl[low] < 0.0) else None)
+
+
 def _alpha_cl_extremum(polar: Any, circulation: bool = False, *, negative: bool = False) -> float | None:
     """Return the stall angle [rad] of a tabulated polar, or None.
 
@@ -2541,9 +2557,9 @@ def _strip_stall_state(
     """Return the post-stall and the outside-table masks of the strips.
 
     A strip with a section slope ``m <= 0`` is post-stall, except when its
-    angle is outside the table of its polar and the table has no interior
-    Cl maximum (or minimum) that the angle passed. There the zero slope
-    comes from the end values of the table, not from a stall.
+    angle is outside the table of its polar and did not pass a stall of the
+    table (:func:`_stall_points`). There the zero slope comes from the end
+    values of the table, not from a stall.
 
     Parameters
     ----------
@@ -2577,10 +2593,8 @@ def _strip_stall_state(
         if alpha[0] <= a <= alpha[-1]:
             continue
         outside[j] = True
-        k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
-        past_max = 0 < k_max < alpha.size - 1 and a > alpha[k_max]
-        past_min = 0 < k_min < alpha.size - 1 and a < alpha[k_min]
-        past_stall[j] = bool(past_max or past_min)
+        top, low = _stall_points(cl)
+        past_stall[j] = bool((top is not None and a > alpha[top]) or (low is not None and a < alpha[low]))
     post_stall = stalled & (~outside | past_stall)
     return post_stall, outside
 
@@ -3447,7 +3461,8 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
     return True
 
 
-def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray) -> tuple[float, bool]:
+def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray,
+                      circulation: np.ndarray | None = None) -> tuple[float, bool]:
     """Estimate the change of the lift when each polar table contains the angles of its strips.
 
     A strip outside its table holds the end lift of the table. The estimate
@@ -3463,13 +3478,19 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
     Parameters
     ----------
     state : dict
-        A final state of the panel coupling, with the Jacobian ``jac``, the
-        derivatives ``dc`` of the strip lift and the slope ``local_slope``
-        [1/rad] of the 2D curve that gives the section angle of each strip.
+        A final state of a coupling, with the section angle ``alpha_v`` [rad]
+        and the zero-lift angle ``section_zero`` [rad] of each strip, the
+        Jacobian ``jac``, the derivatives ``dc`` of the strip lift and the
+        slope ``local_slope`` [1/rad] of the 2D curve that gives the section
+        angle. In the two-variable mode, ``mode2_shift`` [-] is the change of
+        this angle with the second angle, and the rows and columns of the
+        second mode follow those of the first one.
     polars : sequence
         Polar of each solved strip.
     lift_area : np.ndarray
         Area [m^2] of each solved strip that gives lift.
+    circulation : np.ndarray or None
+        True on a strip that reads the circulation lift of its polar.
 
     Returns
     -------
@@ -3484,8 +3505,9 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
     """
     matrix, rhs = state["jac"].copy(), np.zeros(len(state["jac"]))
     known = True
+    n = len(polars)
     for j, (polar, angle) in enumerate(zip(polars, state["alpha_v"])):
-        table = _polar_lift_table(polar)
+        table = _polar_lift_table(polar, bool(circulation[j]) if circulation is not None else False)
         if table is None or table[0][0] <= angle <= table[0][-1]:
             continue
         # The first or the last interval of the table, with its outer end first.
@@ -3503,19 +3525,27 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
             if state["local_slope"][j] != 0.0:
                 turn += state["dc"][j] / state["local_slope"][j]
             turn[j] += 1.0
+            if "mode2_shift" in state:
+                # The moment curve continues with its own end slope.
+                turn[n + j] += state["mode2_shift"][j]
+                cm = polar.tables()[3]
+                moment_slope = (cm[far] - cm[near]) / (table[0][far] - end)
+                matrix[n + j] -= moment_slope * turn
+                rhs[n + j] = moment_slope * (angle - end)
             matrix[j] -= slope * turn
             rhs[j] = slope * (angle - end)
     if not np.any(rhs):
         return 0.0, known
     try:
-        change = float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs)))
+        change = float(lift_area @ (state["dc"][:n] @ np.linalg.solve(matrix, rhs)))
     except np.linalg.LinAlgError:
         change = math.nan
     return change, known and math.isfinite(change)
 
 
 def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, delta: np.ndarray, CL: float,
-                     per_area: float, full: Callable[[np.ndarray], np.ndarray]) -> dict | None:
+                     per_area: float, full: Callable[[np.ndarray], np.ndarray],
+                     circulation: np.ndarray | None = None) -> dict | None:
     """Return the entry ``short_table`` of a converged state with a wrong lift, or None.
 
     The lift is wrong when strips hold an end value of their polar table and
@@ -3524,7 +3554,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
 
     Parameters
     ----------
-    state, polars, lift_area
+    state, polars, lift_area, circulation
         See :func:`_held_lift_change`. The rule also reads the strip lift
         ``cl`` [-] and the slope ``m`` [1/rad] of the polar on each strip.
     delta : np.ndarray
@@ -3546,10 +3576,10 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
         (:func:`_past_lift_peak`). The linear step then shows that the lift can
         be wrong, but its value has no meaning.
     """
-    held = _strip_stall_state(polars, state["alpha_v"], state["m"])[1]
+    held = _strip_stall_state(polars, state["alpha_v"], state["m"], circulation)[1]
     if not np.any(held):
         return None
-    change, known = _held_lift_change(state, polars, lift_area)
+    change, known = _held_lift_change(state, polars, lift_area, circulation)
     after = CL + per_area * change
     # A change that is not a number is not below the limit.
     if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
@@ -3557,7 +3587,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
     if polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]:
         # Past a stall the estimate has no meaning. The stall rule of the trust score then gives UNRELIABLE.
         return None
-    known = known and not np.any(_past_lift_peak(polars, state["alpha_v"], state["m"], state["section_zero"]))
+    known = known and not np.any(_past_lift_peak(polars, state["alpha_v"], state["m"], state["section_zero"], circulation))
     held = np.asarray(full(held), dtype=bool)
     return {"largest": float(np.max(np.abs(full(delta)[held]))), "strips": int(np.count_nonzero(held)), "of": len(held),
             "CL": (CL, after) if known else None}
@@ -3869,6 +3899,12 @@ def _solve_condition(
             return residual, cm_slope, alpha_v, m
         return residual, None, alpha_v, m
 
+    def jacobian(m: np.ndarray, cm_slope: np.ndarray | None) -> np.ndarray:
+        """Return the derivative of the residual at the polar slopes [1/rad] of the strips."""
+        if two_variable:
+            return -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
+        return -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
+
     def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None, *, lift_shift=None):
         # A turn beyond the principal range cannot represent a signed
         # rotation. In that case keep this solve in the forward half-plane.
@@ -3893,10 +3929,7 @@ def _solve_condition(
             f0 = 0.5 * float(r @ r)
             if trajectory is not None:
                 r, m, tags, _ = trajectory(delta, tags, r, m)
-            if two_variable:
-                J = -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
-            else:
-                J = -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
+            J = jacobian(m, cm_slope)
             accepted = False
             try:
                 step = relaxation * np.linalg.solve(J, -r)
@@ -4036,6 +4069,20 @@ def _solve_condition(
         return _refuse_large_correction(sol, full(size), full(past, dtype=bool), full(outside, dtype=bool),
                                         lattice.width, [s.strips for s in lattice.surfaces])
 
+    def wrong_held_lift(sol: dict, CL: float) -> dict | None:
+        """Return the entry ``short_table`` of a converged state with a wrong lift (see :func:`_wrong_held_lift`)."""
+        alpha_v, m = sol["alpha_v"], sol["m"]
+        state = {
+            "alpha_v": alpha_v, "m": m, "cl": cl0 - D[:n_ind] @ sol["delta"], "section_zero": alpha0_ta, "dc": -D[:n_ind],
+            "local_slope": a_sec, "jac": jacobian(m, moment(alpha_v)[1] if two_variable else None),
+            **({"mode2_shift": mode2_shift} if two_variable else {}),
+        }
+        # The strip lift is on the onset speed of its section relation.
+        speed_ratio = 2.0 / (scale * np.maximum(lattice.chord[strips], 1e-12) * V_inf)
+        lift_area = lattice.width[strips] * lattice.chord[strips] * speed_ratio**2 * _strip_span_axes(lattice, strips)[:, 1]
+        return _wrong_held_lift(state, polars, lift_area, sol["turn"] if two_variable else sol["delta"], CL,
+                                (2.0 if umap.symmetric else 1.0) / S_ref, full, use_circ)
+
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
                                previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
@@ -4097,6 +4144,12 @@ def _solve_condition(
             res_notes.append(branch_note)
         if extended:
             res_notes.append(extension_note(extended))
+        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        sol_post = sol.get("restart_post", sol_post)
+        if sol["converged"] and np.any(sol_outside):
+            wrong = wrong_held_lift(sol, totals.CL)
+            if wrong is not None:
+                sol["short_table"] = wrong
         if "short_table" in sol:
             res_notes.append(_short_table_note(sol["short_table"]))
         if two_variable and (sol["large_turn"] or sol["forward_only"]):
@@ -4125,8 +4178,6 @@ def _solve_condition(
                 f"Non-unique post-stall solution: {len(branches) + 1} converged branches differ in CL by "
                 f"more than {BRANCH_CL_DIFFERENCE:g}; see details['branches']."
             )
-        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
-        sol_post = sol.get("restart_post", sol_post)
         spike_strips: list[int] = []
         # The strip-spike rule applies to the converged primary post-stall root only.
         # Alternative branches and attached flow get no strip-spike warning.
@@ -4782,8 +4833,8 @@ def solve_viscous(
         correction and the number of strips. An attached wing whose tip
         strips read outside a table that is too short keeps ``converged``
         with the rating UNRELIABLE. Its induced drag and its total drag
-        are not usable. A note says to extend the table. In the 3D panel
-        model, strips outside a table can give a wrong lift with a smaller
+        are not usable. A note says to extend the table. Strips outside
+        a table can also give a wrong lift with a smaller
         correction. When the estimated error is above 5 % of the lift and
         above 0.015 in CL, the result has the same rating, and the note
         gives the estimated lift. The drag, the side force and the moments

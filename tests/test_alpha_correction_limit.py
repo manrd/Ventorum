@@ -445,8 +445,11 @@ def test_a_kept_state_is_rated_unreliable(monkeypatch, model):
     assert former.rating in ("MODERATE", "LOW") and "short_polar_table" not in former.factors
     assert trust.rating == "UNRELIABLE" and 0.0 < trust.score < trust_rules.RATING_SCORE_LOW
     assert {name: value for name, value in trust.factors.items() if name != "short_polar_table"} == former.factors
-    # The uncertainty bands follow the score.
-    assert trust.uncertainty_CL > former.uncertainty_CL and trust.uncertainty_CDi > former.uncertainty_CDi
+    # The band of the lift follows the score. A held end value gives the bands of the drag a score of zero in both cases.
+    assert trust.uncertainty_CL > former.uncertainty_CL
+    _, drag, ratio = trust_rules.uncertainty_bands(result.totals.CL, result.totals.CDi, result.totals.CD_total, 0.0)
+    for value in (trust, former):
+        assert (value.uncertainty_CDi, value.uncertainty_LD) == (drag, ratio) and value.drag_rating == "UNRELIABLE"
     # The same state does not get a better score when it is refused.
     monkeypatch.setattr(alpha_correction, "_SHORT_TABLE_INSIDE", 1.0)
     refused = _solve(*case, settings=settings)

@@ -161,7 +161,7 @@ _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 #: Cap penalty [-] of a viscous coupling whose section polar table is too short:
 #: tip strips hold an end value and need a correction of 90 deg or more (see
 #: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`), or the
-#: strips outside the table make the lift of the 3D panel method wrong (see
+#: strips outside the table make the lift wrong (see
 #: :func:`ventorum.viscous.alpha_correction._wrong_held_lift`). These
 #: strips also get the penalty 0.30 of a held end value (``polar_range``). The
 #: score is thus at most 0.35 and the rating is UNRELIABLE (owner rule). The
@@ -5330,8 +5330,7 @@ def _evaluate_aerodynamic_trust_case(
     :func:`ventorum.core._thick_wing.case` for a thick main wing near the
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose polar table is too short: held tip strips
-    need a correction of 90 deg or more, or the held strips make the lift of the
-    3D panel method wrong.
+    need a correction of 90 deg or more, or the held strips make the lift wrong.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5596,6 +5595,13 @@ def _evaluate_aerodynamic_trust_case(
             "the prescribed wake height can make CDi, total drag, L/D and other drag estimates unreliable. "
             "This rule does not affect the lift or moment ratings."
         )
+    if held:
+        warnings.append(
+            "Drag rating UNRELIABLE (strips hold an end value of their polar table). The lift that they hold can change "
+            "CDi, total drag, L/D and other drag estimates much more than the lift of the wing. "
+            "This rule does not affect the lift or moment ratings."
+        )
+    drag_limited = bool(limits) or held
 
     # 5c. Mean-line lattice conditioning (oscillating strip loads on the mean surface)
     strip_jump = (mean_line_jump is not None and _is_finite(mean_line_jump)
@@ -5811,12 +5817,12 @@ def _evaluate_aerodynamic_trust_case(
     lift_effect = 0.0 if thick is None else thick[2]
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits), lift_effect)
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, drag_limited, lift_effect)
 
     return TrustScore(
         score=score,
         rating=rating,
-        _drag_limited=bool(limits),
+        _drag_limited=drag_limited,
         _lift_effect=lift_effect,
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,

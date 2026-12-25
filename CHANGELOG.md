@@ -918,6 +918,22 @@ a minor version can change a public interface.
   see a stall past the end of the table, and it does not check the drag, the side
   force and the moments. The note on the coverage of the section polars (all V1
   couplings) now says so for each result with strips outside their table.
+- The V1 viscous coupling of the vortex lattice and of the lifting line has the
+  same rule for the lift, also with the two-variable mode, with polars that have a
+  circulation lift, and on the GPU. Before, a table that did not contain the angles
+  of the strips could give a wrong lift with the rating MODERATE. For example, a wing
+  of aspect ratio 8 at 10 deg with a table to 6 deg had 23 % too little lift. The
+  rating is now UNRELIABLE, and a note gives the estimated lift coefficient. The
+  loads and `converged` do not change. A time history with section polars does not
+  have this rule.
+- The drag rating (`trust.drag_rating`) of a V1 result with a strip that holds an
+  end value of its polar table is UNRELIABLE, and the bands of `CDi` and L/D use a
+  score of zero. The held lift can change the induced drag much more than the lift: a
+  wing with 3.6 % too much lift has 27 % too much induced drag
+  (`validation/v1_panel_short_table.py`). Before, the drag rating was that of the
+  lift. The rule also acts when the error of the drag is small, because the result
+  does not show the size of this error. A table that contains the angles of all strips
+  gives the drag its usual rating. The overall rating and the loads do not change.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
   reported as not converged. The turn is the largest change of angle on the
@@ -1519,6 +1535,15 @@ a minor version can change a public interface.
   same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
   No other sum of the fixed penalties changes its rating, and the scores do not
   change.
+- The V1 viscous coupling no longer flags a strip as stalled when its angle is below
+  a polar table that starts above the zero-lift angle and loses more lift past the
+  stall than the first point has. The lowest lift of such a table is past the positive
+  stall, but the flag read it as a negative stall. The false flag started a branch
+  search, and its extra solutions lowered the rating: a vortex lattice of aspect ratio
+  5 at 10 deg with a table from 4 deg went from MODERATE to UNRELIABLE. The flag, the
+  branch search and the count of stalled strips of a time history now use a common
+  rule. The main solution does not change. The lift error of such a table has its own
+  rule (see the factor `short_polar_table` above).
 - The bands `uncertainty_CDi` and `uncertainty_LD` of a time history with the
   drag rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also
   use the score of zero after a later penalty. This applies to the 3D panel method

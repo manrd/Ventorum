@@ -265,6 +265,27 @@ The third table has one polar at all heights. It gives the difference of the `CL
 The rows are in the order of the largest correction on a strip outside the table. All wings have uniform strips and 16 chordwise panels per side. The errors compare the result with the complete table from -20 to 20 deg. In these cases, the estimate is within 0.2 % of CL of the error.
 <!-- v1-panel-short-table:end -->
 
+<!-- v1-lattice-short-table:start -->
+| Model | Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| vortex lattice | 8 | 40 | 6 | -20 to 5 | 0.6 | -1.1 | -1.2 | -2 |
+| vortex lattice | 8 | 40 | 8 | -20 to 6 | 1.6 | -7.6 | -7.7 | -12 |
+| vortex lattice | 8 | 40 | 10 | -20 to 6 | 3.7 | -22.7 | -23.3 | -35 |
+| vortex lattice | 16 | 24 | 4 | 3 to 20 | 5.8 | +3.6 | +3.6 | +27 |
+| vortex lattice | 5 | 12 | 4 | 3 to 20 | 10.9 | +17.4 | +17.5 | +76 |
+| vortex lattice | 8 | 40 | 8 | 4 to 20 | 29.3 | +3.4 | +3.4 | +20 |
+| vortex lattice | 8 | 40 | 6 | 5 to 20 | 42.8 | +14.0 | +14.2 | +97 |
+| lifting line | 8 | 40 | 6 | -20 to 5 | 0.6 | -1.0 | -1.0 | -2 |
+| lifting line | 8 | 40 | 8 | -20 to 6 | 1.6 | -7.4 | -7.5 | -12 |
+| lifting line | 8 | 40 | 10 | -20 to 6 | 3.7 | -22.4 | -23.1 | -34 |
+| lifting line | 16 | 24 | 4 | 3 to 20 | 5.9 | +3.7 | +3.7 | +27 |
+| lifting line | 5 | 12 | 4 | 3 to 20 | 11.1 | +18.1 | +18.2 | +79 |
+| lifting line | 8 | 40 | 8 | 4 to 20 | 29.8 | +3.5 | +3.5 | +21 |
+| lifting line | 8 | 40 | 6 | 5 to 20 | 43.2 | +14.4 | +14.7 | +99 |
+
+The wings and the polar are the same. The vortex lattice has 4 chordwise panels. The estimate is within 0.7 % of CL of the error.
+<!-- v1-lattice-short-table:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
