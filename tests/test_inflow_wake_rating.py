@@ -6,7 +6,7 @@ the circulation of these strips, so the loads can be wrong by any amount.
 """
 
 import warnings
-from dataclasses import replace
+from copy import copy
 from types import SimpleNamespace
 
 import numpy as np
@@ -125,11 +125,18 @@ def test_fast_bound_never_hides_an_inflow_edge():
     lat = build_lattice(aircraft["wing"], settings, n_chord=2)
     assert not any(_may_have_inflow_edge(lat, freestream_direction(a, b)) for a in (-0.2, 0.25) for b in (-0.2, 0.0, 0.2))
     assert _may_have_inflow_edge(lat, np.array([-1.0, 0.0, 0.0]))
-    # A copy with other edges keeps the cache of the old lattice, but not its bound.
+    # The bound is no item of the cache. A stored history keeps the items.
     d = freestream_direction(0.05, 0.2)
-    turned = replace(lat, te_left=lat.te_right, te_right=lat.te_left)
-    assert "te_outflow_slopes" in turned.geom_cache and _may_have_inflow_edge(turned, d)
+    assert not _may_have_inflow_edge(lat, d) and "te_outflow_slopes" not in lat.geom_cache
+    # A copy with other edges keeps the cache of the old lattice, but not its bound.
+    turned = copy(lat)
+    turned.te_left, turned.te_right = lat.te_right, lat.te_left
+    assert turned.geom_cache is lat.geom_cache and _may_have_inflow_edge(turned, d)
     assert not _may_have_inflow_edge(lat, d)
+    # A plain dict has no side-car attributes. The bound is then computed in each call.
+    plain = copy(lat)
+    plain.geom_cache = dict(lat.geom_cache)
+    assert not _may_have_inflow_edge(plain, d)
 
 
 @pytest.mark.parametrize("make, alpha, beta, n", [

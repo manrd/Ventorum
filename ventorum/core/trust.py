@@ -2058,7 +2058,8 @@ def _may_have_inflow_edge(lattice: VortexLattice, direction: np.ndarray) -> bool
     outward vector of the trailing edge of a strip in its own surface [m]. The
     width ``d . v`` of its wake (:func:`ventorum.aero.vortex._wake_outflow_width`)
     is positive on each strip when ``dx > max|vy / vx| |dy| + max|vz / vx| |dz|``.
-    The two slopes [-] depend only on the lattice (``lattice.geom_cache``).
+    The two slopes [-] depend only on the lattice. They are a side-car
+    attribute of ``lattice.geom_cache``.
 
     Parameters
     ----------
@@ -2073,14 +2074,18 @@ def _may_have_inflow_edge(lattice: VortexLattice, direction: np.ndarray) -> bool
         False when no strip has an inflow edge. After True, measure the widths.
     """
     edges = lattice.te_left, lattice.te_right, lattice.normal
-    known = lattice.geom_cache.get("te_outflow_slopes")
+    # Keep the slopes out of stored histories: a history keeps the lattice and the items of its cache.
+    cache = lattice.geom_cache
+    known = getattr(cache, "_te_outflow_slopes", None)
     # A copy of the lattice can have new arrays and the old cache.
     if known is None or any(old is not new for old, new in zip(known[0], edges, strict=True)):
         out = np.cross(edges[1] - edges[0], edges[2])
         slopes = (math.inf, math.inf)
         if np.all(out[:, 0] > 0.0):
             slopes = tuple((np.abs(out[:, 1:]) / out[:, :1]).max(axis=0).tolist())
-        known = lattice.geom_cache["te_outflow_slopes"] = edges, slopes
+        known = edges, slopes
+        if hasattr(cache, "__dict__"):
+            cache._te_outflow_slopes = known
     dx, dy, dz = direction.tolist()
     # The factor covers the round-off of a width. Infinity times 0 is not a number, and the result is then True.
     return not known[1][0] * abs(dy) + known[1][1] * abs(dz) < (1.0 - 1e-9) * dx
