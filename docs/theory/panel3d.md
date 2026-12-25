@@ -618,30 +618,69 @@ stays as the body pressure force check: a closed body without a wake has
 no pressure force in steady potential flow (d'Alembert's result). The
 check measures the force on q times the largest body section area, not on
 the reference area of the coefficients, so the check does not depend on
-`S_ref`. Above a warning level and a strong level it gives the factor
-`mesh_resolution` with a body-specific warning and the advice to refine
-the body mesh. `validation/panel3d_body_mesh.py --force-table` measures
-the force of pointed bodies alone (three spheroids, and a double cone, a
-cone-cylinder-cone hull and a pointed body with elliptic sections, each
-at three section sizes) from the minimum counts to 40 x 40 at alpha 0, 4
-and 8 deg. The spheroids and the fore-aft symmetric double cone have no
-force; the corner force of the other linear bodies (slope discontinuities
-at their inner stations) changes sign with the mesh and is largest on
-the thickest body. The warning level is above the largest measured force,
-so the measured bodies get no penalty at the measured counts, and the
-graded body mesh rule rates their mesh. Another count, or a body with a
-steeper nose or tail cone, can give a corner force above a level. The
-check then lowers the rating of a correct solution, and the rating can
-change between two similar meshes.
-The strong level is the warning level times the ratio of the two levels of
-the lifting-surface drag rule. The script derives and checks both levels
-(see the numbers of the body rules below). A body with a blunt end keeps
-its blunt end rule. The
+`S_ref`. A force above the level of the body profile gives the factor
+`mesh_resolution`, a warning and the advice to refine the body mesh. The
+section [Pressure force of a body alone](#pressure-force-of-a-body-alone)
+gives the reasons, the levels and the limits of this check. A body with a
+blunt end keeps its blunt end rule. The
 rating comes from the body rules: the body mesh resolution factor
 `body_resolution`, the pressure force check, the blunt end factor
 `body_blunt_end`, the body incidence rule and the panel validity rules
 `mesh_adequacy`. A body alone at any wing setting that does not change its
 body mesh keeps the same rating and notes.
+
+### Pressure force of a body alone
+
+The exact pressure drag of a closed body without a wake is zero, in free air
+and above a ground plane that is parallel to the stream. So each drag of the
+panel solve is an error. The size of the drag that shows a wrong solution
+depends on the profile of the body.
+
+* Spheroid. The mesh is the same at the nose and at the tail, so a correct
+  solution has no force in free air (to round-off). Near the ground or near a
+  second body the flow is not the same at the two ends, and a correct solution
+  has a small force. The level is the largest force measured near the ground,
+  rounded up. A larger force shows a wrong solution.
+* Linear body (straight lines between the stations). The body has a corner at
+  each station where the slope changes. At a convex corner with the turn
+  $\delta$ [rad] the exact speed grows like $d^{-\delta/(\pi+\delta)}$ with the
+  distance $d$ to the corner. The panels resolve this suction only slowly, so
+  a correct solution has a corner force. The force changes its sign with the
+  mesh and is larger at a larger turn. The level of the penalty is the largest
+  force of a mesh with a Munk moment error below 5 %, rounded up. A smaller
+  force above the note level gives a note without a penalty: the solution can
+  be correct, but most measured meshes with such a force had a larger moment
+  error. Compare the moment with that of a finer body mesh.
+
+Several bodies get the levels of a linear body when one of them is linear.
+`validation/panel3d_body_mesh.py --force-table` measures the forces and checks
+the levels. The Munk moment of the round linear bodies has an independent
+reference, the boundary solution of `validation/open_end.py`:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-force-levels:start -->
+:end-before: <!-- body-force-levels:end -->
+:::
+
+The check has two limits. An error that is the same at the nose and at the tail
+of a symmetric body changes the moment without a force, so the check cannot see
+it. For example, a wrong scale of all sources gives such an error. And on a
+linear body the penalty sees gross errors only: most meshes with a large moment
+error are below its level. The graded body mesh rule (`body_resolution`) rates
+the mesh of these bodies.
+
+The check does not act with body rates. In a steady turn the momentum of the
+fluid about the body turns too, and its change is a real force on the body
+(Lamb 1932, chapter VI). With the angular velocity $q$ [rad/s], the drag of a
+closed body of revolution is $\rho V q\,(k_2-k_1)\,\mathcal V\sin\alpha\cos\alpha$
+[N], with the volume $\mathcal V$ [m$^3$] and the factors of
+[Slender bodies](bodies.md). A ground plane that is not parallel to the stream
+is another case with a real force. The force is normal to the plane, so it has
+a part along the stream. The check then reads the part of the force along the
+plane, which is zero in the exact flow. `tests/test_panel3d_bodies.py` checks
+the panel solve of a spheroid in both cases.
+
+### Owner rules of a body
 
 Three owner rules act on results with bodies (a body alone or a wing with
 bodies; a body with a blunt end is solved alone only):

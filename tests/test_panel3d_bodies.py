@@ -31,6 +31,7 @@ from ventorum.core.datatypes import (
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.core.trust import (
     _PANEL3D_BODY_FORCE_LEVELS,
+    _PANEL3D_BODY_FORCE_NOTE_LEVEL,
     PANEL3D_BODY_PANEL_CAP,
     PANEL3D_DRAG_ABSOLUTE_FLOOR,
     panel3d_mesh_checks,
@@ -509,18 +510,61 @@ def test_body_trust_constants_match_the_measurements():
     assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
 
 
+@pytest.mark.parametrize(("x", "diameter", "added_mass"), [
+    ([-2.5, 0.0, 3.0, 5.8], [0.0, 0.8, 0.8, 0.0], 2.2048798),
+    ([0.0, 0.5, 7.5, 10.0], [0.0, 1.0, 1.0, 0.0], 5.6362379),
+    ([0.0, 3.0, 6.0], [0.0, 1.0, 0.0], 1.3045524),
+])
+def test_the_reference_moment_of_the_force_level_script(x, diameter, added_mass):
+    """The boundary solution with source rings agrees with a second method on bodies with corners.
+
+    *added_mass* [m^3] is the cross value minus the axial value, divided by
+    the density. It comes from a separate program with another equation:
+    Green's formula for the potential on the generator, with Gauss panels that
+    are graded toward each corner (converged to seven digits).
+    """
+    from validation import panel3d_body_mesh as script
+
+    body = SlenderBody(name="Corner", x=x, width=diameter, height=diameter)
+    scale = math.sin(2.0 * math.radians(script.ALPHA_DEG)) / (math.pi / 4.0 * max(diameter) ** 2 * body.length)
+    assert script._corner_moment(body) == pytest.approx(added_mass * scale, rel=1e-3)
+
+
+def test_force_level_script_derives_the_levels_from_the_rows():
+    """The level of a linear body comes from the meshes with a small moment error only. Each level is rounded up."""
+    from validation import panel3d_body_mesh as script
+
+    few = [{"force": 0.021}, {"force": -0.0654}]
+    corners = [{"error": -0.049, "force": -0.31}, {"error": 0.012, "force": 0.08}, {"error": -0.051, "force": 0.55},
+               {"error": 0.2, "force": -0.02}]
+    ground = [{"force": -0.0096}, {"force": 0.004}]
+    assert script.derive_force_levels(few, corners, ground) == {"note": 0.07, "linear": 0.4, "spheroid": 0.01}
+    # A force of exactly a multiple of the step is not rounded up.
+    assert script.derive_force_levels([{"force": 0.07}], [{"error": 0.0, "force": 0.4}], ground)["linear"] == 0.4
+    assert script.count_force_levels(corners) == {
+        "right": 2, "right_above_note": 2, "right_above_level": 0, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
+
+
 @pytest.mark.slow
 def test_body_force_levels_match_the_measurement():
-    """The levels of the body pressure force check match the measured corner force of pointed bodies."""
-    from validation import panel3d_body_mesh
+    """The levels of the pressure force check follow from the measured forces of right and of wrong solutions."""
+    from validation import panel3d_body_mesh as script
 
-    from ventorum.core import trust
-
-    rows = panel3d_body_mesh.measure_force_table()
-    assert {row["profile"] for row in rows} == {"linear", "spheroid"}
-    assert panel3d_body_mesh.derive_force_levels(rows) == tuple(trust._PANEL3D_BODY_FORCE_LEVELS)
-    # Every measured pointed body, at every count and incidence, is below the warning level.
-    assert max(abs(row["force"]) for row in rows) < trust._PANEL3D_BODY_FORCE_LEVELS[0]
+    few = script.measure_force_table()
+    assert {row["profile"] for row in few} == {"linear", "spheroid"}
+    corners, ground, wrong = script.measure_corner_table(), script.measure_smooth_ground(), script.measure_wrong_sources()
+    levels = script.derive_force_levels(few, corners, ground)
+    assert levels == {"note": _PANEL3D_BODY_FORCE_NOTE_LEVEL, **_PANEL3D_BODY_FORCE_LEVELS}
+    # A spheroid without the ground has no force on any mesh.
+    assert max(abs(row["force"]) for row in few if row["profile"] == "spheroid") < 1e-12
+    # A wrong solution of a spheroid is above its level when 5 % of the moment is wrong, up to a fineness of 8.
+    assert min(row["force"] for row in wrong if row["fineness"] <= 8.0) > levels["spheroid"]
+    # The counts that the manual gives: no right mesh is above the level of a linear body, and most
+    # meshes with the note have a moment error of 5 % or more, as the note says.
+    counts = script.count_force_levels(corners)
+    assert counts["right"] > 100 and counts["wrong"] > 50
+    assert counts["right_above_level"] == 0 < counts["wrong_above_level"]
+    assert counts["wrong_above_note"] > counts["right_above_note"]
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -1390,6 +1434,11 @@ def test_body_in_ground_effect_is_at_most_moderate_with_the_measured_ground_note
     assert _body_ground_notes(wing.totals.trust) == []
 
 
+def _force_messages(messages) -> list[str]:
+    """Return the warnings and the notes of the pressure force check of a body alone."""
+    return [msg for msg in messages if msg.startswith("Body pressure force")]
+
+
 def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
     """A blunt-base body alone fails the closed-body pressure force check and is not HIGH."""
     blunt = SlenderBody(
@@ -1403,14 +1452,13 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
         ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"),
     )
     trust = result.totals.trust
-    assert abs(result.totals.CDi_nearfield) > PANEL3D_DRAG_ABSOLUTE_FLOOR
-    assert trust.factors["mesh_resolution"] == pytest.approx(0.40)
+    assert _PANEL3D_BODY_FORCE_NOTE_LEVEL < abs(result.totals.CDi_nearfield) < _PANEL3D_BODY_FORCE_LEVELS["linear"]
+    # The rule of the blunt end sets the penalty. The force gives a note.
+    assert trust.factors["body_blunt_end"] == pytest.approx(0.40)
     assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
     assert trust.score <= 0.60 + 1e-12
     assert trust.rating in ("LOW", "UNRELIABLE")
-    body_checks = [
-        msg for msg in trust.warnings if msg.startswith("Body pressure force check")
-    ]
+    body_checks = _force_messages(trust.warnings)
     assert len(body_checks) == 1
     assert "closed body without a wake has no pressure force in steady potential flow" in body_checks[0]
     assert "d'Alembert" in body_checks[0]
@@ -1432,32 +1480,184 @@ def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
     assert any("Increase n_chord" in msg for msg in wing_advice)
 
 
+def _force_check(force: float, profiles=("linear",), s_ref: float = 0.5, area: float = 0.5):
+    """Return the penalty, the messages and the advice for a force [-] on q times the largest section area.
+
+    The bodies have the *profiles* and the largest section *area* [m^2]. The
+    coefficient is on the reference area *s_ref* [m^2].
+    """
+    entries = [{"name": f"Body {k}", "n_rings": 32, "n_circ": 32, "largest_section_area": area, "profile": profile}
+               for k, profile in enumerate(profiles)]
+    penalties, messages, advice = panel3d_mesh_checks(
+        {"body_only": True, "S_ref": s_ref, "body_meshes": entries}, 0.0, force * area / s_ref, None, error_model=True)
+    return penalties["mesh_resolution"], _force_messages(messages), advice
+
+
+def test_body_pressure_force_check_has_one_level_for_each_profile():
+    """A linear body gets a note from 0.07 and a penalty from its level. A spheroid has a much smaller level.
+
+    A correct solution of a spheroid has no force, but the corners of a
+    linear body give one. Regression: both profiles had the levels 0.07 and
+    0.21, so a wrong solution of a spheroid passed, and a steep nose gave LOW.
+    """
+    note, linear, smooth = _PANEL3D_BODY_FORCE_NOTE_LEVEL, _PANEL3D_BODY_FORCE_LEVELS["linear"], _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+    assert 0.0 < smooth < note < linear
+    for sign in (1.0, -1.0):
+        assert _force_check(sign * 0.99 * note) == (0.0, [], [])
+        for force in (1.01 * note, 0.99 * linear):
+            penalty, messages, advice = _force_check(sign * force)
+            assert penalty == 0.0 and len(messages) == 1
+            assert messages[0].startswith("Body pressure force note") and "does not lower the rating" in messages[0]
+            assert f"{force:.4f}" in messages[0]
+            assert len(advice) == 1 and "panel_body_n_rings" in advice[0]
+        penalty, messages, _ = _force_check(sign * 1.01 * linear)
+        assert penalty == pytest.approx(0.40) and len(messages) == 1
+        assert messages[0].startswith("Body pressure force check")
+        assert _force_check(sign * 0.99 * smooth, ["spheroid"]) == (0.0, [], [])
+        penalty, messages, advice = _force_check(sign * 1.01 * smooth, ["spheroid"])
+        assert penalty == pytest.approx(0.40) and len(messages) == 1
+        assert messages[0].startswith("Body pressure force check") and "wrong solution" in messages[0]
+        assert "panel_backend" in " ".join(advice)
+    # With several bodies the force can come from the corners of one of them.
+    assert _force_check(0.99 * note, ["spheroid", "linear"])[0] == 0.0
+    assert _force_check(1.01 * smooth, ["spheroid", "spheroid"])[0] == pytest.approx(0.40)
+
+
 def test_body_pressure_force_check_uses_q_times_the_largest_section_area():
     """The pressure force check of a body alone measures the force on q times the largest body section area.
 
-    The same force gives the same level at any reference area of the
+    The same force gives the same result at any reference area of the
     coefficients: a coefficient on the user's S_ref is scaled to the
     largest section area before the comparison with the levels.
     """
-    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
+    for profile in ("linear", "spheroid"):
+        for force in (0.005, 0.02, 0.09, 0.5):
+            first = _force_check(force, [profile])
+            for s_ref in (2.0, 8.0, 20.0):
+                assert _force_check(force, [profile], s_ref) == first
+            for text in first[1]:
+                assert "q times the largest body section area" in text and "--force-table" in text
 
-    warn, strong = _PANEL3D_BODY_FORCE_LEVELS
-    assert 0.0 < warn < strong
-    area = 0.5
 
-    def check(force, s_ref):
-        stats = {"body_only": True, "S_ref": s_ref,
-                 "body_meshes": [{"name": "Hull", "n_rings": 24, "n_circ": 24, "largest_section_area": area}]}
-        penalties, warnings_list, _ = panel3d_mesh_checks(stats, 0.0, force * area / s_ref, None, error_model=True)
-        return penalties["mesh_resolution"], [msg for msg in warnings_list if msg.startswith("Body pressure force")]
+@pytest.mark.parametrize("part", ["rear", "front"])
+def test_a_wrong_solution_of_a_spheroid_is_low_or_below(monkeypatch, part):
+    """Wrong sources on one half of a spheroid change its moment by 13 %, and the pressure force shows it.
 
-    for s_ref in (0.5, 2.0, 8.0, 20.0):
-        assert check(0.9 * warn, s_ref) == (0.0, [])
-        penalty, warned = check(0.5 * (warn + strong), s_ref)
-        assert penalty == pytest.approx(0.20) and len(warned) == 1
-        assert "q times the largest body section area" in warned[0] and "--force-table" in warned[0]
-        penalty, warned = check(1.1 * strong, s_ref)
-        assert penalty == pytest.approx(0.40) and len(warned) == 1
+    Regression: the force of 0.03 was below the level of 0.07, and the
+    result was HIGH.
+    """
+    from ventorum.panel3d.solver import PanelSolver
+
+    ac = _body_aircraft(_body(x=[0.0, 3.75, 7.5]))
+    settings = SolverSettings(solver_type="panel3d", panel_cache=False)
+    right = vt.analyze(ac, condition=_condition(), settings=settings).totals
+    assert right.trust.rating == "HIGH" and abs(right.CDi_nearfield) < 1e-12
+    onsets = PanelSolver._unit_onsets
+
+    def wrong(self, ref_point):
+        velocity, sources = onsets(self, ref_point)
+        rear = self.centroids[:, 0] > 3.75
+        return velocity, np.where((rear if part == "rear" else ~rear)[:, None], 0.5 * sources, sources)
+
+    monkeypatch.setattr(PanelSolver, "_unit_onsets", wrong)
+    result = vt.analyze(ac, condition=_condition(), settings=settings).totals
+    assert result.Cm / right.Cm - 1.0 == pytest.approx(-0.13, abs=0.01)
+    assert abs(result.CDi_nearfield) == pytest.approx(0.03, abs=0.003)
+    assert result.trust.factors["mesh_resolution"] == pytest.approx(0.40)
+    assert result.trust.rating == "LOW"
+    assert len(_force_messages(result.trust.warnings)) == 1
+
+
+@pytest.mark.parametrize("nose", [0.5, 0.8])
+def test_a_steep_nose_keeps_the_rating_of_its_mesh(nose):
+    """The corner force of a correct solution does not lower the rating, and the rating does not flip with the mesh.
+
+    A cylinder of 10 diameters has a nose cone of 45 deg or 32 deg half
+    angle. The force changes with the counts and passes 0.07 on some meshes.
+    Regression: these meshes were LOW or UNRELIABLE, between MODERATE meshes.
+    """
+    body = SlenderBody(name="Steep", x=[0.0, nose, 7.5, 10.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0])
+    forces, scores = [], []
+    for count in (20, 22, 24, 26, 28, 30):
+        settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=count, panel_body_n_circ=count)
+        totals = vt.analyze(_body_aircraft(body), condition=_condition(), settings=settings).totals
+        forces.append(abs(totals.CDi_nearfield))
+        scores.append(totals.trust.score)
+        assert totals.trust.factors["mesh_resolution"] == 0.0
+        assert len(_force_messages(totals.trust.warnings)) == int(forces[-1] > _PANEL3D_BODY_FORCE_NOTE_LEVEL)
+    assert max(forces) > _PANEL3D_BODY_FORCE_NOTE_LEVEL
+    assert scores == sorted(scores)
+
+
+def test_the_pressure_force_of_a_turning_body_is_physical():
+    """With a pitch rate a closed body has a pressure force from the momentum of the fluid, so the check does not act.
+
+    The momentum of the fluid about a turning body also turns. In a steady
+    turn the drag on q times the section area S is
+    (q L / V) (volume / (S L)) (k2 - k1) sin(2 alpha), with Lamb's factors.
+    """
+    from ventorum.reference.analytic3d import ellipsoid_coefficients
+
+    body = _body(x=[-3.0, 0.0, 3.0])
+    axial, cross, _ = ellipsoid_coefficients(3.0, 0.5, 0.5)
+    factor = cross / (2.0 - cross) - axial / (2.0 - axial)
+    ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=6.0, ref_point=np.zeros(3))
+    alpha, rate = math.radians(8.0), 2.0
+    still = vt.analyze(ac, condition=_condition(alpha=alpha), settings=_settings()).totals
+    turning = vt.analyze(ac, condition=_condition(alpha=alpha, q=rate), settings=_settings()).totals
+    drag = rate / _V_INF * body.volume() / (math.pi / 4.0) * factor * math.sin(2.0 * alpha)
+    assert turning.CDi_nearfield == pytest.approx(drag, rel=0.05)
+    assert drag > 5.0 * _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+    assert turning.trust.factors["mesh_resolution"] == 0.0
+    assert not _force_messages(turning.trust.warnings)
+    assert turning.trust.score == still.trust.score
+    # The rule of a blunt end does not read the force, so it also acts on a turning body.
+    blunt = vt.analyze(_body_aircraft(_blunt_base_body()), condition=_condition(q=rate), settings=_settings()).totals.trust
+    assert blunt.factors["body_blunt_end"] == pytest.approx(0.40) and blunt.rating == "LOW"
+
+
+@pytest.mark.parametrize("alpha_deg", [0.0, 4.0])
+@pytest.mark.parametrize("tilt_deg", [4.0, 8.0])
+def test_a_plane_that_is_not_parallel_to_the_stream_gives_a_physical_drag(alpha_deg, tilt_deg):
+    """The suction of a tilted ground plane has a part along the stream. The check reads the force along the plane.
+
+    The exact force is normal to the plane. Regression: the drag from the
+    suction was read as an error of the solve.
+    """
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    tilt, alpha = math.radians(tilt_deg), math.radians(alpha_deg)
+    normal = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
+    clearance = math.hypot(normal[0], 0.5 * normal[2]) + 0.05   # the spheroid has the semi-axes 1 m and 0.5 m
+    ac = _aircraft([], [_body(x=[-1.0, 0.0, 1.0])], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=2.0, ref_point=np.zeros(3))
+    totals = PanelMethodSolver().solve(ac, _condition(alpha=alpha), SolverSettings(solver_type="panel3d"),
+                                       ground=GroundPlane(normal=normal, offset=-clearance)).totals
+    level = _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+    # The drag is the suction times the sine of the angle from the plane to the stream.
+    assert totals.CDi_nearfield == pytest.approx(totals.CL * math.tan(tilt + alpha), abs=0.4 * level)
+    assert abs(totals.CDi_nearfield) > 2.0 * level
+    assert totals.trust.factors["mesh_resolution"] == 0.0 and not _force_messages(totals.trust.warnings)
+
+
+def test_a_spheroid_near_the_ground_or_a_second_body_passes_the_pressure_force_check():
+    """The ground and a second body take the fore-aft symmetry away: a correct solution has a small force."""
+    body = _body(x=[-1.0, 0.0, 1.0])
+    ac = _aircraft([], [body], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=2.0, ref_point=np.zeros(3))
+    for count in (16, 32):
+        settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=count, panel_body_n_circ=count)
+        alpha = math.radians(8.0)
+        lowest = math.hypot(math.sin(alpha), 0.5 * math.cos(alpha))
+        totals = vt.analyze(ac, condition=_condition(alpha=alpha, h=lowest + 0.05), settings=settings).totals
+        assert 1e-4 < abs(totals.CDi_nearfield) < _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+        assert totals.trust.factors["mesh_resolution"] == 0.0 and not _force_messages(totals.trust.warnings)
+        # The same for two spheroids of different size in line, 0.05 m apart.
+        pair = [_body(name="Front", x=[-1.0, 0.0, 1.0]),
+                _body(name="Rear", x=[-0.5, 0.0, 0.5], width=[0.0, 0.5, 0.0], height=[0.0, 0.5, 0.0],
+                      position=np.array([1.55, 0.0, 0.0]))]
+        totals = vt.analyze(_aircraft([], pair, S_ref=math.pi / 4.0, b_ref=1.0, c_ref=2.0), condition=_condition(),
+                            settings=settings).totals
+        assert 1e-4 < abs(totals.CDi_nearfield) < _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+        assert totals.trust.factors["mesh_resolution"] == 0.0 and not _force_messages(totals.trust.warnings)
 
 
 def _cone_cylinder_hull() -> SlenderBody:
@@ -1485,8 +1685,8 @@ def test_solver_gives_the_body_section_scale_of_the_pressure_force_check():
         res = vt.analyze(ac, condition=FlightCondition(V_inf=30.0, alpha=math.radians(4.0)),
                          settings=SolverSettings(solver_type="panel3d"))
         force = abs(res.totals.CDi_nearfield) * s_ref / area
-        assert force > _PANEL3D_BODY_FORCE_LEVELS[1]
-        texts += [m for m in res.totals.trust.warnings if m.startswith("Body pressure force check")]
+        assert force > _PANEL3D_BODY_FORCE_NOTE_LEVEL
+        texts += _force_messages(res.totals.trust.warnings)
         assert f"{force:.4f}" in texts[-1]
     assert len(texts) == 3 and len(set(texts)) == 1
 
@@ -1501,13 +1701,13 @@ def test_body_pressure_force_rating_does_not_depend_on_the_reference_area():
         assert trust.rating == first.rating
         assert trust.score == pytest.approx(first.score, abs=1e-12)
         assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0)
-        assert not any(msg.startswith("Body pressure force check") for msg in trust.warnings)
+        assert not _force_messages(trust.warnings)
 
 
 def test_body_pressure_force_check_does_not_flip_the_hull_rating_with_the_mesh():
     """The corner force of the pointed hull changes sign from 16 to 28 rings; the rating follows the body mesh rule.
 
-    The force on q times the largest section area stays below the warning
+    The force on q times the largest section area stays below the note
     level at each count, so the rating comes from the graded body mesh
     rule alone and does not fall with a finer mesh.
     """
@@ -1759,16 +1959,9 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     assert warned == (predicted >= 0.02)
     # The reference area is the largest section area, so the pressure drag coefficient is the
     # force of the pressure force check (on q times the largest body section area).
-    from ventorum.core.trust import _PANEL3D_BODY_FORCE_LEVELS
-
-    warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
-    force = abs(result.totals.CDi_nearfield - result.totals.CDi)
-    expected = 0.40 if force > strong_level else (0.20 if force > warn_level else 0.0)
-    assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(expected)
-    force_warnings = [msg for msg in trust.warnings if msg.startswith("Body pressure force check")]
-    assert len(force_warnings) == (1 if expected > 0.0 else 0)
-    assert all("closed body without a wake has no pressure force in steady potential flow" in msg
-               for msg in force_warnings)
+    assert abs(result.totals.CDi_nearfield - result.totals.CDi) < _PANEL3D_BODY_FORCE_NOTE_LEVEL
+    assert trust.factors["mesh_resolution"] == 0.0
+    assert not _force_messages(trust.warnings)
     assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
     advice = " ".join(trust.recommendations)
     assert "Use the default body mesh counts" not in advice

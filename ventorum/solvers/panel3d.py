@@ -1231,6 +1231,41 @@ def _check_self_intersection(mesh_stats: dict, names: list[str]) -> None:
     )
 
 
+def _force_along_ground(totals: IntegratedResult, condition: FlightCondition, ground: GroundPlane | None) -> float:
+    """Return the pressure force coefficient [-] of a body alone in the stream direction along the ground plane.
+
+    The exact force of a closed body above a plane is normal to the plane,
+    also when the stream is not parallel to the plane (momentum theorem: the
+    disturbance has no flow through the plane, and its velocity along the
+    plane has the integral zero). The force then has a part along the stream
+    that is not an error of the solve. In free air, and above a plane that is
+    parallel to the stream, the value is the pressure drag.
+
+    Parameters
+    ----------
+    totals : IntegratedResult
+        Force coefficients [-] of the body in wind axes.
+    condition : FlightCondition
+        Flight condition with the angles [rad].
+    ground : GroundPlane or None
+        Ground plane of the case. None is free air.
+
+    Returns
+    -------
+    float
+        The force coefficient on the reference area of *totals* [-].
+    """
+    drag = float(totals.CDi_nearfield)
+    stream = freestream_direction(condition.alpha, condition.beta)
+    through = 0.0 if ground is None else float(stream @ ground.normal)
+    if abs(through) < 1e-12:
+        return drag
+    lift = lift_direction(condition.alpha)
+    force = drag * stream + float(totals.CL) * lift + float(totals.CY) * np.cross(lift, stream)
+    along = stream - through * np.asarray(ground.normal)
+    return float(force @ along / np.linalg.norm(along))
+
+
 def _body_mesh_reduction(body, n_rings: int, n_circ: int, half: bool,
                          circ_step: int | None = None) -> tuple[int, int, int] | None:
     """Return a reduced body mesh count under the body panel cap.
@@ -3319,7 +3354,7 @@ class PanelMethodSolver(BaseSolver):
                     n_chord=None if body_only else int(n_chord),
                     notes=all_notes,
                     mesh_stats=mesh_stats,
-                    CD_nearfield=totals.CDi_nearfield,
+                    CD_nearfield=_force_along_ground(totals, cond, gnd) if body_only else totals.CDi_nearfield,
                     n_span=(min(len(right) for right, _ in geometry.strip_maps)
                             if geometry.strip_maps else int(settings.n_panels or 1)),
                     float32_residuals=dict(cfg.float64_residuals),

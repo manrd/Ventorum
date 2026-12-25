@@ -301,10 +301,14 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   as the body pressure force check: a closed body without a wake has no
   pressure force in potential flow, and a blunt base or a sharp edge gives
   a spurious force. The check measures the force on q times the largest
-  body section area, so the check does not depend on `S_ref`; its levels
-  are above the largest corner force of the pointed bodies that
-  `validation/panel3d_body_mesh.py --force-table` measures. Its rating
-  comes from the body rules: the body mesh
+  body section area, so the check does not depend on `S_ref`. On a spheroid
+  a small force already shows a wrong solution, and the result is at most
+  LOW. A linear body has corners at its stations, and a correct solution has
+  a corner force there. Such a body gets a note without a penalty first:
+  compare its moment with that of a finer body mesh. With body rates the
+  force is physical, and the check does not act. See
+  [Pressure force of a body alone](../theory/panel3d.md#pressure-force-of-a-body-alone).
+  The rating comes from the body rules: the body mesh
   resolution (`body_resolution`), the pressure force check
   (`mesh_resolution`), the blunt end rule (`body_blunt_end`), the ground and
   incidence rules and the panel validity rules (`mesh_adequacy`). A body

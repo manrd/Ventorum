@@ -611,7 +611,7 @@ def _body_trust_rules() -> str:
     ground_lo, ground_hi = trust._PANEL3D_BODY_GROUND_BIAS_PERCENT
     cm_lo, cm_hi = trust._PANEL3D_BODY_GAP_CM_PERCENT
     warn, lower, low = trust._PANEL3D_BODY_INCIDENCE_DEG
-    force_warn, force_strong = trust._PANEL3D_BODY_FORCE_LEVELS
+    force = trust._PANEL3D_BODY_FORCE_LEVELS
     return (
         f"The body mesh settings refuse fewer than {BODY_MIN_N_RINGS} axial base intervals "
         f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
@@ -619,8 +619,9 @@ def _body_trust_rules() -> str:
         f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
         "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
         "body alone measures the pressure drag on q times the largest body section area: it gives the "
-        f"warning penalty above {force_warn:g} and the strong penalty above {force_strong:g} "
-        "(validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
+        f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid and above "
+        f"{force['linear']:g} for a linear body, and a linear body gets a note without a penalty above "
+        f"{trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
         f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
         f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
         f"and the note that the ground suction force of the default body mesh was {ground_lo} to "
@@ -630,6 +631,35 @@ def _body_trust_rules() -> str:
         f"is one band lower, and from {low:.1f} deg it is also at most LOW. At the smallest measured "
         f"wing-body gaps the body Cm changed by {cm_lo} to {cm_hi} % between two wing meshes "
         "(validation/panel3d_body_gap.py)."
+    )
+
+
+def _body_force_levels() -> str:
+    """Return what the pressure force check of a body alone sees and misses, from the measured forces [-]."""
+    from validation import panel3d_body_mesh as measurement
+
+    corners = measurement.measure_corner_table()
+    counts = measurement.count_force_levels(corners)
+    turns = [row["turn_deg"] for row in corners]
+    limit = f"{100.0 * measurement.ERROR_BAND_MODERATE:g} %"
+    ground = max(abs(row["force"]) for row in measurement.measure_smooth_ground())
+    wrong = measurement.measure_wrong_sources()
+    alphas = list(dict.fromkeys(row["alpha_deg"] for row in wrong))
+    lines = ["| Fineness | " + " | ".join(f"Force at {alpha:g} deg" for alpha in alphas) + " |",
+             "| ---: |" + " ---: |" * len(alphas)]
+    for fineness in dict.fromkeys(row["fineness"] for row in wrong):
+        cells = [f"{row['force']:.3f}" for row in wrong if row["fineness"] == fineness]
+        lines.append(f"| {fineness:g} | {' | '.join(cells)} |")
+    return (
+        f"Linear bodies: {len(corners)} meshes of {len({row['body'] for row in corners})} round bodies with corners of "
+        f"{min(turns):.0f} to {max(turns):.0f} deg. The Munk moment error is below {limit} on {counts['right']} meshes. Of "
+        f"these, {counts['right_above_note']} are above the note level and {counts['right_above_level']} above the level "
+        f"of the penalty. The error is {limit} or more on {counts['wrong']} meshes. Of these, "
+        f"{counts['wrong_above_note']} are above the note level, and {counts['wrong'] - counts['wrong_above_level']} are "
+        "below the level of the penalty.\n\n"
+        f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. The table gives the force "
+        f"of a wrong solution, when wrong sources on one half of the body change the Munk moment by {limit}:\n\n"
+        + "\n".join(lines)
     )
 
 
@@ -920,6 +950,7 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
+        "body-force-levels": _body_force_levels(),
         "body-length-factor": _body_length_factor(),
         "body-section-factor": _body_section_factor(),
         "body-open-end": _body_open_end(),

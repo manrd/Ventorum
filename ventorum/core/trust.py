@@ -296,27 +296,42 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: panel count, while its Munk moment error does: its factor is larger.
 _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
-#: Warning and strong levels [-] of the pressure force check of a 3D panel
-#: result with a body alone. A closed body without a wake has no pressure
-#: force in steady potential flow (d'Alembert), so the check measures the
-#: near-field pressure drag (minus the far-field Trefftz induced drag, zero
-#: without a wake) on q times the largest section area of the bodies, not on
-#: the user's reference area. Above the first level the factor
-#: ``mesh_resolution`` gets the warning penalty, above the second the strong
-#: penalty. validation/panel3d_body_mesh.py --force-table measures the force
-#: of pointed bodies alone (three spheroids, and a double cone, a
+#: Levels [-] of the pressure force check of a 3D panel result with a body
+#: alone, by body profile (:attr:`ventorum.bodies.SlenderBody.profile`). A
+#: closed body without a wake has no pressure force in steady potential flow
+#: (d'Alembert), so the check measures the near-field pressure drag (minus
+#: the far-field Trefftz induced drag, zero without a wake) on q times the
+#: largest section area of the bodies, not on the user's reference area. A
+#: force above the level gives the strong penalty of the factor
+#: ``mesh_resolution``. validation/panel3d_body_mesh.py --force-table measures
+#: the forces and checks the levels:
+#:
+#: * A spheroid mesh is the same at the nose and at the tail, so a correct
+#:   solution has no force. Near the ground it has a small one. The level is
+#:   the largest measured one, rounded up to 0.01. It is below the force of a
+#:   solution with an error of 5 % in the Munk moment from wrong sources on
+#:   one half of the body (up to a fineness of 8 at 4 deg). An error that is
+#:   the same at the nose and at the tail gives no force: the check cannot see it.
+#: * A linear body (straight lines between stations) has corners at its
+#:   stations. The exact pressure is singular there, so a correct solution
+#:   has a corner force. It changes sign with the mesh and grows with the turn
+#:   at the corner. The level is the largest force of a mesh with a Munk moment
+#:   error below 5 %, rounded up to 0.1.
+#:
+#: Several bodies get the level of a linear body when one of them is linear. With
+#: body rates the pressure force is physical (the momentum of the fluid turns
+#: with the body), so the check does not act. A body with a blunt end keeps
+#: its own rule (``body_blunt_end``).
+_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.40, "spheroid": 0.01})
+
+#: Level [-] of the pressure force note of a linear body alone. The note has no
+#: penalty: a correct solution can have this force, but most measured meshes
+#: with such a force had an error of 5 % or more in the Munk moment. The level
+#: is the largest force of a few pointed bodies (a double cone, a
 #: cone-cylinder-cone hull and a pointed body with elliptic sections, each at
 #: three section sizes) at counts from the refusal limits to 40 x 40 and at
-#: alpha 0, 4 and 8 deg. The corner force of a linear body (slope
-#: discontinuities at its inner stations) changes sign with the mesh. The
-#: warning level is the largest measured force, rounded up to 0.01, so the
-#: measured bodies get no penalty at the measured counts. Another count, or a
-#: body with a steeper nose or tail cone, can give a corner force above the
-#: level: the check then lowers the rating of a correct solution. The strong level is that value times the ratio of the
-#: two levels of the lifting-surface drag rule (``PANEL3D_DRAG_STRONG_REL`` /
-#: ``PANEL3D_DRAG_WARN_REL``). The script checks both values. A body with a
-#: blunt end keeps its own rule (``body_blunt_end``).
-_PANEL3D_BODY_FORCE_LEVELS = (0.07, 0.21)
+#: alpha 0, 4 and 8 deg, rounded up to 0.01 (the same script).
+_PANEL3D_BODY_FORCE_NOTE_LEVEL = 0.07
 
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
 #: body alone that has a blunt end (an end with a positive section, which the
@@ -2351,6 +2366,52 @@ def _body_force_scale(mesh_stats: dict) -> float:
     return float(s_ref) / max(areas)
 
 
+def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> tuple[int, list[str], list[str]]:
+    """Return the level of the pressure force of a body alone, with the warnings and the recommendations.
+
+    Parameters
+    ----------
+    force : float
+        Magnitude of the pressure drag on q times the largest section area [-].
+    entries : sequence of mapping
+        Entries ``body_meshes`` of the mesh statistics. The key ``profile``
+        selects the level (``_PANEL3D_BODY_FORCE_LEVELS``). An entry without
+        it counts as a linear body.
+
+    Returns
+    -------
+    tuple of (int, list of str, list of str)
+        2 above the level (the strong penalty) and 0 below it, the warnings and
+        the recommendations.
+    """
+    smooth = bool(entries) and all(info.get("profile") == "spheroid" for info in entries)
+    limit = _PANEL3D_BODY_FORCE_LEVELS["spheroid" if smooth else "linear"]
+    if force <= (limit if smooth else _PANEL3D_BODY_FORCE_NOTE_LEVEL):
+        return 0, [], []
+    size = f"the magnitude of the near-field pressure drag is {force:.4f} times q times the largest body section area"
+    source = "(validation/panel3d_body_mesh.py --force-table)"
+    law = "A closed body without a wake has no pressure force in steady potential flow (d'Alembert's paradox)"
+    if smooth:
+        return 2, [
+            f"Body pressure force check: {size}, above the level {limit:g} of a spheroid {source}. {law}. A correct "
+            "solution of a spheroid has no such force, so this is probably a wrong solution."
+        ], ["Solve the body again with another body mesh (panel_body_n_rings, panel_body_n_circ) and with another "
+            "kernel backend (panel_backend), and compare."]
+    law += "; a blunt base or a sharp edge gives a spurious force"
+    advice = ["Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that does not decrease "
+              "with the body mesh comes from a blunt end or a sharp edge."]
+    if force > limit:
+        return 2, [
+            f"Body pressure force check: {size}, above the level {limit:g} of a body with straight lines between its "
+            f"stations {source}. {law}. Each measured mesh with such a force had a Munk moment error of 5 % or more."
+        ], advice
+    return 0, [
+        f"Body pressure force note: {size}, above {_PANEL3D_BODY_FORCE_NOTE_LEVEL:g} {source}. {law}. The corners at the "
+        "stations can give this force on a correct solution, so the note does not lower the rating. But most measured "
+        "meshes with such a force had a Munk moment error of 5 % or more: compare the moment with that of a finer body mesh."
+    ], advice
+
+
 def panel3d_mesh_checks(
     mesh_stats: dict | None,
     CDi: float | None = None,
@@ -2389,9 +2450,12 @@ def panel3d_mesh_checks(
       times the largest body section area (``largest_section_area`` [m^2]
       of the ``body_meshes`` entries; the coefficients are on ``S_ref``
       [m^2] of *mesh_stats*, and without these keys they are taken as on
-      the largest section area) and compares it with the levels
-      ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
-      reference area. For a wing on a body the drag comparison includes the
+      the largest section area), so the rating does not depend on the
+      reference area. A force above the level of the body ``profile``
+      (``_PANEL3D_BODY_FORCE_LEVELS``) gives the strong penalty. A linear
+      body with a smaller force above ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``
+      gets a note without a penalty: its corners can give this force on a
+      correct solution. For a wing on a body the drag comparison includes the
       load on the rigid wake (``CD_wake`` of the entry ``junction``): the
       cross flow of a body that closes behind the wing loads the wake, so the
       surface pressures alone give less drag than the Trefftz plane, also on
@@ -2503,17 +2567,9 @@ def panel3d_mesh_checks(
             and _is_finite(CDi)):
         # A closed body alone: the pressure force on q times the largest body section area.
         force = abs(float(CD_nearfield) - float(CDi)) * _body_force_scale(mesh_stats)
-        warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
-        level = 2 if force > strong_level else (1 if force > warn_level else 0)
-        if level:
-            warnings.append(
-                f"Body pressure force check: the magnitude of the near-field pressure drag of the body is {force:.4f} times "
-                f"q times the largest body section area, above the {('warning', 'strong')[level - 1]} "
-                f"level {(warn_level, strong_level)[level - 1]:g} (the levels are above the largest corner "
-                "force of the measured pointed bodies: validation/panel3d_body_mesh.py --force-table). A "
-                "closed body without a wake has no pressure force in steady potential flow (d'Alembert's "
-                "paradox); a blunt base or a sharp edge gives a spurious force."
-            )
+        level, body_messages, body_advice = _body_force_outcome(force, mesh_stats.get("body_meshes") or [])
+        warnings.extend(body_messages)
+        recommendations.extend(body_advice)
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         near, wake_text = float(CD_nearfield), ""
@@ -2556,13 +2612,8 @@ def panel3d_mesh_checks(
     if levels:
         worst = max(levels)
         penalties["mesh_resolution"] = (0.0, PANEL3D_PENALTY_RESOLUTION_WARN, PANEL3D_PENALTY_RESOLUTION_STRONG)[worst]
-        if worst and body_only:
-            # A body has no chordwise panels: n_chord does not change its mesh.
-            recommendations.append(
-                "Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that "
-                "does not decrease with the body mesh comes from a blunt end or a sharp edge."
-            )
-        elif worst:
+        if worst and not body_only:
+            # A body has no chordwise panels: the force check above gives its advice.
             recommendations.append(
                 "Increase n_chord: the chordwise panel count controls most of the 3D panel mesh error. "
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
@@ -5625,8 +5676,12 @@ def _evaluate_aerodynamic_trust_case(
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
     if solver in ("panel3d", "3dp"):
         if body_only:
+            from ventorum.aero.system import has_rates
+
+            # The pressure force of a turning body is physical: the check gets no force.
+            turning = condition is not None and has_rates(condition)
             p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(
-                mesh_stats, CDi, CD_nearfield, None, error_model=True,
+                mesh_stats, CDi, CDi if turning else CD_nearfield, None, error_model=True,
             )
         else:
             p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
