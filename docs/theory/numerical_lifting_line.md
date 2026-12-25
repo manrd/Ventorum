@@ -388,8 +388,9 @@ remove the image, so it counts the 2D ground effect twice. In ground effect, the
 lattice and the nonlinear lifting line always give a note about such polars. The height of
 a polar in a wing section does not follow the height of the strip. For polars at the height
 of each strip, use the viscous coupling with a polar table that has a height axis. In free
-air, all solvers read a ground polar as a polar of free air. The lift then has the 2D ground
-effect of the polar.
+air, all solvers without a viscous coupling read a ground polar as a polar of free air. The
+lift then has the 2D ground effect of the polar. The viscous coupling takes it out (see
+[One polar of a ground height](viscous_alpha_correction.md#section-relation-of-a-lattice-strip-and-the-effective-angle)).
 
 ## Assumptions
 

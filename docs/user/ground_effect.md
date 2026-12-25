@@ -178,8 +178,9 @@ of the polar. Follow these rules:
 - Give a polar its circulation lift (`Cl_circulation_data`). The 2D solver of
   Ventorum gives it.
 - Give the lifting lines a polar that was made at one chord or higher.
-- Do not use a polar of a ground height in free air. The solvers read it as a
-  polar of free air, and the lift then has the 2D ground effect of the polar.
+- Do not use a polar of a ground height in free air without a viscous coupling.
+  The solvers then read it as a polar of free air, and the lift has the 2D ground
+  effect of the polar.
 
 The vortex lattice and the nonlinear lifting line give a warning that names the
 number of such strips and the two alternatives: free-air section polars, or the
