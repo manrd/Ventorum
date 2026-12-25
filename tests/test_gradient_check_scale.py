@@ -411,6 +411,18 @@ def test_both_checks_have_the_same_limits() -> None:
     assert adjoint._RESIDUAL_FLOOR_FLOAT32 == viscous._RESIDUAL_FLOOR_FLOAT32 == FLOOR
 
 
+@pytest.mark.parametrize("precision, tolerance, floor, limit", [
+    ("float32", 1e-6, 1e-4, 1e-4), ("float32", 1e-12, FLOOR, 1e-5), ("float64", 1e-6, 1e-4, 1e-4),
+    ("float64", 1e-12, 1e-9, 1e-9)])
+def test_levels_of_the_nonlinear_line_follow_the_solver_tolerance(precision: str, tolerance: float, floor: float,
+                                                                  limit: float) -> None:
+    """The nonlinear lifting line stops at its tolerance: its limit and its note are at least 100 times above it."""
+    prep = {"precision_primal": precision, "canonical": "nonlinear",
+            "settings": SolverSettings(solver_type="nonlinear", tolerance=tolerance)}
+    assert adjoint._float64_check_limit(prep) == pytest.approx(limit, rel=1e-12)
+    assert adjoint._float64_check_floor(prep) == pytest.approx(floor, rel=1e-12)
+
+
 def test_inviscid_state_above_the_floor_gets_a_note() -> None:
     """A float32 state between the round-off floor and the limit passes, and the result has a note."""
     prep, parts = inviscid_case("h/c 0.02, 10 x 4")
