@@ -84,6 +84,18 @@
   code does not separate the correct states from the defects. `--groups`
   and `--configs` select a part of the cases.
 
+* **Limits of the backward-error checks of the gradients**:
+  `python -m validation.gradient_check_scale` measures the backward-error
+  checks of the inviscid and of the V1 gradients (see
+  `docs/theory/gradients.md`): on correct states (random wings, wings very
+  near the ground, a very high sweep, close surfaces, lifting lines), and on
+  reference copies with a defect made on purpose, with the error of their
+  gradient. `--write` writes the tables and the text on the limits of that
+  page to `docs/_gradient_check_scale.inc`. It needs an NVIDIA GPU. The script
+  stops with an error when a limit of the code does not separate the correct
+  states from the copies with a wrong gradient. `--checks`, `--configs` and
+  `--wings` select a part of the cases.
+
 * **Wing on a body in the 3D panel solver**:
   `python validation/panel3d_wing_body.py --analysis` measures the
   acceptance table of the wing-body mesh through `ventorum.analyze`, on two

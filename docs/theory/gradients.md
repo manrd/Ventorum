@@ -440,6 +440,9 @@ the defects of the table:
 :end-before: <!-- v1-backward-error-limits:end -->
 :::
 
+"Limits of the backward-error checks" below has the results for random wings and for
+defects of other types and sizes.
+
 The check uses the componentwise form, because the bound of the float32 entries holds
 for each row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
 
@@ -942,6 +945,32 @@ there.
   then short, and its relative error is large. The limit is therefore 1e-5, and a state
   between the floor and the limit gets a note. The note recommends to repeat the call in
   float64: the limit of the float64 solve is much smaller and decides.
+
+`validation/gradient_check_scale.py` measures both checks. The correct states are random
+wings, wings very near the ground, wings with a very high sweep, close surfaces and
+lifting lines:
+
+:::{include} ../_gradient_check_scale.inc
+:start-after: <!-- gradient-check-correct:start -->
+:end-before: <!-- gradient-check-correct:end -->
+:::
+
+For the defects, the script changes the reference copy on purpose. The error of the
+gradient is the largest difference from the gradient of the correct copy, relative to the
+largest derivative of each output. A copy without a relative change in the table has one
+size only. The change -1 of the vortex cores is a radius of zero:
+
+:::{include} ../_gradient_check_scale.inc
+:start-after: <!-- gradient-check-defects:start -->
+:end-before: <!-- gradient-check-defects:end -->
+:::
+
+The limits come from these values:
+
+:::{include} ../_gradient_check_scale.inc
+:start-after: <!-- gradient-check-limits:start -->
+:end-before: <!-- gradient-check-limits:end -->
+:::
 
 ## Implementation
 
