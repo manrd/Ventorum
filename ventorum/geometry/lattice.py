@@ -4123,15 +4123,22 @@ def _build_lattice(
         -1,
     )
 
+    def end_strip(surface: int, side: int) -> int:
+        strips = surfaces[surface].strips
+        return strips.stop - 1 if side else strips.start
+
     normal_bc = normal_bc_strip[panel_strip].copy()
     geometric_camber = np.zeros(n_strips, dtype=bool)
     # Retain the leg nodes of a cambered strip also on the chord plane.
     # Short segments limit float32 cancellation in stretched coordinates.
-    # A symmetric section keeps its straight legs, bit for bit.
+    # A symmetric section keeps its straight legs, bit for bit. The one
+    # exception is a strip in a join across a joint (see below the loop).
     curved = np.zeros(n_strips, dtype=bool)
     # Mean-surface node of the leg of each panel between its bound point and
-    # the bound point of the next panel of its strip [m] (see _leg_nodes).
+    # the bound point of the next panel of its strip [m] (see _leg_nodes),
+    # and the strips that have these nodes.
     mid_a = mid_b = None
+    has_mid = np.zeros(n_strips, dtype=bool)
     camber_frames, offset_warnings, offset_notes = _camber_edge_frames(
         surfaces, mean_surfaces, aircraft, cat["frac"])
     for msg in offset_notes:
@@ -4186,6 +4193,7 @@ def _build_lattice(
                 mid_a = np.zeros_like(a)
                 mid_b = np.zeros_like(b)
             m_idx = p_idx
+            has_mid[idx] = True
             mid_a[m_idx] = (le_l[idx, None] + xm[..., None] * (te_l[idx] - le_l[idx])[:, None] + off_ml).reshape(-1, 3)
             mid_b[m_idx] = (le_r[idx, None] + xm[..., None] * (te_r[idx] - le_r[idx])[:, None] + off_mr).reshape(-1, 3)
         a[p_idx] += off_l.reshape(-1, 3)
@@ -4218,6 +4226,15 @@ def _build_lattice(
         sf.edge_te = sf.edge_te + off_te
         le_l[idx], le_r[idx] = sf.edge_le[:-1], sf.edge_le[1:]
         te_l[idx], te_r[idx] = sf.edge_te[:-1], sf.edge_te[1:]
+    # In a join across a joint, a flat strip takes the leg chain when the
+    # strip on the other side is cambered. The two strips then divide their
+    # common leg line in the same way, and their forces there cancel. With
+    # one straight leg per row, the middle of a leg can be close to the end
+    # of an inclined bound vortex of the cambered strip. The velocity there
+    # is large and has no counterpart on the other leg.
+    for end, other in met_ends.items():
+        s, q = end_strip(*end), end_strip(*other)
+        curved[s] |= strip_crossing_all[s] and has_mid[s] and curved[q]
     # Common node set of the legs at the strip edges where the chordwise
     # nodes of the two strips differ (a hinge that moves a node of a
     # cambered strip, see _common_edge_plan). ``mid_frac`` holds the chord
@@ -4484,10 +4501,6 @@ def _build_lattice(
 
     if hinge_off is None and common_off is not None:
         hinge_off = common_off
-
-    def end_strip(surface: int, side: int) -> int:
-        strips = surfaces[surface].strips
-        return strips.stop - 1 if side else strips.start
 
     a_kink = b_kink = None
     leg_next = None

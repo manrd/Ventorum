@@ -32,6 +32,7 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.aero.hinge import hinge_moments
+from ventorum.aero.system import freestream_direction, lift_direction
 from ventorum.geometry import lattice as L
 from ventorum.geometry import lattice_cache
 from ventorum.geometry.controls import ControlJoinField, JoinEnd
@@ -44,18 +45,20 @@ def _control(name, deflection, start=0.0, end=1.0, hinge=0.75, symmetric=True):
 
 
 def _wing(parts, inner=(), outer=(), *, inner_span=2.0, outer_span=2.0, strips=(10, 10), taper=1.0, sweep=0.0, dihedral=0.0,
-          shape=None, offset=0.0, spacing="uniform"):
+          shape=None, outer_shape=None, offset=0.0, spacing="uniform"):
     """Return a wing with a root chord of 1 m, in parts that meet at *inner_span*, or as one surface.
 
     *inner* and *outer* give the controls of the two parts as the arguments
     of :func:`_control` with the span fractions of the part. The angles are
     in degrees. *offset* [m] moves the outer parts normal to the wing.
+    *outer_shape* is another section for the outer parts of a wing in parts,
+    or "none" for a section without a shape.
     """
     semi_span, slope, angle = inner_span + outer_span, math.tan(sweep * RAD), dihedral * RAD
     middle = 1.0 + (taper - 1.0) * inner_span / semi_span
     joint = inner_span / semi_span
 
-    def section(at, chord, span):
+    def section(at, chord, span, shape=shape):
         return vt.WingSection(at, chord, x_le=span * slope, shape=shape)
 
     def controls(items, start, stop):
@@ -63,6 +66,7 @@ def _wing(parts, inner=(), outer=(), *, inner_span=2.0, outer_span=2.0, strips=(
                 for name, deflection, first, last, *rest in items]
 
     area = {"S_ref": semi_span * (1.0 + taper), "b_ref": 2.0 * semi_span, "c_ref": 1.0}
+    second = None if outer_shape == "none" else outer_shape or shape
     if parts == 1:
         wing = vt.LiftingSurface("wing", semi_span=semi_span, dihedral=angle, spacing=spacing, n_panels=sum(strips),
                                  sections=[section(0.0, 1.0, 0.0), section(joint, middle, inner_span), section(1.0, taper, semi_span)],
@@ -73,7 +77,7 @@ def _wing(parts, inner=(), outer=(), *, inner_span=2.0, outer_span=2.0, strips=(
     at = np.array([inner_span * slope, inner_span * math.cos(angle) - offset * math.sin(angle),
                    inner_span * math.sin(angle) + offset * math.cos(angle)])
     tip = vt.LiftingSurface("outer", semi_span=outer_span, dihedral=angle, spacing=spacing, n_panels=strips[1], is_symmetric=False,
-                            position=at, sections=[section(0.0, middle, 0.0), section(1.0, taper, outer_span)],
+                            position=at, sections=[section(0.0, middle, 0.0, second), section(1.0, taper, outer_span, second)],
                             controls=controls(outer, 0.0, 1.0))
     return vt.Aircraft(surfaces=[root, tip, tip.mirrored()], **area)
 
@@ -418,6 +422,30 @@ def test_a_neighbour_on_one_side_only(side):
 # Other paths
 # ---------------------------------------------------------------------------
 
+def _lift_over_circulation(result):
+    """Return the near-field lift over the lift of the circulation of the strips [-]."""
+    lattice, condition = result.details["lattice"], result.condition
+    wind, lift = freestream_direction(condition.alpha, condition.beta), lift_direction(condition.alpha)
+    gamma = np.asarray(result.details["gamma"]).reshape(lattice.n_strips, -1).sum(axis=1)
+    bound = condition.rho * condition.V_inf * np.cross(wind, lattice.te_right - lattice.te_left) * gamma[:, None]
+    return float(np.sum(result.details["loads"].strip_force @ lift) / np.sum(bound @ lift))
+
+
+@pytest.mark.parametrize("deflection", [0.0, 8.0])
+@pytest.mark.parametrize("hinge, n_chord", [(0.6, 4), (0.7, 6), (0.75, 6), (0.8, 14)])
+@pytest.mark.parametrize("shapes", [("4412", "0012"), ("0012", "4412"), ("4412", "none"), (None, "4412")])
+@pytest.mark.parametrize("offset", [0.0, 2e-4])
+def test_a_cambered_and_a_flat_strip_in_a_join(shapes, hinge, n_chord, deflection, offset):
+    """Both strips divide their common leg line in the same way, so the forces between them cancel.
+
+    With one straight leg per row on the flat strip, the middle of a leg can be close to the end of an inclined bound
+    vortex of the cambered strip. The lift then had an error of -0.7 to +3.3 %.
+    """
+    inner = [("flap", deflection, 0.0, 1.0, hinge)]
+    result = _solve(_wing(2, inner=inner, shape=shapes[0], outer_shape=shapes[1], offset=offset), n_chord)
+    assert _lift_over_circulation(result) == pytest.approx(1.0, abs=2e-3)
+
+
 @pytest.fixture
 def float64_gradients():
     pytest.importorskip("torch")
@@ -460,11 +488,12 @@ def test_the_control_gradients_with_two_hinges(deflection, float64_gradients):
             assert float(np.ravel(jacobian[key]["controls"][name])[0]) == pytest.approx(slope, rel=1e-6, abs=1e-8), (name, key)
 
 
-@pytest.mark.parametrize("offset", [0.0, 2e-4])
-def test_the_node_gradients(offset, float64_gradients):
+@pytest.mark.parametrize("options", [{}, {"offset": 2e-4}, {"shape": "4412", "outer_shape": "0012"}, {"shape": "0012", "outer_shape": "4412"},
+                                     {"shape": "4412", "outer_shape": "none"}])
+def test_the_node_gradients(options, float64_gradients):
     from ventorum.core.datatypes import NodeDisplacements
 
-    aircraft = _wing(2, inner=FLAP, outer=[("aileron", -5.0, 0.0, 0.6)], strips=(5, 5), sweep=15.0, offset=offset)
+    aircraft = _wing(2, inner=FLAP, outer=[("aileron", -5.0, 0.0, 0.6)], strips=(5, 5), sweep=15.0, **options)
     jacobian, step = _gradients(aircraft, ("nodes",)), 1e-5
     for surface, edge, direction in (("inner", -1, (0.0, 0.0, 1.0)), ("outer", 0, (0.6, 0.0, 0.8)), ("outer", 1, (0.0, 0.0, 1.0))):
         totals = []
@@ -516,8 +545,9 @@ def test_the_gpu_gives_the_loads_of_the_cpu(backend):
     before = gpu.get_device(), gpu._precision, gpu._kernels
     try:
         gpu.set_kernel_backend(backend)
-        for name in ("flap and aileron", "taper, sweep and dihedral", "camber"):
-            aircraft = _wing(2, **SAME[name])
+        cases = [SAME[name] for name in ("flap and aileron", "taper, sweep and dihedral", "camber")]
+        for options in (*cases, dict(inner=FLAP, shape="4412", outer_shape="0012")):
+            aircraft = _wing(2, **options)
             gpu.set_device("cpu")
             force = _solve(aircraft, beta=0.05).details["loads"].strip_force
             gpu.set_device("gpu")

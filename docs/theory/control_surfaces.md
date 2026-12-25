@@ -103,6 +103,8 @@ The join continues across a joint of two surfaces, as at an edge inside one surf
 
 So a wing in two parts has the deflected surface of the same wing as one surface. With the same strips the two models give the same loads to round-off (`tests/test_join_across_joint.py`). The strips of the other surface have the hinge node also at zero deflection, so the loads are continuous there.
 
+With a cambered section on one side of the joint and a flat section on the other, the flat strip in the join takes the [leg nodes](forces_and_moments.md#near-field-forces) of the cambered strip. The two strips then divide their common leg line in the same way, and the forces between them cancel. Outside a join, a flat strip has one straight leg per row. At an edge with a cambered strip, the middle of such a leg can be close to the end of an inclined bound vortex of the other strip. The near-field lift then has an error that depends on the chordwise nodes. The circulation and $C_{Di}$ of the Trefftz plane do not have this error.
+
 The join has the same limits as inside one surface, also on the other surface: it is not longer than a control, and it shares the room to the next control edge. A control that goes on across the joint, with one name, one hinge fraction and one deflection, needs no join.
 
 The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. The rule uses the edges with their node displacements. The join does not continue at a joint of three or more surfaces and at an inner edge of a surface, for example the tip of a fin below a tail.
