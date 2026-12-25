@@ -1359,6 +1359,16 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The lift estimate of a short polar table in the vortex lattice and the
+  lifting line near the ground. The estimate added the change of the
+  circulation lift. Near the ground, the images of the bound vortices lower
+  the speed along the chord when the circulation rises, so the change of the
+  lift force is smaller. The estimate now computes the loads of the solver at
+  the circulation after its Newton step. In the ground cases of
+  `validation/v1_panel_short_table.py`, the estimate of the lift error was up
+  to 7 % of CL from the error, and it is now at most 2 %. A result with a lift
+  within the limit of the rule no longer gets the rating UNRELIABLE from it.
+  The loads and free-air results do not change.
 - The two tips of a spheroid are pointed ends at each station of the nose in
   the 3D panel method. Before, round-off in the radius at a tip could make a
   blunt end, for example with the stations 1.05, 1.55 and 2.05 m. The solver

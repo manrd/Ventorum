@@ -519,6 +519,18 @@ uncertainty band of $C_L$ in the trust score, so it applies near zero lift. Ther
 part of the lift is not a useful limit: the lift of a wing with a roll rate at zero
 incidence is only round-off. The values 5 % and 0.015 are code settings.
 
+**Near the ground.** The lift of the vortex lattice and of the lifting line is the
+Kutta-Joukowski force on the vortices with the local velocity (Katz and Plotkin 2001).
+The images of the bound vortices lower the speed along the chord, and this loss rises
+with the circulation. For one vortex at the height $h$ [m], the image gives the speed
+$\Gamma/(4\pi h)$ [m/s] against the onset. The force then rises with the circulation by
+the factor $1 - C_l c/(4\pi h)$ of its free-air rise. The change of the circulation lift
+of the strips is thus too large near the ground. The estimate therefore computes the loads
+of the solver at the circulation after the Newton step, and $\Delta C_L$ is the change of
+their $C_L$. In free air, a planar lattice has no velocity along the chord, and the change of the circulation
+lift gives $\Delta C_L$. The Jacobian of the 3D panel method holds the derivative of its
+pressure forces with the images, so its step needs no such correction.
+
 The linear step has no meaning as a lift coefficient when the lift falls from a
 table end that a strip holds, or when a strip is past a stall: past a peak of its
 lift curve, or past the end of its table and 30 deg from the zero-lift angle. The
@@ -538,6 +550,13 @@ The second table is for the vortex lattice and the lifting line:
 :::{include} ../_measured.inc
 :start-after: <!-- v1-lattice-short-table:start -->
 :end-before: <!-- v1-lattice-short-table:end -->
+:::
+
+The third table is for the vortex lattice and the lifting line near the ground:
+
+:::{include} ../_measured.inc
+:start-after: <!-- v1-ground-short-table:start -->
+:end-before: <!-- v1-ground-short-table:end -->
 :::
 
 The rule has these limits:

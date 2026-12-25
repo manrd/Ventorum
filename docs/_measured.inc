@@ -309,6 +309,21 @@ The rows are in the order of the largest correction on a strip outside the table
 The wings and the polar are the same. The vortex lattice has 4 chordwise panels. The estimate is within 0.7 % of CL of the error.
 <!-- v1-lattice-short-table:end -->
 
+<!-- v1-ground-short-table:start -->
+| Model | h/c | Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| vortex lattice | 0.3 | 8 | 40 | 10 | -20 to 6 | 6.1 | -32.0 | -34.0 | -36 |
+| vortex lattice | 0.3 | 8 | 40 | 6 | 5 to 20 | 41.1 | +7.6 | +7.6 | +187 |
+| vortex lattice | 0.6 | 8 | 40 | 10 | -20 to 6 | 4.9 | -29.3 | -30.7 | -36 |
+| vortex lattice | 0.6 | 8 | 40 | 6 | 5 to 20 | 42.2 | +10.1 | +10.2 | +147 |
+| vortex lattice | 1 | 8 | 40 | 10 | -20 to 6 | 4.5 | -27.6 | -28.7 | -36 |
+| vortex lattice | 1 | 8 | 40 | 6 | 5 to 20 | 42.5 | +11.4 | +11.4 | +125 |
+| lifting line | 1.5 | 8 | 40 | 10 | -20 to 6 | 4.2 | -26.1 | -27.0 | -36 |
+| lifting line | 1.5 | 8 | 40 | 6 | 5 to 20 | 43.0 | +12.5 | +12.5 | +115 |
+
+Each section polar is a ground polar at the height of the wing. The estimate is within 2.0 % of CL of the error.
+<!-- v1-ground-short-table:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

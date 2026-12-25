@@ -3462,14 +3462,16 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
 
 
 def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray,
-                      circulation: np.ndarray | None = None) -> tuple[float, bool]:
+                      circulation: np.ndarray | None = None,
+                      loads_change: Callable[[np.ndarray], float] | None = None) -> tuple[float, bool]:
     """Estimate the change of the lift when each polar table contains the angles of its strips.
 
     A strip outside its table holds the end lift of the table. The estimate
     continues the lift curve of each held strip with the slope of the last
     table interval and makes one Newton step of the strip equations from the
     final state. The step uses the matrix of the state, so it includes the
-    effect on the other strips. When the zero-lift angle of the section is
+    effect on the other strips. The change of the lift is ``dc`` times the step,
+    or *loads_change* of the step. When the zero-lift angle of the section is
     past the same end, the curve is not flatter than the line to this angle.
     A table that starts past a stall falls from its first point, and it then
     has the slope of this line. A strip past the falling end of its table
@@ -3491,6 +3493,15 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray,
         Area [m^2] of each solved strip that gives lift.
     circulation : np.ndarray or None
         True on a strip that reads the circulation lift of its polar.
+    loads_change : callable or None
+        Function of the Newton step that returns the change of the lift of the
+        loads of the solver, as a change of the sum of area times strip lift
+        coefficient [m^2]. The vortex lattice and the lifting line need it in
+        ground effect. Their lift is the Kutta-Joukowski force with the local
+        velocity (Katz and Plotkin 2001), and the images of the bound vortices
+        lower the speed along the chord when the circulation rises. For one
+        vortex at the height h [m] the force rises by 1 - Cl c / (4 pi h) of its
+        free-air rise. None: the change is the step times ``dc``.
 
     Returns
     -------
@@ -3537,15 +3548,20 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray,
     if not np.any(rhs):
         return 0.0, known
     try:
-        change = float(lift_area @ (state["dc"][:n] @ np.linalg.solve(matrix, rhs)))
+        step = np.linalg.solve(matrix, rhs)
     except np.linalg.LinAlgError:
-        change = math.nan
+        return math.nan, False
+    if loads_change is not None and np.all(np.isfinite(step)):
+        change = float(loads_change(step))
+    else:
+        change = float(lift_area @ (state["dc"][:n] @ step))
     return change, known and math.isfinite(change)
 
 
 def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, delta: np.ndarray, CL: float,
                      per_area: float, full: Callable[[np.ndarray], np.ndarray],
-                     circulation: np.ndarray | None = None) -> dict | None:
+                     circulation: np.ndarray | None = None,
+                     loads_change: Callable[[np.ndarray], float] | None = None) -> dict | None:
     """Return the entry ``short_table`` of a converged state with a wrong lift, or None.
 
     The lift is wrong when strips hold an end value of their polar table and
@@ -3554,7 +3570,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
 
     Parameters
     ----------
-    state, polars, lift_area, circulation
+    state, polars, lift_area, circulation, loads_change
         See :func:`_held_lift_change`. The rule also reads the strip lift
         ``cl`` [-] and the slope ``m`` [1/rad] of the polar on each strip.
     delta : np.ndarray
@@ -3579,7 +3595,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
     held = _strip_stall_state(polars, state["alpha_v"], state["m"], circulation)[1]
     if not np.any(held):
         return None
-    change, known = _held_lift_change(state, polars, lift_area, circulation)
+    change, known = _held_lift_change(state, polars, lift_area, circulation, loads_change)
     after = CL + per_area * change
     # A change that is not a number is not below the limit.
     if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
@@ -4080,8 +4096,18 @@ def _solve_condition(
         # The strip lift is on the onset speed of its section relation.
         speed_ratio = 2.0 / (scale * np.maximum(lattice.chord[strips], 1e-12) * V_inf)
         lift_area = lattice.width[strips] * lattice.chord[strips] * speed_ratio**2 * _strip_span_axes(lattice, strips)[:, 1]
+        per_area = (2.0 if umap.symmetric else 1.0) / S_ref
+
+        def loads_change(step: np.ndarray) -> float:
+            # The lift of the result is the force on the vortices with the local velocity. Near the ground, the
+            # images change the speed along the chord with the circulation, so the change of the circulation lift
+            # is not the change of this force. Compute the loads at the new circulation (see _held_lift_change).
+            trial_delta = sol["delta"] + step
+            trial = loads_of({"delta": trial_delta, "alpha_v": evaluate(trial_delta)[2]})
+            return (trial[0].totals.CL - CL) / per_area
+
         return _wrong_held_lift(state, polars, lift_area, sol["turn"] if two_variable else sol["delta"], CL,
-                                (2.0 if umap.symmetric else 1.0) / S_ref, full, use_circ)
+                                per_area, full, use_circ, None if ground is None else loads_change)
 
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,

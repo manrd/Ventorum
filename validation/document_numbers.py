@@ -1092,6 +1092,19 @@ def _v1_lattice_short_table() -> str:
     )
 
 
+def _v1_ground_short_table() -> str:
+    """Return the lift errors of the coupled lattice and lifting line with a short polar table near the ground (Markdown)."""
+    from validation import v1_panel_short_table as measurement
+
+    rows = measurement.measure_ground()
+    apart = max(abs(row["estimate"] - row["CL"]) for row in rows)
+    return (
+        f"{measurement.summary_table(rows)}\n\n"
+        "Each section polar is a ground polar at the height of the wing. "
+        f"The estimate is within {apart:.1f} % of CL of the error."
+    )
+
+
 def _lifting_line_irodov() -> str:
     """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
 
@@ -1149,6 +1162,7 @@ def measurements() -> dict[str, str]:
         "v1-ground-camber": _v1_ground_camber(),
         "v1-panel-short-table": _v1_panel_short_table(),
         "v1-lattice-short-table": _v1_lattice_short_table(),
+        "v1-ground-short-table": _v1_ground_short_table(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),

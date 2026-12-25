@@ -26,7 +26,7 @@ solution:
 Cases
 -----
 * Models: the 3D panel method (:data:`CASES`), the vortex lattice and the lifting
-  line (:data:`LATTICE_CASES`).
+  line (:data:`LATTICE_CASES`, and near the ground :data:`GROUND_CASES`).
 * Geometry: rectangular wings of NACA 0012, chord 1 m, uniform strips.
 * Polar: a smooth lift curve of a viscous section with a slope below the
   inviscid value and a maximum near 14 deg, at each full degree. The complete
@@ -38,6 +38,7 @@ Cases
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import warnings
 from unittest import mock
@@ -71,6 +72,18 @@ LATTICE_CASES = (
     (8.0, 40, 8.0, 4.0, 20.0),
     (8.0, 40, 6.0, 5.0, 20.0),
 )
+#: Model, height over the chord [-] and the values of LATTICE_CASES near the ground. The wing has this height, and
+#: the section polar is a ground polar of this height.
+GROUND_CASES = (
+    ("vlm", 0.3, 8.0, 40, 10.0, -20.0, 6.0),
+    ("vlm", 0.3, 8.0, 40, 6.0, 5.0, 20.0),
+    ("vlm", 0.6, 8.0, 40, 10.0, -20.0, 6.0),
+    ("vlm", 0.6, 8.0, 40, 6.0, 5.0, 20.0),
+    ("vlm", 1.0, 8.0, 40, 10.0, -20.0, 6.0),
+    ("vlm", 1.0, 8.0, 40, 6.0, 5.0, 20.0),
+    ("llt", 1.5, 8.0, 40, 10.0, -20.0, 6.0),
+    ("llt", 1.5, 8.0, 40, 6.0, 5.0, 20.0),
+)
 #: Names of the models in the tables.
 MODELS = {"panel3d": "3D panel method", "vlm": "vortex lattice", "llt": "lifting line"}
 #: Chordwise panels of each side of the wing in the 3D panel method [-].
@@ -100,7 +113,8 @@ def section_polar(first_deg: float, last_deg: float) -> vt.TabulatedAirfoil:
 
 
 def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
-          n_chord: int = N_CHORD, model: str = "panel3d") -> tuple[vt.SolverResult, float]:
+          n_chord: int = N_CHORD, model: str = "panel3d",
+          h_over_c: float | None = None) -> tuple[vt.SolverResult, float]:
     """Solve one wing and return the result and the estimated lift error of the trust rule [-].
 
     Parameters
@@ -117,6 +131,9 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
         Chordwise panels of each side of the wing in the 3D panel method [-].
     model : {"panel3d", "vlm", "llt"}, optional
         Solver of the coupling.
+    h_over_c : float, optional
+        Height of the wing above the ground over the chord [-]. The section polar is then a ground polar of this
+        height. None is free air.
 
     Returns
     -------
@@ -131,6 +148,10 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
                                      panel_backend="numba")
     else:
         settings = vt.SolverSettings(n_panels=strips, n_chord=N_CHORD_LATTICE if model == "vlm" else None, spacing="uniform")
+    if h_over_c is not None:
+        polar = dataclasses.replace(polar, h_over_c=h_over_c, Cl_circulation_data=polar.Cl_data)
+    # The chord is 1 m, so the height in m is h_over_c.
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg), h=h_over_c)
     changes = []
     estimate = alpha_correction._held_lift_change
 
@@ -144,8 +165,7 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
         gpu.set_device("cpu")
         with mock.patch.object(alpha_correction, "_held_lift_change", record), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            result = alpha_correction.solve_viscous(
-                wing, vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg)), settings, polar, model=model)
+            result = alpha_correction.solve_viscous(wing, condition, settings, polar, model=model)
     finally:
         gpu.set_device(device)
     if not result.details["outside_table_strips"].any():
@@ -155,7 +175,8 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
     return result, result.totals.CL / estimated - 1.0
 
 
-def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, model: str = "panel3d") -> list[dict]:
+def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, model: str = "panel3d",
+            h_over_c: float | None = None) -> list[dict]:
     """Return one row for each case of :data:`CASES`.
 
     Parameters
@@ -164,6 +185,8 @@ def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, m
         Aspect ratio [-], strips per semi-span [-], angle of attack [deg], first and last angle of the short table [deg].
     model : {"panel3d", "vlm", "llt"}, optional
         Solver of the coupling.
+    h_over_c : float, optional
+        Height of the wing above the ground over the chord [-], see :func:`solve`. None is free air.
 
     Returns
     -------
@@ -176,8 +199,8 @@ def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, m
     """
     rows = []
     for ar, strips, alpha_deg, first, last in cases:
-        complete, _ = solve(ar, strips, alpha_deg, section_polar(*COMPLETE_DEG), model=model)
-        short, estimate = solve(ar, strips, alpha_deg, section_polar(first, last), model=model)
+        complete, _ = solve(ar, strips, alpha_deg, section_polar(*COMPLETE_DEG), model=model, h_over_c=h_over_c)
+        short, estimate = solve(ar, strips, alpha_deg, section_polar(first, last), model=model, h_over_c=h_over_c)
         held = short.details["outside_table_strips"]
         if not (short.converged and complete.converged and held.any()):
             raise RuntimeError(f"The case {(ar, strips, alpha_deg, first, last)} has no converged result with held strips.")
@@ -191,21 +214,32 @@ def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, m
     return rows
 
 
+def measure_ground(cases: tuple[tuple[str, float, float, int, float, float, float], ...] = GROUND_CASES) -> list[dict]:
+    """Return the rows of :func:`measure` for the cases of :data:`GROUND_CASES`, each with its ``h_over_c`` [-]."""
+    rows = []
+    for model, h_over_c, *case in cases:
+        row, = measure((tuple(case),), model, h_over_c)
+        rows.append({**row, "h_over_c": h_over_c})
+    return rows
+
+
 def summary_table(rows: list[dict]) -> str:
     """Return the cases of :func:`measure` as a Markdown table, in the order of the correction.
 
-    Rows of more than one model have the name of the model in the first column.
+    Rows of more than one model have the name of the model in the first column. Rows near the ground are in
+    the order of their height, with the height in a column.
     """
     models = [name for name in MODELS if any(row["model"] == name for row in rows)]
     named = len(models) > 1
+    ground = any("h_over_c" in row for row in rows)
     lines = [
-        ("| Model " if named else "") + "| Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | "
-        "Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |",
-        ("| --- " if named else "") + "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ("| Model " if named else "") + ("| h/c " if ground else "") + "| Aspect ratio | Strips per semi-span | "
+        "Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |",
+        ("| --- " if named else "") + ("| --- " if ground else "") + "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for row in sorted(rows, key=lambda row: (models.index(row["model"]), row["turn_deg"])):
+    for row in sorted(rows, key=lambda row: (models.index(row["model"]), row.get("h_over_c", 0.0), row["turn_deg"])):
         first, last = row["table_deg"]
-        lines.append((f"| {MODELS[row['model']]} " if named else "") +
+        lines.append((f"| {MODELS[row['model']]} " if named else "") + (f"| {row['h_over_c']:g} " if ground else "") +
                      f"| {row['ar']:g} | {row['strips']} | {row['alpha_deg']:g} | {first:g} to {last:g} | {row['turn_deg']:.1f} | "
                      f"{row['CL']:+.1f} | {row['estimate']:+.1f} | {row['CDi']:+.0f} |")
     return "\n".join(lines)
@@ -213,7 +247,7 @@ def summary_table(rows: list[dict]) -> str:
 
 def main() -> int:
     """Print the tables."""
-    for rows in (measure(), [row for model in ("vlm", "llt") for row in measure(LATTICE_CASES, model)]):
+    for rows in (measure(), [row for model in ("vlm", "llt") for row in measure(LATTICE_CASES, model)], measure_ground()):
         print(summary_table(rows))
         print(f"\nLargest difference of the estimate from the error of CL: {max(abs(r['estimate'] - r['CL']) for r in rows):.2f} %\n")
     return 0
