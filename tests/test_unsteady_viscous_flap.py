@@ -58,7 +58,7 @@ def _case(h):
 
 
 def _polar(kind):
-    """Return a polar with 95 % of the thin-airfoil slope: linear, or a table with flap and height axes."""
+    """Return a polar with 95 % of the thin-airfoil slope: linear, a table with flap and height axes, or one of its polars."""
     if kind == "linear":
         return vt.LinearAirfoil(a0=5.97, alpha_L0=math.radians(-4.14), Cd0=0.01, Cm0=-0.1)
     angles, flaps, heights = np.arange(-12.0, 16.1, 1.0), np.array([0.0, 4.0, 8.0]), np.array([0.3, 0.6, 1.2])
@@ -66,8 +66,9 @@ def _polar(kind):
     lift = 5.97 * (np.radians(angles) + math.radians(4.14) + shift) * (1.0 + 0.08 / heights[:, None])
     moment = np.broadcast_to(-0.1 - 0.6 * np.radians(flaps)[:, None, None], lift.shape)
     both = lambda values: np.stack([values, values])  # noqa: E731
-    return PolarTable(Re=np.array([1e4, 1e9]), flap_deg=flaps, alpha_deg=angles, h_over_c=heights, Cl=both(lift),
-                      Cd=np.full((2, *lift.shape), 0.01), Cm=both(moment), Cl_circulation=both(lift))
+    table = PolarTable(Re=np.array([1e4, 1e9]), flap_deg=flaps, alpha_deg=angles, h_over_c=heights, Cl=both(lift),
+                       Cd=np.full((2, *lift.shape), 0.01), Cm=both(moment), Cl_circulation=both(lift))
+    return table if kind == "table" else table.at(Re=1e6, flap_deg=0.0, h_over_c=0.6)
 
 
 def _march(aircraft, h, deflection_deg, polars, **options):
@@ -78,7 +79,7 @@ def _march(aircraft, h, deflection_deg, polars, **options):
                                 polars=polars, controls={"flap": np.radians(deflection_deg)}, **options)
 
 
-CASES = [(None, "linear"), (0.6, "linear"), (0.6, "table")]
+CASES = [(None, "linear"), (0.6, "linear"), (0.6, "table"), (0.6, "one ground polar"), (None, "one ground polar")]
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)], indirect=True)
