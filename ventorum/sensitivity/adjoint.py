@@ -2123,6 +2123,23 @@ def _state_backward_error(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any, 
     return _backward_error(A, rhs, g, rhs_terms, _matrix_terms(model, t, A, g))
 
 
+def _with_solver_tolerance(limit: float, prep: dict) -> float:
+    """Return *limit* [-], for the nonlinear lifting line at least 100 times the solver tolerance.
+
+    The solve of the nonlinear lifting line stops at its tolerance, so a
+    correct state has a residual of this size.
+    """
+    if prep.get("canonical") != "nonlinear":
+        return limit
+    return max(limit, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
+
+
+def _residual_check_limit(prep: dict) -> float:
+    """Return the limit of :func:`_residual_check` [-] for the precisions and the solver of *prep*."""
+    both64 = prep["precision"] == "float64" and prep["precision_primal"] == "float64"
+    return _with_solver_tolerance(_RESIDUAL_TOL_FLOAT64 if both64 else _RESIDUAL_TOL_FLOAT32, prep)
+
+
 def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None) -> float:
     """Check that the production circulation solves the system of the reference copy.
 
@@ -2187,10 +2204,7 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
     defect. :func:`_residual_check_float64` then checks the same state
     against a float64 assembly of the system.
     """
-    both64 = prep["precision"] == "float64" and prep["precision_primal"] == "float64"
-    tol = _RESIDUAL_TOL_FLOAT64 if both64 else _RESIDUAL_TOL_FLOAT32
-    if prep.get("canonical") == "nonlinear":
-        tol = max(tol, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
+    tol = _residual_check_limit(prep)
     if rhs_terms is None and prep.get("model") is not None:
         rhs_terms = prep["model"].b.get("_rhs_terms")
     omega = _state_backward_error(prep, A, rhs, g, rhs_terms, tol)
@@ -2256,13 +2270,8 @@ def _float64_check_limit(prep: dict) -> float:
     N. J. Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
     SIAM, 2002, lemma 3.1 and theorem 7.3.
     """
-    if prep["precision_primal"] == "float64":
-        tol = _RESIDUAL_TOL_FLOAT64
-    else:
-        tol = _RESIDUAL_LIMIT_FLOAT32
-    if prep.get("canonical") == "nonlinear":
-        tol = max(tol, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
-    return tol
+    single = prep["precision_primal"] != "float64"
+    return _with_solver_tolerance(_RESIDUAL_LIMIT_FLOAT32 if single else _RESIDUAL_TOL_FLOAT64, prep)
 
 
 def _float64_check_floor(prep: dict) -> float:
@@ -2275,9 +2284,7 @@ def _float64_check_floor(prep: dict) -> float:
     """
     if prep["precision_primal"] == "float64":
         return _float64_check_limit(prep)
-    if prep.get("canonical") == "nonlinear":
-        return max(_RESIDUAL_FLOOR_FLOAT32, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
-    return _RESIDUAL_FLOOR_FLOAT32
+    return _with_solver_tolerance(_RESIDUAL_FLOOR_FLOAT32, prep)
 
 
 def float64_check_system(prep: dict, with_terms: bool = False, layout: dict | None = None) -> tuple:
@@ -2416,11 +2423,11 @@ def _bc_check_notes(prep: dict) -> list[str]:
     coarse = float(prep["bc_backward_error"])
     if "bc_backward_error_float64" not in prep:
         return [f"Boundary-condition check: backward error {coarse:.2e} of the production state in the "
-                f"float64 system of the reference copy (limit {_RESIDUAL_TOL_FLOAT64:g})."]
+                f"float64 system of the reference copy (limit {_residual_check_limit(prep):g})."]
     fine = float(prep["bc_backward_error_float64"])
     notes = [f"Boundary-condition checks: backward error {coarse:.2e} of the production state in the "
              f"{prep['precision']} system of the reference copy (coarse check, limit "
-             f"{_RESIDUAL_TOL_FLOAT32:g}), and {fine:.2e} in a float64 assembly of the same system "
+             f"{_residual_check_limit(prep):g}), and {fine:.2e} in a float64 assembly of the same system "
              f"(limit {_float64_check_limit(prep):.2e})."]
     if fine > _float64_check_floor(prep):
         notes.append(_above_floor_note(fine, "the production system"))

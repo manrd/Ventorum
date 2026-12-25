@@ -601,6 +601,46 @@ def test_inviscid_state_above_the_floor_gets_a_note() -> None:
     assert not any("above the float32 round-off floor" in note for note in adjoint._bc_check_notes(prep))
 
 
+@pytest.mark.parametrize("state, response, above", [
+    (2.0 * FLOOR, 0.1 * FLOOR, True), (0.1 * FLOOR, 2.0 * FLOOR, True), (0.9 * FLOOR, 0.9 * FLOOR, False)])
+def test_v1_state_above_the_floor_gets_a_note(state: float, response: float, above: bool,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """A float32 V1 state or response between the round-off floor and the limit passes, and the result has a note."""
+    case = v1_case("h/c 0.02, 10 x 4")
+    monkeypatch.setattr(viscous, "_coupling_backward_errors", lambda *args: (state, response))
+    omega, notes = v1_pass(*case)
+    assert omega == pytest.approx(max(state, response), rel=1e-2)
+    found = [note for note in notes if "above the float32 round-off floor" in note]
+    assert len(found) == int(above)
+    if above:
+        assert f"The backward error {max(state, response):.2e} of the float32 production state" in found[0]
+        assert "the coupling matrix" in found[0]
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("solver, tolerance", [("nonlinear", 1e-6), ("nonlinear", 1e-3), ("nonlinear", 1e-13),
+                                               ("linear", 1e-6), ("vlm", 1e-6)])
+def test_note_of_the_inviscid_check_gives_the_limit_of_the_check(solver: str, tolerance: float, precision: str) -> None:
+    """Regression: the note of the nonlinear lifting line gave the limit of the linear solvers.
+
+    The limit of the nonlinear line follows the tolerance of the solver. The
+    note said, for example, "backward error 6.03e-07 (limit 1e-09)".
+    """
+    settings = SolverSettings(solver_type=solver, n_panels=6, tolerance=tolerance)
+    with device("cpu", precision):
+        result = vt.gradients(wing(), flight(0.64, None), settings, outputs=("CL",), wrt=("alpha",))
+        prep = adjoint._prepare_case(wing(), flight(0.64, None), settings, "body", ("alpha",), ("CL",))
+    note = next(n for n in result.notes if n.startswith("Boundary-condition check"))
+    values = [float(v) for v in re.findall(r"backward error ([0-9.e+-]+) |and ([0-9.e+-]+) in", note) for v in v if v]
+    limits = [float(v) for v in re.findall(r"limit ([0-9.e+-]+[0-9])", note)]
+    tight = max(1e-9, 100.0 * tolerance) if solver == "nonlinear" else 1e-9
+    coarse = max(3e-2, 100.0 * tolerance) if solver == "nonlinear" else 3e-2
+    assert adjoint._float64_check_limit(prep) == pytest.approx(tight, rel=1e-12)
+    assert limits == pytest.approx([tight] if precision == "float64" else [coarse, tight], rel=1e-6)
+    assert len(values) == len(limits)
+    assert all(value <= limit for value, limit in zip(values, limits))
+
+
 # --------------------------------------------------------------------------- float32 production solves of the GPU
 def _gpu_case(name: str) -> tuple:
     """Return (geometry, condition, settings) of a float32 state that the inviscid check refused."""
