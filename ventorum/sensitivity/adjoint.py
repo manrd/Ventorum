@@ -2672,8 +2672,8 @@ def _nonlinear_notes(model: TorchReference) -> list[str]:
              "relation at the converged state (Drela 2006, eq. 16, in the section plane of each strip)."]
     if b.get("onset_strips") is not None:
         strips = _unknown_strips(b, np.flatnonzero(b["onset_strips"].cpu().numpy()))
-        notes.append(f"Strip(s) {strips} have the chordwise speed of the onset in the section relation. The gradient "
-                     "keeps this set of strips.")
+        notes.append(f"Strip(s) {strips} have the chordwise speed of the free stream in the section relation. The "
+                     "gradient keeps this set of strips.")
     slope = b.get("_nl_slope")
     if slope is not None:
         dcl = np.asarray(slope.cpu(), dtype=float)

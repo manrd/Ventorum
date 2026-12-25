@@ -196,16 +196,16 @@ _ONSET_SPEED_PREFIX = "Section relation of the nonlinear lifting line"
 
 
 def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
-    """Return the note about the strips that took the onset speed in the section relation.
+    """Return the note about the strips that took the speed of the free stream in the section relation.
 
     *strips* are the strips of ``SolveInfo.onset_speed_strips``. See
     :func:`ventorum.solvers.core._llt_onset_speed_strips`.
     """
     share = 100.0 * float(np.sum(lattice.area[strips]) / np.sum(lattice.area))
     return (f"{_ONSET_SPEED_PREFIX}: {len(strips)} of {lattice.n_strips} strips ({share:.2g} % of the area) took the "
-            "chordwise speed of the onset, without the induced velocity. On these strips, the bound vortex has a large "
-            "sweep, and the local chordwise speed is too low or negative. The full relation has no solution there. "
-            "The load of these strips is less accurate.")
+            "chordwise speed of the free stream, without the induced velocity. On these strips, the bound vortex has a "
+            "large sweep, and the induced velocity can make the local chordwise speed too low or negative. The solver "
+            "found no solution of the full relation. The load of these strips is less accurate.")
 
 
 #: Start of the note of :func:`_last_solve_note`.
