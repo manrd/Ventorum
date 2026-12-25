@@ -549,6 +549,8 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     md = dl.unknown_map(lattice, umap)
     if md is None:
         return None, "unknown map is not supported on GPU"
+    if solver.name == "linear" and grounds[0] is not None:
+        md = dl.ground_map(lattice, umap)
     try:
         polar_token = engine.check_polars(dl, lattice)
     except TypeError:

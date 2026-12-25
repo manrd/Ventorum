@@ -52,7 +52,7 @@ def ground_system(lattice, condition, settings, ground, wd, ref_point):
             rhs = core._vlm_rhs(lattice, umap, condition, ref_point)
         return matrix, rhs, umap
     tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
-    matrix, rhs = core.linear_llt_system(lattice, condition, umap, tensor, ref_point)
+    matrix, rhs = core.linear_llt_system(lattice, condition, umap, tensor, ref_point, ground)
     return matrix, rhs, umap
 
 

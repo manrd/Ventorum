@@ -35,6 +35,7 @@ import numpy as np
 
 from ventorum.aero.section_speed import (
     image_velocity,
+    line_without_image,
     residual_direction,
     section_axis,
     section_flow,
@@ -1157,7 +1158,9 @@ class TorchReference:
         else:
             # The zero-lift direction of the section relation takes the place
             # of the normal (ventorum.solvers.core._linear_llt_terms).
-            aL0_u, axis_u = aL0[sou], section_axis(cdir[sou], dl[sou])
+            a0_u, aL0_u, axis_u = a0[sou], aL0[sou], section_axis(cdir[sou], dl[sou])
+            if h is not None and not viscous:
+                a0_u, aL0_u = self._ground_polar_lines(a0_u, aL0_u, shift_strip)
             direction = zero_lift_direction(normal[sou], axis_u, aL0_u)
             if self._vjp_backend() is not None:
                 # Compiled kernels: the component per source, added per
@@ -1174,7 +1177,7 @@ class TorchReference:
             # With body rates: the local onset at the three-quarter chord of
             # each strip, at the span fraction of the control point (as llt_onset).
             onset_u = _unknown_onset(p34) if rated or washed else (V * d)[None, :]
-            A = torch.diag(2.0 / (a0[sou] * chord[sou])) - a_ind
+            A = torch.diag(2.0 / (a0_u * chord[sou])) - a_ind
             rhs = (direction * onset_u).sum(-1)
             with torch.no_grad():
                 rhs_terms = ((torch.abs(normal[sou]) + torch.abs(aL0_u)[:, None] * torch.abs(axis_u))
@@ -1595,6 +1598,27 @@ class TorchReference:
             slope = slope.index_add(0, pos, pp_slope(tab["Cl"], a_t.detach()))
         b["_table_alpha_unknowns"] = rec
         return cl, slope
+
+    def _ground_polar_lines(self, slope: torch.Tensor, zero_lift: torch.Tensor,
+                            shift: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the slope [1/rad] and the zero-lift angle [rad] per unknown of the linear line in ground effect.
+
+        A section polar of a ground height gives its line without its image
+        (``ventorum.solvers.core._llt_ground_strip_data``). The deflection
+        change *shift* [rad] of the section mode moves the angles of the polar.
+        """
+        b = self.b
+        for tab in b.get("tables") or []:
+            i = tab["unknowns"]
+            if tab["line"] is None or i.numel() == 0:
+                continue
+            alpha, lift = tab["line"].expand(i.numel(), 2, -1).unbind(1)
+            if shift is not None:
+                alpha = alpha - shift[b["strip_of_unknown"][i]][:, None]
+            offset = 0.5 * (b["llt_own"][i] < 0).to(self.dtype)
+            line = line_without_image(alpha, lift, tab["h_over_c"], offset[:, None], torch)
+            slope, zero_lift = (x.index_copy(0, i, y) for x, y in zip((slope, zero_lift), line))
+        return slope, zero_lift
 
     def _nonlinear_system(self, t: dict, g_unknown: torch.Tensor, d: torch.Tensor, V: torch.Tensor,
                           cp_u: torch.Tensor, p34: torch.Tensor, correction: torch.Tensor,

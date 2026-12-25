@@ -17,6 +17,11 @@ the same relation for a section polar, so the two solvers agree for a linear
 section at small angles, also in sideslip and near the ground. Phillips and
 Snyder use the free-stream speed in the section lift.
 
+In ground effect, a section polar of a ground height gives ``a0_i`` and
+``alpha_L0_i`` without the image that it holds
+(:func:`ventorum.aero.section_speed.line_without_image`). The ground images of
+the wing hold the same 2D ground effect, so the solver counts it once.
+
 The option ``LLTSettings.section_point`` selects where the solver
 evaluates the induced velocity for the section equation:
 

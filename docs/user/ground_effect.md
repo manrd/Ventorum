@@ -159,14 +159,27 @@ height of each strip. It reads one single polar (for example from
 the 2D ground effect of this polar twice.
 
 A polar in a wing section has one fixed height. Without a coupling, the vortex
-lattice and the linear lifting line count the 2D ground effect of such a
-polar twice, because they take the lift slope from it. The nonlinear lifting line
-counts it once: it removes the image velocity of the polar (see
+lattice counts the 2D ground effect of such a polar twice, because it takes the
+lift slope from it. The two lifting lines count it once: they take the image of
+the section out, at the height of the polar (see
 [Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
-Each of these solvers gives a warning that names the number of such strips and
-the two alternatives: free-air section polars, or the viscous coupling. The
-solvers find these polars by `TabulatedAirfoil.h_over_c`. When you make a polar
-of a ground height yourself, set this field.
+The images of the wing then give the 2D ground effect at the height of each
+strip. The effects of the thickness and the viscosity stay those of the height of
+the polar. Follow these rules:
+
+- Give a polar its circulation lift (`Cl_circulation_data`). The 2D solver of
+  Ventorum gives it.
+- Give the lifting lines a polar that was made at one chord or higher.
+- Do not use a polar of a ground height in free air. The solvers read it as a
+  polar of free air, and the lift then has the 2D ground effect of the polar.
+
+The vortex lattice and the nonlinear lifting line give a warning that names the
+number of such strips and the two alternatives: free-air section polars, or the
+viscous coupling. The linear lifting line gives a warning in two cases: the polar
+has no circulation lift (the 2D ground effect then counts twice), or its height
+differs from the height of the strip by more than 10 %. The solvers find these
+polars by `TabulatedAirfoil.h_over_c`. When you make a polar of a ground height
+yourself, set this field.
 
 ### Rating of a thick wing at low lift
 

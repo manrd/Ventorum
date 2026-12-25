@@ -289,7 +289,7 @@ class _Iteration:
                     raw[idx[:, :, None], idx[:, None, :]] -= rows[:, :, None]
                     check_ground(raw, rows)
             else:
-                mat, rhs = core.linear_llt_system(lat, self.flow, self.umap, self.base + change)
+                mat, rhs = core.linear_llt_system(lat, self.flow, self.umap, self.base + change, ground=self.ground)
             g, cond = core.lu_solve_with_condition(mat, rhs)
             if not np.isfinite(cond) or cond * np.finfo(float).eps >= 1 or np.max(abs(mat @ g - rhs)) > 1e-10 * self.flow.V_inf:
                 raise ValueError("Singular or inaccurate bound solve.")
