@@ -210,6 +210,7 @@ from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
     _apply_post_stall_branch_trust,
+    cap_ground_camber_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     _llt_weissinger_mask,
@@ -327,6 +328,20 @@ _GROUND_LIFT_NOTE = (
     "(Coulliette and Plotkin 1996) and the coupled lift is too low at small h/c."
 )
 
+#: Estimated relative lift error [-] above which :data:`_GROUND_CAMBER_NOTE` applies.
+_GROUND_CAMBER_LIMIT = 0.01
+
+#: Trust and runtime warning of the vortex-lattice coupling with camber or flaps and ground polars. The
+#: rating is then at most MODERATE (:func:`ventorum.core.trust.cap_ground_camber_trust`).
+_GROUND_CAMBER_NOTE = (
+    "The vortex-lattice coupling counts a part of the 2D ground effect twice on sections with camber or a "
+    "deflected flap. The ground images lower the speed along the chord and thus the lift of the camber. The "
+    "lattice and the section polar of a ground height both hold this loss, and the section relation does not "
+    "remove it. The lift is too low with positive camber (flap down) and too high with negative camber, probably "
+    "by more than 1 % of CL. Compare with the vortex lattice without polars or with model='llt'. The VLM rating "
+    "is at most MODERATE."
+)
+
 _SECTION_COMPRESSIBILITY_NOTE = (
     "The viscous coupling has no section compressibility rule: the section relation "
     "has no Prandtl-Glauert factor at nonzero Mach. The effective angle and polar "
@@ -334,7 +349,7 @@ _SECTION_COMPRESSIBILITY_NOTE = (
 )
 
 #: Notes that warn once per call of :func:`solve_viscous`.
-_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE})
+_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE, _GROUND_CAMBER_NOTE})
 
 _NACA_NAME = re.compile(r"^\s*(?:naca)?\s*(\d{4,5})\s*$", re.IGNORECASE)
 
@@ -1511,6 +1526,59 @@ def _section_line_values(
         a0_out[members] = a0
         clean_out[members] = clean
     return a_out, a0_out, clean_out, flap_out, shift_out, moment_out
+
+
+def _ground_camber_effect(
+    lattice: VortexLattice,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    alpha0: np.ndarray,
+    with_images: np.ndarray,
+    weight: np.ndarray,
+) -> float:
+    """Estimate the relative lift error [-] of the ground section relation with camber.
+
+    :func:`_vlm_section_lines` takes the velocity of the ground images along
+    the strip normal. The boundary condition of the lattice also has their
+    velocity along the chord, times the slope of the camber or flap. Take one vortex
+    at the quarter chord and one control point at the three-quarter chord
+    (Katz and Plotkin 2001, lumped vortex) at the height ``H`` [chord]. The
+    missing part of the influence is then ``|alpha0| / (4 H)``, with the
+    zero-lift angle ``alpha0`` [rad]. On a mean line the own vortices also
+    have a velocity along the chord. In 2D sections with NACA 4-digit mean
+    lines this adds about ``alpha0^2``. The estimate is a 2D value: the
+    error of a wing is smaller at low aspect ratios.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    strips : numpy.ndarray
+        Strip indices.
+    ground : GroundPlane or None
+        Ground plane, or None in free air.
+    alpha0 : numpy.ndarray
+        Zero-lift angle of each strip section [rad].
+    with_images : numpy.ndarray
+        True for the strips whose polar holds the ground height.
+    weight : numpy.ndarray
+        Weight of each strip in the mean, for example its lift.
+
+    Returns
+    -------
+    float
+        Weighted mean over the strips [-]. Strips without a ground polar count as zero.
+    """
+    on = np.asarray(with_images, dtype=bool)
+    weight = np.abs(weight)
+    total = float(weight.sum())
+    if ground is None or not on.any() or total <= 0.0:
+        return 0.0
+    s, zero = np.asarray(strips)[on], np.abs(alpha0[on])
+    effect = zero / (4.0 * ground.height(lattice.qc_mid[s]) / lattice.chord[s])
+    if lattice.geometric_camber is not None:
+        effect = effect + np.where(lattice.geometric_camber[s], zero * zero, 0.0)
+    return float(np.sum(effect * weight[on])) / total
 
 
 def _section_flap_shift(
@@ -3478,6 +3546,10 @@ def _solve_condition(
     refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
+    if model == "vlm":
+        lift = _strip_sums(primary_loads[1], unk_strip, strips) * lattice.width[strips]
+        if _ground_camber_effect(lattice, strips, ground, alpha0, uses_height, lift) > _GROUND_CAMBER_LIMIT:
+            notes = [*notes, _GROUND_CAMBER_NOTE]
     branches: list[tuple[dict, Any]] = []
     if "alternative" in primary:
         alternative = primary.pop("alternative")
@@ -3659,6 +3731,8 @@ def _solve_condition(
             totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, **private_inputs)
         else:
             totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
+        if _GROUND_CAMBER_NOTE in res_notes:
+            totals.trust = cap_ground_camber_trust(totals.trust, totals.CL, totals.CDi, totals.CD_total)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,

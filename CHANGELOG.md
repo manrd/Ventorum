@@ -1275,6 +1275,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The viscous coupling of the vortex lattice gives a warning near the ground
+  when sections with camber or a deflected flap have ground polars, and the
+  rating is at most MODERATE. The coupling counts the loss of camber lift near
+  the ground twice, so the lift is too low with positive camber or a flap
+  down. Before, such a result could have the rating HIGH. The rule applies above an estimated error of 1 % of
+  the lift, also to unsteady runs with these polars. The lift does not change.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its
