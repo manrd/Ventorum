@@ -289,8 +289,11 @@ def test_dihedral_break_with_incidence_legs_are_shared_for_every_mesh():
     assert np.all(d > 0.0) or np.all(d < 0.0)
 
 
-def test_unmatched_legs_on_a_joined_edge_keep_the_tangential_rule(monkeypatch):
-    """Joined edges whose legs do not lie on each other: tangential rule (not free, not kink) and a warning."""
+def test_unmatched_legs_on_a_joined_edge_keep_the_tangential_rule(monkeypatch, open_slit):
+    """Joined edges whose legs do not lie on each other: tangential rule (not free, not kink) and a warning.
+
+    With the join of the flap across the joint both strips have the hinge row, and their legs match.
+    """
     from ventorum.aero import loads as L
 
     inner = _surface("inner", 2.0, 8)
