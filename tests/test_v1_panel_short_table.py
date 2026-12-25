@@ -19,6 +19,7 @@ import pytest
 import ventorum as vt
 from validation import v1_panel_short_table as study
 from ventorum import gpu
+from ventorum.aero.polar_table import PolarTable
 from ventorum.core import trust as trust_rules
 from ventorum.viscous import alpha_correction
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -240,6 +241,38 @@ def test_the_estimate_holds_in_each_mode(change):
     assert short.totals.CL / complete.totals.CL > 1.07
     assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=0.012)
     assert short.totals.trust.rating == "UNRELIABLE" and complete.totals.trust.rating != "UNRELIABLE"
+
+
+def test_the_estimate_near_the_ground_uses_the_local_slope(monkeypatch):
+    """At 0.12 chord from the ground, the 2D lift curve of a strip is about 25 % flatter than its section line.
+
+    The section angle of a strip follows this curve, so the Newton step needs its slope. The slope of the line gave
+    a change of the lift with an error of 6 %.
+    """
+    def ground_polar(first_deg):
+        angle, height = np.arange(first_deg, 16.25, 0.5), np.array([0.08, 0.12, 0.2, 0.35, 0.6, 1.0, 2.0, 5.0])
+        # The ground adds lift and slope to the free-air curve of the study.
+        curve = study.section_polar(-20.0, 40.0)
+        lift = np.array([(1.0 + 0.04 / h) * curve.Cl(np.radians((1.0 + 0.05 / h) * angle)) for h in height])
+        lift = np.broadcast_to(lift, (2, 1, *lift.shape)).copy()
+        return PolarTable(Re=np.array([1.0e5, 1.0e8]), flap_deg=np.array([0.0]), alpha_deg=angle, Cl=lift,
+                          Cd=0.008 + 0.01 * lift**2, Cm=0.0 * lift, h_over_c=height)
+
+    changes, slopes = [], []
+    original = alpha_correction._held_lift_change
+
+    def record(state, *args):
+        changes.append(original(state, *args)[0])
+        slopes.append(np.max(state["local_slope"] / state["section_slope"]))
+        return original(state, *args)
+
+    monkeypatch.setattr(alpha_correction, "_held_lift_change", record)
+    short, complete = (_panel(_wing(4.0), _condition(2.0, h=0.12), dict(n_panels=8, n_chord=32, spacing="uniform"), ground_polar(first))
+                       for first in (1.5, -10.0))
+    assert short.converged and complete.converged and slopes[0] < 0.8 and len(changes) == 1
+    # Two halves of the wing, and a reference area of 8 m^2.
+    assert complete.totals.CL - short.totals.CL == pytest.approx(2.0 * changes[0] / 8.0, rel=0.03)
+    assert complete.totals.CL - short.totals.CL < -0.003
 
 
 def test_a_sweep_rates_each_angle_alone():
