@@ -72,7 +72,18 @@ def _projection_case(precision, K, n, flat):
     Vt = torch.rand((K, n, n, 3), dtype=dl.T, device="cuda", generator=generator) - 0.5
     Vt[:, ::3] *= 1.0e-6
     Vt[:, :, ::4, 1] = 0.0   # a flat wing has zeros in its tensor
+    # Rows with three products -0.0: cuBLAS gives +0.0 for their sum.
+    for start, direction in ((0, normal), (1, axis)):
+        Vt[:, start::5] = torch.copysign(torch.zeros_like(direction), -direction).to(dl.T)
     return dl, {"normal": normal, "axis": axis}, Vt
+
+
+def _same_bits(first, second):
+    """Return True when two real tensors have the same bits; torch.equal does not see the sign of a zero."""
+    import torch
+
+    kind = torch.int64 if first.dtype == torch.float64 else torch.int32
+    return first.dtype == second.dtype and torch.equal(first.contiguous().view(kind), second.contiguous().view(kind))
 
 
 @pytest.mark.gpu
@@ -82,12 +93,10 @@ def _projection_case(precision, K, n, flat):
 def test_the_projection_kernel_gives_the_bits_of_einsum(gpu_device, monkeypatch, precision, flat, fold):
     """The kernel with the order of a size gives both projections with the bits of the product of PyTorch.
 
-    The solves use the kernel from ``PROJECTION_KERNEL_ENTRIES`` entries on.
+    The bits include the sign of each zero. The solves use the kernel from ``PROJECTION_KERNEL_ENTRIES`` entries on.
     A size there must get an order: without one the projections come from
     PyTorch, and a comparison with PyTorch cannot fail.
     """
-    import torch
-
     from ventorum.gpu import engine
 
     threshold = engine.PROJECTION_KERNEL_ENTRIES
@@ -102,7 +111,7 @@ def test_the_projection_kernel_gives_the_bits_of_einsum(gpu_device, monkeypatch,
             assert order is not None, f"no order gives the bits of cuBLAS for the size K={K}, n={n}"
         for got, name in zip(engine._projections(dl, md, Vt, order), ("normal", "axis")):
             assert got.is_contiguous()
-            assert torch.equal(got, engine._project(Vt, md[name])), (K, n, name, order)
+            assert _same_bits(got, engine._project(Vt, md[name])), (K, n, name, order)
 
 
 @pytest.mark.gpu

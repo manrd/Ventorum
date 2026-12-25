@@ -1249,7 +1249,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         # v . d with a given order of the operations: the x product, then the
         # product of the component *second* (1 is y, 2 is z), then the last
         # one. Bit 0 (bit 1) of *fused*: the first (second) addition and its
-        # product are one fused multiply-add.
+        # product are one fused multiply-add. cuBLAS gives +0.0 for three
+        # products -0.0; the added +0.0 gives this sign and keeps every other
+        # value.
         third = 3 - second
         s = mul(v[0], d[0])
         if (fused & 1) != 0:
@@ -1257,8 +1259,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         else:
             s = s + mul(v[second], d[second])
         if (fused & 2) != 0:
-            return fma(v[third], d[third], s)
-        return s + mul(v[third], d[third])
+            return fma(v[third], d[third], s) + T(0.0)
+        return s + mul(v[third], d[third]) + T(0.0)
 
     def make_project(fold: bool = False):
         M = wp.array2d if fold else wp.array3d
