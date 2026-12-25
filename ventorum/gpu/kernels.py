@@ -83,7 +83,7 @@ from types import SimpleNamespace
 
 import warp as wp
 
-from ventorum.gpu.compensated import pair_cross3, pair_sub3
+from ventorum.gpu.compensated import fma32, fma64, mul32, mul64, pair_cross3, pair_sub3
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _INV_2PI = 1.0 / (2.0 * math.pi)
@@ -1242,13 +1242,99 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
 
     nl_jacobian = make_jacobian()
 
+    fma, mul = (fma64, mul64) if is64 else (fma32, mul32)
+
+    @wp.func(module=module)
+    def ordered_dot(v: vec, d: vec, second: int, fused: int):
+        # v . d with a given order of the operations: the x product, then the
+        # product of the component *second* (1 is y, 2 is z), then the last
+        # one. Bit 0 (bit 1) of *fused*: the first (second) addition and its
+        # product are one fused multiply-add. cuBLAS gives +0.0 for three
+        # products -0.0; the added +0.0 gives this sign and keeps every other
+        # value.
+        third = 3 - second
+        s = mul(v[0], d[0])
+        if (fused & 1) != 0:
+            s = fma(v[second], d[second], s)
+        else:
+            s = s + mul(v[second], d[second])
+        if (fused & 2) != 0:
+            return fma(v[third], d[third], s) + T(0.0)
+        return s + mul(v[third], d[third]) + T(0.0)
+
+    def make_project(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
+        def nl_project(VtT: M(dtype=vec), nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d),
+                       second: int, fused: int, AnT: M(dtype=T), AsT: M(dtype=T)):
+            # The components of the velocity tensor along the normal and the
+            # axis of its strip i, with one read of the tensor. *second* and
+            # *fused* give the order of the operations (see ordered_dot and
+            # ventorum.gpu.engine._projection_order). With *fold* the arrays
+            # are 2-D (K n, n), row k n + j (see make_tensor).
+            k, j, i = wp.tid()
+            if wp.static(fold):
+                r = k * AnT.shape[1] + j
+                v = VtT[r, i]
+                AnT[r, i] = ordered_dot(v, tvec(nrm[i]), second, fused)
+                AsT[r, i] = ordered_dot(v, tvec(axis[i]), second, fused)
+            else:
+                v = VtT[k, j, i]
+                AnT[k, j, i] = ordered_dot(v, tvec(nrm[i]), second, fused)
+                AsT[k, j, i] = ordered_dot(v, tvec(axis[i]), second, fused)
+
+        name = f"nl_project_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(nl_project, name=name, module=module)
+
+    nl_project = make_project()
+
+    @wp.func(module=module)
+    def sum_dot(a: wp.vec3d, b: wp.vec3d):
+        # The bits of torch.sum(a * b, -1) on the GPU: no fused multiply-add,
+        # and the y product comes last.
+        return (mul64(a[0], b[0]) + mul64(a[2], b[2])) + mul64(a[1], b[1])
+
+    @wp.func(module=module)
+    def scaled(v: wp.vec3d, s: wp.float64):
+        return wp.vec3d(mul64(v[0], s), mul64(v[1], s), mul64(v[2], s))
+
+    @wp.func(module=module)
+    def squared(v: wp.vec3d):
+        return (mul64(v[0], v[0]) + mul64(v[1], v[1])) + mul64(v[2], v[2])
+
+    @wp.func(module=module)
+    def line_angle(U: wp.vec3d, speed: wp.float64, g: wp.float64, dlv: wp.vec3d, av: wp.vec3d, a0: wp.float64,
+                   aL0: wp.float64, c: wp.float64, pgb: wp.float64):
+        # The section angle alpha_L0 + 2 G / (a0 c |U_s|) of a strip of the
+        # linear lifting line with the onset U and its length *speed*: the
+        # operations of section_speed_ratio (ventorum.aero.section_speed) and
+        # of ventorum.gpu.engine._line_angle, in the order of PyTorch.
+        across = dlv - scaled(av, sum_dot(dlv, av))
+        plane = U - scaled(dlv, sum_dot(U, across) / sum_dot(across, across))
+        part = squared(plane) / squared(U)
+        if part < wp.float64(1.0e-18):    # a NaN stays, as in torch.clip
+            part = wp.float64(1.0e-18)
+        slope = a0 * wp.sqrt(part)
+        if slope < wp.float64(1.0e-9):
+            slope = wp.float64(1.0e-9)
+        return aL0 + (wp.float64(2.0) * g / mul64(speed, c)) / (slope / pgb)
+
+    @wp.kernel(module=module)
+    def llt_angle(U: wp.array2d(dtype=wp.vec3d), speed: wp.array2d(dtype=wp.float64), G: wp.array2d(dtype=wp.float64),
+                  dl: wp.array(dtype=wp.vec3d), cdir: wp.array(dtype=wp.vec3d), a0: wp.array(dtype=wp.float64),
+                  aL0: wp.array(dtype=wp.float64), chord: wp.array(dtype=wp.float64), pgb: wp.float64,
+                  alpha: wp.array2d(dtype=wp.float64)):
+        # line_angle of strip i of case k with an onset of each strip (body rates).
+        k, i = wp.tid()
+        alpha[k, i] = line_angle(U[k, i], speed[k, i], G[k, i], dl[i], cdir[i], a0[i], aL0[i], chord[i], pgb)
+
     @wp.func(module=module)
     def geometric_angle(U: wp.vec3d, nv: wp.vec3d, av: wp.vec3d, dlv: wp.vec3d, has_ae: int):
-        # Section angle of the onset U. With has_ae 2 (the angles of a
+        # Section angle of the onset U. With has_ae 2 or 3 (the angles of a
         # lifting line) the chord axis is that of its section relation
         # (section_axis of ventorum.aero.section_speed).
         ax = av
-        if has_ae == 2:
+        if has_ae >= 2:
             along = wp.dot(dlv, av)
             across = dlv - along * av
             ax = av - across * (along / wp.dot(across, across))
@@ -1331,7 +1417,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         cl = wp.float64(2.0) * sg / (Vk * c)
         ag = geometric_angle(d, nrm[s], cdir[s], dl[s], has_ae)
         ae = aL0[s] + cl / (wp.max(a0[s], wp.float64(1e-9)) / pgb)
-        if has_ae != 0:
+        if has_ae == 3:
+            ae = line_angle(scaled(d, Vk), Vk, sg, dl[s], cdir[s], a0[s], aL0[s], c, pgb)
+        elif has_ae != 0:
             ae = ae_in[k, s]
         cdm = polar_cd_cm(pol, s, ae)
         cm_sec = cdm[1]
@@ -1891,17 +1979,18 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     # (see make_tensor). The results are the same as the 3-D variants.
     fold = SimpleNamespace(tensors={2: make_tensor(2, fold=True)}, contract=make_contract(True),
                            contract2=make_contract2(True), nl_jacobian=make_jacobian(True),
-                           residual=make_residual(True), normals={2: make_normal(2, fold=True)},
+                           nl_project=make_project(True), residual=make_residual(True), normals={2: make_normal(2, fold=True)},
                            wake_table=make_wake_table(True), normal_from_table=make_normal_from_table(True, True))
     ns = SimpleNamespace(T=T, vec=vec, precision=precision, Sources=Sources, Points=Points, Cases=Cases,
                          tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
                          fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
                          Polars=Polars, nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,
+                         nl_project=nl_project,
                          nl_reduce=nl_reduce, nl_update=nl_update, contract2=contract2, nl_merit=nl_merit,
                          wake_table=wake_table, normal_from_table=normal_from_table, fold=fold,
                          loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
                          trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
-                         llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
+                         llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates, llt_angle=llt_angle)
     # The influence kernels for a batch without ground images: the same
     # structs, and the kernels that have no code for the images. The wake
     # table keeps its kernel (its image branch is on an argument, and the

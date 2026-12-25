@@ -114,6 +114,34 @@ def _wp_stream():
     return s
 
 
+class _SolveStream(threading.local):
+    """The Warp stream of the solve that runs in the calling thread (see :func:`solve_stream`)."""
+
+    depth = 0
+    stream = None
+
+
+_solve_stream = _SolveStream()
+
+
+@contextlib.contextmanager
+def solve_stream():
+    """Launch all kernels of the block on the PyTorch stream of the first launch.
+
+    PyTorch and Warp both do work on the host when the current stream is
+    read before each launch, so a solve reads it once. The block must not
+    change the current stream of PyTorch. A stream that the user sets around
+    a solve is the current stream of the whole block.
+    """
+    _solve_stream.depth += 1
+    try:
+        yield
+    finally:
+        _solve_stream.depth -= 1
+        if not _solve_stream.depth:
+            _solve_stream.stream = None
+
+
 def backend() -> str:
     """Return the kernel backend of the lattice pipelines: ``"warp"``, ``"torch"`` or ``"tenuon"``."""
     from ventorum import gpu
@@ -137,11 +165,10 @@ def step_backend(step: str, precision: str | None = None, dl=None, *, chains: bo
 
     Tenuon runs only the steps of :data:`LATTICE_TENUON_STEPS` in float64 on
     lattices without leg chains. The other steps and precisions use Warp when
-    it can run, else PyTorch.
+    it can run, else PyTorch. The device lattice *dl* gives the backend that
+    was selected for its solve, so the setting is not read for each step.
     """
-    from ventorum import gpu
-
-    selected = gpu.kernel_backend("lattice") or "torch"
+    selected = getattr(dl, "backend", None) or backend()
     if selected != "tenuon":
         return selected
     fallback = _fallback_backend()
@@ -173,11 +200,19 @@ def kernels(precision: str, kinks: bool = False):
 
 
 def launch(kernel, dim, inputs) -> None:
-    """Launch a kernel on the current PyTorch stream (a Warp kernel, or a PyTorch kernel of the same arguments)."""
+    """Launch a kernel on the current PyTorch stream (a Warp kernel, or a PyTorch kernel of the same arguments).
+
+    In a block of :func:`solve_stream`, this is the stream of the first launch of the block.
+    """
     if getattr(kernel, "ventorum_torch_kernel", False):
         kernel(tuple(dim) if isinstance(dim, (tuple, list)) else (dim,), *inputs)
         return
-    wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=_wp_stream())
+    stream = _solve_stream.stream
+    if stream is None:
+        stream = _wp_stream()
+        if _solve_stream.depth:
+            _solve_stream.stream = stream
+    wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=stream)
 
 
 def influence_kernels(k, cs):
@@ -253,13 +288,15 @@ def fold_cases(n: int, elem: int) -> bool:
     return n * n * elem > MAX_CASE_STRIDE
 
 
-def view_fold(t: torch.Tensor, dtype, fold: bool):
+def view_fold(t: torch.Tensor, dtype, fold: bool, view=view):
     """Return the kernel argument of a batched array, folded to 2-D when *fold*.
 
     The fold keeps the memory and its order: ``(K, n, ...)`` becomes
     ``(K n, ...)``. It removes the byte stride of the case dimension, which
     passes Warp's limit on a large batch (see :data:`MAX_CASE_STRIDE`). The
-    kernels with a ``FOLD`` variant index ``[k * n + j, i]``.
+    kernels with a ``FOLD`` variant index ``[k * n + j, i]``. *view* makes the
+    argument; a solve gives the function of its kernels
+    (:func:`_argument_view`), which does not read the backend setting.
     """
     if not fold:
         return view(t, dtype)
@@ -497,6 +534,7 @@ class DeviceLattice:
         from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
 
         self.precision = precision
+        self.backend = backend()   # the kernel backend of its kernels (see step_backend)
         self.mach_transform = mach_transform
         self.T = torch_dtype(precision)
         self.n_panels = int(lattice.n_panels)
@@ -924,7 +962,7 @@ def residual(MT: torch.Tensor, x: torch.Tensor, b: torch.Tensor, diag64: torch.T
     view = _argument_view(kern)
     T = wp.float64 if MT.dtype == torch.float64 else wp.float32
     fold = fold_cases(n, MT.element_size())
-    w_mt, w_b, w_dg = view_fold(MT, T, fold), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
+    w_mt, w_b, w_dg = view_fold(MT, T, fold, view), view(b.contiguous(), wp.float64), view(dg.contiguous(), wp.float64)
     if keep is not None and not keep:
         keep += [w_mt, w_b, w_dg]
     launch(kern.fold.residual if fold else kern.residual, (K, n),
@@ -991,7 +1029,7 @@ def deferred_direct_checks(pending: list):
 
 def any_deferred_bad(pending: list) -> bool:
     """Return True when a mask of :func:`deferred_direct_checks` marks a bad case."""
-    return any(bool(m.any()) for m in pending)
+    return any(bool(m.cpu().any()) for m in pending)
 
 
 # Largest batch of one batched LU call with ROCm (HIP). The batched LU of
@@ -1287,8 +1325,8 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
     fold = fold_cases(n, elem_bytes(Vt, k.vec))
     if fold:
         launch(ki.fold.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
-                                              view(fv, k.vec), 1 if want_v else 0, view_fold(Vt, k.vec, True),
-                                              view_fold(An, k.T, True)])
+                                              view(fv, k.vec), 1 if want_v else 0, view_fold(Vt, k.vec, True, view),
+                                              view_fold(An, k.T, True, view)])
     else:
         launch(ki.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
                                          view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec),
@@ -1305,11 +1343,12 @@ def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
 def llt_force_velocity(dl, md, cs, g):
     """Contract the physical tensor after a swept Newton solve. Return velocity [m/s]."""
     K, n = g.shape
+    view = _argument_view(dl.k)
     Vt, _ = _llt_influence(dl, md, cs, 0, K)
     v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
     kern = dl.k.fold.contract if fold else dl.k.contract
-    launch(kern, (K, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
+    launch(kern, (K, n), [view_fold(Vt, dl.k.vec, fold, view), view(g, wp.float64), view(v, wp.vec3d)])
     return v
 
 
@@ -1397,7 +1436,7 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
         v = v_all[k0:k1]
         fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
         kern = dl.k.fold.contract if fold else dl.k.contract
-        launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
+        launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold, view), view(g, wp.float64), view(v, wp.vec3d)])
         # The next chunk uses the memory of these arrays again.
         del Vt, An
     return g_all, v_all
@@ -1550,6 +1589,82 @@ def _project(Vt: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     return torch.einsum("kjic,ic->kji", Vt, direction.to(Vt.dtype)).contiguous()
 
 
+# Smallest velocity tensor [entries, K n^2] whose two projections use the
+# kernel nl_project. PyTorch gives a projection (:func:`_project`) to cuBLAS
+# as n products of a (K n, 3) and a (3, 1) matrix. cuBLAS is slow for such thin
+# products: on a large tensor each one takes several times the time that the
+# reads and the writes need. The kernel makes both projections with one read of
+# the tensor. The search of the order (:func:`_projection_order`) costs the host
+# about as much as the kernel gains on a smaller tensor.
+PROJECTION_KERNEL_ENTRIES = 2 ** 18
+
+# The orders of the three products of an entry that cuBLAS uses, as the
+# arguments *second* and *fused* of the kernel nl_project. On the GPU of the
+# tests, the projections use one of the first two and other thin products use
+# the others. Another GPU can use an order that is not in the list.
+_PROJECTION_ORDERS = ((1, 1), (2, 1), (1, 3), (2, 3), (1, 0), (2, 0))
+_projection_orders: dict[tuple, tuple[int, int] | None] = {}
+
+
+def _launch_projections(k, Vt: torch.Tensor, w_normal, w_axis, order: tuple[int, int], An: torch.Tensor,
+                        As: torch.Tensor) -> None:
+    """Launch the kernel nl_project on *Vt* (K, n, n, 3) with the views of the directions (n,); fill *An* and *As*."""
+    fold, view = fold_cases(Vt.shape[1], elem_bytes(Vt, k.vec)), _argument_view(k)
+    launch(k.fold.nl_project if fold else k.nl_project, tuple(An.shape), [
+        view_fold(Vt, k.vec, fold, view), w_normal, w_axis, *order, view_fold(An, k.T, fold, view),
+        view_fold(As, k.T, fold, view)])
+
+
+def _projection_order(dl: DeviceLattice, K: int, n: int) -> tuple[int, int] | None:
+    """Return the order of the operations with which the kernel nl_project gives the bits of :func:`_project`.
+
+    A sum of three products has other last bits in another order, and the
+    Newton steps use these bits. cuBLAS selects its order from the size of
+    the product, the precision and the GPU, and it does not document the
+    rule. The first use of a size therefore finds the order with a tensor of
+    random numbers, and the process keeps it. The caller asks for it before
+    it makes its velocity tensor, which then takes the same memory.
+
+    Returns
+    -------
+    tuple of int or None
+        The arguments *second* and *fused* of the kernel. None gives the
+        projections to PyTorch: a small tensor
+        (:data:`PROJECTION_KERNEL_ENTRIES`), the PyTorch kernels, or an
+        order that is not in the list.
+    """
+    k = dl.k
+    if K * n * n < PROJECTION_KERNEL_ENTRIES or getattr(k, "backend", "warp") == "torch":
+        return None
+    key = (DEVICE, dl.precision, K, n)
+    if key not in _projection_orders:
+        random = torch.Generator(_dev()).manual_seed(0)   # its own state: the generators of the user do not change
+        Vt = torch.rand((K, n, n, 3), dtype=dl.T, device=_dev(), generator=random)
+        direction = torch.rand((n, 3), dtype=_F64, device=_dev(), generator=random)
+        expected, out = _project(Vt, direction), torch.empty((K, n, n), dtype=dl.T, device=_dev())
+        w_direction = view(direction, wp.vec3d)
+
+        def same(order: tuple[int, int]) -> bool:
+            _launch_projections(k, Vt, w_direction, w_direction, order, out, out)
+            return torch.equal(out, expected)
+
+        _projection_orders[key] = next(filter(same, _PROJECTION_ORDERS), None)
+    return _projection_orders[key]
+
+
+def _projections(dl: DeviceLattice, md: dict, Vt: torch.Tensor, order: tuple[int, int] | None) -> tuple:
+    """Return the components of the velocity tensor along the normal and the axis of each strip (K, n, n), contiguous.
+
+    *order* is the result of :func:`_projection_order`. The two ways give
+    the same bits.
+    """
+    if order is None:
+        return _project(Vt, md["normal"]), _project(Vt, md["axis"])
+    An, As = (torch.empty(Vt.shape[:3], dtype=Vt.dtype, device=Vt.device) for _ in range(2))
+    _launch_projections(dl.k, Vt, cview(md, "normal", wp.vec3d), cview(md, "axis", wp.vec3d), order, An, As)
+    return An, As
+
+
 def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
     """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``)."""
     from ventorum.core.trust import _llt_weissinger_mask
@@ -1577,6 +1692,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     """
     K, n = cs.K, md["n"]
     k = dl.k
+    order = _projection_order(dl, K, n)
     Vt, Az = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     strips = md["strip_np"]
     images = _polar_images(md, cs, lattice)
@@ -1592,7 +1708,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     g_lin = batched_solve(Az, rhs, diag64=diag, kern=k)
     # Free the matrix of the start before the two projections.
     del Az
-    An, As = _project(Vt, md["normal"]), _project(Vt, md["axis"])
+    An, As = _projections(dl, md, Vt, order)
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
             "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
 
@@ -1661,9 +1777,9 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     strip = [cview(md, "chord", wp.float64), cview(md, "normal", wp.vec3d), cview(md, "axis", wp.vec3d)]
     w_scale = view(scale, wp.float64)
     fold = fold_cases(n, elem_bytes(Vt, k.vec))
-    w_Vt = view_fold(Vt, k.vec, fold)
-    w_An = view_fold(An, k.T, fold)
-    w_As = view_fold(As, k.T, fold)
+    w_Vt = view_fold(Vt, k.vec, fold, view)
+    w_An = view_fold(An, k.T, fold, view)
+    w_As = view_fold(As, k.T, fold, view)
     contract = k.fold.contract if fold else k.contract
     contract2 = k.fold.contract2 if fold else k.contract2
     jacobian = k.fold.nl_jacobian if fold else k.nl_jacobian
@@ -1722,7 +1838,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
         # Jacobian of the active cases (transposed) and the Newton step.
         JT = torch.empty((m, n, n), dtype=dl.T, device=dev)
         launch(jacobian, (m, n, n), [view(idx.to(i32), wp.int32), w_An, w_As, w_st["c_n"], w_st["c_s"],
-                                    view_fold(JT, k.T, fold)])
+                                    view_fold(JT, k.T, fold, view)])
         step_a, bad = newton_solve(JT, -st["R"][idx], k)
         step.zero_()
         step[idx] = torch.where(bad[:, None], 0.0, step_a)
@@ -1852,7 +1968,7 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     if wg is None or wg["n"] * 2 > lattice.n_panels:
         if fold:
             launch(ki.fold.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T),
-                                                  view_fold(An, k.T, True)])
+                                                  view_fold(An, k.T, True, view)])
         else:
             launch(ki.normals[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(fn, k.T),
                                              view(An, k.T)])
@@ -1861,19 +1977,19 @@ def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, 
     table = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
     table_kern = ki.fold.wake_table if fold else ki.wake_table
     launch(table_kern, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 0,
-                                   view_fold(table, k.T, fold)])
+                                   view_fold(table, k.T, fold, view)])
     table_img = table
     if cs.n_img:
         table_img = torch.empty((K, nw, n), dtype=dl.T, device=_dev())
         launch(table_kern, (K, nw, n), [dl.sources, md["pts"].struct, st, view(wg["rep"], wp.int32), 1,
-                                       view_fold(table_img, k.T, fold)])
+                                       view_fold(table_img, k.T, fold, view)])
     wgroup = wg.get("panel_group32")
     if wgroup is None:
         wgroup = wg["panel_group32"] = wg["inverse"].to(torch.int32).contiguous()
     kern = ki.fold.normal_from_table if fold else ki.normal_from_table
     launch(kern, (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"], view(wgroup, wp.int32),
-                            view(fn, k.T), view_fold(table, k.T, fold), view_fold(table_img, k.T, fold),
-                            view_fold(An, k.T, fold)])
+                            view(fn, k.T), view_fold(table, k.T, fold, view), view_fold(table_img, k.T, fold, view),
+                            view_fold(An, k.T, fold, view)])
     return An
 
 
@@ -2178,6 +2294,30 @@ def check_polars(dl: DeviceLattice, lattice) -> tuple:
 
 
 # --------------------------------------------------------------------------- loads
+def _line_angle(dl: DeviceLattice, U: torch.Tensor, speed: torch.Tensor, G: torch.Tensor,
+                pg_beta: float) -> torch.Tensor:
+    """Return the section angle [rad] of each strip of the linear lifting line, shape (K, n_strips).
+
+    The angle is that of the section relation of the solver, as in the CPU
+    loads: ``alpha_L0 + 2 G / (a0 c |U_s|)`` with the onset ``U_s`` in the
+    section plane (:mod:`ventorum.aero.section_speed`). *U* [m/s] is the onset
+    and *speed* its length, for each strip (body rates) or with one strip
+    (K, 1). The Warp kernels give the bits of the PyTorch operations with one
+    launch; the kernel of the loads has the case of the free stream.
+    """
+    lt, k = dl.lat, dl.k
+    if getattr(k, "backend", "warp") == "torch":
+        slope = lt["a0"] * section_speed_ratio(U, lt["chord_dir"], lt["dl"], torch)
+        return lt["alpha_L0"] + 2.0 * G / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
+    alpha = torch.empty(G.shape, dtype=_F64, device=G.device)
+    view, v3, f64 = _argument_view(k), wp.vec3d, wp.float64
+    launch(k.llt_angle, tuple(G.shape), [
+        view(U.contiguous(), v3), view(speed.contiguous(), f64), view(G.contiguous(), f64), cview(lt, "dl", v3),
+        cview(lt, "chord_dir", v3), cview(lt, "a0", f64), cview(lt, "alpha_L0", f64), cview(lt, "chord", f64),
+        float(pg_beta), view(alpha, f64)])
+    return alpha
+
+
 def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
           V: torch.Tensor, rho: torch.Tensor, alpha: torch.Tensor, WD: torch.Tensor, grounds: list,
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
@@ -2351,20 +2491,24 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
     line = lattice.collocation == "llt"
+    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
+    # of a lattice and of a lifting line (another chord axis of alpha_i). 3: the
+    # kernel finds the angle of the linear lifting line in the free stream.
+    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     if line and alpha_eff is None:
         # The angle of the linear lifting line, as in the CPU loads.
-        U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
-        if omega is not None:
-            U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
-            if washed:
-                U_qc = U_qc + qc_wash
-            speed = torch.linalg.vector_norm(U_qc, dim=-1)
-        slope = lt["a0"] * section_speed_ratio(U_qc, lt["chord_dir"], lt["dl"], torch)
-        alpha_eff = lt["alpha_L0"] + 2.0 * strip_gamma / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
+        if omega is None and getattr(k, "backend", "warp") != "torch":
+            has_ae = 3
+        else:
+            U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
+            if omega is not None:
+                U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
+                if washed:
+                    U_qc = U_qc + qc_wash
+                speed = torch.linalg.vector_norm(U_qc, dim=-1)
+            alpha_eff = _line_angle(dl, U_qc, speed, strip_gamma, pg_beta)
+            has_ae = 2
     ae = alpha_eff.contiguous() if alpha_eff is not None else w_n
-    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
-    # of a lattice and of a lifting line (another chord axis of alpha_i).
-    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     span = torch.empty((K, 8, n_s), dtype=_F64, device=dev)
     sforce = torch.empty((K, n_s, 3), dtype=_F64, device=dev)
     part = torch.empty((K, n_s, 12), dtype=_F64, device=dev)

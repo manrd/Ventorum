@@ -74,6 +74,29 @@ def mul32(a: wp.float32, b: wp.float32) -> wp.float32:
     ...
 
 
+@wp.func_native("return fma(a, b, c);")
+def fma64(a: wp.float64, b: wp.float64, c: wp.float64) -> wp.float64:
+    """Return ``a b + c`` with one rounding (CUDA ``fma``)."""
+    ...
+
+
+@wp.func_native("""
+#ifdef __CUDACC__
+    return __dmul_rn(a, b);
+#else
+    return a * b;
+#endif
+""")
+def mul64(a: wp.float64, b: wp.float64) -> wp.float64:
+    """Return ``fl(a b)`` that the compiler never contracts into a fused multiply-add (CUDA ``__dmul_rn``).
+
+    Only the CUDA compiler has this function. The build of a kernel module for
+    the CPU device takes the plain product. The solves run these kernels on
+    the GPU only.
+    """
+    ...
+
+
 @wp.func
 def two_sum(a: wp.float32, b: wp.float32):
     """Return ``(s, e)`` with ``s = fl(a + b)`` and the exact error e (``a + b = s + e``): TwoSum."""

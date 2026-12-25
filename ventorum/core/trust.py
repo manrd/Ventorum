@@ -1457,6 +1457,18 @@ def _negligible_side_force(CY: float | None, CY_farfield: float | None) -> bool:
     return True
 
 
+def _within_floor(near: object, far: object, floor: float) -> bool:
+    """Return True when a near-field and a far-field value are finite and differ by *floor* or less.
+
+    :func:`near_far_lateral_warnings` gives no warning for such a pair. This
+    test compares Python floats, as that function does, so a numpy float32
+    value gives the same answer, and infinities make no numpy warning.
+    """
+    if near is None or far is None or not (_is_finite(near) and _is_finite(far)):
+        return False
+    return abs(float(near) - float(far)) <= floor
+
+
 def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, str]:
     """Return the envelope penalty and warning for nonzero sideslip [rad].
 
@@ -4225,6 +4237,12 @@ def _completion_shares(mask, spanwise_list, spanwise_stats):
     return span, float(lift[mask].sum() / total) if total > 0 else 0., estimated
 
 
+#: Section lift coefficient [-] and effective angle [deg] below which a section
+#: without a polar stall limit is not near its stall.
+_STALL_FREE_CL = 1.20
+_STALL_FREE_ALPHA_DEG = 12.0
+
+
 def _section_stall_outcome(
     max_local_cl: float,
     max_alpha_eff_deg: float,
@@ -4269,8 +4287,8 @@ def _section_stall_outcome(
                 f"Post-stall sections: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
                 "The lifting-line solution past maximum lift is not unique and not validated."
             )
-    elif use_fixed and (max_local_cl > 1.20 or max_alpha_eff_deg > 12.0):
-        stall_pen = 0.25 * max(0.0, (max_local_cl - 1.20) / 0.35)
+    elif use_fixed and (max_local_cl > _STALL_FREE_CL or max_alpha_eff_deg > _STALL_FREE_ALPHA_DEG):
+        stall_pen = 0.25 * max(0.0, (max_local_cl - _STALL_FREE_CL) / 0.35)
         warnings.append(
             f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
         )
@@ -5652,7 +5670,7 @@ def _evaluate_aerodynamic_trust_case(
         if cdp_strips is None:
             continue
         values = np.asarray(cdp_strips, dtype=float)
-        if values.size and float(np.nanmin(values, initial=0.0)) < 0.0:
+        if (values < 0.0).any():
             negative.append(f"{sw.surface_name}.Cd_profile (min {float(np.nanmin(values)):.6g})")
     negative_drag = bool(negative)
     if negative_drag:
@@ -5690,12 +5708,14 @@ def _evaluate_aerodynamic_trust_case(
     if max_local_cl == 0.0 and abs(CL) > 0 and not body_only:
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
-    stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
-        max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
-        fourier=solver == "fourier", viscous=(solver_type or "").lower() in _VISCOUS_BASE,
-    )
-    warnings.extend(stall_warnings)
-    recommendations.extend(stall_recommendations)
+    # Without a polar, a case below both limits gets no penalty and no text.
+    if polar is not None or not (max_local_cl <= _STALL_FREE_CL and max_alpha_eff_deg <= _STALL_FREE_ALPHA_DEG):
+        stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
+            max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
+            fourier=solver == "fourier", viscous=(solver_type or "").lower() in _VISCOUS_BASE,
+        )
+        warnings.extend(stall_warnings)
+        recommendations.extend(stall_recommendations)
     penalties["stall_proximity"] = stall_pen
 
     # 3b. Section angles outside the polar tables --------------------------------------
@@ -5792,7 +5812,7 @@ def _evaluate_aerodynamic_trust_case(
         h_over_c is not None and solver in ("panel3d", "3dp")
         and bool(mesh_stats and mesh_stats.get("body_meshes"))
     )
-    thick = _thick_wing.outcome(solver_type, h_over_c, thick_wing)
+    thick = None if thick_wing is None else _thick_wing.outcome(solver_type, h_over_c, thick_wing)
     if h_over_c is not None:
         hc = float(h_over_c)
         size_label = "h_min/D" if body_only else "h_min/c_max"
@@ -5963,7 +5983,9 @@ def _evaluate_aerodynamic_trust_case(
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
     beta = getattr(condition, "beta", None)
-    if not body_only:
+    # The usual case, both differences within their floors, gives no warning.
+    if not body_only and not (_within_floor(CY, CY_farfield, NEAR_FAR_FLOOR_CY)
+                              and _within_floor(Cn_stability, Cn_trefftz, NEAR_FAR_FLOOR_CN)):
         warnings.extend(near_far_lateral_warnings(
             CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
         ))

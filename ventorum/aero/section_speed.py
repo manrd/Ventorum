@@ -138,6 +138,35 @@ def zero_lift_direction(normal, axis, alpha_L0):
     return normal - alpha_L0[:, None] * axis
 
 
+def _dot(a, b):
+    """Return the dot product over the last axis, with the values of ``(a * b).sum(-1)``.
+
+    numpy adds three values in this order. The short form makes no array of
+    the products, which is large for a batch. Only the sign of a zero can
+    differ: numpy gives +0.0 for three products -0.0. The callers square the
+    result or a term that holds it, so this does not change their values.
+    """
+    if isinstance(a, np.ndarray):
+        return a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1] + a[..., 2] * b[..., 2]
+    return (a * b).sum(-1)
+
+
+def span_part(chord_dir, dl):
+    """Return the part of ``dl`` normal to the chord direction [m], shape (n, 3), and its square [m^2], shape (n,).
+
+    They depend only on the lattice, so a caller with many onsets can keep
+    them for :func:`section_speed_ratio`.
+    """
+    across = dl - (dl * chord_dir).sum(-1)[:, None] * chord_dir
+    return across, _dot(across, across)
+
+
+def _span_flow(U, span):
+    """Return ``(U . e) / (dl . e)`` of each strip, shape (..., n): the flow along its bound vortex in lengths of ``dl``."""
+    across, square = span
+    return _dot(U, across) / square
+
+
 def section_onset(U, chord_dir, dl):
     """Return the onset in the section plane of each strip, shape (..., n, 3), in the unit of *U*.
 
@@ -147,6 +176,10 @@ def section_onset(U, chord_dir, dl):
     Thus ``U_s . n = U . n`` and ``U_s . a = U . a_s``, and the length of
     ``U_s`` is the speed of the section relation without induced velocity.
     A strip without flow along its span axis ``e`` gets the bits of *U*.
+
+    The backward pass of PyTorch adds the gradients in the order of the
+    operations. Another order of these operations changes the last bits of
+    the gradients.
 
     Parameters
     ----------
@@ -160,15 +193,24 @@ def section_onset(U, chord_dir, dl):
     return U - dl * ((U * across).sum(-1) / (across * across).sum(-1))[..., None]
 
 
-def section_speed_ratio(U, chord_dir, dl, xp):
+def section_speed_ratio(U, chord_dir, dl, xp, span=None):
     """Return ``|U_s| / |U|`` of each strip [-], shape (..., n): see :func:`section_onset`.
 
     It is 1 to the last bit on a strip without flow along its span axis. A
     strip with its onset along the bound vortex has no flow in its section
     plane. The lower limit 1e-9 keeps a quotient with this ratio finite.
+    *span* is the result of :func:`span_part`, when the caller has it. Only a
+    numpy onset uses it.
     """
-    squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2]
-               for v in (section_onset(U, chord_dir, dl), U)]
+    if isinstance(U, np.ndarray):
+        flow = _span_flow(U, span_part(chord_dir, dl) if span is None else span)
+        # The components of U and of section_onset(U), one by one: no array of the size (K, n, 3).
+        squares = [v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+                   for v in ([U[..., c] - dl[:, c] * flow for c in range(3)], [U[..., c] for c in range(3)])]
+    else:
+        # A tensor: the gradients keep their bits only with the operations of section_onset, in its order.
+        squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2]
+                   for v in (section_onset(U, chord_dir, dl), U)]
     return xp.sqrt(xp.clip(squares[0] / squares[1], 1e-18, None))
 
 

@@ -76,7 +76,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.section_speed import section_axis, section_speed_ratio
+from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
 from ventorum.aero.system import (
     GroundPlane,
     UnknownMap,
@@ -1313,7 +1313,7 @@ def compute_loads_batch(
     # relation. This chord axis differs from the chord direction only on a
     # swept strip, in a flow along the span.
     line = lattice.collocation == "llt"
-    chord_axis = section_axis(lattice.chord_dir, lattice.dl) if line else lattice.chord_dir
+    chord_axis, span = _section_axes(lattice) if line else (lattice.chord_dir, None)
     for k in range(K):
         alpha_geom[k] = np.arctan2(lattice.normal @ D[k], chord_axis @ D[k])
     if local:
@@ -1347,7 +1347,7 @@ def compute_loads_batch(
         if line:
             # The linear line solves 2 Gamma / (a0 c) = |U_s| (alpha - alpha_L0)
             # with the onset U_s in the section plane. Cl is on |U_qc|.
-            slope = slope * section_speed_ratio(U_qc, lattice.chord_dir, lattice.dl, np)
+            slope = slope * section_speed_ratio(U_qc, lattice.chord_dir, lattice.dl, np, span)
         slope = np.maximum(slope, 1e-9)
         if np.any(pg_beta != 1.0):
             # Compressible section slope a0 / beta (Glauert 1928).
@@ -1672,6 +1672,22 @@ def _core_group_of(lattice: VortexLattice) -> np.ndarray:
     """Core group of every strip (the surface index when the lattice has no joined groups)."""
     g = lattice.strip_core_group
     return lattice.strip_surface if g is None else g
+
+
+def _section_axes(lattice: VortexLattice) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """Return the chord axis of the section relation of each strip [-], shape (n_strips, 3), and its span part.
+
+    They are :func:`ventorum.aero.section_speed.section_axis` and
+    :func:`ventorum.aero.section_speed.span_part`. Lattice-only, cached on
+    the lattice.
+    """
+    data = lattice.geom_cache.get("section_axes")
+    if data is None:
+        data = section_axis(lattice.chord_dir, lattice.dl), span_part(lattice.chord_dir, lattice.dl)
+        for array in (data[0], *data[1]):
+            array.setflags(write=False)
+        lattice.geom_cache["section_axes"] = data
+    return data
 
 
 def _airfoil_split(lattice: VortexLattice) -> tuple:
