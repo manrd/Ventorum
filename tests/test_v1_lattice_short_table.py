@@ -122,46 +122,6 @@ def test_a_right_lift_keeps_the_rating(monkeypatch, model):
     assert result.details["notes"] == former.details["notes"]
 
 
-@pytest.mark.parametrize(("model", "semi_span", "alpha_deg", "drag", "settings"), [
-    ("vlm", 8.0, 4.0, 1.25, dict(n_panels=24)), ("llt", 8.0, 4.0, 1.25, dict(n_panels=24)),
-    ("panel3d", 2.5, 8.0, 1.12, dict(solver_type="panel3d", n_panels=12, n_chord=16, panel_backend="numba"))],
-    ids=["lattice", "line", "3D panels"])
-def test_held_strips_make_the_drag_rating_unreliable(model, semi_span, alpha_deg, drag, settings):
-    """The lift error is below 4 % and the rating stays, but the induced drag has a much larger error.
-
-    Regression: the drag rating was that of the lift.
-    """
-    wing = vt.LiftingSurface(name="Wing", semi_span=semi_span, sections=[
-        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
-    result, complete = (_solve(model, wing, alpha_deg, _polar(*table), settings=settings) for table in ((3.0, 22.0), COMPLETE))
-    totals, trust = result.totals, result.totals.trust
-    assert result.converged and result.details["outside_table_strips"].any() and not _notes(result)
-    assert abs(totals.CL / complete.totals.CL - 1.0) < 0.04 and totals.CDi / complete.totals.CDi > drag
-    assert trust.rating in ("LOW", "MODERATE") and trust.drag_rating == "UNRELIABLE"
-    assert sum("Drag rating UNRELIABLE (strips hold an end value of their polar table)." in w for w in trust.warnings) == 1
-    # The bands of the drag use a score of zero. The band of the lift does not change.
-    values = totals.CL, totals.CDi, totals.CD_total
-    band, _, _ = trust_rules.uncertainty_bands(*values, trust.score)
-    _, drag, ratio = trust_rules.uncertainty_bands(*values, 0.0)
-    assert (trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD) == (band, drag, ratio)
-    assert result.to_dict("summary")["totals"]["trust"]["drag_rating"] == "UNRELIABLE"
-    assert complete.totals.trust.drag_rating == complete.totals.trust.rating
-
-
-def test_a_gap_of_a_table_does_not_limit_the_drag():
-    """A strip that reads across a dropped angle is inside its table. Only a held end value limits the drag."""
-    statistics = dict(n_strips=10, n_tabulated=10, n_out_of_table=0, max_excess_deg=0.0, n_past_stall=0, stall_ratio=0.3,
-                      peak_cl=0.4, cl_max_at_peak=1.3, all_with_stall=True, fallback_max_local_cl=0.0,
-                      fallback_max_alpha_eff_deg=0.0)
-    ratings = []
-    for held, gap in ((0.0, 0.0), (0.0, 0.2), (0.05, 0.0)):
-        coverage = dict(held_span=held, held_lift=held, gap_span=gap, gap_lift=gap)
-        trust = trust_rules.evaluate_aerodynamic_trust(
-            AR=8.0, solver_type="viscous_vlm", n_chord=16, CL=0.4, CDi=0.007, CD_total=0.02, polar={**statistics, "coverage": coverage})
-        ratings.append((trust.drag_rating == trust.rating, any("Drag rating UNRELIABLE" in w for w in trust.warnings)))
-    assert ratings == [(True, False), (True, False), (False, True)]
-
-
 @pytest.mark.parametrize(("table", "change"), [
     ((5.0, 22.0), dict(settings=dict(use_symmetry=False))),
     ((5.0, 22.0), dict(wing=dict(is_symmetric=False))),

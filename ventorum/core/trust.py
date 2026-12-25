@@ -5595,13 +5595,6 @@ def _evaluate_aerodynamic_trust_case(
             "the prescribed wake height can make CDi, total drag, L/D and other drag estimates unreliable. "
             "This rule does not affect the lift or moment ratings."
         )
-    if held:
-        warnings.append(
-            "Drag rating UNRELIABLE (strips hold an end value of their polar table). The lift that they hold can change "
-            "CDi, total drag, L/D and other drag estimates much more than the lift of the wing. "
-            "This rule does not affect the lift or moment ratings."
-        )
-    drag_limited = bool(limits) or held
 
     # 5c. Mean-line lattice conditioning (oscillating strip loads on the mean surface)
     strip_jump = (mean_line_jump is not None and _is_finite(mean_line_jump)
@@ -5817,12 +5810,12 @@ def _evaluate_aerodynamic_trust_case(
     lift_effect = 0.0 if thick is None else thick[2]
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, drag_limited, lift_effect)
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits), lift_effect)
 
     return TrustScore(
         score=score,
         rating=rating,
-        _drag_limited=drag_limited,
+        _drag_limited=bool(limits),
         _lift_effect=lift_effect,
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,

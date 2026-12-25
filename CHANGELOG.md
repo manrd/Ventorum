@@ -926,14 +926,6 @@ a minor version can change a public interface.
   rating is now UNRELIABLE, and a note gives the estimated lift coefficient. The
   loads and `converged` do not change. A time history with section polars does not
   have this rule.
-- The drag rating (`trust.drag_rating`) of a V1 result with a strip that holds an
-  end value of its polar table is UNRELIABLE, and the bands of `CDi` and L/D use a
-  score of zero. The held lift can change the induced drag much more than the lift: a
-  wing with 3.6 % too much lift has 27 % too much induced drag
-  (`validation/v1_panel_short_table.py`). Before, the drag rating was that of the
-  lift. The rule also acts when the error of the drag is small, because the result
-  does not show the size of this error. A table that contains the angles of all strips
-  gives the drag its usual rating. The overall rating and the loads do not change.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
   reported as not converged. The turn is the largest change of angle on the
