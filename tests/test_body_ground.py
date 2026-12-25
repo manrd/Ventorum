@@ -205,19 +205,15 @@ def test_tail_onset_with_explicit_mirror(method):
         tensor, = core.llt_velocity_tensors(lat, umap, result.details["wake_dir"][None, :], [gp])
         velocity = onset + np.einsum("ijk,j->ik", tensor, gamma)
         normal = np.sum(velocity * lat.normal[strips], axis=1)
+        # The relation of the section plane. The chord axis is normal to the bound vortex.
+        axis = np.cross(lat.dl[strips], lat.normal[strips])
+        axis /= np.sum(axis * lat.chord_dir[strips], axis=1)[:, None]
+        chordwise = np.sum(velocity * axis, axis=1)
         if method == "linear":
-            speed = np.linalg.norm(onset, axis=1)
-            lhs = 2 * np.linalg.norm(np.cross(onset, lat.dl[strips]), axis=1) * gamma
-            rhs = speed * lat.area[strips] * lat.a0[strips] * normal
+            section = normal - lat.alpha_L0[strips] * chordwise
         else:
-            # The relation of the section plane. The chord axis is normal to the bound vortex.
-            axis = np.cross(lat.dl[strips], lat.normal[strips])
-            axis /= np.sum(axis * lat.chord_dir[strips], axis=1)[:, None]
-            chordwise = np.sum(velocity * axis, axis=1)
-            lhs = 2 * gamma
-            rhs = (lat.chord[strips] * np.hypot(normal, chordwise) * lat.a0[strips]
-                   * np.arctan2(normal, chordwise))
-        np.testing.assert_allclose(lhs, rhs, rtol=1e-11, atol=1e-12)
+            section = np.hypot(normal, chordwise) * (np.arctan2(normal, chordwise) - lat.alpha_L0[strips])
+        np.testing.assert_allclose(2 * gamma, lat.chord[strips] * lat.a0[strips] * section, rtol=1e-11, atol=1e-12)
 
 
 def test_ground_fixed_points_and_truncated_body():

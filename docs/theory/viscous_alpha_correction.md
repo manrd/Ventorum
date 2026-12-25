@@ -46,15 +46,21 @@ $$\mathbf{u}_j = \mathbf{d}_{p,j} \times \mathbf{e}_j .$$
 
 The norm of $\mathbf{u}_j$ is that of $\mathbf{d}_{p,j}$, and $\mathbf{u}_j$ lies in the section plane, normal to the in-plane onset: $\mathbf{l}_j = \mathbf{u}_j / |\mathbf{u}_j|$ is the section lift direction. For a planar strip, $\mathbf{e}_j = +y$ and $\mathbf{u}_j = \partial \mathbf{d}/\partial \alpha = \cos\beta\,(-\sin\alpha, 0, \cos\alpha)$: the correction is a change of the angle of attack, as before. For a strip with dihedral, $\mathbf{n}_j \cdot \partial \mathbf{d}/\partial \alpha$ is only $\cos\Gamma$ times $\mathbf{n}_j \cdot \mathbf{u}_j$, and on a vertical fin it is zero. A correction about the global $y$ axis would therefore change the section angle by $\delta_j \cos\Gamma$ instead of $\delta_j$, and a fin would keep its inviscid side force whatever its polar. With $\mathbf{u}_j$, a rigid rotation of a configuration together with its onset does not change the corrections or the loads (`tests/test_alpha_correction_section_frame.py`).
 
+**Lifting line.** The section relation of the lifting line removes the flow along the bound vortex $\mathbf{dl}_j$ of the strip, not the flow along $\mathbf{e}_j$. The two are different on a swept strip. The coupling of the lifting line therefore uses the onset in the section plane of its [section angle](numerical_lifting_line.md#section-angle),
+
+$$\mathbf{d}_{s,j} = \mathbf{d} - \frac{\mathbf{d}\cdot\mathbf{e}_j}{\mathbf{dl}_j\cdot\mathbf{e}_j}\,\mathbf{dl}_j ,$$
+
+in place of $\mathbf{d}_{p,j}$ in $\mathbf{u}_j$. The speed of its section is $V_\infty |\mathbf{d}_{s,j}|$. A strip with $\mathbf{d}\cdot\mathbf{e}_j = 0$ has $\mathbf{d}_{s,j} = \mathbf{d}$.
+
 ## Inviscid response of the strips
 
-The circulation $\boldsymbol{\Gamma}$ of the lattice satisfies $A \boldsymbol{\Gamma} = \mathbf{b}$. A correction $\delta_k$ of strip $k$ turns the in-plane onset of the boundary conditions of that strip by $-\delta_k$ about its span axis: the onset direction changes by $-\delta_k \mathbf{u}_k$. To first order the right-hand side of the strip changes by $\delta_k \, \partial \mathbf{b} / \partial \delta_k$, with $\partial \mathbf{b}/\partial \delta_k = V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (vortex lattice, boundary normals $\mathbf{n}$) or $-V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (linear lifting line, whose right-hand side has the opposite sign). The strip lift coefficient $C_{l,\text{inv},j} = 2 \Gamma_j / (V_\infty c_j)$, with $\Gamma_j$ the total circulation of the strip, is therefore linear in the corrections:
+The circulation $\boldsymbol{\Gamma}$ of the lattice satisfies $A \boldsymbol{\Gamma} = \mathbf{b}$. A correction $\delta_k$ of strip $k$ turns the in-plane onset of the boundary conditions of that strip by $-\delta_k$ about its span axis: the onset direction changes by $-\delta_k \mathbf{u}_k$. To first order the right-hand side of the strip changes by $\delta_k \, \partial \mathbf{b} / \partial \delta_k$, with $\partial \mathbf{b}/\partial \delta_k = V_\infty \, \mathbf{n} \cdot \mathbf{u}_k$ (vortex lattice, boundary normals $\mathbf{n}$) or $-V_\infty \, \mathbf{z} \cdot \mathbf{u}_k$ (linear lifting line, whose right-hand side is the onset along the zero-lift direction $\mathbf z$ of the strip, see [Linear system](numerical_lifting_line.md#linear-system)). The strip lift coefficient $C_{l,\text{inv},j} = 2 \Gamma_j / (V_\infty c_j)$, with $\Gamma_j$ the total circulation of the strip, is therefore linear in the corrections. For the lifting line, $V_\infty$ in this coefficient is the speed $V_\infty |\mathbf{d}_{s,j}|$ of the section. The reported strip `Cl` stays on $V_\infty$.
 
 $$\mathbf{C}_{l,\text{inv}}(\boldsymbol{\delta}) = \mathbf{C}_{l,\text{inv}}(\mathbf{0}) - D \boldsymbol{\delta}.$$
 
 Column $k$ of $D$ comes from one back-substitution with the LU factors of $A$ for the right-hand side $\partial \mathbf{b}/\partial \delta_k$. A positive correction lowers the lift of the strip.
 
-**Body rates.** With body rates the onset of strip $j$ is the local onset $\mathbf{U}_{qc,j} = V_\infty \mathbf{d} - \boldsymbol{\Omega} \times (\mathbf{x}_{qc,j} - \mathbf{x}_\text{ref})$ at its quarter-chord mid-point, without the induced velocity ([](rotation_rates.md)). The reported strip coefficient is $2\Gamma_j / (|\mathbf{U}_{qc,j}| c_j)$. The coupling uses this onset in all its parts: $V_\infty$ above becomes $|\mathbf{U}_{qc,j}|$ in $C_{l,\text{inv},j}$ and in $\partial \mathbf{b}/\partial \delta_j$, $\mathbf{u}_j$ comes from the unit local onset $\mathbf{U}_{qc,j}/|\mathbf{U}_{qc,j}|$ instead of $\mathbf{d}$, and the Reynolds number of the polar is $\rho |\mathbf{U}_{qc,j}| c_j / \mu$. The residual, the section relation and the reported values then use one normalisation (`tests/test_viscous_rate_onset.py`). Without rates the arithmetic is the free-stream form above.
+**Body rates.** With body rates the onset of strip $j$ is the local onset $\mathbf{U}_{qc,j} = V_\infty \mathbf{d} - \boldsymbol{\Omega} \times (\mathbf{x}_{qc,j} - \mathbf{x}_\text{ref})$ at its quarter-chord mid-point, without the induced velocity ([](rotation_rates.md)). The reported strip coefficient is $2\Gamma_j / (|\mathbf{U}_{qc,j}| c_j)$. The coupling uses this onset in all its parts: $V_\infty$ above becomes $|\mathbf{U}_{qc,j}|$ in $C_{l,\text{inv},j}$ and in $\partial \mathbf{b}/\partial \delta_j$, $\mathbf{u}_j$ comes from the unit local onset $\mathbf{U}_{qc,j}/|\mathbf{U}_{qc,j}|$ instead of $\mathbf{d}$, and the Reynolds number of the polar is $\rho |\mathbf{U}_{qc,j}| c_j / \mu$. The residual, the section relation and the reported values then use one normalisation (`tests/test_viscous_rate_onset.py`). The lifting line uses the part $\mathbf{d}_{s,j}$ of the unit local onset, and its section has the speed $|\mathbf{U}_{qc,j}||\mathbf{d}_{s,j}|$. Without rates the arithmetic is the free-stream form above.
 
 ## Section relation of a lattice strip and the effective angle
 
@@ -139,22 +145,26 @@ $x_P$ [m] behind the bound vortex: $x_P = c_j/2$ with `section_point="weissinger
 **What the lifting line holds.** Take an unswept wing of infinite span without sideslip, with the same circulation
 $\Gamma$ [m^2/s] on all strips. The trailing vortices then have no effect, and the bound vortex and its image are straight
 lines of infinite length. In free air, the velocity correction of the section point takes out the velocity of the bound
-vortex. Near the ground, the velocity of its image stays in the equation. The linear lifting line gives for each strip
+vortex. Near the ground, the velocity of its image stays in the equation. The [linear
+system](numerical_lifting_line.md#linear-system) gives for each strip at small angles
 
-$$\left(\frac{2}{a_0 c_j} - K_j\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
+$$\left(\frac{2}{a_0 c_j} - K_j + \alpha_{L0} K_{a,j}\right)\Gamma = V_\infty\left(\alpha - \alpha_{L0}\right).$$
 
-$K_j$ [1/m] is the velocity of the image vortex at $P_j$ along the strip normal, per unit circulation. The image is at the
-distance $2 h_s$ [m] from the bound vortex, normal to the ground line of the section plane, with
-$h_s = h/\cos\Gamma_g$. The strip has the angle $\theta_j$ [rad] from the ground line, positive for nose up. The
+$K_j$ and $K_{a,j}$ [1/m] are the velocities of the image vortex at $P_j$ along the strip normal and along the chord, per
+unit circulation. The image is at the distance $2 h_s$ [m] from the bound vortex, normal to the ground line of the section
+plane, with $h_s = h/\cos\Gamma_g$. The strip has the angle $\theta_j$ [rad] from the ground line, positive for nose up. The
 Biot-Savart law gives
 
-$$K_j = \frac{r_x}{2\pi\,(r_x^2 + r_z^2)}, \qquad r_x = x_P - 2 h_s \sin\theta_j, \qquad r_z = 2 h_s \cos\theta_j .$$
+$$K_j = \frac{r_x}{2\pi\,(r_x^2 + r_z^2)}, \qquad K_{a,j} = \frac{-r_z}{2\pi\,(r_x^2 + r_z^2)}, \qquad
+r_x = x_P - 2 h_s \sin\theta_j, \qquad r_z = 2 h_s \cos\theta_j .$$
 
 The section of the strip is thus $C_l = a_j(\alpha - \alpha_{L0})$ with the slope
 
-$$a_j = \frac{a_0}{1 - \tfrac12\, a_0\, c_j K_j},$$
+$$a_j = \frac{a_0}{1 - \tfrac12\, a_0\, c_j\,(K_j - \alpha_{L0} K_{a,j})},$$
 
-and the zero-lift angle does not change. Let $H = h_s/c_j$. With the section point at the three-quarter chord and
+and the zero-lift angle does not change. $K_{a,j}$ is negative: the image lowers the speed along the chord, and with it
+the lift of the camber. With camber ($\alpha_{L0} < 0$), the slope is thus smaller than without it. The numbers below are for
+$\alpha_{L0} = 0$. Let $H = h_s/c_j$. With the section point at the three-quarter chord and
 $\theta_j = 0$, $c_j K_j = 1/(\pi(1 + 16H^2))$. For $a_0 = 2\pi$ the slope is then $2\pi\,(1 + 1/(16H^2))$. A thin flat
 plate near the ground has the same first term: far from the image, its upwash changes linearly along the chord, and the
 velocity at the three-quarter chord gives the lift (E. Pistolesi, 1937, see [](vortex_lattice.md)).
@@ -181,7 +191,8 @@ attitude of the strip, but the plate of the polar pitches with the section angle
 the plate as the section relation, as in the thick-surface coupling. A very long wing would then not have the lift of the
 polar at its geometric angle.
 
-**Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
+**Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$ and
+$K_{a,j} = -\cos\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
 vortex. It only decreases the streamwise speed. The inviscid lifting line with this section point thus has no 2D upwash of
 the ground, and the polar supplies it. The coupled lift near the ground is therefore higher than the inviscid lift of this
 line, and nearer to the lift of the coupled lattice.

@@ -4,7 +4,7 @@
 | --- | --- | --- | --- |
 | `"auto"` (default) | Always `"vlm"` | | |
 | `"vlm"` | Vortex lattice with horseshoe vortices; one or more chordwise panels; induced drag in the Trefftz plane | Any planform: sweep, dihedral, taper, twist, several surfaces, ground effect | Linear section data. A tabulated polar is used through its linear part, with a warning. |
-| `"linear"` | Numerical lifting line with Weissinger points on swept surfaces | Lift and span loads at moderate to high aspect ratio | Check the strip count and sweep limits below. Not for a wing in sideslip. Refused in ground effect below h_min/c = 1. |
+| `"linear"` | Numerical lifting line with Weissinger points on swept surfaces | Lift and span loads at moderate to high aspect ratio | Check the strip count and sweep limits below. Almost no rolling moment due to sideslip on a flat, unswept wing. Refused in ground effect below h_min/c = 1. |
 | `"nonlinear"` | The same strips with Newton iteration on the section polars, at the local speed and angle of each section | Onset of stall with tabulated polars | The strip count, sweep and ground limits of `"linear"`. A case can fail to converge past maximum lift. |
 | `"fourier"` | Classical Fourier series (Glauert, 1926) | One symmetric, unswept, planar wing | No sideslip, no ground effect, no body rates (p, q, r), no deflected control, no compressibility (`mach > 0` is refused). |
 | `"panel3d"` | 3D potential-flow panel method with constant sources and doublets on the closed wing surface (Ventorum-3DP) | Thick wings: the section shape enters the solution; ground effect | Inviscid and incompressible: `mach > 0` is refused. Dense solve: the cost grows fast with the panel count. |
@@ -128,11 +128,16 @@ Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
 or `solve_viscous(..., model="llt")` for viscous coupling. Check the
 quarter chord. Taper can give it sweep even with a straight leading edge.
 
-The two solvers do not agree in sideslip. The linear solver uses the free-stream
-speed in its section lift, and its error is large on a swept wing in sideslip
-(see [Checks of the section relation](../theory/numerical_lifting_line.md#checks-of-the-section-relation)).
-For a wing in sideslip, use `vlm`, or `nonlinear` with a linear section for the
-lift.
+Both solvers take the lift of a strip at the local speed and angle in its section
+plane, also in sideslip and near the ground. For a linear section, they have the same
+lift at small angles (see
+[Checks of the section relation](../theory/numerical_lifting_line.md#checks-of-the-section-relation)).
+The linear solver finds the section angle from this lift. The profile drag, the section
+moment and the stall warning use this angle, also in sideslip. Near the ground the angle
+is a little too small. Use `nonlinear` there for the onset of stall (see
+[Section angle](../theory/numerical_lifting_line.md#section-angle)).
+A lifting line has forces on the bound vortex only. For the lateral derivatives of a
+flat wing, use `vlm`.
 
 ### Choose the section point
 

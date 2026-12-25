@@ -823,6 +823,40 @@ def _lifting_line_long_wing() -> str:
     )
 
 
+def _lifting_line_section_angle() -> str:
+    """Return the section angle of the linear lifting line and of its coupling against the nonlinear one (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        rows = measurement.section_angle_rows()
+    finally:
+        vt.gpu.set_device(previous)
+
+    def largest(part: list[dict]) -> str:
+        values = [measurement.largest_angle_differences(part, model) for model in ("linear", "coupling")]
+        worst = {key: max(abs(value[key]) for value in values) for key in values[0]}
+        return (f"{worst['stall']:.2f} deg, {worst['angle']:.2f} deg, {worst['drag']:.2f} % and "
+                f"{worst['lift']:.2f} %")
+
+    free = [row for row in rows if row["h"] is None]
+    ground = [row for row in rows if row["h"] is not None]
+    camber = measurement.ANGLE_CAMBERS[-1]
+    shown = [row for row in rows if row["alpha_L0"] == camber and (row["sweep"] or row["beta"] in (0.0, 20.0))]
+    attached = measurement.ATTACHED_ALPHA_DEG
+    return (
+        f"{measurement.section_angle_table(shown)}\n\n"
+        "The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the "
+        "zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with "
+        "this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle "
+        f"and the difference of the profile drag from the nonlinear solver, {attached:g} deg above the zero-lift "
+        f"angle. In all {len(free)} cases in free air (with and without camber), the largest differences of the stall "
+        f"warning, the section angle, the profile drag and CL are {largest(free)}. In the {len(ground)} cases near the "
+        f"ground, they are {largest(ground)}."
+    )
+
+
 def _lifting_line_ground_polar() -> str:
     """Return the lift increments of the nonlinear lifting line with an ideal ground polar in its sections (Markdown)."""
     from validation import nonlinear_line_speed as measurement
@@ -933,6 +967,7 @@ def measurements() -> dict[str, str]:
         "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-section-angle": _lifting_line_section_angle(),
         "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }

@@ -734,11 +734,47 @@ a minor version can change a public interface.
     can find another one than before, so CL at one angle can change strongly, in
     both directions.
   - `alpha_eff` and `alpha_i` use the chord axis of the relation.
-
-  The linear lifting line does not change. The two lifting lines therefore do
-  not agree in sideslip, and near the ground with camber, until the linear
-  solver has the same relation. The viscous coupling uses the linear equation,
-  so its results do not change.
+- The linear lifting line has the same section relation for a linear section and
+  small angles: `2 G / (a0 c) = W . (n - alpha_L0 a_s)`, with the local velocity
+  `W`, the strip normal `n` and the chord axis `a_s`. Before, it had the
+  equation of W. F. Phillips and D. O. Snyder (2000), which uses the free-stream
+  speed in the section lift. The matrix, the right-hand side, sweeps, batches,
+  the GPU, slender bodies, the experimental relaxed wake, the gradients, the
+  error bars and the viscous coupling (`solve_viscous(..., model="llt")`) use the
+  new relation. The circulation of very long wings now agrees with the exact value
+  within the error of their finite aspect ratio, also with sweep, camber and
+  sideslip together. For a linear section, the two lifting lines have the same CL
+  at small angles, also in sideslip. `validation/nonlinear_line_speed.py` measures
+  this for both solvers. The results of this solver and of the coupling change:
+  - In free air without sideslip, the change is small. In the check `former` of the
+    script, CL changes by at most 0.62 % at 4 deg and 1.49 % at 10 deg, on a swept
+    wing with dihedral and camber. On the other wings it changes by at most 0.15 %
+    at 4 deg and 0.86 % at 10 deg. A level strip without induced velocity has no
+    lift at `tan(alpha) = alpha_L0` (before: `sin(alpha) = alpha_L0`).
+  - In sideslip, the lift changes, and the rolling moment of a swept wing
+    changes strongly.
+  - Near the ground, the lift increment of a wing with camber is smaller, because
+    the lower speed under the images now lowers the lift of the camber too. It
+    agrees with a lattice with a turned normal. An unswept wing without camber
+    keeps its increment. With section polars of the ground height, the section of
+    a strip in the coupling has the velocity of the image along the chord too, so
+    the coupling still counts the 2D ground effect once.
+  - `alpha_eff` belongs to the new relation: `alpha_eff - alpha_L0 = 2 G / (a0 c |U_s|)`,
+    with the onset `U_s` (without the induced velocity) in the section plane.
+    Before, it used the speed of the whole onset. The coupling reads the polar at
+    this angle, and its correction turns `U_s`. `alpha_i` uses the chord axis of the
+    relation. The two speeds differ when the onset has a part along the bound
+    vortex: in sideslip, with a yaw rate, on strips with dihedral, and on swept
+    strips with incidence or twist. In these cases `alpha_eff`, `alpha_i`, the
+    profile drag, the section moment, the hinge moment of a control in section mode
+    and the stall warning change. In sideslip up to 20 deg, the stall warning now
+    comes at the angle of attack of the nonlinear lifting line, within 0.25 deg, and
+    the profile drag is within 0.5 % of it (check `section_angle` of the script).
+    The strip `Cl` stays on the speed of the whole onset.
+  - Past the maximum lift, the coupling can find another solution than before.
+- The nonlinear lifting line on the GPU projects the influence matrix in another
+  order. Its results on the GPU change at round-off. Its results on the CPU do not
+  change.
 - The Newton solve of the nonlinear lifting line needs less host memory on the
   default path. The estimate is 6 dense matrices (48 bytes per unknown squared,
   before: 88).

@@ -44,10 +44,10 @@ Cases
 (``ventorum.solvers.lattice_base``) with the measurement and returns a
 nonzero status when they differ.
 
-The lifting lines solve the system of W. F. Phillips and D. O. Snyder,
+The lifting lines couple their strips as W. F. Phillips and D. O. Snyder,
 "Modern adaptation of Prandtl's classic lifting-line theory", Journal of
-Aircraft 37(4), 2000, pp. 662-670. The nonlinear line takes the section lift
-at the local speed (``ventorum.aero.section_speed``).
+Aircraft 37(4), 2000, pp. 662-670. Both take the section lift at the local
+velocity (``ventorum.aero.section_speed``).
 """
 
 from __future__ import annotations

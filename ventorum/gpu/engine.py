@@ -52,7 +52,7 @@ import weakref
 import numpy as np
 import torch
 
-from ventorum.aero.section_speed import image_velocity, polar_ground_heights
+from ventorum.aero.section_speed import image_velocity, polar_ground_heights, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
@@ -621,7 +621,9 @@ class DeviceLattice:
                 from ventorum.solvers.core import _llt_strip_data
 
                 sd = _llt_strip_data(lattice, umap)
-                normals = sd["normal"]
+                # The matrix of the lifting line needs the influence along
+                # the zero-lift direction of each strip.
+                normals = sd["zero_lift"]
                 eval_p = lattice.cp[up]
             else:
                 sd = None
@@ -640,7 +642,7 @@ class DeviceLattice:
             }
             data["w_src_of"] = view(data["src_of"], wp.int32)
             if sd is not None:
-                for name in ("normal", "chord_dir", "dl", "area", "a0", "alpha_L0", "chord", "axis", "zero_lift"):
+                for name in ("normal", "chord_dir", "a0", "chord", "axis", "zero_lift"):
                     data[name] = _f64(sd[name])
                 data["strip_np"] = np.asarray(sd["strip"], dtype=np.int64)
                 data["strip"] = _tensor(data["strip_np"])
@@ -1215,7 +1217,7 @@ def batch_data(conditions: list, wds, grounds: list) -> dict:
 
 # --------------------------------------------------------------------------- lifting line
 def llt_tensors(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, want_v: bool = True):
-    """Return the physical force tensor and section normal influence [1/m].
+    """Return the physical force tensor and the section influence along the zero-lift direction [1/m].
 
     Linear and viscous solves contract the first tensor at the quarter
     chord. The second tensor alone sets the section boundary condition.
@@ -1302,11 +1304,10 @@ CaseData.subset = _subset
 
 def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
               omega: torch.Tensor | None = None, ref_point=None) -> tuple:
-    """Return the diagonal, the right-hand side and the residual scale (K, n), and the free-stream velocity (K, 3) or onset (K, n, 3).
+    """Return the diagonal and the right-hand side (K, n), and the free-stream velocity (K, 3) or onset (K, n, 3).
 
     The terms of :func:`ventorum.solvers.core.solve_llt_linear` (one kernel):
-    ``2 |u x dl_i| / (a0_i dA_i)``, ``V (u . n_i - alpha_L0_i)``,
-    ``V^2 dA_i`` and ``V u``.
+    ``2 / (a0_i c_i)``, ``V u . (n_i - alpha_L0_i a_s,i)`` and ``V u``.
 
     *omega* is the angular velocity (K, 3) [rad/s] of each case in geometry
     axes, or None for a batch without body rates. The caller decides with
@@ -1319,33 +1320,25 @@ def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
         if omega is not None:
             rp = _f64(np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float))
             onset = onset - torch.linalg.cross(omega[:, None, :], (md["p34"] - rp)[None])
-        speed = torch.linalg.vector_norm(onset, dim=-1)
-        cross = torch.linalg.cross(onset / speed[..., None], md["dl"][None])
-        diag = 2 * torch.linalg.vector_norm(cross, dim=-1) / (md["a0"] * md["area"])
-        rhs = (onset * md["normal"]).sum(-1) - speed * md["alpha_L0"]
-        return diag, rhs, speed.square() * md["area"], onset
+        diag = (2.0 / (md["a0"] * md["chord"])).expand(K, n).contiguous()
+        return diag, (onset * md["zero_lift"]).sum(-1), onset
     view = _argument_view(dl.k)
     diag = torch.empty((K, n), dtype=_F64, device=_dev())
     rhs = torch.empty((K, n), dtype=_F64, device=_dev())
-    scale = torch.empty((K, n), dtype=_F64, device=_dev())
+    strip = [cview(md, "zero_lift", wp.vec3d), cview(md, "chord", wp.float64), cview(md, "a0", wp.float64)]
     if omega is not None:
         onset = torch.empty((K, n, 3), dtype=_F64, device=_dev())
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
         launch(dl.k.llt_rhs_rates, (K, n), [
             view(Dfs.contiguous(), wp.vec3d), view(V.contiguous(), wp.float64),
             view(omega.contiguous(), wp.vec3d), vec3(dl.k, rp),
-            cview(md, "p34", wp.vec3d), cview(md, "dl", wp.vec3d), cview(md, "normal", wp.vec3d),
-            cview(md, "area", wp.float64), cview(md, "a0", wp.float64), cview(md, "alpha_L0", wp.float64),
-            view(diag, wp.float64), view(rhs, wp.float64), view(scale, wp.float64),
+            cview(md, "p34", wp.vec3d), *strip, view(diag, wp.float64), view(rhs, wp.float64),
             view(onset, wp.vec3d)])
-        return diag, rhs, scale, onset
+        return diag, rhs, onset
     vinf = torch.empty((K, 3), dtype=_F64, device=_dev())
-    launch(dl.k.llt_rhs, (K, n), [view(Dfs.contiguous(), wp.vec3d), view(V.contiguous(), wp.float64),
-                                  cview(md, "dl", wp.vec3d), cview(md, "normal", wp.vec3d), cview(md, "area", wp.float64),
-                                  cview(md, "a0", wp.float64), cview(md, "alpha_L0", wp.float64),
-                                  view(diag, wp.float64), view(rhs, wp.float64), view(scale, wp.float64),
-                                  view(vinf, wp.vec3d)])
-    return diag, rhs, scale, vinf
+    launch(dl.k.llt_rhs, (K, n), [view(Dfs.contiguous(), wp.vec3d), view(V.contiguous(), wp.float64), *strip,
+                                  view(diag, wp.float64), view(rhs, wp.float64), view(vinf, wp.vec3d)])
+    return diag, rhs, vinf
 
 
 def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: torch.Tensor,
@@ -1353,14 +1346,15 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     """Solve the linear lifting line of all cases; return the unknown circulation (K, n) and velocity (K, n, 3).
 
     The system is that of :func:`ventorum.solvers.core.solve_llt_linear`:
-    ``[2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)``.
+    ``[2 / (a0_i c_i)] G_i - sum_j (v_ij . z_i) G_j = V u . z_i`` with
+    ``z_i = n_i - alpha_L0_i a_s,i``.
     """
     K, n = cs.K, md["n"]
     view = _argument_view(dl.k)
     g_all = torch.empty((K, n), dtype=_F64, device=_dev())
     v_all = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
-    diag, rhs, _, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
+    diag, rhs, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
     for k0, k1 in linear_chunks(K, n, elem):
         # The arrays of the chunk before live until the new ones exist.
         Vt, An = llt_tensors(dl, md, cs, k0, k1)
@@ -1543,26 +1537,26 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     The projections are those of the section relation
     (:mod:`ventorum.aero.section_speed`): on the strip normal ``n`` and on the
     axis ``a_s``. The start solves its linear form
-    ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``.
+    ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``, the system of :func:`llt_linear`.
     """
     K, n = cs.K, md["n"]
     k = dl.k
-    Vt, An = _llt_influence(dl, md, cs, 0, K, section="section" in md)
+    Vt, Az = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     strips = md["strip_np"]
     images = _polar_images(md, cs, lattice)
     if images is not None:
         # The polars hold this part of the ground images (one diagonal term per strip).
         Vt.diagonal(dim1=1, dim2=2).sub_(images.transpose(1, 2).to(Vt.dtype))
-        An.diagonal(dim1=1, dim2=2).sub_((images * md["normal"]).sum(-1).to(An.dtype))
+        Az.diagonal(dim1=1, dim2=2).sub_((images * md["zero_lift"]).sum(-1).to(Az.dtype))
     pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips],
                               role=("unknowns", md["symmetric"]), circulation=True)
-    vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)[3]
+    diag, rhs, vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
     onset = vinf if vinf.dim() == 3 else vinf[:, None, :]
     scale = torch.linalg.vector_norm(onset, dim=-1) * md["chord"]
-    diag = (2.0 / (md["a0"] * md["chord"])).expand(K, n).contiguous()
-    # The matrix of the start is freed before the projection on the axis.
-    g_lin = batched_solve(_project(Vt, md["zero_lift"]), (onset * md["zero_lift"]).sum(-1), diag64=diag, kern=k)
-    As = _project(Vt, md["axis"])
+    g_lin = batched_solve(Az, rhs, diag64=diag, kern=k)
+    # Free the matrix of the start before the two projections.
+    del Az
+    An, As = _project(Vt, md["normal"]), _project(Vt, md["axis"])
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
             "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
 
@@ -2152,7 +2146,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None, polar_token: tuple | None = None, section_axis: bool = False) -> dict:
+          body_flow=None, polar_token: tuple | None = None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -2173,7 +2167,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     WD : (K, 3) tensor
         Wake direction of each case.
     alpha_eff : (K, n_strips) tensor or None
-        Effective section angle from the solver [rad], or None.
+        Effective section angle from the solver [rad]. None gives the angle
+        of the strip lift. On a lifting line it uses the onset speed in the
+        section plane (:func:`ventorum.aero.section_speed.section_speed_ratio`).
     use_leg : bool
         Forces on the chordwise legs (vortex lattice).
     extra : dict of (K, ...) tensors, optional
@@ -2197,9 +2193,6 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         The result of :func:`check_polars` of this solve. When it is for
         ``lattice.airfoils`` (the same list object), the airfoils are not
         read again. Without it, or for another list, they are read here.
-    section_axis : bool
-        True when *alpha_eff* comes from the nonlinear lifting line (see
-        ``_section_axis`` of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Returns
     -------
@@ -2320,8 +2313,21 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             j = torch.as_tensor(np.flatnonzero(pos == t), device=dev)
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
+    line = lattice.collocation == "llt"
+    if line and alpha_eff is None:
+        # The angle of the linear lifting line, as in the CPU loads.
+        U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
+        if omega is not None:
+            U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
+            if washed:
+                U_qc = U_qc + qc_wash
+            speed = torch.linalg.vector_norm(U_qc, dim=-1)
+        slope = lt["a0"] * section_speed_ratio(U_qc, lt["chord_dir"], lt["dl"], torch)
+        alpha_eff = lt["alpha_L0"] + 2.0 * strip_gamma / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
     ae = alpha_eff.contiguous() if alpha_eff is not None else w_n
-    has_ae = 0 if alpha_eff is None else (2 if section_axis else 1)
+    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
+    # of a lattice and of a lifting line (another chord axis of alpha_i).
+    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     span = torch.empty((K, 8, n_s), dtype=_F64, device=dev)
     sforce = torch.empty((K, n_s, 3), dtype=_F64, device=dev)
     part = torch.empty((K, n_s, 12), dtype=_F64, device=dev)

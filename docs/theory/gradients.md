@@ -74,14 +74,31 @@ Here `Q_i` is the point [m] on the quarter chord, `c_i` is the chord [m],
 term removes the two-dimensional downwash (Cayon, Gaunaa and Schmehl,
 2023, equation 3). It occurs once, including in a folded or ground-effect
 system. A change of the nodes moves the receiver and changes the chord
-and normal in this term. The linear system uses the normal component of
-`v_ij`. The nonlinear residual and its Newton Jacobian use the vector.
-The force calculation uses the velocity at `Q_i` without the correction.
+and normal in this term. The linear system uses the component of `v_ij`
+along the zero-lift direction. The nonlinear residual and its Newton
+Jacobian use the vector. The force calculation uses the velocity at `Q_i`
+without the correction.
+
+### Linear lifting line
+
+The row of strip `i` is that of the
+[linear system](numerical_lifting_line.md#linear-system):
+
+```text
+2 G_i / (a0_i c_i) - sum_j v_ij . z_i G_j = U_i . z_i
+z_i = n_i - alpha_L0_i a_s,i,   a_s,i = a_i - e_i (dl_i . a_i) / (dl_i . e_i),   e_i = n_i x a_i
+```
+
+with `U_i` the free stream, or the local onset with body rates (below), `a0_i` the lift
+slope and `alpha_L0_i` the zero-lift angle of the section, and `dl_i` the bound vortex of
+the strip. The direction `z_i` has its graph in the edge nodes and in `alpha_L0_i`. Thus
+the gradients with the nodes, the planform and the section data include its change. The
+diagonal does not depend on the flight condition.
 
 ### Nonlinear lifting line
 
 The residual of strip `i` is that of the
-[section relation](numerical_lifting_line.md#section-relation-of-the-nonlinear-solver):
+[section relation](numerical_lifting_line.md#section-relation):
 
 ```text
 R_i = 2 G_i - c_i q_i Cl_i(alpha_i)
@@ -197,7 +214,9 @@ the production interpolant. A point on a table point takes the interval to its r
 one-sided derivative; both sides agree to round-off); a note names the strips there.
 Outside the table the derivative is zero; a note names those strips. The linear solvers
 take the profile drag and the section moment of a tabulated strip from the table at the
-effective angle `alpha_L0 + Cl / a0`. The nonlinear lifting line takes the section
+effective angle `alpha_L0 + Cl / a0`. In this angle the linear lifting line has `Cl` on
+the onset speed in the section plane
+([Section angle](numerical_lifting_line.md#section-angle)). The nonlinear lifting line takes the section
 lift from the table at the section angle of the solve. When the polar gives
 `Cl_circulation_data`, the residual uses the cubic for circulation lift and the
 Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
@@ -214,7 +233,9 @@ cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + del
 
 with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
 the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
-`cl_offset` the section relation of the coupling. Write `J = dr/ddelta` for the
+`cl_offset` the section relation of the coupling. On the lifting line, `V` in this
+factor is the onset speed in the section plane of the strip
+([Section angle](numerical_lifting_line.md#section-angle)). Write `J = dr/ddelta` for the
 Jacobian of the coupling Newton step, `J2 = dR2/ddelta = -diag(m)` for its section
 part (the polar slope `m`) and `r_g = dr/dg`. At the converged `delta*` the
 implicit-function theorem gives

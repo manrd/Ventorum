@@ -71,11 +71,12 @@ def test_measured_difference_on_two_wings():
 def test_camber_makes_the_difference_larger():
     """The stated values hold for sections without camber.
 
-    The linear solver leaves out the lower speed near the ground in the term
-    of the zero-lift angle. The nonlinear solver includes it and agrees with
-    a lattice with a turned normal. Both have one vortex per strip, which puts
-    the lift of the camber at the quarter chord, so both differ from a
-    lattice on the mean line of the section.
+    Both solvers include the lower speed near the ground in the term of the
+    zero-lift angle, so both agree with a lattice with a turned normal. The
+    former relation of the linear solver left it out, and the difference
+    was above 0.8 % of CL here. One vortex per strip puts the lift of the
+    camber at the quarter chord, so both solvers differ from a lattice on
+    the mean line of the section.
     """
     case = {"ar_values": (8.0,), "taper_values": (1.0,), "alphas_deg": (2.0,), "gaps": (1.0,), "mesh": (16, 8)}
     camber = vt.LinearAirfoil(alpha_L0=math.radians(-4.15))
@@ -84,8 +85,7 @@ def test_camber_makes_the_difference_larger():
     mean_line, = measurement.measure(**case, airfoil=camber, shape="4402")
     stated = lattice_base._LLT_GE_LIFT_DIFFERENCE_PERCENT
     assert all(abs(flat[solver]) <= stated[solver] for solver in measurement.SOLVERS)
-    assert turned["linear"] > 2.0 * stated["linear"]
-    assert abs(turned["nonlinear"]) < 1.5 * stated["nonlinear"]
+    assert all(abs(turned[solver]) < 1.5 * stated[solver] for solver in measurement.SOLVERS)
     assert all(mean_line[solver] > 2.0 * stated[solver] for solver in measurement.SOLVERS)
 
 

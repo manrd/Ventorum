@@ -139,12 +139,10 @@ LLT_GE_WARN_H_OVER_C = 2.0
 
 #: Largest difference of the ground lift increment of the lifting lines from
 #: the vortex lattice [% of the free-air CL]. The values hold for sections
-#: without camber. With camber, one vortex per strip puts the lift of the
-#: camber at the quarter chord, and both differences can be larger. The ground
-#: images lower the streamwise speed. The nonlinear solver includes this in
-#: the section lift. The linear solver leaves it out in the term of the
-#: zero-lift angle. validation/lifting_line_ground.py measures and checks the
-#: values.
+#: without camber. The ground images lower the speed along the chord, and both
+#: solvers include this in the section lift. With camber, one vortex per strip
+#: puts the lift of the camber at the quarter chord, and both differences can
+#: be larger. validation/lifting_line_ground.py measures and checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
@@ -942,7 +940,7 @@ class LatticeSolver(BaseSolver):
         loads = compute_loads(
             case, gamma, condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
-            v_control=getattr(info, "v_control", None), _section_axis=alpha_eff is not None,
+            v_control=getattr(info, "v_control", None),
         )
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
@@ -1539,7 +1537,6 @@ class LatticeSolver(BaseSolver):
                         work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
                         alpha_eff_strips=alpha_effs, wake_dirs=wds,
                         v_controls=None if any(v is None for v in vcs) else np.array(vcs),
-                        _section_axis=alpha_effs is not None,
                     )
                 dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
                                          bodies="body_model" in lattice.geom_cache)

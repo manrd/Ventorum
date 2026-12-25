@@ -386,7 +386,8 @@ def case_camber_moment() -> str:
     af = vt.LinearAirfoil(a0=0.95 * 2 * np.pi, alpha_L0=aL0, Cm0=cm0)
     w = vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(0, 1.0, airfoil=af), vt.WingSection(1, 1.0, airfoil=af)])
     for solver in ("vlm", "linear", "fourier"):
-        a = aL0 if solver != "linear" else np.arcsin(aL0)
+        # Zero lift of the linear section relation W . (n - alpha_L0 a_s): tan(alpha) = alpha_L0.
+        a = aL0 if solver != "linear" else np.arctan(aL0)
         sett = vt.SolverSettings(solver_type=solver, n_panels=20, wake_alignment="body")
         t = vt.analyze(w, condition=vt.FlightCondition(alpha=a), settings=sett).totals
         rows.append([solver, f"{t.CL:.1e}", f"{t.Cm:.6f}", f"{abs(t.Cm - cm0):.1e}"])

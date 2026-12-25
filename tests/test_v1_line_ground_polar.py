@@ -110,6 +110,35 @@ def test_very_long_wing_has_the_lift_of_the_polar(rule):
     assert float(np.degrees(result.details["alpha_eff"][middle])) == pytest.approx(4.0, abs=0.01)
 
 
+@pytest.mark.parametrize("rule", ["weissinger", "quarter_chord"])
+def test_very_long_wing_with_camber_has_the_lift_of_the_polar(rule):
+    """The image lowers the chordwise speed too, so it also changes the lift of the camber.
+
+    The polar is that of the plate at the angle from the zero-lift line.
+    When the section slope leaves out the chordwise velocity of the image,
+    the strip reads the polar at a wrong angle, and its lift is more than
+    1 % away from the lift of the polar.
+    """
+    alpha, alpha_L0 = math.radians(4.0), math.radians(-4.0)
+    h = _height(1.0, alpha) + 1e-9
+    wing = _wing(100.0, spacing="uniform")
+    for section in wing.sections:
+        section.shape, section.airfoil = None, LinearAirfoil(alpha_L0=alpha_L0)
+    angles = measurement.POLAR_ANGLES_DEG
+    lift = np.array([measurement.plate_lift(math.radians(angle) - alpha_L0, h) for angle in angles])
+    data = np.broadcast_to(lift, (2, 1, 2, lift.size)).copy()
+    polar = PolarTable(Re=np.array([1e4, 1e9]), flap_deg=np.array([0.0]), alpha_deg=angles, Cl=data, Cd=0.0 * data,
+                       Cm=0.0 * data, h_over_c=np.array([0.95 * h, 1.05 * h]), Cl_circulation=data,
+                       source_info={"section": "plate with a zero-lift angle"})
+    result = solve_viscous(wing, FlightCondition(V_inf=30.0, alpha=alpha, h=h),
+                           LLTSettings(n_panels=40, section_point=rule, spacing="uniform"), polar, model="llt", tol=1e-11)
+    assert result.converged
+    strips = result.spanwise[0]
+    middle = np.argmin(np.abs(strips.y))
+    assert float(strips.Cl[middle]) == pytest.approx(measurement.plate_lift(alpha - alpha_L0, h), rel=4e-3)
+    assert float(np.degrees(result.details["alpha_eff"][middle])) == pytest.approx(4.0, abs=0.04)
+
+
 def _general_wing() -> Aircraft:
     """Return a wing with sweep, dihedral, taper and twist."""
     wing = LiftingSurface(

@@ -52,10 +52,7 @@ def ground_system(lattice, condition, settings, ground, wd, ref_point):
             rhs = core._vlm_rhs(lattice, umap, condition, ref_point)
         return matrix, rhs, umap
     tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
-    strips = core._llt_strip_data(lattice, umap)
-    influence = np.einsum("ijk,ik->ij", tensor, strips["normal"])
-    onset = core.llt_onset(lattice, umap, condition, ref_point)
-    matrix, rhs = core._linear_llt_matrix(lattice, condition, strips, influence, onset)
+    matrix, rhs = core.linear_llt_system(lattice, condition, umap, tensor, ref_point)
     return matrix, rhs, umap
 
 

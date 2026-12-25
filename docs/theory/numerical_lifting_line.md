@@ -5,10 +5,11 @@
 The numerical lifting lines (`solver_type="linear"` and `"nonlinear"`) couple
 the strips of a wing as in the method of W. F. Phillips and D. O. Snyder
 (2000). Each strip carries one [horseshoe](vortex_kernels.md) with its bound
-vortex on the quarter chord. The linear solver uses a linear section lift
-curve and the linear equation of Phillips and Snyder. The nonlinear solver
-reads a polar at the local speed and angle in the section plane, and solves
-the equations with Newton's method. By default (`section_point="weissinger"`), every surface uses
+vortex on the quarter chord. Both solvers take the section lift at the local
+speed and angle in the section plane. The nonlinear solver reads a polar there
+and solves the equations with Newton's method. The linear solver uses a linear
+section lift curve and small angles, so its equation is linear. By default
+(`section_point="weissinger"`), every surface uses
 the section points of J. Weissinger (1947) and the velocity correction of
 O. Cayon, M. Gaunaa and R. Schmehl (2023). The option
 `section_point="quarter_chord"` keeps the classical points on the bound
@@ -19,13 +20,13 @@ surfaces above the sweep threshold. See
 
 ## Equations
 
-Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the chord $c_i$ [m], the area $dA_i$ [m^2], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the section influence defined below, per unit circulation of strip $j$. The local velocity [m/s] is
+Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the chord $c_i$ [m], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the section influence defined below, per unit circulation of strip $j$. The local velocity [m/s] is
 
 ```{math}
 \mathbf W_i = V_\infty \hat{\mathbf u} + \sum_j \mathbf v_{ij}\, \Gamma_j .
 ```
 
-### Section relation of the nonlinear solver
+### Section relation
 
 The section plane of a strip contains its chord direction and its normal. In this plane the strip is a two-dimensional airfoil in a stream of speed $W_{s,i}$ [m/s] at the angle $\alpha_i$ [rad]. The Kutta-Joukowski law gives the lift per unit span as $\rho\,W_{s,i}\,\Gamma_i$. The polar gives it as $\tfrac12 \rho\,W_{s,i}^2\,c_i\,C_l(\alpha_i)$. Both must have the same speed. The residual of strip $i$ [m^2/s] is thus
 
@@ -62,31 +63,66 @@ For a thin section, $C_l = 2\pi\sin(\alpha-\alpha_{L0})$. The relation is then l
 
 Without camber, this is the condition of no flow through the strip at the three-quarter chord, as in the [vortex lattice](vortex_lattice.md).
 
-Phillips and Snyder use the free-stream speed in the section lift and the local speed in the vortex force. The circulation then has an error where the two speeds differ: in sideslip, and near the ground, where the images lower the speed.
+Phillips and Snyder use the free-stream speed in the section lift and the local speed in the vortex force. In their linear equation, the two sides have the free-stream speed. The circulation of both forms has an error where the local speed in the section plane differs from the free-stream speed: in sideslip, and near the ground, where the images lower the speed.
 
 ### Linear system
 
-For a linear section, $C_l = a_0(\alpha - \alpha_{L0})$. The linear solver uses the equation of Phillips and Snyder. They set the vortex force $\rho\,\Gamma_i\,|\mathbf W_i \times \mathbf{dl}_i|$ equal to the section lift $\tfrac12 \rho V_\infty^2\, dA_i\, C_l$ at the angle $\operatorname{atan2}(\mathbf W_i\cdot\hat{\mathbf n}_i,\ \mathbf W_i\cdot\hat{\mathbf a}_i)$, and linearise in two steps. The magnitude of the force uses the free stream only, $|\mathbf W_i \times \mathbf{dl}_i| \approx V_\infty |\hat{\mathbf u} \times \mathbf{dl}_i|$, and the angle uses small angles, $\mathbf W_i \cdot \hat{\mathbf n}_i / V_\infty$. Divide by $V_\infty a_{0,i} dA_i$:
+For a linear section, $C_l = a_0(\alpha - \alpha_{L0})$. At small angles, $W_{s,i}\,\alpha_i \approx \mathbf W_i\cdot\hat{\mathbf n}_i$ and $W_{s,i} \approx \mathbf W_i\cdot\mathbf a_{s,i}$. Equation {eq}`eq-llt-nonlinear` is then linear in the circulation:
+
+```{math}
+:label: eq-llt-linear-section
+\frac{2\,\Gamma_i}{a_{0,i}\, c_i} = \mathbf W_i\cdot\mathbf z_i ,\qquad
+\mathbf z_i = \hat{\mathbf n}_i - \alpha_{L0,i}\,\mathbf a_{s,i} .
+```
+
+The vector $\mathbf z_i$ is normal to the zero-lift line of the strip at small angles. With the sum of the influences for $\mathbf W_i$, the system is
 
 ```{math}
 :label: eq-llt-linear
-\frac{2\,|\hat{\mathbf u} \times \mathbf{dl}_i|}{a_{0,i}\, dA_i}\,\Gamma_i - \sum_j (\mathbf v_{ij}\cdot\hat{\mathbf n}_i)\,\Gamma_j
-= V_\infty \left( \hat{\mathbf u}\cdot\hat{\mathbf n}_i - \alpha_{L0,i} \right).
+\frac{2}{a_{0,i}\, c_i}\,\Gamma_i - \sum_j (\mathbf v_{ij}\cdot\mathbf z_i)\,\Gamma_j
+= V_\infty\, \hat{\mathbf u}\cdot\mathbf z_i .
 ```
+
+The local speed is on both sides, as in the nonlinear solver. A lower speed along the chord thus also lowers the lift of the camber. A level strip without induced velocity has no lift at $\tan\alpha = \alpha_{L0}$. For a linear section, the two solvers have the same equation at small angles (see [Checks of the section relation](#checks-of-the-section-relation)).
 
 The linear solver solves equation {eq}`eq-llt-linear` with one dense LU factorisation.
 
 With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
 
-### Newton's method
+### Section angle
 
-The nonlinear solver starts from the linear form of its own relation, or from a given start value (for example the previous angle of a sweep). For small angles, equation {eq}`eq-llt-nonlinear` with a linear section is
+The linear solver gives the circulation. The profile drag, the section moment, the stall warning and the hinge moment of a control in section mode also need the section angle. Equation {eq}`eq-llt-nonlinear` with the linear section gives the angle that belongs to the circulation:
 
 ```{math}
-:label: eq-llt-start
-\frac{2}{a_{0,i}\, c_i}\,\Gamma_i - \sum_j \mathbf v_{ij}\cdot(\hat{\mathbf n}_i - \alpha_{L0,i}\,\mathbf a_{s,i})\,\Gamma_j
-= V_\infty\, \hat{\mathbf u}\cdot(\hat{\mathbf n}_i - \alpha_{L0,i}\,\mathbf a_{s,i}).
+:label: eq-llt-section-angle
+\alpha_i = \alpha_{L0,i} + \frac{2\,\Gamma_i}{a_{0,i}\, c_i\, |\mathbf U_{s,i}|} ,\qquad
+\mathbf U_{s,i} = \mathbf U_i - \frac{\mathbf U_i\cdot\hat{\mathbf e}_i}{\mathbf{dl}_i\cdot\hat{\mathbf e}_i}\,\mathbf{dl}_i .
 ```
+
+$\mathbf U_i$ [m/s] is the onset of the strip at its quarter chord: the free stream, the velocity of the body rates and the wash of a body. $\mathbf U_{s,i}$ is its part in the section plane. The remaining part is along the bound vortex and makes no lift. Thus $\mathbf U_{s,i}\cdot\hat{\mathbf n}_i = \mathbf U_i\cdot\hat{\mathbf n}_i$ and $\mathbf U_{s,i}\cdot\hat{\mathbf a}_i = \mathbf U_i\cdot\mathbf a_{s,i}$, as in equation {eq}`eq-llt-section`. The code is `ventorum.aero.section_speed.section_onset`.
+
+The free-stream speed does not belong in this equation. In sideslip, the flow in the section plane is slower than the free stream on one half of a swept wing, and faster on the other half. With the free-stream speed, the angle of the slow half is too small, and the stall warning comes too late.
+
+Equation {eq}`eq-llt-nonlinear` has the local speed $W_{s,i}$, which is the onset plus the induced velocity. The angle above $\alpha_{L0}$ is of first order in the circulation, and the linear solver keeps only the terms of this order. The speed in the equation is therefore the speed without circulation. The effect of the induced velocity on this speed depends on its direction:
+
+- On a flat wing in free air, the induced velocity is nearly normal to the onset. The change of the speed is a product of two small angles.
+- A vortex above or below the strip gives a velocity along its chord. Near the ground, the image of the bound vortex lowers the speed by about $\Gamma/(4\pi h)$ at the height $h$ [m]. This is the part $C_l c/(8\pi h)$ of the speed. The linear solver does not have this part in the section angle, so the angle is a little too small near the ground. Use the nonlinear solver for the stall there.
+- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed.
+
+Body rates change the onset along the span, and this change is in $\mathbf U_i$. The point on the chord is not important: the velocity of the rotation has the same component along the chord at each point of the chord line.
+
+The strip lift coefficient of the result (`Cl`) stays on the speed of the whole onset. The section angle is thus not $\alpha_{L0} + C_l/a_0$ when the onset has a part along the bound vortex. This occurs in sideslip, with a yaw rate, on a strip with dihedral, and on a swept strip with incidence or twist. On a strip without this part, the two speeds are equal. The [viscous coupling](viscous_alpha_correction.md#section-plane-of-a-strip) of the linear solver uses the same onset.
+
+The table compares the linear solver and its viscous coupling with the nonlinear solver.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-section-angle:start -->
+:end-before: <!-- lifting-line-section-angle:end -->
+:::
+
+### Newton's method
+
+The nonlinear solver starts from the solution of the linear system {eq}`eq-llt-linear`, or from a given start value (for example the previous angle of a sweep). For a tabulated airfoil, $a_0$ and $\alpha_{L0}$ are those of its linear fit.
 
 Newton's method then solves equation {eq}`eq-llt-nonlinear`. The Jacobian is exact. The derivatives of the local speed and of the local angle act on one vector $\mathbf t_i$ [m] per strip:
 
@@ -103,7 +139,7 @@ The step is globalised as follows:
 
 1. A backtracking line search on the merit function $f = \tfrac12 \sum_i (R_i / (V_\infty c_i))^2$ halves the step until $f$ falls by a sufficient amount (a sufficient-decrease test of Armijo type; J. Nocedal and S. J. Wright 2006, chapter 3).
 2. If no Newton step is accepted (past the maximum lift the section slope is negative and the Newton direction can fail), a damped fixed-point step towards $\Gamma_i = \tfrac12 c_i W_{s,i} C_l(\alpha_i)$ is tried, with the largest step fraction (from one half down) that lowers $f$.
-3. If the solve does not converge, the solver starts again from scaled solutions of equation {eq}`eq-llt-start` and keeps the result with the smallest residual.
+3. If the solve does not converge, the solver starts again from scaled solutions of equation {eq}`eq-llt-linear` and keeps the result with the smallest residual.
 
 The solve converges when $\max_i |R_i| / (V_\infty c_i)$, the largest error in the section lift coefficient, is below `SolverSettings.tolerance`. A solve that does not converge gives a warning, `converged=False`, and a trust penalty.
 
@@ -259,7 +295,7 @@ The nonlinear solver removes it from the diagonal of the influence:
 $\mathbf v_{ii} \rightarrow \mathbf v_{ii} - \mathbf v_{{\rm img},i}$. The polar then gives
 the 2D ground effect, and the images of the wing give the rest. The
 [viscous coupling](viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect)
-of the linear lifting line removes the same normal velocity. The force of the strip keeps
+of the linear lifting line removes the same velocity along $\mathbf z_i$. The force of the strip keeps
 the full velocity at the bound vortex. A strip steeper than 60 deg to the ground plane has
 no such section, so it keeps its influence. The polar needs its circulation lift
 (`Cl_circulation_data`): with the pressure lift alone, the circulation is too small near
@@ -310,15 +346,14 @@ line gives the larger increment.
 For sections without camber, both solvers agree with the vortex lattice. The
 verification case [V7](../verification_report.md) also shows this for the linear
 solver. The ground images decrease the streamwise speed at the bound vortex. The
-lattice includes this decrease in the circulation and in the force. The relation
-of the nonlinear solver, equation {eq}`eq-llt-nonlinear`, includes it in the
-section lift.
+lattice includes this decrease in the circulation and in the force. The section
+relation of the lifting lines, equation {eq}`eq-llt-nonlinear`, includes it in the
+section lift, also in the part of the camber.
 
-With camber, the difference of both solvers from the lattice can be larger than in
-the table. One vortex per strip puts the lift of the camber at the quarter chord. A
-mean line in the lattice distributes this lift along the chord. The linear solver also
-leaves out the decrease of the speed in one term: equation {eq}`eq-llt-linear`
-multiplies the zero-lift angle $\alpha_{L0}$ by the free-stream speed.
+With camber, both solvers agree with a lattice whose normal is turned by the
+zero-lift angle. The difference from a lattice on the mean line of the section can be
+larger than in the table. One vortex per strip puts the lift of the camber at the
+quarter chord. A mean line in the lattice distributes this lift along the chord.
 
 A lifting line keeps the section lift at the quarter chord. Near the ground the
 lattice moves the lift aft. A lifting line does not model this shift, at any
@@ -334,7 +369,7 @@ moment and for $x_h$ near the ground.
 ## Implementation
 
 - `ventorum.solvers.linear.LinearLLTSolver` and `ventorum.solvers.nonlinear.NonlinearLLTSolver` (both on `ventorum.solvers.lattice_base.LatticeSolver`).
-- `ventorum.aero.section_speed`: the section relation of the nonlinear solver. The solver, its low-memory path and the gradients call these functions. The GPU kernels have the same equations.
+- `ventorum.aero.section_speed`: the section relation of the two solvers. The solvers, the low-memory path, the viscous coupling and the gradients call these functions. The GPU kernels have the same equations.
 - `ventorum.solvers.core`: `assemble_llt_linear`, `solve_llt_linear`, `solve_llt_linear_batch` (all angles of a sweep in one kernel call and one call of the dense solver), `solve_llt_nonlinear`.
 - The lattice keeps `collocation="llt"`, one panel per strip and the physical point $Q_i$ in `lattice.cp`. The solver builds the section points separately. To assemble a matrix for a fixed rule, pass `LLTSettings` to `LinearLLTSolver.build` and pass its lattice to `assemble_llt_linear`. The generic `assemble_system_matrix` diagnostic uses the default section rule.
 - For a slender body in ground effect, use `assemble_system_matrix` or the solver methods `solve`, `solve_lattice` and `solve_batch`. These calls apply the image wash for each case. Direct core assembly and `solve_circulation` on a lattice with bodies accept free air only.
@@ -348,7 +383,8 @@ moment and for $x_h$ near the ground.
 - `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice. `tests/test_lifting_line_ground.py` checks the values of the ground effect note.
-- `validation/nonlinear_line_speed.py` checks the section relation of the nonlinear solver against exact and independent results (see [Checks of the section relation](#checks-of-the-section-relation)).
+- `tests/test_linear_section_speed.py` checks the section angle of the linear solver and of its viscous coupling on the CPU and the GPU, and the profile drag with a relaxed wake.
+- `validation/nonlinear_line_speed.py` checks the section relation of both solvers against exact and independent results (see [Checks of the section relation](#checks-of-the-section-relation)).
 
 ### Checks of the section relation
 
@@ -362,18 +398,17 @@ of the sweep in the plane of the strip.
 :end-before: <!-- lifting-line-long-wing:end -->
 :::
 
-The nonlinear solver has the exact circulation within the error of the finite aspect
-ratio. The linear solver has an error in sideslip, because it does not have the relation
-of the section plane yet. The two solvers therefore do not agree in sideslip. For a wing
-in sideslip, use the vortex lattice, or the nonlinear solver with a linear section for the
-lift.
+Both solvers have the exact circulation within the error of the finite aspect ratio, also
+in sideslip and with dihedral. For a linear section, the two solvers have the same lift at
+small angles. The check `two_solvers` of the script compares them on eleven wings, with and
+without sideslip and camber.
 
 In free air without sideslip, the relation is not always nearer to the vortex lattice than
 that of Phillips and Snyder. On a flat wing with little or no sweep, one vortex per chord
-gives a small lift deficit. The error of the former relation partly hid it at a high angle
-of attack, so the lift of such a wing is now a little further from the lattice. On a wing
-with a large sweep, the lift is nearer. The check `former` of `validation/nonlinear_line_speed.py` measures the
-change of the lift.
+gives a small lift deficit. The error of the former relation of the nonlinear solver partly
+hid it at a high angle of attack, so the lift of such a wing is now a little further from the
+lattice. On a wing with a large sweep, the lift is nearer. The check `former` of the script
+measures the change of the lift of both solvers.
 
 ## References
 

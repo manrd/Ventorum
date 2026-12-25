@@ -1,7 +1,8 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Lift definitions of the V1 alpha-correction coupling in ground effect.
 
-The strip lift of the lattice is a circulation lift ``2 Gamma / (V c)``. In
+The strip lift of the lattice is a circulation lift ``2 Gamma / (V c)`` (on the
+lifting line, V is the speed of the onset in the section plane). In
 ground effect a 2D section has a pressure lift and a circulation lift, and
 they differ near a wall (Coulliette and Plotkin 1996). The coupling must
 compare circulation with circulation whenever the polar provides it.
@@ -23,6 +24,7 @@ from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 from ventorum.aero.polar_table import PolarTable, build_polar_table
 from ventorum.aero.polars import blend_tabulated
+from ventorum.aero.system import freestream_direction
 from ventorum.core.datatypes import (
     Aircraft,
     ControlSurface,
@@ -474,10 +476,20 @@ def _analytic_ground_table() -> PolarTable:
 
 
 def _strip_circulation_lift(res, strips, V_inf):
-    """Return the lattice strip lift ``2 Gamma / (V c)`` [-] from the solved panel circulations."""
+    """Return the lattice strip lift ``2 Gamma / (V c)`` [-] from the solved panel circulations.
+
+    On the lifting line, V is the speed of the onset in the plane of the
+    chord and the normal, without the flow along the bound vortex.
+    """
     lat = res.details["lattice"]
     gamma = np.asarray(res.details["gamma"])
-    return np.array([2.0 * np.sum(gamma[lat.panel_strip == s]) / (V_inf * lat.chord[s]) for s in strips])
+    speed = np.full(lat.n_strips, V_inf)
+    if lat.collocation == "llt":
+        onset = V_inf * freestream_direction(res.condition.alpha, res.condition.beta)
+        frame = np.stack((lat.chord_dir, lat.normal, lat.dl), axis=2)
+        parts = np.linalg.solve(frame, np.tile(onset, (lat.n_strips, 1))[..., None])[..., 0]
+        speed = np.hypot(parts[:, 0], parts[:, 1])
+    return np.array([2.0 * np.sum(gamma[lat.panel_strip == s]) / (speed[s] * lat.chord[s]) for s in strips])
 
 
 def _assert_no_lift_or_convergence_warning(caught) -> None:

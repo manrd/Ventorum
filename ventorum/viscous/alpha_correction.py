@@ -90,7 +90,11 @@ free-air data, so a steep strip with a ground table is refused.
 
 Lift definitions. The lift ``cl_inv`` of a lattice strip
 is its circulation lift ``2 Gamma / (V c)``, and the section relation and
-the ground factor ``kappa`` also come from circulations. Near a wall the
+the ground factor ``kappa`` also come from circulations. On a strip of the
+lifting line, ``V`` is the speed of the onset in the section plane, without
+the flow along the bound vortex, and the correction turns this onset
+(:func:`ventorum.aero.section_speed.section_onset`). The reported strip
+``Cl`` stays on the speed of the whole onset. Near a wall the
 force (pressure) lift of a section differs from its circulation lift
 (Coulliette and Plotkin 1996). The two can differ even in free air.
 At all heights the lattice residual uses ``TabulatedAirfoil.Cl_circulation``
@@ -176,7 +180,14 @@ from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
-from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG
+from ventorum.aero.section_speed import (
+    STEEP_STRIP_LIMIT_DEG,
+    image_velocity,
+    section_axis,
+    section_onset,
+    section_speed_ratio,
+    zero_lift_direction,
+)
 from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core import _thick_wing
 from ventorum.core.datatypes import (
@@ -1655,15 +1666,18 @@ def _llt_section_slopes(
 
     The section is the strip airfoil with its slope ``a0``. With
     ``with_images`` the bound vortex of the section also has its image in
-    the ground line of the section plane (see :func:`_section_images`), as
-    in the lifting-line equations (method of images, Katz and Plotkin
-    2001). Per unit circulation, the image gives the normal velocity ``K``
-    [1/m] at the section point of the solver (the three-quarter chord or
-    the quarter chord). For an unswept wing of infinite span, the equation
-    of a strip is ``(2 / (a0 c) - K) Gamma = V (alpha - alpha_L0)``, so the
-    slope is ``a0 / (1 - a0 c K / 2)`` and the zero-lift angle does not
-    change. A polar that holds the ground height replaces this lift. It
-    does not add to it.
+    the ground line of the section plane, as in the lifting-line equations
+    (method of images, Katz and Plotkin 2001). Per unit circulation, the
+    image gives the velocity ``K`` [1/m] normal to the chord and ``K_a``
+    [1/m] along the chord at the section point of the solver (the
+    three-quarter chord or the quarter chord), from
+    :func:`ventorum.aero.section_speed.image_velocity`. For an unswept wing
+    of infinite span, the equation of a strip is ``(2 / (a0 c) - K +
+    alpha_L0 K_a) Gamma = V (alpha - alpha_L0)``, so the slope is ``a0 / (1 -
+    a0 c (K - alpha_L0 K_a) / 2)`` and the zero-lift angle does not change.
+    ``K_a`` is negative: the image lowers the chordwise speed, and thus the
+    lift of the camber. A polar that holds the ground height replaces this
+    lift. It does not add to it.
 
     Parameters
     ----------
@@ -1686,15 +1700,13 @@ def _llt_section_slopes(
     if ground is None or not on.size:
         return a_sec
     s = np.asarray(strips)[on]
-    chord = lattice.chord[s]
-    # Direction cosines of the ground normal along the chord and the normal of the strip.
-    along, across = lattice.chord_dir[s] @ ground.normal, lattice.normal[s] @ ground.normal
-    # Chordwise and normal distances from the image vortex to the section point [m].
-    distance = 2.0 * ground.height(lattice.qc_mid[s]) / (along**2 + across**2)
-    rx = 0.5 * chord * _llt_weissinger_mask(lattice)[s] + distance * along
-    rz = distance * across
-    k = rx / (2.0 * np.pi * (rx * rx + rz * rz))
-    a_sec[on] /= 1.0 - 0.5 * a_sec[on] * chord * k
+    chord, chord_dir, normal = lattice.chord[s], lattice.chord_dir[s], lattice.normal[s]
+    # Distance of the bound vortex from the ground line in the section plane [m].
+    distance = ground.height(lattice.qc_mid[s]) / np.hypot(chord_dir @ ground.normal, normal @ ground.normal)
+    image = image_velocity(chord_dir, normal, ground.normal, 0.5 * chord * _llt_weissinger_mask(lattice)[s],
+                           distance, np)
+    direction = zero_lift_direction(normal, section_axis(chord_dir, lattice.dl[s]), lattice.alpha_L0[s])
+    a_sec[on] /= 1.0 - 0.5 * a_sec[on] * chord * np.sum(image * direction, axis=1)
     return a_sec
 
 
@@ -1750,6 +1762,20 @@ def _section_onset_derivative(direction: np.ndarray, axes: np.ndarray) -> np.nda
     return np.cross(in_plane, axes)
 
 
+def _strip_onset_derivative(
+    lattice: VortexLattice, model: str, direction: np.ndarray, strips: np.ndarray
+) -> np.ndarray:
+    """Return the onset change per unit section angle of each strip of *model* [1/rad].
+
+    A section of the lifting line has the onset without its part along the
+    bound vortex (:func:`ventorum.aero.section_speed.section_onset`). The
+    result and *direction* are those of :func:`_section_onset_derivative`.
+    """
+    if model == "llt":
+        direction = section_onset(direction, lattice.chord_dir[strips], lattice.dl[strips])
+    return _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
+
+
 def _rhs_derivative(
     lattice: VortexLattice,
     model: str,
@@ -1763,9 +1789,11 @@ def _rhs_derivative(
     A correction ``delta_s`` lowers the section angle of strip s: the
     in-plane onset of its boundary condition turns about the strip span
     axis by ``-delta_s``. The onset changes by ``-delta_s u_s``, with
-    ``u_s`` from :func:`_section_onset_derivative` (one row per strip of
+    ``u_s`` from :func:`_strip_onset_derivative` (one row per strip of
     *strips*, [1/rad]; a single vector applies to all strips). The columns
-    are ``d rhs / d delta_s``, shape (n_unknowns, n_strips).
+    are ``d rhs / d delta_s``, shape (n_unknowns, n_strips). The right-hand
+    side of the lifting line is the onset along the zero-lift direction of
+    the strip (:func:`ventorum.aero.section_speed.zero_lift_direction`).
 
     *V_inf* is the free-stream speed [m/s], or with body rates an array
     of the local onset speed of each strip of *strips* [m/s]: the
@@ -1777,7 +1805,7 @@ def _rhs_derivative(
         n_vec = lattice.normal_bc[umap.unknown_panels]
         sign = 1.0
     else:
-        n_vec = _llt_strip_data(lattice, umap)["normal"]
+        n_vec = _llt_strip_data(lattice, umap)["zero_lift"]
         sign = -1.0
     if np.ndim(V_inf) > 0:
         # Local onset speed of each strip (body rates).
@@ -3147,6 +3175,7 @@ def _solve_condition(
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
         # The correction turns the onset in the section plane of each strip.
         direction = freestream_direction(condition.alpha, condition.beta)
+        speed = None
         if has_rates(condition):
             # Body rates: the onset of strip s is the local onset U_qc (free
             # stream and rotation, no induced velocity) at its quarter-chord
@@ -3155,12 +3184,9 @@ def _solve_condition(
             # Reynolds number of the polar and the output use its speed.
             onset = V_inf * direction[None, :] + rotation_velocity(condition, lattice.qc_mid[strips], ref_point)
             speed = np.linalg.norm(onset, axis=1)
-            u_strip = _section_onset_derivative(onset / speed[:, None], _strip_span_axes(lattice, strips))
-            B = _rhs_derivative(lattice, model, umap, speed, u_strip, strips)
-        else:
-            speed = None
-            u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
-            B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
+            direction = onset / speed[:, None]
+        u_strip = _strip_onset_derivative(lattice, model, direction, strips)
+        B = _rhs_derivative(lattice, model, umap, V_inf if speed is None else speed, u_strip, strips)
         if two_variable:
             # Invert the section law for the same mode that turns the 3D onset.
             panels = umap.unknown_panels
@@ -3176,6 +3202,10 @@ def _solve_condition(
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
     scale = 2.0 / ((V_inf if speed is None else speed) * np.maximum(lattice.chord[strips], 1e-12))
+    if model == "llt":
+        # The lift coefficient of the section relation is on the onset speed
+        # in the section plane, not on that of the whole onset.
+        scale = scale / section_speed_ratio(direction, lattice.chord_dir[strips], lattice.dl[strips], np)
     cl0 = _strip_sums(gamma0, unk_strip, strips) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
     D = -_strip_sums(G, unk_strip, strips) * scale[:, None]
@@ -4066,12 +4096,19 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
     if lattice.geometric_camber is not None:
         static[lattice.geometric_camber] = 0.0
     inv = static.copy()
+    onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
+    if has_rates(condition):
+        onset = onset + rotation_velocity(condition, lattice.qc_mid, d["ref_point"])
+    section_cl = cl
     if model == "vlm":
         section = np.empty((len(cl), 3))
         _vlm_section_lines(lattice, np.arange(len(cl)), d["ground"], height, section_moment=section)
         inv += section[:, 0] + section[:, 1] * cl
+    else:
+        # The lift of the polar is on the onset speed in the section plane.
+        section_cl = cl / section_speed_ratio(onset, lattice.chord_dir, lattice.dl, np)
     angles, flags, change = _fixed_lift_read(
-        polars, resolver.last_components, cl[strips], d["alpha_eff"][strips],
+        polars, resolver.last_components, section_cl[strips], d["alpha_eff"][strips],
         d["strip_circulation_lift"][strips], inv[strips], d["post_stall_strips"][strips],
         d["outside_table_strips"][strips], d["polar_gap_strips"][strips],
         invalid_cm=resolver.last_invalid_cm,
@@ -4080,9 +4117,6 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
     couple = np.where(np.isfinite(static), static, 0.0) + change
     for surf, sw in zip(lattice.surfaces, result.spanwise):
         sw.Cm_section = sw.Cm_section + couple[surf.strips]
-    onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
-    if has_rates(condition):
-        onset = onset + rotation_velocity(condition, lattice.qc_mid, d["ref_point"])
     speed = np.linalg.norm(onset, axis=-1)
     axes = np.cross(np.cross(onset, lattice.dl), onset)
     axes /= np.maximum(np.linalg.norm(axes, axis=1)[:, None], 1e-300)
@@ -4130,6 +4164,8 @@ def solve_viscous(
         body rates the vortex-lattice and lifting-line couplings use the
         local onset speed [m/s] at the strip quarter chord instead of the
         speed, in the Reynolds number and in the strip lift coefficient.
+        The lifting line reads the polar with the lift coefficient on the
+        onset speed in the section plane of the strip.
     settings : SolverSettings
         Discretisation settings of the lattice.
     polars : PolarTable, SectionPolarSource, TabulatedAirfoil, LinearAirfoil or dict

@@ -104,10 +104,8 @@ def test_lifting_line_roll_derivatives_differ_from_closed_forms_by_order_alpha_s
     The closed forms are the limit of a small angle of attack. At a finite
     angle, the derivatives have a term in the square of the angle. The
     nonlinear lifting line has the same term as the vortex lattice. The term
-    of the linear lifting line is larger: Phillips and Snyder (2000) linearise
-    the section equation in two steps. The Kutta-Joukowski magnitude uses the
-    onset only (no induced velocity), and the section angle uses the
-    small-angle form W . n / |U| instead of atan2.
+    of the linear lifting line is larger: its section relation is the
+    small-angle form, with W . n = |W_s| sin(alpha_s) instead of |W_s| alpha_s.
 
     Measured (n_panels 40, step 0.01), relative difference to the closed form:
 
