@@ -268,6 +268,28 @@ def test_the_penalty_covers_the_error_of_the_slit(options):
         assert "joint_slit" not in one.totals.trust.factors
 
 
+@pytest.mark.parametrize("cants", [(90.0, -90.0), (0.0, 180.0), (20.0, 160.0)])
+def test_two_roots_with_one_control_across_the_joint(cants):
+    """The strips of two surfaces whose roots meet run in opposite directions, so one control has opposite angles there.
+
+    Its trailing edge does not open. Equal angles move the two edges in opposite directions, and they open a slit.
+    """
+    ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.7)]
+
+    def solve(second):
+        surfaces = [vt.LiftingSurface(f"part {k}", semi_span=1.5, sections=ends, is_symmetric=False, dihedral=cant * RAD,
+                                      controls=[_flap(angle)]) for k, (cant, angle) in enumerate(zip(cants, (5.0, second)))]
+        return _solve(vt.Aircraft(surfaces=surfaces, S_ref=2.0, b_ref=3.0, c_ref=1.0), 12)
+
+    for second, opens in ((-5.0, False), (5.0, True)):
+        result = solve(second)
+        lattice = result.details["lattice"]
+        slits = [slit for slit in lattice.geom_cache["flap_field"]["slits"] if lattice.strip_surface[slit.strip] != lattice.strip_surface[slit.other]]
+        assert len(slits) == opens and all(slit.gap > 0.1 for slit in slits)
+        assert any("open slit" in text for text in result.totals.trust.warnings) is opens
+        assert ("joint_slit" in result.totals.trust.factors) is opens
+
+
 def _with_winglets(deflection, angles, end=1.0):
     """Return a wing with a flap up to *end* of its semi-span and winglets at the tip with the dihedral *angles* [deg]."""
     ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]

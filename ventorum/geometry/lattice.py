@@ -4681,9 +4681,13 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
             continue
         d_s, d_q = float(angle[s, side]), float(angle[q, jq])
         # NaN compares unequal: a strip without a hinge differs from a control.
-        other_hinge = not (h_s == h_q) and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD
-        if other_hinge or (strip_surface[s] != strip_surface[q]
-                           and (abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD or gap > _SLIT_MIN_GAP)):
+        opened = not (h_s == h_q) and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD
+        if strip_surface[s] != strip_surface[q]:
+            # The strips of the two surfaces can run in opposite directions. Then the
+            # edges meet with opposite angles.
+            opened = (opened or abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD) and gap > _SLIT_ROUNDOFF_RAD
+            opened = opened or gap > _SLIT_MIN_GAP
+        if opened:
             found.append(slit)
     return found
 

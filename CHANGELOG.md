@@ -1367,6 +1367,10 @@ a minor version can change a public interface.
   to the nodes of a flat joint change, because the false force had a slope there.
   A gap at a joint still costs lift: calculate the coordinates of a joint with
   full precision.
+- A control that goes on across the roots of two surfaces, for example a rudder on
+  an upper and a lower fin, got a note about an open slit. The strips of the two
+  surfaces run in opposite directions there, and the rule compared the signs of
+  their angles. Now the gap of the trailing edges decides. No load changes.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever
