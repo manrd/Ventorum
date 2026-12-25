@@ -93,9 +93,10 @@ def _same_bits(first, second):
 def test_the_projection_kernel_gives_the_bits_of_einsum(gpu_device, monkeypatch, precision, flat, fold):
     """The kernel with the order of a size gives both projections with the bits of the product of PyTorch.
 
-    The bits include the sign of each zero. The solves use the kernel from ``PROJECTION_KERNEL_ENTRIES`` entries on.
-    A size there must get an order: without one the projections come from
-    PyTorch, and a comparison with PyTorch cannot fail.
+    The bits include the sign of each zero. The solves use the kernel from
+    ``PROJECTION_KERNEL_ENTRIES`` entries on. A size there must get an order:
+    without one the projections come from PyTorch, and a comparison with
+    PyTorch cannot fail.
     """
     from ventorum.gpu import engine
 
@@ -258,12 +259,11 @@ def test_the_section_speed_has_the_bits_of_the_sums_of_numpy():
 
 # ----------------------------------------------------------------------------- gradients with a section polar
 def _reference_section_speed_ratio(U, chord_dir, dl, xp, span=None):
-    """Return the section speed of PyTorch with the operations in the order that the gradients keep their bits.
+    """Return ``|U_s| / |U|`` of a PyTorch onset from the plain form of the equations.
 
-    This is the plain form of the equations of
-    :func:`ventorum.aero.section_speed.section_speed_ratio`. The backward pass
-    of PyTorch adds the gradients in the order of the operations, so another
-    order gives other last bits.
+    See :func:`ventorum.aero.section_speed.section_speed_ratio`. The backward
+    pass of PyTorch adds the gradients in the order of the operations, so
+    another order of them gives other last bits.
     """
     along = (dl * chord_dir).sum(-1)[:, None]
     across = dl - along * chord_dir
