@@ -4644,7 +4644,7 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, False, trust._lift_effect)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=[*trust.warnings, NONCONVERGENCE_WARNING],

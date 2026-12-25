@@ -347,7 +347,7 @@ def _add_viscous_notes(
     if base_totals is not None:
         trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = _rated_bands(
             float(base_totals.CL), float(base_totals.CDi),
-            getattr(base_totals, "CD_total", None), float(trust.score), False, trust._lift_effect)
+            getattr(base_totals, "CD_total", None), float(trust.score), trust._drag_limited, trust._lift_effect)
 
 
 def _pack_panel_fields(result, out):

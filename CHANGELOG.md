@@ -1349,6 +1349,14 @@ a minor version can change a public interface.
   same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
   No other sum of the fixed penalties changes its rating, and the scores do not
   change.
+- The bands `uncertainty_CDi` and `uncertainty_LD` of a result with the drag
+  rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also use
+  the score of zero after a later penalty. This applies to a time history of the
+  3D panel method whose pressure Kutta condition did not converge, to a time
+  history of the lattice with section polars (strips that did not converge, or a
+  local Mach number above 0.3) and to the strip boundary layers with open
+  separation. Before, the penalty made the two bands narrower. The loads, the
+  scores, the ratings and the lift band do not change.
 - Machine profile: when the system refuses the file (a folder that denies new
   files, a full disk, a folder that cannot be made), the tuner now gives one
   warning after one attempt and returns the measured profile with the entry
