@@ -164,13 +164,15 @@ def test_a_singular_gpu_system_keeps_its_error(cuda):
     ("inv_ex", 9, 520, torch.float64),
     ("solve_triangular", 9, 520, torch.float64),
     ("lu_solve", 2, linalg._WAIT_ABOVE + 1, torch.float64),
+    ("lu_solve", 2, linalg._WAIT_ABOVE + 1, torch.complex128),
 ])
 def test_the_gpu_has_finished_a_large_batch_when_the_lock_is_free(cuda, name, systems, unknowns, dtype):
     """The GPU has no work left after the call, so another thread cannot write over its data.
 
     The products before the call keep the GPU busy: without the wait, the
     call returns while they run. PyTorch 2.6.0 gave NaN or wrong solutions in
-    threads for the float64 cases.
+    threads for the float64 cases. No wrong result of a complex batch is known;
+    the wait holds for it too.
     """
     device = torch.device("cuda:0")
     x = torch.rand((2000, 2000), device=device)

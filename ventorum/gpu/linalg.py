@@ -20,8 +20,9 @@ reasons:
   batch waits for the GPU, but a solve of a large batch does not, and the next
   call of another thread can write over the addresses. The solution is then
   NaN or wrong, without an error. PyTorch 2.6.0 does this in float64 for more
-  than 8 systems with more than 512 unknowns. The lock of a large float64
-  batch is therefore free only when the GPU has finished the call.
+  than 8 systems with more than 512 unknowns. Float32 batches gave correct
+  results without the wait. The lock of a large batch of each other type is
+  therefore free only when the GPU has finished the call.
 
 Solver instances in threads (:func:`ventorum.run_parallel_instances`) make
 such calls. All modules of the package use the functions below for each
@@ -42,9 +43,10 @@ import torch
 
 _lock = threading.Lock()
 
-#: Float64 batches with more unknowns per system than this wait for the GPU before the lock is free. PyTorch 2.6.0
-#: needs it above 512 unknowns for more than 8 systems, and the limit has a margin for other versions. A float32 batch
-#: does not need it, and the wait would slow the large nonlinear batches down.
+#: Batches with more unknowns per system than this wait for the GPU before the lock is free, except float32
+#: batches. PyTorch 2.6.0 needs it in float64 above 512 unknowns for more than 8 systems, and the limit has a margin for
+#: other versions. The complex types wait too: nothing shows that they can do without it. A float32 batch does not
+#: wait, because the wait would slow the large nonlinear batches down.
 _WAIT_ABOVE = 256
 
 
@@ -55,7 +57,7 @@ def _call(name: str, matrix: torch.Tensor, *args, **kwargs):
         return function(matrix, *args, **kwargs)
     with _lock:
         result = function(matrix, *args, **kwargs)
-        if matrix.dtype == torch.float64 and matrix.shape[-1] > _WAIT_ABOVE and matrix.shape[:-2].numel() > 1:
+        if matrix.dtype != torch.float32 and matrix.shape[-1] > _WAIT_ABOVE and matrix.shape[:-2].numel() > 1:
             torch.cuda.current_stream(matrix.device).synchronize()
         return result
 
