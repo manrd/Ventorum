@@ -35,21 +35,24 @@ def _memory_warnings(caught) -> list:
 
 
 # ------------------------------------------------------------------ CPU tests
-def test_check_solve_memory_on_the_gpu_uses_device_memory_and_precision(monkeypatch):
-    """A GPU check counts float32 or float64 arrays against the free device memory."""
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 3 * 10**6)
+@pytest.mark.parametrize("solver", ["vlm", "panel3d"])
+def test_check_solve_memory_on_the_gpu_uses_device_memory_and_precision(monkeypatch, solver):
+    """A GPU check compares the device term of float32 or float64 with the free device memory."""
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**12)
     n = 500
-    count = validation.DENSE_WORK_MATRICES["vlm"]
+    small, large = (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize) for itemsize in (4, 8))
+    if solver == "panel3d":
+        count = validation.DENSE_WORK_MATRICES[solver]
+        assert (small, large) == (4 * n**2 * count, 8 * n**2 * count)
+    # float32 just fits, float64 does not.
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: small)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
-        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float64")
+        validation.check_solve_memory(n, solver, device="gpu", dtype="float32")
+        validation.check_solve_memory(n, solver, device="gpu", dtype="float64")
     messages = [str(w.message) for w in _memory_warnings(caught)]
-    # float32 fits (4 * n^2 * count < 3 MB), float64 does not (8 * n^2 * count).
-    assert 8 * n**2 * count > 3 * 10**6 > 4 * n**2 * count
-    assert len(messages) == 1
-    assert f"{8 * n**2 * count} bytes" in messages[0]
+    assert large > small and len(messages) == 1
+    assert f"{large} bytes" in messages[0]
     assert "device memory" in messages[0] and "float64" in messages[0]
 
 
@@ -96,11 +99,11 @@ def test_auto_device_early_check_uses_host_memory_and_does_not_ask_the_gpu(monke
 def test_check_solve_memory_accepts_a_numpy_scalar_type(monkeypatch):
     """A numpy scalar type as dtype gives its element size, as a numpy dtype does."""
     monkeypatch.setattr(gpu, "_device", "gpu")
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 10**6)
     n = 300
-    count = validation.DENSE_WORK_MATRICES["vlm"]
-    # float32 fits (4 * n^2 * count < 1 MB), float64 does not (8 * n^2 * count).
-    assert 8 * n**2 * count > 10**6 > 4 * n**2 * count
+    small, large = (validation.gpu_dense_work_bytes(n, "vlm", itemsize=itemsize) for itemsize in (4, 8))
+    # float32 just fits, float64 does not.
+    assert large > small
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: small)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         validation.check_solve_memory(n, "vlm", dtype=np.float32)
@@ -1470,10 +1473,11 @@ def test_device_check_leaves_out_the_fixed_tensors_that_the_lattice_holds(monkey
             validation.check_solve_memory(n, solver, lattice=lattice, **check)
         # The full term is the need after a release of the device data.
         assert info.value.need_bytes == term - held and info.value.full_bytes == term
-    term = validation.gpu_dense_work_bytes(n, "vlm", itemsize=4)
+    # The 3D panel solver does not use the data of a lattice.
+    term = validation.gpu_dense_work_bytes(n, "panel3d", itemsize=4)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: term - 1)
     with pytest.raises(memory.DeviceMemoryShort):
-        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32", raise_short=True, lattice=lattice)
+        validation.check_solve_memory(n, "panel3d", device="gpu", dtype="float32", raise_short=True, lattice=lattice)
 
 
 def _tabulated(points: int, slope: float = 1.0, circulation: bool = False):
@@ -1679,7 +1683,7 @@ def test_device_check_leaves_out_the_polar_tables_that_the_lattice_holds(monkeyp
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
 def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, solver_name):
     """A repeated solve whose rest of the term fits runs on the GPU at once, without a release or a warning.
 
@@ -1695,7 +1699,7 @@ def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, sol
     monkeypatch.setattr(gpu, "_precision", "float32")
     aircraft = vt.Aircraft(surfaces=[_wing()])
     aircraft.compute_reference_values()
-    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, use_symmetry=True, max_iterations=10)
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=6, n_chord=1, use_symmetry=True, max_iterations=10)
     solver, ref_point = make_solver(solver_name), aircraft.moment_reference()
 
     def solve():
@@ -1708,12 +1712,19 @@ def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, sol
     assert first.details["dispatch"]["device"] == "gpu"
     n = 6
     held = memory.fixed_tensor_bytes(lattice, "float32", n)
-    assert held in (16 * n * n, 32 * n * n)
+    # The vortex lattice keeps the normal part (and an empty vector), and the velocities at the load points.
+    assert held == 4 * n * n + 12 if solver_name == "vlm" else held in (16 * n * n, 32 * n * n)
+    points = memory.held_point_bytes(lattice, "float32", n)
+    assert points == (72 * n * n if solver_name == "vlm" else 0)
     # The polar tables stay on the GPU too, with one small row for the linear airfoil of this wing.
     tables = memory.polar_table_bytes(lattice, solver_name, n)
     assert memory.held_polar_bytes(lattice, "float32", solver_name, n) == tables
     held += tables
-    free = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, lattice=lattice) - held
+    if solver_name == "vlm":
+        free = validation.gpu_bytes_per_unknown2("vlm", 4) * n * n + tables - held
+        assert free < validation.gpu_dense_work_bytes(n, "vlm", itemsize=4, lattice=lattice) - held
+    else:
+        free = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, lattice=lattice) - held
     limit = [free]
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: limit[0])
     released = []
@@ -1896,7 +1907,7 @@ def test_batch_without_the_memory_of_one_case_goes_to_the_cpu(monkeypatch):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kernels", ["warp", "torch"])
-@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+@pytest.mark.parametrize("solver_name", ["vlm", "linear", "nonlinear"])
 def test_gpu_sweep_in_parts_gives_the_results_of_one_batch(monkeypatch, solver_name, kernels):
     """A sweep with the memory of a few cases runs on the GPU in parts, with the results of the whole batch.
 
@@ -1919,7 +1930,9 @@ def test_gpu_sweep_in_parts_gives_the_results_of_one_batch(monkeypatch, solver_n
     sweep = _plain_sweep(solver_name, n=8, angles=14, last=13.0, airfoil=polar)
     whole = sweep()
     lattice = whole[0].details["lattice"]
-    room = math.ceil(validation.gpu_dense_work_bytes(8, solver_name, itemsize=8, lattice=lattice, cases=4)
+    # Six cases of the vortex lattice need more memory than its loads.
+    n, cases = (lattice.n_panels // 2, 6) if solver_name == "vlm" else (8, 4)
+    room = math.ceil(validation.gpu_dense_work_bytes(n, solver_name, itemsize=8, lattice=lattice, cases=cases)
                      / validation.GPU_PART_FRACTION)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: room)
     monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
@@ -1967,23 +1980,25 @@ def test_gpu_batch_that_fits_has_the_bits_of_an_unlimited_batch(monkeypatch, sol
 def test_memory_query_scope_reuses_one_query_and_requeries_after(monkeypatch):
     """One query serves the checks of a scope, and the next scope reads the memory again."""
     monkeypatch.setattr(gpu, "_device", "gpu")
+    n = 300
+    # float32 just fits, float64 does not.
+    small, large = (validation.gpu_dense_work_bytes(n, "vlm", itemsize=itemsize) for itemsize in (4, 8))
+    assert large > small
     called = []
-    values = iter([10**6, 1])
+    values = iter([small, 1])
 
     def free(device=None):
         called.append(True)
         return next(values)
 
     monkeypatch.setattr(panel_gpu, "free_device_bytes", free)
-    n = 300
-    # float32 fits in 1 MB (4 * n^2 * 2 = 720000), float64 does not (1440000).
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with validation._memory_query_scope():
             validation.check_solve_memory(n, "vlm", dtype="float32")
             validation.check_solve_memory(n, "vlm", dtype="float64")
     messages = [str(w.message) for w in _memory_warnings(caught)]
-    assert len(messages) == 1 and "1440000 bytes" in messages[0]
+    assert len(messages) == 1 and f"{large} bytes" in messages[0]
     assert len(called) == 1
     # The next scope queries the new memory state (1 B) and warns for float32 too.
     with pytest.warns(RuntimeWarning, match="device memory"):

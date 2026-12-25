@@ -105,11 +105,13 @@
   "GPU gate: INCOMPLETE" and the exit code is 3.
 
 * **GPU memory peaks**: `python validation/gpu_memory_peaks.py` measures the
-  device memory of the GPU lifting-line solves on an NVIDIA GPU. It writes
+  device memory of the GPU lattice solves on an NVIDIA GPU. It writes
   `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
   and the tables of `docs/user/performance_limits.md`. Run it again after a
-  change of the device arrays of these solves. The run stops when the section
-  polar tables on the GPU do not have the size that the code counts. The run
+  change of the device arrays of these solves; `--solvers vlm` measures only
+  one solver and keeps the rows of the others. The run stops when the section
+  polar tables or the load points on the GPU do not have the size that the
+  code counts. The run
   also measures the device memory of a first solve that the PyTorch allocator
   does not count. The guide gives this value, and the check does not use it.
   `--check` measures and compares, and changes no file. The PyTorch rows use

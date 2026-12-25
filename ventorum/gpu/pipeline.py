@@ -345,7 +345,9 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         while todo:
             size = len(todo)
             if largest is not None:
-                size = min(largest, gpu_part_cases(umap.n, solver.name, dtype=precision, lattice=lattice, cases=size))
+                k = todo[0]
+                size = min(largest, gpu_part_cases(umap.n, solver.name, dtype=precision, lattice=lattice, cases=size,
+                                                   condition=conditions[k], ground=setups[k][0]))
             idx = todo[:size]
             try:
                 gpu_bodies.reset_tenuon_line_run()
@@ -520,7 +522,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     # short device memory raises DeviceMemoryShort: solve_batch releases the
     # GPU data, tries once more, and then solves the case on the CPU with the
     # device reason. The host term still warns and continues. The device term
-    # of the lifting line counts the cases that the GPU holds together.
+    # counts the cases that the GPU holds together.
     from ventorum.utils.validation import check_solve_memory
 
     low_memory = solver.name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
@@ -532,7 +534,8 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
 
         full_tensor = any(_full_tensor_case(lattice, g) for g in grounds)
     check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1, raise_short=True,
-                       lattice=lattice, low_memory=low_memory, full_tensor=full_tensor, cases=K)
+                       lattice=lattice, low_memory=low_memory, full_tensor=full_tensor, cases=K,
+                       condition=conditions[0], ground=grounds[0])
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)

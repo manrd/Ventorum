@@ -1175,6 +1175,14 @@ def linear_chunks(K: int, n: int, elem: int):
     yield from _chunks(K, n * n * elem * 12)
 
 
+def vlm_chunks(K: int, n: int, elem: int):
+    """Yield the case ranges of the chunks of a vortex-lattice batch (:func:`vlm_solve`).
+
+    The parameters and the values are those of :func:`linear_chunks`.
+    """
+    yield from _chunks(K, n * n * elem * 3)
+
+
 def batch_data(conditions: list, wds, grounds: list) -> dict:
     """Return the per-case inputs of a batch on the GPU, in one transfer.
 
@@ -1871,7 +1879,7 @@ def vlm_solve(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Ten
         rhs = rhs - (nbc * md["body_wash"]).sum(-1)
     g_all = torch.empty((K, n), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
-    for k0, k1 in _chunks(K, n * n * elem * 3):
+    for k0, k1 in vlm_chunks(K, n, elem):
         An = vlm_system(dl, md, cs, k0, k1, lattice)
         g_all[k0:k1] = batched_solve(An, rhs[k0:k1], kern=dl.k)
         del An   # The next chunk uses this memory again.

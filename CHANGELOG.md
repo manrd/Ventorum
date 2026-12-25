@@ -1018,12 +1018,15 @@ a minor version can change a public interface.
   to the CPU at once. A forced GPU follows the same rule. Before, only an
   out-of-memory error of the GPU started this fallback. The results are
   those of a CPU solve.
-- The device memory estimate of the GPU lifting line comes from measured
-  device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
-  has a value for each solver, precision, kernel backend and kind of section
-  points. It counts the data that stay on the GPU between two solves, the
-  section polar tables, and each case that a batch holds together. The
-  estimates of the CPU solves do not change.
+- The device memory estimate of the GPU lattice solvers (the lifting lines
+  and the vortex lattice) comes from measured device peaks with a margin of
+  5 % (`validation/gpu_memory_peaks.py`). It has a value for each solver,
+  precision, kernel backend and kind of solve. It counts the data that stay
+  on the GPU between two solves, the section polar tables, and each case
+  that a batch holds together. For the vortex lattice it also counts the
+  velocities at the load points. A vortex lattice that does not fit now goes
+  to the CPU before the GPU allocates; before, the GPU ran out of memory
+  twice first. The estimates of the CPU solves do not change.
 - A GPU sweep or batch of a lattice solver that does not fit in the free
   device memory runs on the GPU in parts, each with as many cases as fit. A
   nonlinear sweep starts each part from the last case of the part before it.
