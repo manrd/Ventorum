@@ -544,25 +544,37 @@ def _shedding_chords(mesh: PanelMesh, metadata: list[dict]) -> np.ndarray:
     return chords
 
 
-def _mean_wing_clearance(mesh: PanelMesh, surfaces: tuple[int, ...], ground: GroundPlane) -> float:
-    """Return the mean over the span of the smallest skin height [m] of the lifting surfaces *surfaces*.
+def _wing_strips(mesh: PanelMesh, surfaces: tuple[int, ...]) -> list[tuple[np.ndarray, ...]]:
+    """Return the nodes and the spanwise strips of each lifting surface of *surfaces* for :func:`_mean_wing_clearance`.
+
+    One tuple per surface: the nodes, the station row of each node, the two
+    station rows of each strip, and the strip width in the y-z plane [m].
+    """
+    owner = mesh.component[mesh.wake_edges[:, 0]]
+    strips = []
+    for surface in surfaces:
+        nodes = np.unique(mesh.panels[mesh.component == surface])
+        ends = mesh.wake_edges[owner == surface, 2:]
+        width = np.linalg.norm(np.diff(mesh.nodes[ends][:, :, 1:], axis=1)[:, 0], axis=1)
+        strips.append((nodes, mesh.node_station[nodes], mesh.node_station[ends], width))
+    return strips
+
+
+def _mean_wing_clearance(mesh: PanelMesh, strips: list[tuple[np.ndarray, ...]], ground: GroundPlane) -> float:
+    """Return the mean over the span of the smallest skin height [m] of the lifting surfaces of *strips*.
 
     Each spanwise strip has the mean of the smallest node heights of its two
     station rows. The weight is the strip width in the y-z plane [m]. *mesh*
-    is the full mesh. The thick-wing ground rule of the trust score uses the
-    value (:mod:`ventorum.core._thick_wing`).
+    is the full mesh and *strips* the result of :func:`_wing_strips`. The
+    thick-wing ground rule of the trust score uses the value
+    (:mod:`ventorum.core._thick_wing`).
     """
     height = ground.height(mesh.nodes)
-    owner = mesh.component[mesh.wake_edges[:, 0]]
     total = weight = 0.0
-    for surface in surfaces:
-        nodes = np.unique(mesh.panels[mesh.component == surface])
-        station = mesh.node_station[nodes]
+    for nodes, station, ends, width in strips:
         lowest = np.full(int(station.max()) + 1, np.inf)
         np.minimum.at(lowest, station, height[nodes])
-        ends = mesh.wake_edges[owner == surface, 2:]
-        width = np.linalg.norm(np.diff(mesh.nodes[ends][:, :, 1:], axis=1)[:, 0], axis=1)
-        total += float(np.sum(width * lowest[mesh.node_station[ends]].mean(axis=1)))
+        total += float(np.sum(width * lowest[ends].mean(axis=1)))
         weight += float(np.sum(width))
     return total / weight
 
@@ -3195,6 +3207,7 @@ class PanelMethodSolver(BaseSolver):
             thick_wing = (None if body_only or all(gnd is None for gnd in grounds)
                           else _thick_wing.main_wing(ac, "0012", auto))
             full_mesh = solver._full_mesh
+            shedding_chords = wing_strips = None   # of the mesh: the same for each ground plane
             for gnd in grounds:
                 if gnd is not None:
                     key = (tuple(gnd.normal), gnd.offset)
@@ -3203,15 +3216,18 @@ class PanelMethodSolver(BaseSolver):
                         te_clearance_value = None
                         if full_mesh.wake_edges.size and surface_geom_meta:
                             endpoints = full_mesh.nodes[full_mesh.wake_edges[:, 2:]]
-                            chords = _shedding_chords(full_mesh, surface_geom_meta)
-                            te_clearance_value = float(np.min(gnd.height(endpoints) / chords))
+                            if shedding_chords is None:
+                                shedding_chords = _shedding_chords(full_mesh, surface_geom_meta)
+                            te_clearance_value = float(np.min(gnd.height(endpoints) / shedding_chords))
                         if has_bodies:
                             h_min = min(
                                 [h_min] + [gap for _, gap in body_ground_gaps[key]]
                             )
                         mean_clearance = None
                         if thick_wing is not None and h_min / max_chord < _thick_wing.HEIGHTS["panel3d"][0]:
-                            mean_clearance = _mean_wing_clearance(full_mesh, thick_wing["surfaces"], gnd)
+                            if wing_strips is None:
+                                wing_strips = _wing_strips(full_mesh, thick_wing["surfaces"])
+                            mean_clearance = _mean_wing_clearance(full_mesh, wing_strips, gnd)
                         clearance[key] = h_min, te_clearance_value, mean_clearance
             results: list[SolverResult] = []
             component_names = [surf.name for surf in ac.surfaces] + [body.name for body in ac.bodies]

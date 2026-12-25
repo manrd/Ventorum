@@ -14,6 +14,14 @@ a minor version can change a public interface.
   line on the GPU in one kernel, not in two products of cuBLAS, which is
   slow for such thin matrices. The kernel uses the order of the operations
   of cuBLAS, so the results are bit-identical.
+- Do the fixed work of a sweep and of a single solve once, not for each case
+  or each kernel: the choice of the kernels, the read of the CUDA stream, the
+  read of the memory of the machine for the memory checks, the terms of the
+  linear lifting line that depend only on the lattice, and the strips of a
+  panel mesh over several ground planes. The trust rating skips the rules
+  that cannot apply to a case, and the GPU kernel of the loads finds the
+  section angle of the linear lifting line. Results, ratings and texts are
+  bit-identical.
 - Without a machine profile, the device choice no longer imports PyTorch
   on a machine that has no CUDA or ROCm driver library: a first solve
   there takes about 2 s and 100 MiB instead of about 5.5 s and 440 MiB.

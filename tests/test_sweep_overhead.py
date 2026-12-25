@@ -514,3 +514,29 @@ def test_the_number_checks_keep_their_refusals():
     for value in (True, float("nan"), float("-inf"), "0.1", None):
         with pytest.raises(InputError):
             _finite_value("a", value)
+
+
+def test_the_panel_method_reads_the_strips_of_the_mesh_once(monkeypatch):
+    """Several ground planes over one mesh share its strips. Each case keeps the result of a single solve."""
+    from ventorum.solvers import panel3d
+    from ventorum.solvers.factory import make_solver
+
+    wing = vt.LiftingSurface(name="P", semi_span=2.0, sections=[vt.WingSection(0.0, 1.0, shape="0012"),
+                                                                vt.WingSection(1.0, 0.7, shape="0012")])
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=6, panel_cache=False)
+    conditions = [vt.FlightCondition(alpha=a, h=h) for a, h in ((0.0, 0.5), (0.04, 0.5), (0.04, 0.8))]
+    single = [make_solver("panel3d").solve(wing, c, settings) for c in conditions]
+    calls = {"_wing_strips": 0, "_shedding_chords": 0}
+    strips, chords = panel3d._wing_strips, panel3d._shedding_chords
+
+    def count(name, function, *args):
+        calls[name] += 1
+        return function(*args)
+
+    monkeypatch.setattr(panel3d, "_wing_strips", lambda *args: count("_wing_strips", strips, *args))
+    monkeypatch.setattr(panel3d, "_shedding_chords", lambda *args: count("_shedding_chords", chords, *args))
+    batch = make_solver("panel3d").solve(wing, conditions, settings)
+    assert calls == {"_wing_strips": 1, "_shedding_chords": 1}
+    for a, b in zip(single, batch):
+        assert a.totals.trust.warnings == b.totals.trust.warnings and a.totals.trust.score == b.totals.trust.score
+        assert a.details["h_min"] == b.details["h_min"]
