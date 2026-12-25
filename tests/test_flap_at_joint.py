@@ -316,11 +316,11 @@ def test_an_edge_that_moves_over_another_surface(n_panels, angles, deflections, 
 def test_the_warning_and_the_note():
     result = _solve(_wing(2, 5.0, offset=1e-4))
     texts = result.totals.trust.warnings
-    assert any(text.startswith("Open slit at a joint of two surfaces") for text in texts)
+    assert any(text.startswith("Open slit at a joint of surfaces") for text in texts)
     assert sum("surface joint" in text and "open slit" in text for text in texts) == 2
     assert any("0.05 chord before the joint" in text for text in result.totals.trust.recommendations)
     small = _solve(_wing(2, 0.3)).totals.trust
-    assert not any(text.startswith("Open slit at a joint of two surfaces") for text in small.warnings)
+    assert not any(text.startswith("Open slit at a joint of surfaces") for text in small.warnings)
 
 
 @pytest.mark.parametrize("offset", [0.0, 1e-4, 1e-3])

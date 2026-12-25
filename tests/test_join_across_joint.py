@@ -294,6 +294,8 @@ def test_a_joint_of_three_surfaces_has_no_join():
     result = _solve(vt.Aircraft(surfaces=[wing, *winglets, *(w.mirrored() for w in winglets)]))
     assert result.totals.trust.factors["joint_slit"] > 0.3
     assert any("open slit" in text for text in result.totals.trust.warnings)
+    assert any(text.startswith("Open slit at a joint of surfaces") for text in result.totals.trust.warnings)
+    assert any(text.startswith("End the control 0.05 chord before the joint") for text in result.totals.trust.recommendations)
 
 
 def _tip_at_a_fold(cant, deflection):
