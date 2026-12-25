@@ -47,29 +47,33 @@ def test_theory_page_has_no_measured_value_typed_by_hand() -> None:
 
 
 def test_committed_text_has_all_rows_and_the_limits_of_the_code() -> None:
-    """The include file has one row for each check, configuration and defect, and the limits of the code."""
+    """The include file has one row for each group of states and each defect, and the limits of the code."""
     text = INCLUDE.read_text(encoding="utf-8")
-    for check, configs in study.CHECKS.items():
-        assert text.count(f"\n| {check} | ") == len(configs)
+    assert {state.group for state in study.correct_states()} == set(study.GROUPS)
+    for label in study.GROUPS.values():
+        assert text.count(f"\n| {label} | ") == 1, label
     for name, size, _ in study.defects(True):
         assert text.count(f"| {name} | {'-' if size is None else study._size(size)} |") == 1, (name, size)
     for precision in ("float32", "float64"):
         assert f"* {precision}: the limit is {study._limit(study.limit(precision))}. " in text
 
 
-def _records(correct32: float = 3e-6, passed32: float = 3e-6, correct64: float = 3e-12, harmful64: float = 1e-8) -> tuple:
+def _records(correct32: float = 3e-6, passed32: float = 3e-6, correct64: float = 3e-12, harmful64: float = 1e-8,
+             sweep32: float = 5e-6) -> tuple:
     """Return the records of correct states and of defective copies with the given values.
 
     *passed32* and *harmful64* are the values of copies with a large error
     of the gradient. The float32 copy passes the check with a note.
     """
-    def state(config: str, value: float) -> object:
-        return study.Record("inviscid", config, "ground", "h/c 0.02", 10.0 * value, value)
+    def state(config: str, value: float, group: str = "ground") -> object:
+        label = "h/c 0.02" if group == "ground" else "sweep 80 deg"
+        return study.Record("inviscid", config, group, label, 10.0 * value, value)
 
     def copy(config: str, value: float, error: float) -> object:
         return study.Record("V1", config, "defects", "h/c 0.02", 10.0 * value, value, "Height", 1e-4, error)
 
-    correct = [state("gpu-float32", correct32), state("gpu-float32", 1e-7), state("cpu-float64", correct64)]
+    correct = [state("gpu-float32", correct32), state("gpu-float32", 1e-7), state("cpu-float64", correct64),
+               state("gpu-float32", sweep32, "sweep")]
     copies = [copy("gpu-float32", 1e-4, 1.0), copy("gpu-float32", passed32, 2e-3), copy("gpu-float32", 1e-7, 1e-5),
               copy("cpu-float64", harmful64, 1e-5), copy("cpu-float64", 1e-10, 1e-8)]
     return correct, copies
@@ -78,17 +82,19 @@ def _records(correct32: float = 3e-6, passed32: float = 3e-6, correct64: float =
 def test_limit_text_gives_the_margins_and_the_copies_that_pass() -> None:
     """The text has the largest correct value, its margin, the copies that pass and the states above the floor."""
     lines = study.limit_text(*_records()).splitlines()
-    assert "the limit is 1e-5. The largest `omega` of 2 correct states is 3.0e-6 (inviscid check, h/c 0.02)" in lines[0]
+    assert "the limit is 1e-5. The largest `omega` in 3 checks of correct states is 5.0e-6 (sweep 80 deg)" in lines[0]
+    assert "the limit is 2 times larger. Without the worst case of a high sweep it is 3.0e-6 (h/c 0.02)" in lines[0]
     assert "the limit is 3.3 times larger. 1 of 3 defective copies are refused." in lines[0]
     assert "The largest gradient error of a copy that passes is 2.0e-3 (height, 1e-4, h/c 0.02)." in lines[0]
     assert "Number of such copies that pass: 1. Each of them gets the note" in lines[0]
-    assert "Number of correct states above this floor: 1. With the scale `|A|` this number is 1." in lines[0]
-    assert "the limit is 1e-9. The largest `omega` of 1 correct states is 3.0e-12" in lines[1]
+    assert "states above this floor, without the worst case of a high sweep: 1. With the scale `|A|` this" in lines[0]
+    assert "the limit is 1e-9. The largest `omega` in 1 checks of correct states is 3.0e-12" in lines[1]
     assert "with a gradient error above 1e-6 is 1.0e-8 (height, 1e-4, h/c 0.02)." in lines[1]
 
 
 @pytest.mark.parametrize("values", [
     {"correct32": 1.1e-5},     # a correct float32 state is refused
+    {"sweep32": 1.1e-5},       # a correct float32 state with a high sweep is refused
     {"correct64": 1.1e-9},     # a correct float64 state is refused
     {"harmful64": 9e-10},      # a copy with a wrong gradient passes in float64
     {"passed32": 1.8e-6},      # a copy with a wrong gradient passes in float32 without a note

@@ -23,9 +23,14 @@ with the scale of the parts. The groups are:
   dihedral, twist, sideslip, mesh, both control-point rules), in free air and
   at h/c 0.02 to 1. The script leaves out a wing that touches the ground.
 * ``ground``: h/c 0.01 to 0.03 with coarse and with fine meshes.
-* ``sweep``: leading-edge sweep of 70 to 85 deg with 8 to 20 chordwise rows.
 * ``surfaces``: a wing with a tail, and two wings 10 mm and 1 mm apart.
 * ``lines``: lifting lines with up to 500 strips.
+* ``sweep``: the worst case of the float32 round-off, for a sweep of 60 to
+  80 deg and 8 to 32 chordwise rows (float32 production solve only). The last
+  control point of the root strip has the same x as the end of the chordwise
+  leg at the inner side of this strip. It is then at the distance
+  ``c / (4 n_c tan(sweep))`` from this end. The float32 vector from the end of
+  the leg has an error that is relative to the length of the leg.
 
 Defective copies
 ----------------
@@ -57,6 +62,7 @@ import json
 import sys
 import time
 import warnings
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date
 from pathlib import Path
@@ -106,6 +112,15 @@ HARMFUL = {"float32": 1e-3, "float64": 1e-6}
 #: Number of random wings and their seed.
 RANDOM_WINGS = 200
 SEED = 657
+
+#: Groups of the correct states and their text in the table.
+GROUPS = {
+    "random": "Random wings, sweep -20 to 60 deg, free air and h/c 0.02 to 1",
+    "ground": "Wings at h/c 0.01 to 0.03",
+    "surfaces": "Wing and tail, and two wings 10 mm and 1 mm apart",
+    "lines": "Lifting lines with up to 500 strips, free air and h/c 1.5",
+    "sweep": "Worst case of a high sweep: 60 to 80 deg, 8 to 32 chordwise rows",
+}
 
 #: Outputs of the gradients that the script compares.
 OUTPUTS = ("CL", "CD", "Cm")
@@ -199,18 +214,27 @@ def ground_states() -> list[State]:
 
 
 def sweep_states() -> list[State]:
-    """Return wings with a very high sweep and many chordwise rows, in free air."""
+    """Return wings with a high sweep whose last root control point is beside the end of a chordwise leg.
+
+    The spacing is a cosine. The end strips then have the width
+    ``b sin^2(pi / (2 n))`` for the semi-span b and n strips, and their control
+    points are at one quarter of this width. The semi-span gives the
+    control point the x of the end of the leg. Small changes of the semi-span
+    give other rounding errors.
+    """
     states = []
-    for sweep in (70.0, 80.0, 85.0):
-        for semi_span, tip in ((3.5, 0.2), (3.5, 0.7), (1.0, 1.0)):
-            for n, nc in ((40, 8), (30, 16), (20, 20)):
-                for fixed in (True, False):
-                    settings = lattice(n, nc, fixed)
-                    settings.spacing = "cosine"
-                    states.append(State(
-                        "sweep", f"sweep {sweep:g} deg, taper ratio {tip:g}, {n} x {nc} panels, "
-                        f"{'fixed' if fixed else 'shifted'} control points",
-                        surface(semi_span=semi_span, tip=tip, sweep_deg=sweep), flight(5.0), settings))
+    for sweep in (60.0, 70.0, 75.0, 80.0):
+        for nc in (8, 16, 32):
+            for n in (10, 20):
+                width = 1.0 / (nc * np.tan(np.radians(sweep)))
+                for factor in (0.99, 1.0, 1.001, 1.03):
+                    semi_span = float(factor * width / np.sin(0.5 * np.pi / n) ** 2)
+                    if 0.4 <= semi_span <= 12.0:
+                        settings = lattice(n, nc)
+                        settings.spacing = "cosine"
+                        states.append(State("sweep", f"sweep {sweep:g} deg, semi-span {semi_span:.3g} chords, "
+                                            f"{n} x {nc} panels",
+                                            surface(semi_span=semi_span, tip=1.0, sweep_deg=sweep), flight(5.0), settings))
     return states
 
 
@@ -454,8 +478,14 @@ def make_case(check: str, state: State, config: str, wrt: tuple[str, ...] = ("al
     return case
 
 
-def used(check: str, state: State) -> bool:
-    """Return True when *check* uses *state*. The V1 coupling has no nonlinear lifting line."""
+def used(check: str, config: str, state: State) -> bool:
+    """Return True when *check* uses *state* in *config*.
+
+    The V1 coupling has no nonlinear lifting line. The worst case of the
+    float32 round-off needs a float32 production solve.
+    """
+    if state.group == "sweep" and CONFIGS[config][2] != "float32":
+        return False
     return check == "inviscid" or state.settings.solver_type != "nonlinear"
 
 
@@ -467,7 +497,7 @@ def measure_correct(checks: Sequence[str], configs: Sequence[str], count: int = 
             start, found = time.perf_counter(), []
             with production(config):
                 for state in correct_states(count):
-                    if not used(check, state):
+                    if not used(check, config, state):
                         continue
                     try:
                         values = make_case(check, state, config).values()
@@ -530,19 +560,20 @@ def _size(value: float) -> str:
 
 
 def correct_table(records: Sequence[Record]) -> str:
-    """Return the Markdown table of the correct states."""
-    lines = ["| Check | Production solve | States | Largest value with `\\|A\\|` | Largest `omega` | Refused |",
-             "| --- | --- | ---: | ---: | ---: | ---: |"]
-    for check, configs in CHECKS.items():
-        for config in configs:
-            rows = [r for r in records if (r.check, r.config) == (check, config)]
-            if not rows:
-                continue
-            name, _, precision = CONFIGS[config]
-            text = f"{precision}, {name.upper()}" + (", float32 gradients" if config == "cpu-float32" else "")
-            lines.append(
-                f"| {check} | {text} | {len(rows)} | {_number(max(r.entry_scale for r in rows))} | "
-                f"{_number(max(r.omega for r in rows))} | {sum(not r.omega <= limit(precision) for r in rows)} |")
+    """Return the Markdown table of the correct states: one row for each group, all checks and devices together."""
+    lines = ["| Correct states | States | float32: largest value with `\\|A\\|` | float32: largest `omega` "
+             "| float64: largest value with `\\|A\\|` | float64: largest `omega` |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for group, text in GROUPS.items():
+        rows = [r for r in records if r.group == group]
+        if not rows:
+            continue
+        cells = []
+        for precision in ("float32", "float64"):
+            part = [r for r in rows if r.precision == precision]
+            cells += [_number(max(r.entry_scale for r in part)), _number(max(r.omega for r in part))] if part else ["-", "-"]
+        count = max(Counter((r.check, r.config) for r in rows).values())
+        lines.append(f"| {text} | {count} | {' | '.join(cells)} |")
     return "\n".join(lines)
 
 
@@ -599,10 +630,14 @@ def limit_text(correct: Sequence[Record], copies: Sequence[Record]) -> str:
                                f"copies: {wrong.check} {wrong.config}, {wrong.where}: {wrong.omega:.3g}.")
         worst = max(passed, key=lambda r: r.error)
         text = (
-            f"* {precision}: the limit is {_limit(bound)}. The largest `omega` of {len(states)} correct states is "
-            f"{_number(top.omega)} ({top.check} check, {top.label}): the limit is {_margin(bound / top.omega)} times "
-            f"larger. {len(rows) - len(passed)} of {len(rows)} defective copies are refused. The largest gradient error "
-            f"of a copy that passes is {_number(worst.error)} ({worst.where}).")
+            f"* {precision}: the limit is {_limit(bound)}. The largest `omega` in {len(states)} checks of correct states "
+            f"is {_number(top.omega)} ({top.label}): the limit is {_margin(bound / top.omega)} times larger.")
+        if top.group == "sweep":
+            usual = max((r for r in states if r.group != "sweep"), key=lambda r: r.omega)
+            text += (f" Without the worst case of a high sweep it is {_number(usual.omega)} ({usual.label}): the limit is "
+                     f"{_margin(bound / usual.omega)} times larger.")
+        text += (f" {len(rows) - len(passed)} of {len(rows)} defective copies are refused. The largest gradient error of a "
+                 f"copy that passes is {_number(worst.error)} ({worst.where}).")
         text += (f" The smallest `omega` of a copy with a gradient error above {_size(HARMFUL[precision])} is "
                  f"{_number(low.omega)} ({low.where}).")
         if precision == "float32":
@@ -610,7 +645,9 @@ def limit_text(correct: Sequence[Record], copies: Sequence[Record]) -> str:
             former = [r for r in states if r.entry_scale > floor]
             text += (f" Number of such copies that pass: {sum(r.omega <= bound for r in harmful)}. Each of them gets the "
                      f"note, because its `omega` is above the round-off floor of {_number(floor)}. Number of correct "
-                     f"states above this floor: {len(above)}. With the scale `|A|` this number is {len(former)}.")
+                     f"states above this floor, without the worst case of a high sweep: "
+                     f"{sum(r.group != 'sweep' for r in above)}. With the scale `|A|` this number is "
+                     f"{sum(r.group != 'sweep' for r in former)}.")
         lines.append(text)
     return "\n".join(lines)
 
@@ -620,7 +657,9 @@ def include_text(correct: Sequence[Record], copies: Sequence[Record], day: str) 
     states = defect_states()
     ground = sum(state.condition.h is not None for state in states)
     parts = {
-        "gradient-check-correct": f"Measured on {day}:\n\n{correct_table(correct)}",
+        "gradient-check-correct": (
+            f"Measured on {day} for both checks, with a float32 production solve on the GPU and a float64 production solve "
+            f"on the CPU and on the GPU:\n\n{correct_table(correct)}"),
         "gradient-check-defects": (
             f"Measured on {day} for both checks, on {len(states)} states ({ground} of them in ground effect), with a "
             f"float32 production solve on the GPU and a float64 production solve on the CPU:\n\n{defect_table(copies)}"),

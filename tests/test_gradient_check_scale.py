@@ -257,6 +257,20 @@ def test_inviscid_check_refuses_a_wrong_copy_near_the_ground(
         adjoint._residual_check_float64(prep)
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_inviscid_refusal_of_a_float32_state_recommends_float64(precision: str,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusal of a float32 state says that the float64 call decides. A float64 refusal has no such advice."""
+    prep, parts = inviscid_case("h/c 0.02, 10 x 4")
+    if precision == "float32":
+        prep = float32_state(prep, parts)
+    DEFECTS["no image"](monkeypatch)
+    with device("cpu", "float64"), pytest.raises(RuntimeError, match=f"for a {precision} production state") as info:
+        adjoint._residual_check_float64(prep)
+    assert ("Repeat the call in float64" in str(info.value)) == (precision == "float32")
+    assert ("its limit of 1e-09" in str(info.value)) == (precision == "float32")
+
+
 # --------------------------------------------------------------------------- V1 check
 @pytest.mark.parametrize("name", list(NEAR_GROUND))
 def test_float32_state_near_the_ground_passes_the_v1_check_without_a_note(name: str) -> None:
@@ -434,8 +448,9 @@ def test_gpu_float32_states_that_the_inviscid_check_refused_pass(name: str) -> N
     for output in ("CL", "Cm"):
         value, exact = (float(r.jacobian[output]["alpha"]) for r in (result, reference))
         assert abs(value - exact) <= 1e-3 * abs(exact), output
-    noted = any("above the float32 round-off floor" in note for note in result.notes)
-    assert noted == name.startswith("sweep")
+    # The state with a high sweep is near the round-off floor: the GPU sets the side.
+    if not name.startswith("sweep"):
+        assert not any("above the float32 round-off floor" in note for note in result.notes)
 
 
 @pytest.mark.gpu

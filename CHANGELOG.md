@@ -1381,7 +1381,7 @@ a minor version can change a public interface.
   have the same ones: 1e-5 for a float32 production solve (1.9e-6 before in the
   inviscid check) and 1e-9 for a float64 one (1e-6 before). The inviscid check
   also accepts lattices with a leading-edge sweep of about 80 deg, whose
-  float32 round-off is a little larger. A float32 state above 1.9e-6 gets a
+  float32 round-off can be larger. A float32 state above 1.9e-6 gets a
   note that recommends to repeat the call in float64. No gradient changes.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs

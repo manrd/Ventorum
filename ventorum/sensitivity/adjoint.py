@@ -1941,6 +1941,12 @@ _U_FLOAT32 = 2.0 ** -24
 # _float64_check_limit). A state between this floor and the limit gets a note.
 _FLOAT64_CHECK_ULPS = 32
 _RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
+# Advice in the refusal of a float32 production state (inviscid and V1 gradients).
+_FLOAT64_ADVICE = (
+    "A correct float32 state very near the ground is below the limit. A correct state of a lattice with a very "
+    "high sweep and many chordwise rows can be above it. Repeat the call in float64 "
+    f"(ventorum.gpu.set_precision('float64') or the CPU): its limit of {_RESIDUAL_TOL_FLOAT64:g} shows if the "
+    "reference copy is wrong.")
 # The nonlinear lifting line stops at its section Cl tolerance: its limit is
 # also at least this factor times the tolerance of the settings.
 _RESIDUAL_TOL_NONLINEAR_FACTOR = 100.0
@@ -2183,12 +2189,13 @@ def _float64_check_limit(prep: dict) -> float:
 
       One error is not in this floor. The vector from the end of a
       chordwise leg to a control point is the float32 difference of the
-      vector from the start of the leg and the length of the leg. On narrow
-      strips with a very high sweep, a control point can be very near the
-      end of a leg. This vector is then short, and its relative error is
-      large. The limit is therefore ``_RESIDUAL_LIMIT_FLOAT32`` (1e-5), and
-      a state between the floor and the limit gets a note
-      (:func:`_bc_check_notes`).
+      vector from the start of the leg and the length of the leg. On a swept
+      wing, the last control point of a strip can have the same x as the end
+      of a leg of this strip. With n_c equal chordwise rows, its distance from
+      this end is then ``c / (4 n_c tan(sweep))``, and the relative error of
+      the vector grows with ``n_c tan(sweep)``. The limit is therefore
+      ``_RESIDUAL_LIMIT_FLOAT32`` (1e-5), and a state between the floor and
+      the limit gets a note (:func:`_bc_check_notes`).
 
     Both limits come from measured values of correct states and of defective
     reference copies (``validation/gradient_check_scale.py``; see "Limits of
@@ -2330,12 +2337,13 @@ def _residual_check_float64(prep: dict, system: tuple | None = None) -> float:
     tol = _float64_check_limit(prep)
     omega = _state_backward_error(prep, A, rhs, g, rhs_terms, _float64_check_floor(prep))
     if not math.isfinite(omega) or omega > tol:
+        advice = "" if prep["precision_primal"] == "float64" else f" {_FLOAT64_ADVICE}"
         raise RuntimeError(
             f"The production circulation does not solve the float64 system of the reference copy: "
             f"the backward error is {omega:.3g} (limit {tol:.3g} for a {prep['precision_primal']} "
             "production state). A term of the boundary condition of the reference copy differs from "
             "the production solve. "
-            "The gradient would not be the gradient of the reported result.")
+            f"The gradient would not be the gradient of the reported result.{advice}")
     return omega
 
 

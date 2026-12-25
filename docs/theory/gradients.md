@@ -834,9 +834,9 @@ condition, so it has the scale of the lift of an angle change, also at zero lift
 symmetric wing at alpha 0, where all force components are zero and the old scale was
 zero). At the floor, the limit of the check is the lift change of an angle-of-attack
 change of 1e-10 deg (float64). A case with a larger |CL| or |CY| keeps its relative
-check. Very near the ground (h/c of about 0.02), CDi is a small difference between the
-part of the wake and the part of its ground image. There the comparison of CDi can refuse a
-correct float32 state. Repeat such a call in float64. The
+check. Very near the ground, CDi is the small difference between the part of the wake and
+the part of its ground image. There the comparison of CDi can refuse a correct float32
+state. Repeat such a call in float64. The
 requested vector outputs (`strip_force`, `section_cl`) are compared relative to the
 largest production magnitude of the array.
 
@@ -940,15 +940,17 @@ there.
   images of one entry. With the bound `k u` for `k` operations (Higham 2002, lemma 3.1;
   `u = 2^-24`) this gives a round-off floor of 32 `u` = 1.9e-6. One error can be larger.
   The vector from the end of a chordwise leg to a control point is the float32 difference
-  of the vector from the start of the leg and the length of the leg. On narrow strips with
-  a very high sweep, a control point can be very near the end of a leg. This vector is
-  then short, and its relative error is large. The limit is therefore 1e-5, and a state
-  between the floor and the limit gets a note. The note recommends to repeat the call in
-  float64: the limit of the float64 solve is much smaller and decides.
+  of the vector from the start of the leg and the length of the leg. On a swept wing, the
+  last control point of a strip can have the same `x` as the end of a leg of this strip.
+  With `n_c` equal chordwise rows, its distance from this end is then
+  `c / (4 n_c tan(sweep))`. So the relative error of the vector grows with
+  `n_c tan(sweep)`. The limit is therefore 1e-5, above the worst case of the first table
+  below. A state between the floor and the limit gets a note. The note and the refusal
+  recommend to repeat the call in float64: the limit of the float64 solve is much smaller
+  and decides.
 
-`validation/gradient_check_scale.py` measures both checks. The correct states are random
-wings, wings very near the ground, wings with a very high sweep, close surfaces and
-lifting lines:
+`validation/gradient_check_scale.py` measures both checks. No correct state is above a
+limit:
 
 :::{include} ../_gradient_check_scale.inc
 :start-after: <!-- gradient-check-correct:start -->

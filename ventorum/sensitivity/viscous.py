@@ -69,6 +69,7 @@ import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.sensitivity.adjoint import (
+    _FLOAT64_ADVICE,
     _RESIDUAL_FLOOR_FLOAT32,
     _RESIDUAL_LIMIT_FLOAT32,
     _RESIDUAL_TOL_FLOAT64,
@@ -717,12 +718,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     # The larger value. A value that is not a number stays not a number.
     omega = float(np.max([state_error, response_error]))
     parts = f"{state_error:.2e} for the state and {response_error:.2e} for the response"
-    if single:
-        advice = ("The measured correct float32 states are below the limit, also with a very high sweep and very "
-                  "near the ground. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the "
-                  f"CPU): its limit of {_RESIDUAL_TOL_FLOAT64:g} shows if the reference copy is wrong.")
-    else:
-        advice = "Use central differences of solve_viscous."
+    advice = _FLOAT64_ADVICE if single else "Use central differences of solve_viscous."
     if not np.isfinite(omega) or omega > limit:
         raise GradientScopeError(
             "The production V1 state does not solve the lattice system of the reference copy "
