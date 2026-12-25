@@ -1489,32 +1489,87 @@ _WAKE_FOLD_MESSAGE = (
 )
 
 
-def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarray) -> None:
+def _wake_outflow_width(
+    left: np.ndarray, right: np.ndarray, direction: np.ndarray, normal: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the width of the wake that each strip sheds, measured in its own surface [m].
+
+    The value is ``d . (t x n)``. ``t`` goes from the left end to the right
+    end of the trailing edge of the strip, ``n`` is the strip normal and ``d``
+    is the wake direction. ``t x n`` points out of the strip through its
+    trailing edge. A positive width is an outflow edge: the stream leaves the
+    surface there. A negative width is an inflow edge: the stream enters the
+    surface through this part of the trailing edge, and a wake in the direction
+    ``d`` then lies over the surface (see "Wake outflow in sideslip" in
+    docs/theory/vortex_lattice.md).
+
+    Parameters
+    ----------
+    left, right : numpy.ndarray
+        Trailing-edge ends of the strips [m], shape (n, 3).
+    direction : numpy.ndarray
+        Unit wake direction [-], shape (3,).
+    normal : numpy.ndarray or None, optional
+        Unit normals of the strips [-], shape (n, 3). None uses the z axis (the
+        plan view of a wing).
+
+    Returns
+    -------
+    numpy.ndarray
+        Signed widths [m], shape (n,).
+    """
+    t = right - left
+    dx, dy, dz = direction
+    if normal is None:
+        return dx * t[:, 1] - dy * t[:, 0]
+    # d . (t x n) = t . (n x d). The matrix gives n x d.
+    return np.einsum("ij,ij->i", t, normal @ np.array([[0.0, -dz, dy], [dz, 0.0, -dx], [-dy, dx, 0.0]]))
+
+
+def _check_wake_outflow(
+    left: np.ndarray, right: np.ndarray, direction: np.ndarray, normal: np.ndarray | None = None,
+    surface: np.ndarray | None = None,
+) -> None:
     """Report a projected fold to the case setup for its trust notes.
 
     Use the bound and free legs of L. R. Miranda, R. D. Elliot and
     W. M. Baker (NASA CR-2865, 1977, Fig. 7). The outflow check is
-    specific to Ventorum. Project the left and right ends [m] onto
-    the transverse axis of the wake direction [-] in the x-y plane.
-    A change of order in this projection need not be a crossing in 3D.
+    specific to Ventorum. Take the width of the wake of each strip
+    (:func:`_wake_outflow_width`) with the strip normals *normal* [-]. A
+    vertical strip has no width in the plan view, so its fold needs the
+    normals. None uses the plan view.
+    A change of sign of the width need not be a crossing in 3D.
+
+    A fold is such a change where the right end of one strip is the left
+    end of another strip, in any order of the strips. *surface* is the
+    surface index of each strip [-], shape (n,), or None for one surface.
+    Where the ends of three or more strips meet, only two strips of one
+    surface can form a fold.
     """
-    edge = right[:, :2] - left[:, :2]
-    width = direction[0] * edge[:, 1] - direction[1] * edge[:, 0]
-    if np.all(width > 0.0):
+    edge = right - left
+    width = _wake_outflow_width(left, right, direction, normal)
+    inflow = np.flatnonzero(~(width > 0.0))
+    if not inflow.size:
         return
-    # Only consecutive strips share an end point. Repeated chord
-    # rows and separate surfaces do not form a bend at that point.
+    # A fold needs an inflow strip. Take its neighbours at both ends: strip `first` ends where `second` starts.
+    i, j = np.nonzero(np.all(right[inflow, None] == left, axis=2))
+    k, m = np.nonzero(np.all(left[inflow, None] == right, axis=2))
+    first, second = np.concatenate([inflow[i], m]), np.concatenate([j, inflow[k]])
+    turn = (width[first] > 0.0) != (width[second] > 0.0)
+    first, second = first[turn], second[turn]
+    if surface is not None:
+        ends = np.concatenate([left, right])
+        count = np.count_nonzero(np.all(right[first, None] == ends, axis=2), axis=1)
+        one_edge = (surface[first] == surface[second]) | (count == 2)
+        first, second = first[one_edge], second[one_edge]
     # A sharp apex between opposite sweeps is not a rounded edge.
-    turn = np.flatnonzero((width[:-1] > 0.0) != (width[1:] > 0.0))
-    joined = np.all(right[turn] == left[turn + 1], axis=1)
-    u, v = edge[turn], edge[turn + 1]
-    forward = np.sum(u * v, axis=1) > 0.0
+    forward = np.sum(edge[first] * edge[second], axis=1) > 0.0
     # Two straight tangent strips can have opposite widths at round-off.
     # Include the scale of the end points in the subtraction error [m].
-    size = np.maximum(np.abs(left[:, :2]), np.abs(right[:, :2])).sum(axis=1)
+    size = np.maximum(np.abs(left), np.abs(right)).sum(axis=1)
     tol = 8 * np.finfo(float).eps * size
-    resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
-    if np.any(joined & forward & resolved):
+    resolved = (abs(width[first]) > tol[first]) | (abs(width[second]) > tol[second])
+    if np.any(forward & resolved):
         raise ValidityError(_WAKE_FOLD_MESSAGE)
 
 

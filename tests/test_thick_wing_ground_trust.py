@@ -532,7 +532,9 @@ def test_unsteady_coupling_with_ground_polars_on_the_tail_only_keeps_the_rule():
 
 @pytest.mark.parametrize("extra, rating", [
     ({}, "MODERATE"), (dict(condition_number=1e12), "UNRELIABLE"), (dict(te_clearance=0.05), "MODERATE"),
-    (dict(converged=False), "UNRELIABLE")])
+    (dict(converged=False), "UNRELIABLE"), (dict(notes=[tr._INFLOW_EDGE_NOTE]), "LOW"),
+    (dict(inflow_wake=dict(surface="Wing", strips=3, span=0.1, ratio=2.0, limit=0.75, lift=0.2, rating="UNRELIABLE")),
+     "UNRELIABLE")])
 def test_the_ground_rules_of_the_coupling_equal_an_evaluation_with_the_polars(extra, rating):
     """The changed trust is the trust of the same case with the flags of the polars."""
     case = dict(AR=8.0, CL=0.2, CDi=0.005, solver_type="vlm", h_over_c=0.2, n_chord=64, n_panels=64, **extra)

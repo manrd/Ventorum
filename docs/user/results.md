@@ -66,7 +66,11 @@ for either sign of the angle. Above 5 deg in magnitude, the score is at
 most 0.80. Above 10 deg, the limit is 0.60. This limit continues through
 20 deg and beyond. Other checks can lower the rating further. For example,
 a folded VLM wake limits the rating to MODERATE, and a strip lift jump
-above 0.6 on a cambered mean line gives UNRELIABLE. Check side force,
+above 0.6 on a cambered mean line gives UNRELIABLE. A rounded tip or a
+strongly swept trailing edge can let the stream in. The wake of these
+strips then lies over the wing, and
+[the loads can be wrong by any amount](../theory/vortex_lattice.md#strips-with-an-inflow-trailing-edge).
+A large circulation of these strips gives LOW or UNRELIABLE. Check side force,
 roll, yaw and their sideslip derivatives against measurements. The score
 gives no error estimate for these quantities.
 

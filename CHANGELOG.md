@@ -741,6 +741,17 @@ a minor version can change a public interface.
   The rule acts on a body alone and on a wing with bodies. The manual gives the
   counts of right and wrong ratings from 4 axial intervals on (Ventorum-3DP,
   body mesh).
+- The trust score has a rule for a free-stream wake that lies over the surface that
+  sheds it. On a rounded tip and on a strongly swept trailing edge, a wing in
+  sideslip can let the stream in through the trailing edge. The flow equations do
+  not determine the circulation of these strips. At some angles that depend on the
+  mesh, the loads have no bound, for example a lift of the wrong sign with the
+  rating LOW. The rule (factor `inflow_wake`) measures the solved circulation and
+  the wake lift of these strips. Past a limit the rating is UNRELIABLE, and near it
+  or with a long inflow edge at most LOW. It applies to the vortex lattice, the
+  lifting lines and their viscous coupling, on the CPU and the GPU. The loads do
+  not change. The manual explains the cause and gives a table for a circular wing
+  (Vortex-lattice method, Wake outflow in sideslip).
 - The pressure force check of a body alone in the 3D panel method has one
   level for each body profile, on q times the largest section area. Before, all
   bodies had a warning level of 0.07 and a strong level of 0.21.
@@ -1365,6 +1376,21 @@ a minor version can change a public interface.
   then refused the body at the default mesh, and it refused each wing with
   the body. With a smaller mesh the result had the warning of a blunt end and
   was at most LOW. A spheroid with its nose at x = 0 does not change.
+- A swept wing with vertical winglets had a trust note for a wake that turns back
+  over the wing, and at most the rating MODERATE, for one sign of the sideslip
+  only. The check used the plan view, where a vertical strip has no width. It now
+  uses the surface of each strip, so the two signs of the sideslip give the same
+  rating. The loads do not change.
+- The vortex lattice did not check for a wake that turns back over the wing
+  without sideslip. A winglet below the wing with a rounded tip then had no note
+  and could have the rating HIGH, but MODERATE at 0.01 deg of sideslip. The
+  check now runs for each case. The loads do not change.
+- The check for a wake that turns back over the wing compared only strips that
+  follow each other in the lattice. At a joint of two surfaces, for example a
+  wing and a winglet, the note then depended on the order of the surfaces, and a
+  wing with mirrored winglets could get it for one sign of the sideslip only.
+  The check now takes each pair of strips with a common end of the trailing
+  edge. The loads do not change.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

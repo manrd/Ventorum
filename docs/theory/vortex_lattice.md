@@ -783,20 +783,120 @@ The circulation can be very sensitive to the mesh even with a small
 linear solve residual. The ray can pass above the surface in three
 dimensions. A test of core clearance alone cannot detect this fold.
 
+### Strips with an inflow trailing edge
+
+A strip can also stand at an angle to the horizontal plane, for example
+on a fin or a winglet. Let $\mathbf n$ be the unit normal of the strip.
+The width of its wake along its own surface is
+
+$$
+w = \mathbf d\cdot(\mathbf t\times\mathbf n).
+$$
+
+On a flat wing this is the plan-view width above. With $w>0$ the stream
+leaves the surface through the trailing edge of the strip (an outflow
+edge). With $w<0$ the stream enters the surface there (an inflow edge).
+
+In the linear theory of a lifting surface, the trailing edge is the
+part of the outline where the stream leaves the wing. K. Krienes (1940)
+sets the outflow condition on this part for an elliptic wing in yaw. The
+part turns with the stream. No wake leaves an inflow edge. There the
+jump of the potential, and thus the circulation, is zero, as at a
+leading edge. The lattice does not apply this condition. It sheds a wake
+from each strip, also from an inflow strip. The wake then lies over the
+wing.
+
+With these wakes, the flow equations do not determine the circulation of
+such a strip. To see this, let $\delta$ [m^2/s] be a function of the
+position across the stream. Add $\delta$ to the jump of the potential on
+the wing, along each streamline from the inflow edge to the outflow edge.
+The wake of the inflow edge has the opposite orientation, because its
+width is negative. It adds $-\delta$ from the inflow edge to infinity.
+The wake of the outflow edge adds $+\delta$ from there to infinity. The
+sum is zero at every point. So $\delta$ changes the circulation but not
+the flow.
+
+The lattice can represent $\delta$ only approximately. Thus its matrix
+has a small eigenvalue in place of the zero. The value depends on the
+mesh and on the two flow angles, and it can have either sign. Where it
+passes through zero, the loads are not bounded. A finer mesh can have
+more such angles, so the loads do not converge.
+
+The effect starts at a small sideslip on each rounded tip, for every
+aspect ratio. A straight trailing edge that is swept by the angle
+$\Lambda$ becomes an inflow edge on one half of the wing where
+$\tan\lvert\beta\rvert\tan\lvert\Lambda\rvert>\cos\alpha$: on the
+windward half for a forward sweep, and on the lee half for a backward
+sweep. An unswept straight trailing edge, as on a delta wing, has no
+inflow edge. A winglet with a rounded tip has an inflow edge near its end
+also without sideslip: below the wing at a positive angle of attack, and
+above the wing at a negative one.
+
+A flat circular wing shows the size of the errors. Sideslip only turns
+its loads, so the exact lift is known at each angle. The table is for an
+angle of attack of 4 deg, 4 chordwise panels and the strips per half
+span in the header.
+
+:::{include} ../_measured.inc
+:start-after: <!-- inflow-wake:start -->
+:end-before: <!-- inflow-wake:end -->
+:::
+
+The rating uses the solved circulation. In a sound solution, the
+circulation falls from the inner end of the inflow strips to the tip.
+For each sheet of joined surfaces with load, the rule takes
+
+- the largest circulation of the inflow strips, as a fraction of the
+  largest one of the outflow strips;
+- the sum of $\lvert\Gamma w\rvert$ of the inflow strips, as a fraction
+  of the sum of the outflow strips. This is the ratio of the lift in the
+  two wakes.
+
+The limit of the first value is `_INFLOW_CIRCULATION_LIMIT` (0.64). It
+rises with the elliptic loading at the inner end of the inflow strips,
+up to `_INFLOW_CIRCULATION_MAX` (1.1). The limit of the second value is
+`_INFLOW_LIFT_LIMIT` (0.15). Past a limit the rating is UNRELIABLE. The
+rating is at most LOW above two thirds of the first limit, and when the
+inflow strips have more than a quarter of the span
+(`ventorum.core.trust._inflow_wake_load`). The rule applies to the vortex
+lattice, the lifting lines and their viscous coupling, on the CPU and
+the GPU. The limits are code settings. They come from a comparison with
+lattices whose inflow strips shed no wake. They do not separate all
+cases. Some results with a large lift error stay within the limits, most
+often for a wing with winglets. A few good results are past them.
+
+The rule can miss an error. A comparison of two meshes does not find
+each of these errors, because a wrong load can be the same on successive
+meshes. In free air, also compare with `wake_alignment="body"`. This
+wake leaves the wing at every trailing edge. It omits the lateral motion
+of the wake, so the rolling moment of an unswept wing in sideslip is too
+large. In free air the 3D panel method sheds the same wake, along the
+body $x$ axis (see [3D panel method](panel3d.md)). Thus it is not a
+second check there. Near the ground, the 3D panel method sheds along the
+free stream. Krienes gives the solution of an elliptic wing for
+comparison.
+
+### Fold note
+
 The CPU and GPU check the physical trailing edge once in each case
 setup. A resolved change from positive to nonpositive width, or the
-reverse, on connected segments of a curved edge gives a trust note.
+reverse, between two strips that share an end of the trailing edge gives
+a trust note. A sharp apex, where the edge turns by 90 deg or more, does
+not. The order of the surfaces has no effect. Where the ends of three or
+more strips meet, only two strips of one surface count.
 The case keeps the note in `details["notes"]`. The solve proceeds with
 the selected wake. The rigid free-stream wake then crosses the planform.
-This is a limit of the model, so the VLM rating is at most MODERATE.
+This is a limit of the model, so the VLM rating is at most MODERATE,
+also when the circulation is sound.
+The check applies with and without sideslip. A winglet below the wing
+with a rounded tip can fold without sideslip.
 Use the body-axis wake or a relaxed wake for such a case. The
 [condition and strip checks](trust_score.md) can set the rating to
 UNRELIABLE independently of the fold.
 
-Check the tip load and the totals on successive meshes. In free air,
-compare with `wake_alignment="body"`. The body wake omits the lateral
-motion of the wake. A highly tapered cambered tip can give unstable
-loads even with a body wake or zero sideslip.
+Check the tip load and the totals on successive meshes. A highly tapered
+cambered tip can give unstable loads even with a body wake or zero
+sideslip.
 
 ### Camber at a strongly tapered tip
 
@@ -1053,6 +1153,7 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings based on a leading-edge-suction analogy", NASA TN D-3767, 1966.
 - J. E. Lamar, "Extension of leading-edge-suction analogy to wings with separated flow around the side edges at subsonic speeds", NASA TR R-428, 1974.
 - W. Kinner, "Die kreisförmige Tragfläche auf potentialtheoretischer Grundlage", *Ingenieur-Archiv* 8, 1937, pp. 47-80.
+- K. Krienes, [*The Elliptic Wing Based on the Potential Theory*](https://ntrs.nasa.gov/citations/19930094445), NACA TM 971, 1941 (translation of *Zeitschrift für angewandte Mathematik und Mechanik* 20(2), 1940), pages 38 to 41.
 - C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996.
 - S. E. Widnall and T. M. Barrows, ["An analytic solution for two- and three-dimensional wings in ground effect"](https://doi.org/10.1017/S0022112070000915), *Journal of Fluid Mechanics* 41, 1970, pp. 769-792.
 - W. W. Hager, "Condition estimates", SIAM Journal on Scientific and Statistical Computing 5(2), 1984, pp. 311-316.
