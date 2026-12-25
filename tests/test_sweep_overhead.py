@@ -149,3 +149,67 @@ def test_a_nonlinear_sweep_does_not_depend_on_the_projection_kernel(gpu_device, 
     old = vt.analyze_sweep(_wing(flat), angles, settings=settings)
     assert count >= 1 and len(launched) == count
     _same_results(old, new)
+
+
+# ----------------------------------------------------------------------------- section angle of the linear lifting line
+@pytest.mark.gpu
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_the_kernel_of_the_section_angle_gives_the_bits_of_pytorch(gpu_device, precision, flat):
+    """One kernel makes the operations of section_speed_ratio and of the angle in the same order."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from ventorum.geometry.lattice import build_lattice
+    from ventorum.gpu import engine
+
+    aircraft = vt.Aircraft(surfaces=[_wing(flat)])
+    for n, K in ((8, 1), (9, 5), (40, 33), (150, 12)):
+        lattice = build_lattice(aircraft, vt.SolverSettings(solver_type="linear", n_panels=n), collocation="llt")
+        dl = engine.device_lattice(lattice, precision)
+        generator = torch.Generator("cuda").manual_seed(n)
+
+        def random(*shape, generator=generator):
+            return torch.rand(shape, dtype=torch.float64, device="cuda", generator=generator) - 0.5
+
+        onset = 50.0 * (random(K, lattice.n_strips, 3) + torch.tensor([1.5, 0.0, 0.0], device="cuda"))
+        speed, G = torch.linalg.vector_norm(onset, dim=-1), 5.0 * random(K, lattice.n_strips)
+        got = engine._line_angle(dl, onset, speed, G, 1.0)
+        reference = SimpleNamespace(lat=dl.lat, k=SimpleNamespace(backend="torch"))
+        assert torch.equal(got, engine._line_angle(reference, onset, speed, G, 1.0)), (n, K)
+        assert bool(torch.isfinite(got).all())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_the_loads_find_the_angle_of_the_free_stream_with_the_bits_of_pytorch(gpu_device, monkeypatch, precision, flat):
+    """The kernel of the loads finds the angle of the linear lifting line itself, without a launch for it."""
+    from ventorum.gpu import engine
+
+    gpu.set_precision(precision)
+    settings = vt.SolverSettings(solver_type="linear", n_panels=30)
+    given = []
+    real = engine.launch
+
+    def with_the_angle_of_pytorch(kernel, dim, inputs):
+        """Give the kernel of the loads the angle of the PyTorch operations, as an input."""
+        from types import SimpleNamespace
+
+        k = engine.kernels(precision)
+        if any(kernel is x.loads_strip for x in (k, engine.kernels(precision, True))):
+            inputs, at = list(inputs), inputs.index(3, 25)
+            circulation, D, V = (inputs[i]._ventorum_tensor for i in (0, 5, 6))
+            dl = SimpleNamespace(lat=lattice, k=SimpleNamespace(backend="torch"))
+            angle = engine._line_angle(dl, V[:, None, None] * D[:, None, :], V[:, None], circulation, 1.0)
+            inputs[at - 1:at + 1] = [engine.warp_view(angle.contiguous(), engine.wp.float64), 2]
+            given.append(angle)
+        return real(kernel, dim, inputs)
+
+    first = vt.analyze_sweep(_wing(flat), np.linspace(-3.0, 9.0, 7), settings=settings)
+    lattice = engine.device_lattice(first[0].details["lattice"], precision).lat
+    monkeypatch.setattr(engine, "launch", with_the_angle_of_pytorch)
+    second = vt.analyze_sweep(_wing(flat), np.linspace(-3.0, 9.0, 7), settings=settings)
+    assert len(given) == 1
+    _same_results(first, second)

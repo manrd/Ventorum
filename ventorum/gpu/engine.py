@@ -2227,6 +2227,30 @@ def check_polars(dl: DeviceLattice, lattice) -> tuple:
 
 
 # --------------------------------------------------------------------------- loads
+def _line_angle(dl: DeviceLattice, U: torch.Tensor, speed: torch.Tensor, G: torch.Tensor,
+                pg_beta: float) -> torch.Tensor:
+    """Return the section angle [rad] of each strip of the linear lifting line, shape (K, n_strips).
+
+    The angle is that of the section relation of the solver, as in the CPU
+    loads: ``alpha_L0 + 2 G / (a0 c |U_s|)`` with the onset ``U_s`` in the
+    section plane (:mod:`ventorum.aero.section_speed`). *U* [m/s] is the onset
+    and *speed* its length, for each strip (body rates) or with one strip
+    (K, 1). The Warp kernels give the bits of the PyTorch operations with one
+    launch; the kernel of the loads has the case of the free stream.
+    """
+    lt, k = dl.lat, dl.k
+    if getattr(k, "backend", "warp") == "torch":
+        slope = lt["a0"] * section_speed_ratio(U, lt["chord_dir"], lt["dl"], torch)
+        return lt["alpha_L0"] + 2.0 * G / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
+    alpha = torch.empty(G.shape, dtype=_F64, device=G.device)
+    view, v3, f64 = _argument_view(k), wp.vec3d, wp.float64
+    launch(k.llt_angle, tuple(G.shape), [
+        view(U.contiguous(), v3), view(speed.contiguous(), f64), view(G.contiguous(), f64), cview(lt, "dl", v3),
+        cview(lt, "chord_dir", v3), cview(lt, "a0", f64), cview(lt, "alpha_L0", f64), cview(lt, "chord", f64),
+        float(pg_beta), view(alpha, f64)])
+    return alpha
+
+
 def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
           V: torch.Tensor, rho: torch.Tensor, alpha: torch.Tensor, WD: torch.Tensor, grounds: list,
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
@@ -2400,20 +2424,24 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
     line = lattice.collocation == "llt"
+    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
+    # of a lattice and of a lifting line (another chord axis of alpha_i). 3: the
+    # kernel finds the angle of the linear lifting line in the free stream.
+    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     if line and alpha_eff is None:
         # The angle of the linear lifting line, as in the CPU loads.
-        U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
-        if omega is not None:
-            U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
-            if washed:
-                U_qc = U_qc + qc_wash
-            speed = torch.linalg.vector_norm(U_qc, dim=-1)
-        slope = lt["a0"] * section_speed_ratio(U_qc, lt["chord_dir"], lt["dl"], torch)
-        alpha_eff = lt["alpha_L0"] + 2.0 * strip_gamma / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
+        if omega is None and getattr(k, "backend", "warp") != "torch":
+            has_ae = 3
+        else:
+            U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
+            if omega is not None:
+                U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
+                if washed:
+                    U_qc = U_qc + qc_wash
+                speed = torch.linalg.vector_norm(U_qc, dim=-1)
+            alpha_eff = _line_angle(dl, U_qc, speed, strip_gamma, pg_beta)
+            has_ae = 2
     ae = alpha_eff.contiguous() if alpha_eff is not None else w_n
-    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
-    # of a lattice and of a lifting line (another chord axis of alpha_i).
-    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     span = torch.empty((K, 8, n_s), dtype=_F64, device=dev)
     sforce = torch.empty((K, n_s, 3), dtype=_F64, device=dev)
     part = torch.empty((K, n_s, 12), dtype=_F64, device=dev)

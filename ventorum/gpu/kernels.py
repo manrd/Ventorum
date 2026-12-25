@@ -1287,12 +1287,52 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     nl_project = make_project()
 
     @wp.func(module=module)
+    def sum_dot(a: wp.vec3d, b: wp.vec3d):
+        # The bits of torch.sum(a * b, -1) on the GPU: no fused multiply-add,
+        # and the y product comes last.
+        return (mul64(a[0], b[0]) + mul64(a[2], b[2])) + mul64(a[1], b[1])
+
+    @wp.func(module=module)
+    def scaled(v: wp.vec3d, s: wp.float64):
+        return wp.vec3d(mul64(v[0], s), mul64(v[1], s), mul64(v[2], s))
+
+    @wp.func(module=module)
+    def squared(v: wp.vec3d):
+        return (mul64(v[0], v[0]) + mul64(v[1], v[1])) + mul64(v[2], v[2])
+
+    @wp.func(module=module)
+    def line_angle(U: wp.vec3d, speed: wp.float64, g: wp.float64, dlv: wp.vec3d, av: wp.vec3d, a0: wp.float64,
+                   aL0: wp.float64, c: wp.float64, pgb: wp.float64):
+        # The section angle alpha_L0 + 2 G / (a0 c |U_s|) of a strip of the
+        # linear lifting line with the onset U and its length *speed*: the
+        # operations of section_speed_ratio (ventorum.aero.section_speed) and
+        # of ventorum.gpu.engine._line_angle, in the order of PyTorch.
+        across = dlv - scaled(av, sum_dot(dlv, av))
+        plane = U - scaled(dlv, sum_dot(U, across) / sum_dot(across, across))
+        part = squared(plane) / squared(U)
+        if part < wp.float64(1.0e-18):    # a NaN stays, as in torch.clip
+            part = wp.float64(1.0e-18)
+        slope = a0 * wp.sqrt(part)
+        if slope < wp.float64(1.0e-9):
+            slope = wp.float64(1.0e-9)
+        return aL0 + (wp.float64(2.0) * g / mul64(speed, c)) / (slope / pgb)
+
+    @wp.kernel(module=module)
+    def llt_angle(U: wp.array2d(dtype=wp.vec3d), speed: wp.array2d(dtype=wp.float64), G: wp.array2d(dtype=wp.float64),
+                  dl: wp.array(dtype=wp.vec3d), cdir: wp.array(dtype=wp.vec3d), a0: wp.array(dtype=wp.float64),
+                  aL0: wp.array(dtype=wp.float64), chord: wp.array(dtype=wp.float64), pgb: wp.float64,
+                  alpha: wp.array2d(dtype=wp.float64)):
+        # line_angle of strip i of case k with an onset of each strip (body rates).
+        k, i = wp.tid()
+        alpha[k, i] = line_angle(U[k, i], speed[k, i], G[k, i], dl[i], cdir[i], a0[i], aL0[i], chord[i], pgb)
+
+    @wp.func(module=module)
     def geometric_angle(U: wp.vec3d, nv: wp.vec3d, av: wp.vec3d, dlv: wp.vec3d, has_ae: int):
-        # Section angle of the onset U. With has_ae 2 (the angles of a
+        # Section angle of the onset U. With has_ae 2 or 3 (the angles of a
         # lifting line) the chord axis is that of its section relation
         # (section_axis of ventorum.aero.section_speed).
         ax = av
-        if has_ae == 2:
+        if has_ae >= 2:
             along = wp.dot(dlv, av)
             across = dlv - along * av
             ax = av - across * (along / wp.dot(across, across))
@@ -1375,7 +1415,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         cl = wp.float64(2.0) * sg / (Vk * c)
         ag = geometric_angle(d, nrm[s], cdir[s], dl[s], has_ae)
         ae = aL0[s] + cl / (wp.max(a0[s], wp.float64(1e-9)) / pgb)
-        if has_ae != 0:
+        if has_ae == 3:
+            ae = line_angle(scaled(d, Vk), Vk, sg, dl[s], cdir[s], a0[s], aL0[s], c, pgb)
+        elif has_ae != 0:
             ae = ae_in[k, s]
         cdm = polar_cd_cm(pol, s, ae)
         cm_sec = cdm[1]
@@ -1946,7 +1988,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                          wake_table=wake_table, normal_from_table=normal_from_table, fold=fold,
                          loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
                          trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
-                         llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
+                         llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates, llt_angle=llt_angle)
     # The influence kernels for a batch without ground images: the same
     # structs, and the kernels that have no code for the images. The wake
     # table keeps its kernel (its image branch is on an argument, and the
