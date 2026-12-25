@@ -102,7 +102,7 @@ def test_one_gpu_call_at_a_time_and_no_lock_for_the_cpu(monkeypatch):
 
     for name in ("solve_ex", "lu_factor", "lu_factor_ex", "lu_solve", "inv_ex", "det", "lstsq", "solve_triangular"):
         monkeypatch.setattr(torch.linalg, name, slow)
-    x = SimpleNamespace(is_cuda=True, shape=torch.Size((3, 6, 6)))
+    x = SimpleNamespace(is_cuda=True, dtype=torch.float64, shape=torch.Size((3, 6, 6)))
     calls = [lambda: linalg.solve(x, x), lambda: linalg.lu_factor(x), lambda: linalg.lu_factor_ex(x),
              lambda: linalg.lu_solve(x, x, x), lambda: linalg.inv_ex(x), lambda: linalg.det(x),
              lambda: linalg.lstsq(x, x), lambda: linalg.solve_triangular(x, x, upper=True)]
@@ -163,7 +163,7 @@ def test_a_singular_gpu_system_keeps_its_error(cuda):
     ("lu_solve", 9, 520, torch.float64),
     ("inv_ex", 9, 520, torch.float64),
     ("solve_triangular", 9, 520, torch.float64),
-    ("lu_solve", 2, linalg._WAIT_ABOVE + 1, torch.float32),
+    ("lu_solve", 2, linalg._WAIT_ABOVE + 1, torch.float64),
 ])
 def test_the_gpu_has_finished_a_large_batch_when_the_lock_is_free(cuda, name, systems, unknowns, dtype):
     """The GPU has no work left after the call, so another thread cannot write over its data.
