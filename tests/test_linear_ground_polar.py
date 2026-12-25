@@ -12,6 +12,7 @@ circulation lift.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 import warnings
 
@@ -31,7 +32,11 @@ from ventorum.bodies import SlenderBody
 from ventorum.geometry.controls import deflected_airfoil
 from ventorum.solvers import core
 from ventorum.solvers.factory import make_solver
-from ventorum.solvers.lattice_base import _POLAR_HEIGHT_TOLERANCE, assemble_system_matrix
+from ventorum.solvers.lattice_base import (
+    _POLAR_HEIGHT_LIMIT,
+    _POLAR_HEIGHT_LIMIT_QUARTER,
+    assemble_system_matrix,
+)
 from ventorum.solvers.relaxed_wake import relax_wake
 from ventorum.viscous.alpha_correction import solve_viscous
 
@@ -371,27 +376,51 @@ def _coupling_table():
 
 # ── The notes ────────────────────────────────────────────────────────────────
 
-def test_no_note_where_the_count_is_right():
-    """Polars of the height of each strip give no note and no run-time warning, and the rating is that of free-air polars."""
+#: Each section point and the limit of its note on ``|1/h_p^2 - 1/h^2|`` [-].
+LIMITS = [("weissinger", _POLAR_HEIGHT_LIMIT), ("quarter_chord", _POLAR_HEIGHT_LIMIT_QUARTER)]
+
+
+def _polar_height(strip_height: float, difference: float) -> float:
+    """Return the height h_p [chord] with ``1/h_p^2 - 1/h^2`` equal to *difference* [-] on a strip at h [chord]."""
+    return (strip_height ** -2 + difference) ** -0.5
+
+
+@pytest.mark.parametrize("rule, limit", LIMITS)
+def test_no_note_where_the_count_is_right(rule, limit):
+    """Polars within the limit give no note and no run-time warning, and the rating is that of free-air polars."""
     level = measurement.straight_wing(8.0)
 
-    def solve(polar):
+    def solve(height):
         for section in level.surfaces[0].sections:
-            section.airfoil = polar
-        return vt.analyze(level, _condition(1.5), _settings())
+            section.airfoil = _polar(height)
+        return vt.analyze(level, _condition(1.5), _settings(rule))
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        near, limit = solve(_polar(1.5)), solve(_polar(1.5 * (1.0 + 0.9 * _POLAR_HEIGHT_TOLERANCE)))
-    assert not _notes(near) and not _notes(limit) and not [w for w in caught if NOTE in str(w.message)]
-    free = solve(_polar(None))
+        near = solve(1.5)
+        inside = [solve(_polar_height(1.5, sign * 0.99 * limit)) for sign in (1.0, -1.0)]
+    assert not _notes(near) and not any(map(_notes, inside)) and not [w for w in caught if NOTE in str(w.message)]
+    assert all(_notes(solve(_polar_height(1.5, sign * 1.01 * limit))) for sign in (1.0, -1.0))
+    free = solve(None)
     assert near.totals.trust.rating == free.totals.trust.rating
     assert near.totals.trust.score == pytest.approx(free.totals.trust.score, rel=0.01)
     # The height of a polar is in chords of its own section, also between the sections of a tapered wing.
     tapered = measurement.straight_wing(8.0, taper=0.5)
     for section, chord in zip(tapered.surfaces[0].sections, (1.0, 0.5), strict=True):
         section.airfoil = _polar(1.6 / chord)
-    assert not _notes(vt.analyze(tapered, _condition(1.6), _settings()))
+    assert not _notes(vt.analyze(tapered, _condition(1.6), _settings(rule)))
+
+
+def test_no_note_on_a_tapered_wing_with_the_right_polars_at_its_stations():
+    """A limit on the height ratio gave a note on the strips between two stations with exactly right polars."""
+    wing = measurement.straight_wing(8.0, dihedral_deg=5.0, taper=0.5)
+    chords = [section.chord for section in wing.surfaces[0].sections]
+    condition = vt.FlightCondition(V_inf=30.0, alpha=ALPHA, h=1.75)
+    half_span = 0.25 * 8.0 * 1.5
+    for section, chord, y in zip(wing.surfaces[0].sections, chords, (0.0, half_span), strict=True):
+        # The height of the quarter chord of the station over its chord.
+        section.airfoil = _polar((1.75 + y * math.tan(math.radians(5.0))) / chord)
+    assert not _notes(vt.analyze(wing, condition, _settings()))
 
 
 def test_note_for_a_polar_of_another_height():
@@ -452,16 +481,33 @@ def test_polar_without_lift():
     assert abs(_lift(_wing(polar, polar), _condition())) < 1e-5
 
 
-def test_the_tolerance_of_the_height_is_a_small_part_of_the_lift():
-    """A polar of a height that is 10 % too low changes CL of a wing with a mean line by less than 0.4 % at one chord."""
-    level = measurement.straight_wing(8.0)
+@pytest.mark.parametrize("rule, limit", LIMITS)
+def test_the_limit_of_the_note_is_a_small_part_of_the_lift(rule, limit):
+    """At the limit of the note, the lift of thin sections changes by at most 0.35 % of CL.
 
-    def lift(height):
-        for section in level.surfaces[0].sections:
-            section.airfoil = _polar(height, MEAN_LINE)
-        return _lift(level, _condition(1.1))
+    At twice the limit, the lift of the section with a mean line changes by more
+    than 0.3 %.
+    """
+    level = measurement.straight_wing(16.0)
 
-    assert abs(lift(1.1 * (1.0 - _POLAR_HEIGHT_TOLERANCE)) / lift(1.1) - 1.0) < 0.004
+    def lift(section, polar_height, alpha_deg, height):
+        polar = _polar(polar_height, section)
+        for station in level.surfaces[0].sections:
+            station.airfoil = polar
+        condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(alpha_deg), h=height)
+        return _lift(level, condition, _settings(rule))
+
+    for section, alpha_deg, height in itertools.product((PLATE, CAMBER, MEAN_LINE), (2.0, 8.0), (1.12, 2.0)):
+        reference = lift(section, height, alpha_deg, height)
+        for factor, sign in itertools.product((1.0, 2.0), (1.0, -1.0)):
+            difference = sign * factor * limit
+            if height ** -2 + difference <= 0.0:
+                continue   # No height of a polar gives this difference.
+            error = abs(lift(section, _polar_height(height, difference), alpha_deg, height) / reference - 1.0)
+            if factor == 1.0:
+                assert error < 0.0035, (section, alpha_deg, height, sign)
+            elif section == MEAN_LINE:
+                assert error > 0.003, (alpha_deg, height, sign)
 
 
 # ── Gradients ────────────────────────────────────────────────────────────────

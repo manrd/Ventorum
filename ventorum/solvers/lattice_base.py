@@ -192,10 +192,14 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
             "the polar table with its height axis to the viscous coupling (solve_viscous).")
 
 
-#: Relative difference between the height of a section polar and the height of its strip [-]. Above it, the
-#: linear lifting line gives a note. The value is a code setting. For a cambered mean line at one chord, a
-#: polar of a 10 % lower height changes CL by about 0.3 % (tests/test_linear_ground_polar.py checks it).
-_POLAR_HEIGHT_TOLERANCE = 0.1
+#: Largest |1/h_p^2 - 1/h^2| [-] without a note of the linear lifting line about a section polar of the height h_p on
+#: a strip at the height h. Both heights are in chords, and h is the height in the section plane. The 2D ground effect
+#: of a section is about proportional to 1/h^2, so this difference is about proportional to the error of the lift.
+#: The limits are code settings, one for each section point. At the limit, the lift of the thin sections of
+#: validation/nonlinear_line_speed.py changes by at most about 0.35 % of CL, and at twice the limit the lift of the
+#: section with a mean line changes by more than 0.3 % (tests/test_linear_ground_polar.py checks both). At the
+#: quarter chord the upwash stays that of h_p, so the limit is smaller.
+_POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER = 0.15, 0.06
 
 
 def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.ndarray,
@@ -233,12 +237,14 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
             "(solve_viscous).")
     # The height of a polar is the distance of the bound vortex from the ground line in the section plane.
     across = np.hypot(lattice.chord_dir @ ground.normal, lattice.normal @ ground.normal)
-    ratio = heights * lattice.chord * across / ground.height(lattice.qc_mid)
-    other = single & (np.abs(ratio - 1.0) > _POLAR_HEIGHT_TOLERANCE)
+    strip_height = ground.height(lattice.qc_mid) / (lattice.chord * across)   # [chord]
+    weissinger = _llt_weissinger_mask(lattice)
+    limit = np.where(weissinger, _POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER)
+    other = single & (np.abs(heights ** -2 - strip_height ** -2) > limit)
     if np.any(other):
         count = np.count_nonzero(other)
         # At the quarter chord, the image of the bound vortex of a strip gives only a loss of speed, and no upwash.
-        quarter = np.count_nonzero(other & ~_llt_weissinger_mask(lattice))
+        quarter = np.count_nonzero(other & ~weissinger)
         if quarter == 0:
             once = "The solver counts the 2D ground effect of a thin section once, at the height of the strip."
         else:

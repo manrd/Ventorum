@@ -180,7 +180,10 @@ The vortex lattice and the nonlinear lifting line give a warning that names the
 number of such strips and the two alternatives: free-air section polars, or the
 viscous coupling. The linear lifting line gives a warning in two cases: the polar
 has no circulation lift (the 2D ground effect then counts twice), or its height
-differs from the height of the strip by more than 10 %. The solvers find these
+is too far from the height of the strip. The limit is on the difference of
+$1/h^2$, because the ground effect is about proportional to it (see
+[Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
+The solvers find these
 polars by `TabulatedAirfoil.h_over_c`. When you make a polar of a ground height
 yourself, set this field.
 

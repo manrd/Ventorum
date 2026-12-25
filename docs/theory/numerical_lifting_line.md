@@ -364,8 +364,11 @@ circulation lift, the image is not known. The polar then keeps its image and the
 
 **What stays at the height of the polar.** The effects of the thickness and the viscosity stay
 those of $h_p$. The effect of the shape of the mean line stays there too, because one vortex
-per strip does not have it. The linear solver gives a note when the height of a polar and
-the height of its strip differ by more than 10 % (a code setting). One vortex is not accurate
+per strip does not have it. The linear solver gives a note when the height $h_p$ of a polar
+and the height $h$ [chord] of its strip have $|1/h_p^2 - 1/h^2|$ above a limit: 0.15 with the
+section point at the three-quarter chord and 0.06 at the quarter chord (code settings). The
+2D ground effect is about proportional to $1/h^2$, so this difference is about proportional
+to the error of the lift. One vortex is not accurate
 for a section below one chord. Give the lifting lines a polar that was made at one chord or
 higher.
 
