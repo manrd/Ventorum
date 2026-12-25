@@ -302,11 +302,12 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   pressure force in potential flow, and a blunt base or a sharp edge gives
   a spurious force. The check measures the force on q times the largest
   body section area, so the check does not depend on `S_ref`. On a spheroid
-  a small force already shows a wrong solution, and the result is at most
+  a small force already shows a probable error, and the result is at most
   LOW. A linear body has corners at its stations, and a correct solution has
   a corner force there. Such a body gets a note without a penalty first:
-  compare its moment with that of a finer body mesh. With body rates the
-  force is physical, and the check does not act. See
+  compare its moment with that of a finer body mesh. Do this for each body
+  with a corner of 45 deg or more, because its rating can be too high. With
+  body rates the force is physical, and the check does not act. See
   [Pressure force of a body alone](../theory/panel3d.md#pressure-force-of-a-body-alone).
   The rating comes from the body rules: the body mesh
   resolution (`body_resolution`), the pressure force check

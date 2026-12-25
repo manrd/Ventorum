@@ -24,11 +24,13 @@ Options:
   q times their largest section area, derives the levels of the body
   pressure force check and checks them against the trust rule
   (``ventorum.core.trust._PANEL3D_BODY_FORCE_LEVELS`` and
-  ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``). There are four measurements: a few
-  bodies at three section sizes (the note level), round bodies with corners
-  of up to 60 deg against an independent Munk moment (the level of a linear
-  body), spheroids near the ground (the level of a spheroid), and spheroids
-  with wrong sources on one half (what the level of a spheroid sees).
+  ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``). Three measurements give the levels: a
+  few bodies at three section sizes (the note level), round bodies with
+  corners of up to 60 deg against an independent Munk moment (the level of a
+  linear body, and the errors that the rating misses), and spheroids near
+  the ground (the level of a spheroid). The others show what the levels see:
+  spheroids in very small gaps, and spheroids and hulls with wrong sources on
+  one half.
 * ``--refused-cases`` measures the bodies that the default mesh refuses
   against a Richardson value.
 
@@ -46,6 +48,7 @@ panel method.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import math
 import sys
 import warnings
@@ -71,6 +74,7 @@ from ventorum.panel3d.body_mesh import (  # noqa: E402
 from ventorum.panel3d.mesh import check_mesh  # noqa: E402
 from ventorum.panel3d.solver import PanelSolver  # noqa: E402
 from ventorum.reference.analytic3d import ellipsoid_coefficients  # noqa: E402
+from ventorum.solvers.factory import make_solver  # noqa: E402
 
 #: Fineness values l/d [-] of the measured spheroids.
 DEFAULT_FINENESS = (2.0, 4.0, 8.0, 16.0, 20.0, 30.0, 40.0)
@@ -423,6 +427,8 @@ CORNER_TABLE_COUNTS = ((8, 16), (16, 16), (16, 24), (16, 32), (20, 20), (24, 24)
 #: Panels of the boundary solution on one straight part of a round body [-]. The
 #: fine solution has two times this number.
 CORNER_REFERENCE_PANELS = 32
+#: Largest corner [deg] from which :func:`count_corner_ratings` counts a body as one with a steep corner.
+STEEP_CORNER_DEG = 45.0
 
 #: Spheroids near the ground for the level of a spheroid: fineness [-], gap over
 #: the diameter [-], incidence [deg] and body mesh counts [-], from the refusal
@@ -431,11 +437,26 @@ SMOOTH_GROUND_FINENESS = (1.0, 2.0, 4.0, 8.0)
 SMOOTH_GROUND_GAPS = (0.05, 0.3)
 SMOOTH_GROUND_ALPHAS_DEG = (4.0, 12.0, 20.0)
 SMOOTH_GROUND_COUNTS = ((BODY_MIN_N_RINGS, BODY_MIN_N_CIRC), (8, 16), (16, 16), (BODY_N_RINGS, BODY_N_CIRC))
+#: Spheroids in very small gaps to the ground or to a second spheroid behind
+#: them: gaps over the diameter [-], incidences above the ground [deg] and the
+#: fineness of the two spheroids [-]. The level does not follow from them.
+SMALL_GAPS = (0.01, 0.03)
+SMALL_GAP_ALPHAS_DEG = (8.0, 30.0)
+SMALL_GAP_PAIR = (4.0, 1.0)
 
 #: Spheroids with wrong sources: fineness [-], and the part of the sources that
 #: is missing on one half of the body [-].
 WRONG_FINENESS = (2.0, 4.0, 8.0, 16.0)
 WRONG_SOURCE_PART = 0.2
+#: Ordinary hulls with wrong sources on one half: stations and diameters
+#: [diameters], and the factors of the sources [-] (half the strength, no
+#: sources, the wrong sign, and three times the strength with the wrong sign).
+WRONG_HULLS = {
+    "cone-cylinder-cone hull of 6 D": ((0.0, 1.5, 4.5, 6.0), (0.0, 1.0, 1.0, 0.0)),
+    "hull of 10 D with a long tail": ((0.0, 2.0, 7.0, 10.0), (0.0, 1.0, 1.0, 0.0)),
+    "double cone of 6 D": ((0.0, 2.4, 6.0), (0.0, 1.0, 0.0)),
+}
+WRONG_HULL_FACTORS = (0.5, 0.0, -1.0, -3.0)
 
 
 def _force_table_bodies() -> dict[str, SlenderBody]:
@@ -571,29 +592,38 @@ def _solve_alone(body: SlenderBody, n_rings: int, n_circ: int,
 
 
 def measure_corner_table(counts: tuple[tuple[int, int], ...] = CORNER_TABLE_COUNTS) -> list[dict]:
-    """Return the pressure force and the Munk moment error of round bodies with corners on each mesh.
+    """Return the pressure force, the Munk moment error and the rating of round bodies with corners on each mesh.
 
     Each row has the body, its largest turn [deg], the counts, the full
     panel count, the error of the moment [-] at the incidence of the script
-    against :func:`_corner_moment`, and the force coefficient [-] with the
-    largest magnitude over the incidences :data:`FORCE_TABLE_ALPHAS_DEG`.
+    against :func:`_corner_moment`, the trust rating at this incidence, and
+    the force coefficient [-] with the largest magnitude over the incidences
+    :data:`FORCE_TABLE_ALPHAS_DEG`.
     """
     rows = []
+    solver = make_solver("panel3d")
+    conditions = [FlightCondition(V_inf=V_INF_M_S, alpha=math.radians(alpha), rho=RHO_KG_M3)
+                  for alpha in FORCE_TABLE_ALPHAS_DEG]
     for name, body in _corner_bodies().items():
         reference = _corner_moment(body)
+        width = float(np.max(body.width))
+        aircraft = Aircraft(name="CornerBody", surfaces=[], bodies=[body], S_ref=math.pi / 4.0 * width**2, b_ref=width,
+                            c_ref=body.length, ref_point=np.array([body.x[0] + 0.5 * body.length, 0.0, 0.0]))
         for n_rings, n_circ in counts:
             if len(mesh_body(body, n_rings=n_rings, n_circ=n_circ).panels) > PANEL3D_BODY_PANEL_CAP:
                 continue
-            panels, results = _solve_alone(body, n_rings, n_circ)
-            moment = float(results[FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)].Cm)
+            results = solver.solve(aircraft, conditions, SolverSettings(
+                solver_type="panel3d", panel_backend="numba", panel_body_n_rings=n_rings, panel_body_n_circ=n_circ))
+            totals = results[FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)].totals
             rows.append({
                 "body": name,
                 "turn_deg": _largest_turn(body),
                 "n_rings": int(n_rings),
                 "n_circ": int(n_circ),
-                "panels": panels,
-                "error": moment / reference - 1.0,
-                "force": max((float(result.CD_pressure) for result in results), key=abs),
+                "panels": 2 * int(results[0].details["mesh_stats"]["n_panels_total"]),
+                "error": float(totals.Cm) / reference - 1.0,
+                "rating": totals.trust.rating,
+                "force": max((float(result.totals.CDi_nearfield) for result in results), key=abs),
             })
     return rows
 
@@ -605,11 +635,13 @@ def _spheroid(fineness: float) -> SlenderBody:
                        height=[0.0, 1.0, 0.0], profile="spheroid")
 
 
-def measure_smooth_ground() -> list[dict]:
+def measure_smooth_ground(gaps: tuple[float, ...] = SMOOTH_GROUND_GAPS,
+                          alphas: tuple[float, ...] = SMOOTH_GROUND_ALPHAS_DEG) -> list[dict]:
     """Return the pressure force of spheroids near the ground on q times the section area.
 
     The ground takes away the symmetry between the nose and the tail, so a
-    correct solution on a mesh has a small force. Each row has the fineness
+    correct solution on a mesh has a small force. *gaps* are the gaps over the
+    diameter [-] and *alphas* the incidences [deg]. Each row has the fineness
     [-], the counts, the gap over the diameter [-], the incidence [deg] and
     the force coefficient [-].
     """
@@ -619,8 +651,8 @@ def measure_smooth_ground() -> list[dict]:
                             b_ref=1.0, c_ref=fineness, ref_point=np.zeros(3))
         for n_rings, n_circ in SMOOTH_GROUND_COUNTS:
             settings = SolverSettings(solver_type="panel3d", panel_body_n_rings=n_rings, panel_body_n_circ=n_circ)
-            for gap in SMOOTH_GROUND_GAPS:
-                for alpha_deg in SMOOTH_GROUND_ALPHAS_DEG:
+            for gap in gaps:
+                for alpha_deg in alphas:
                     alpha = math.radians(alpha_deg)
                     # Lowest point of the pitched spheroid below its centre [m].
                     lowest = 0.5 * math.hypot(fineness * math.sin(alpha), math.cos(alpha))
@@ -633,12 +665,43 @@ def measure_smooth_ground() -> list[dict]:
     return rows
 
 
-class _WrongSources(PanelSolver):
-    """A panel solver with an error: a part of the sources is missing where x > 0, the rear half of the spheroid."""
+def measure_small_gaps() -> list[dict]:
+    """Return the pressure force of spheroids in very small gaps on q times the section area.
 
-    def _unit_onsets(self, ref_point):
-        velocity, sources = super()._unit_onsets(ref_point)
-        return velocity, np.where(self.centroids[:, :1] > 0.0, 1.0 - WRONG_SOURCE_PART, 1.0) * sources
+    The gap is that to the ground (key ``to`` with the value ``ground``) or
+    to a second spheroid behind the first one (``body``). The other keys are
+    those of :func:`measure_smooth_ground`. The solutions are correct.
+    """
+    rows = [{"to": "ground", **row} for row in measure_smooth_ground(SMALL_GAPS, SMALL_GAP_ALPHAS_DEG)]
+    front, rear = (_spheroid(fineness) for fineness in SMALL_GAP_PAIR)
+    for gap in SMALL_GAPS:
+        behind = dataclasses.replace(rear, name="Behind", position=np.array([0.5 * sum(SMALL_GAP_PAIR) + gap, 0.0, 0.0]))
+        aircraft = Aircraft(name="TwoBodies", surfaces=[], bodies=[front, behind], S_ref=math.pi / 4.0, b_ref=1.0,
+                            c_ref=front.length, ref_point=np.zeros(3))
+        for n_rings, n_circ in SMOOTH_GROUND_COUNTS:
+            totals = vt.analyze(aircraft, condition=FlightCondition(
+                V_inf=V_INF_M_S, alpha=math.radians(ALPHA_DEG), rho=RHO_KG_M3), settings=SolverSettings(
+                    solver_type="panel3d", panel_body_n_rings=n_rings, panel_body_n_circ=n_circ)).totals
+            rows.append({
+                "to": "body", "fineness": SMALL_GAP_PAIR[0], "n_rings": n_rings, "n_circ": n_circ, "gap_over_d": gap,
+                "alpha_deg": ALPHA_DEG, "force": float(totals.CDi_nearfield),
+            })
+    return rows
+
+
+def _wrong_sources(factor: float, front: bool = False) -> type[PanelSolver]:
+    """Return a panel solver with an error: the sources behind the moment centre have the wrong *factor* [-].
+
+    With *front* the sources before the moment centre have it. The moment
+    centre is the middle of the body axis (:func:`_solve_alone`).
+    """
+    class WrongSources(PanelSolver):
+        def _unit_onsets(self, ref_point):
+            velocity, sources = super()._unit_onsets(ref_point)
+            behind = self.centroids[:, :1] > float(np.asarray(ref_point)[0])
+            return velocity, np.where(behind != front, factor, 1.0) * sources
+
+    return WrongSources
 
 
 def measure_wrong_sources() -> list[dict]:
@@ -655,7 +718,7 @@ def measure_wrong_sources() -> list[dict]:
     for fineness in WRONG_FINENESS:
         body = _spheroid(fineness)
         _, right = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC)
-        _, wrong = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC, solver_class=_WrongSources)
+        _, wrong = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC, solver_class=_wrong_sources(1.0 - WRONG_SOURCE_PART))
         for alpha_deg, exact, result in zip(FORCE_TABLE_ALPHAS_DEG, right, wrong):
             if alpha_deg == 0.0:
                 continue
@@ -664,6 +727,32 @@ def measure_wrong_sources() -> list[dict]:
                 "fineness": fineness, "alpha_deg": alpha_deg, "error": error,
                 "force": abs(float(result.CD_pressure)) * ERROR_BAND_MODERATE / abs(error),
             })
+    return rows
+
+
+def measure_wrong_hulls() -> list[dict]:
+    """Return the pressure force and the moment error of wrong solutions of ordinary hulls.
+
+    One half of the hull has the wrong sources of :data:`WRONG_HULL_FACTORS`.
+    Each row has the hull, its largest turn [deg], the half (``front`` or
+    ``rear``), the factor [-], the error of the Munk moment [-] at the
+    incidence of the script against the right solution on the same mesh, and
+    the force coefficient [-] with the largest magnitude over the incidences
+    :data:`FORCE_TABLE_ALPHAS_DEG`.
+    """
+    rows = []
+    middle = FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)
+    for name, (x, diameter) in WRONG_HULLS.items():
+        body = SlenderBody(name="Hull", x=x, width=diameter, height=diameter)
+        _, right = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC)
+        for half in ("front", "rear"):
+            for factor in WRONG_HULL_FACTORS:
+                _, wrong = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC, _wrong_sources(factor, front=half == "front"))
+                rows.append({
+                    "body": name, "turn_deg": _largest_turn(body), "half": half, "factor": factor,
+                    "error": float(wrong[middle].Cm) / float(right[middle].Cm) - 1.0,
+                    "force": max((float(result.CD_pressure) for result in wrong), key=abs),
+                })
     return rows
 
 
@@ -719,6 +808,24 @@ def count_force_levels(corners: list[dict]) -> dict[str, int]:
         counts[name] = len(group)
         for key, level in levels.items():
             counts[f"{name}_above_{key}"] = sum(abs(row["force"]) > level for row in group)
+    return counts
+
+
+def count_corner_ratings(corners: list[dict]) -> dict[str, dict[str, int]]:
+    """Return how often the rating of a body with corners misses the error of its moment.
+
+    ``ordinary`` and ``steep`` are the rows of :func:`measure_corner_table`
+    with a largest turn below and from :data:`STEEP_CORNER_DEG`. Each has the
+    number of ``meshes``, the number with a moment error from the lower
+    limit of the rating LOW (``wrong``), and how many of these have the
+    rating MODERATE or HIGH (``missed``).
+    """
+    counts = {}
+    for name, steep in (("ordinary", False), ("steep", True)):
+        group = [row for row in corners if (row["turn_deg"] >= STEEP_CORNER_DEG) == steep]
+        wrong = [row for row in group if abs(row["error"]) >= ERROR_BAND_MODERATE]
+        counts[name] = {"meshes": len(group), "wrong": len(wrong),
+                        "missed": sum(row["rating"] in ("MODERATE", "HIGH") for row in wrong)}
     return counts
 
 
@@ -807,17 +914,30 @@ def _run_force_table() -> int:
     print(f"Round bodies with corners: the same force, and the Munk moment error at {ALPHA_DEG:g} deg against the "
           "boundary solution of validation/open_end.py:")
     print()
-    print("| body | largest turn [deg] | counts | panels | moment error [%] | force coefficient [-] |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: |")
+    print("| body | largest turn [deg] | counts | panels | moment error [%] | force coefficient [-] | rating |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
     for row in corners:
         print(f"| {row['body']} | {row['turn_deg']:.1f} | {row['n_rings']} x {row['n_circ']} | {row['panels']} | "
-              f"{100.0 * row['error']:+.2f} | {row['force']:+.4f} |")
+              f"{100.0 * row['error']:+.2f} | {row['force']:+.4f} | {row['rating']} |")
     counts = count_force_levels(corners)
     print()
     print(f"Meshes with a moment error below {100.0 * ERROR_BAND_MODERATE:g} %: {counts['right']}, of them "
           f"{counts['right_above_note']} above the note level and {counts['right_above_level']} above the level of a "
           f"linear body. Meshes with a larger error: {counts['wrong']}, of them {counts['wrong_above_note']} above the "
           f"note level and {counts['wrong_above_level']} above the level of a linear body.")
+    for name, group in count_corner_ratings(corners).items():
+        side = "below" if name == "ordinary" else "from"
+        print(f"Largest corner {side} {STEEP_CORNER_DEG:g} deg: {group['meshes']} meshes, {group['wrong']} with the larger "
+              f"error, of them {group['missed']} with the rating MODERATE or HIGH.")
+
+    print()
+    print(f"Hulls with wrong sources on one half, body mesh {BODY_N_RINGS} x {BODY_N_CIRC}:")
+    print()
+    print("| hull | largest turn [deg] | half | factor of the sources [-] | moment error [%] | force coefficient [-] |")
+    print("| --- | ---: | --- | ---: | ---: | ---: |")
+    for row in measure_wrong_hulls():
+        print(f"| {row['body']} | {row['turn_deg']:.1f} | {row['half']} | {row['factor']:g} | "
+              f"{100.0 * row['error']:+.1f} | {row['force']:+.4f} |")
 
     ground = measure_smooth_ground()
     print()
@@ -832,6 +952,20 @@ def _run_force_table() -> int:
                                                                  row["gap_over_d"]) == (fineness, n_rings, n_circ, gap))
                      for gap in SMOOTH_GROUND_GAPS]
             print(f"| {fineness:g} | {n_rings} x {n_circ} | " + " | ".join(f"{cell:.5f}" for cell in cells) + " |")
+
+    print()
+    print("Spheroids in very small gaps to the ground or to a second spheroid, a correct solution: the largest force "
+          "coefficient:")
+    print()
+    print("| gap to | fineness | counts | " + " | ".join(f"gap {gap:g} D" for gap in SMALL_GAPS) + " |")
+    print("| --- | ---: | ---: |" + " ---: |" * len(SMALL_GAPS))
+    cells: dict[tuple, dict[float, float]] = {}
+    for row in measure_small_gaps():
+        forces = cells.setdefault((row["to"], row["fineness"], row["n_rings"], row["n_circ"]), {})
+        forces[row["gap_over_d"]] = max(forces.get(row["gap_over_d"], 0.0), abs(row["force"]))
+    for (to, fineness, n_rings, n_circ), forces in cells.items():
+        print(f"| {to} | {fineness:g} | {n_rings} x {n_circ} | "
+              + " | ".join(f"{forces[gap]:.5f}" for gap in SMALL_GAPS) + " |")
 
     print()
     print(f"Spheroids with {100.0 * WRONG_SOURCE_PART:g} % of the sources missing on the rear half: the force "

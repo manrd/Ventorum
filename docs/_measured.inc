@@ -94,7 +94,16 @@ The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_r
 <!-- body-force-levels:start -->
 Linear bodies: 211 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 133 meshes. Of these, 31 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 78 meshes. Of these, 61 are above the note level, and 77 are below the level of the penalty.
 
-Spheroids: near the ground, the largest force of a correct solution was 0.0096. The table gives the force of a wrong solution, when wrong sources on one half of the body change the Munk moment by 5 %:
+The ratings of the same meshes against the error of the moment. A rating of MODERATE or HIGH says that the error is below 5 %, so it is too high for the meshes of the last column:
+
+| Largest corner | Meshes | Error of 5 % or more | Of these, rated MODERATE or HIGH |
+| --- | ---: | ---: | ---: |
+| below 45 deg | 141 | 24 | 4 |
+| 45 deg or more | 70 | 54 | 33 |
+
+Wrong solutions of ordinary hulls: wrong sources on one half of 3 hulls with corners of up to 14 to 20 deg (24 solutions). The error of the Munk moment was 10 to 110 %, and the largest force was 0.28. 16 solutions are above the note level and 0 above the level of the penalty.
+
+Spheroids: near the ground, the largest force of a correct solution was 0.0096. In gaps of 0.01 and 0.03 diameters to the ground or to a second spheroid it was 0.0044 on the default mesh and 0.0373 on meshes of 16 x 16 and coarser. The table gives the force of a wrong solution, when wrong sources on one half of the body change the Munk moment by 5 %:
 
 | Fineness | Force at 4 deg | Force at 8 deg |
 | ---: | ---: | ---: |

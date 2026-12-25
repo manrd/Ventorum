@@ -545,6 +545,17 @@ def test_force_level_script_derives_the_levels_from_the_rows():
         "right": 2, "right_above_note": 2, "right_above_level": 0, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
 
 
+def test_corner_table_counts_the_ratings_that_miss_the_moment_error():
+    """A rating of MODERATE or HIGH misses a moment error of 5 % or more. A corner of exactly the limit is steep."""
+    from validation import panel3d_body_mesh as script
+
+    rows = [{"turn_deg": turn, "error": error, "rating": rating} for turn, error, rating in [
+        (20.0, 0.03, "MODERATE"), (44.9, -0.06, "MODERATE"), (44.9, 0.06, "LOW"), (45.0, 0.05, "HIGH"),
+        (59.0, -0.09, "MODERATE"), (59.0, 0.2, "UNRELIABLE"), (59.0, 0.0499, "HIGH")]]
+    assert script.count_corner_ratings(rows) == {
+        "ordinary": {"meshes": 3, "wrong": 2, "missed": 1}, "steep": {"meshes": 4, "wrong": 3, "missed": 2}}
+
+
 @pytest.mark.slow
 def test_body_force_levels_match_the_measurement():
     """The levels of the pressure force check follow from the measured forces of right and of wrong solutions."""
@@ -565,6 +576,20 @@ def test_body_force_levels_match_the_measurement():
     assert counts["right"] > 100 and counts["wrong"] > 50
     assert counts["right_above_level"] == 0 < counts["wrong_above_level"]
     assert counts["wrong_above_note"] > counts["right_above_note"]
+    # The limits that the manual names: a wrong solution of an ordinary hull stays below the level, and a correct
+    # solution of a spheroid in a very small gap is above its level on a coarse mesh only.
+    hulls = script.measure_wrong_hulls()
+    assert min(abs(row["error"]) for row in hulls) > 0.05 and max(row["turn_deg"] for row in hulls) < 25.0
+    assert max(abs(row["force"]) for row in hulls) < levels["linear"]
+    small = script.measure_small_gaps()
+    for to in ("ground", "body"):
+        forces = {default: max(abs(row["force"]) for row in small if row["to"] == to and (row["n_circ"] == 32) == default)
+                  for default in (True, False)}
+        assert forces[True] < levels["spheroid"] < forces[False]
+    # The known gap: most meshes with a steep corner and a wrong moment have a rating of MODERATE or HIGH.
+    ratings = script.count_corner_ratings(corners)
+    assert ratings["ordinary"]["missed"] < 0.25 * ratings["ordinary"]["wrong"]
+    assert ratings["steep"]["missed"] > 0.5 * ratings["steep"]["wrong"]
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -1460,7 +1485,7 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
     assert trust.rating in ("LOW", "UNRELIABLE")
     body_checks = _force_messages(trust.warnings)
     assert len(body_checks) == 1
-    assert "closed body without a wake has no pressure force in steady potential flow" in body_checks[0]
+    assert "closed body without a wake has no such force in steady potential flow" in body_checks[0]
     assert "d'Alembert" in body_checks[0]
     assert "blunt base or a sharp edge gives a spurious force" in body_checks[0]
     assert "mesh error is probably" not in body_checks[0]
@@ -1513,10 +1538,13 @@ def test_body_pressure_force_check_has_one_level_for_each_profile():
         penalty, messages, _ = _force_check(sign * 1.01 * linear)
         assert penalty == pytest.approx(0.40) and len(messages) == 1
         assert messages[0].startswith("Body pressure force check")
+        assert "error below 5 % had a smaller force" in messages[0]
         assert _force_check(sign * 0.99 * smooth, ["spheroid"]) == (0.0, [], [])
         penalty, messages, advice = _force_check(sign * 1.01 * smooth, ["spheroid"])
         assert penalty == pytest.approx(0.40) and len(messages) == 1
         assert messages[0].startswith("Body pressure force check") and "wrong solution" in messages[0]
+        # A correct solution can have this force too, and the text says when.
+        assert "only on a coarse body mesh very close to the ground or to another body" in messages[0]
         assert "panel_backend" in " ".join(advice)
     # With several bodies the force can come from the corners of one of them.
     assert _force_check(0.99 * note, ["spheroid", "linear"])[0] == 0.0
@@ -1537,6 +1565,8 @@ def test_body_pressure_force_check_uses_q_times_the_largest_section_area():
                 assert _force_check(force, [profile], s_ref) == first
             for text in first[1]:
                 assert "q times the largest body section area" in text and "--force-table" in text
+                # Above a plane that is not parallel to the stream the number is not the drag.
+                assert "(above a ground plane that is not parallel to the stream, of the pressure force along the plane)" in text
 
 
 @pytest.mark.parametrize("part", ["rear", "front"])

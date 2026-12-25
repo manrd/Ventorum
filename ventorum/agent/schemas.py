@@ -1503,9 +1503,9 @@ PANEL_SETTINGS_PROPS: dict[str, dict[str, Any]] = {
         "description": "True (default) to cache factorized systems and meshes.",
     },
     "panel_body_n_rings": _int("Axial panel intervals of the mesh of each body [-]. Default 32. One body mesh has at "
-                               "most 2000 panels.", minimum=4, maximum=200),
+                               "most 2000 panels. Not used without bodies.", minimum=4, maximum=200),
     "panel_body_n_circ": _int("Panels around each body [-]. Default 32. Give an even number, and a multiple of 4 for a "
-                              "wing on a body.", minimum=16, maximum=200),
+                              "wing on a body. Not used without bodies.", minimum=16, maximum=200),
 }
 
 PANEL_SETTINGS_SCHEMA: dict[str, Any] = {

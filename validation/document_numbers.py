@@ -637,12 +637,25 @@ def _body_trust_rules() -> str:
 def _body_force_levels() -> str:
     """Return what the pressure force check of a body alone sees and misses, from the measured forces [-]."""
     from validation import panel3d_body_mesh as measurement
+    from ventorum.core import trust
 
     corners = measurement.measure_corner_table()
     counts = measurement.count_force_levels(corners)
     turns = [row["turn_deg"] for row in corners]
     limit = f"{100.0 * measurement.ERROR_BAND_MODERATE:g} %"
+    steep = f"{measurement.STEEP_CORNER_DEG:g} deg"
+    ratings = [f"| {label} | {group['meshes']} | {group['wrong']} | {group['missed']} |" for label, group in zip(
+        (f"below {steep}", f"{steep} or more"), measurement.count_corner_ratings(corners).values())]
+    hulls = measurement.measure_wrong_hulls()
+    hull_errors = [100.0 * abs(row["error"]) for row in hulls]
+    hull_forces = [abs(row["force"]) for row in hulls]
+    hull_turns = [row["turn_deg"] for row in hulls]
     ground = max(abs(row["force"]) for row in measurement.measure_smooth_ground())
+    small = measurement.measure_small_gaps()
+    default = (measurement.BODY_N_RINGS, measurement.BODY_N_CIRC)
+    fine, coarse = (max(abs(row["force"]) for row in small if ((row["n_rings"], row["n_circ"]) == default) == same)
+                    for same in (True, False))
+    coarse_counts = max((row["n_rings"], row["n_circ"]) for row in small if (row["n_rings"], row["n_circ"]) != default)
     wrong = measurement.measure_wrong_sources()
     alphas = list(dict.fromkeys(row["alpha_deg"] for row in wrong))
     lines = ["| Fineness | " + " | ".join(f"Force at {alpha:g} deg" for alpha in alphas) + " |",
@@ -657,8 +670,21 @@ def _body_force_levels() -> str:
         f"of the penalty. The error is {limit} or more on {counts['wrong']} meshes. Of these, "
         f"{counts['wrong_above_note']} are above the note level, and {counts['wrong'] - counts['wrong_above_level']} are "
         "below the level of the penalty.\n\n"
-        f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. The table gives the force "
-        f"of a wrong solution, when wrong sources on one half of the body change the Munk moment by {limit}:\n\n"
+        "The ratings of the same meshes against the error of the moment. A rating of MODERATE or HIGH says that the error is "
+        f"below {limit}, so it is too high for the meshes of the last column:\n\n"
+        f"| Largest corner | Meshes | Error of {limit} or more | Of these, rated MODERATE or HIGH |\n"
+        "| --- | ---: | ---: | ---: |\n" + "\n".join(ratings) + "\n\n"
+        f"Wrong solutions of ordinary hulls: wrong sources on one half of {len({row['body'] for row in hulls})} hulls with "
+        f"corners of up to {min(hull_turns):.0f} to {max(hull_turns):.0f} deg ({len(hulls)} solutions). The error of the Munk "
+        f"moment was {min(hull_errors):.0f} to {max(hull_errors):.0f} %, and the largest force was {max(hull_forces):.2f}. "
+        f"{sum(force > trust._PANEL3D_BODY_FORCE_NOTE_LEVEL for force in hull_forces)} solutions are above the note level and "
+        f"{sum(force > trust._PANEL3D_BODY_FORCE_LEVELS['linear'] for force in hull_forces)} above the level of the "
+        "penalty.\n\n"
+        f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. In gaps of "
+        f"{' and '.join(f'{gap:g}' for gap in measurement.SMALL_GAPS)} diameters to the ground or to a second spheroid it was "
+        f"{fine:.4f} on the default mesh and {coarse:.4f} on meshes of {coarse_counts[0]} x {coarse_counts[1]} and coarser. "
+        f"The table gives the force of a wrong solution, when wrong sources on one half of the body change the Munk moment "
+        f"by {limit}:\n\n"
         + "\n".join(lines)
     )
 

@@ -307,16 +307,23 @@ _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25
 #: the forces and checks the levels:
 #:
 #: * A spheroid mesh is the same at the nose and at the tail, so a correct
-#:   solution has no force. Near the ground it has a small one. The level is
-#:   the largest measured one, rounded up to 0.01. It is below the force of a
-#:   solution with an error of 5 % in the Munk moment from wrong sources on
-#:   one half of the body (up to a fineness of 8 at 4 deg). An error that is
-#:   the same at the nose and at the tail gives no force: the check cannot see it.
+#:   solution has no force in free air. Near the ground it has a small one. The
+#:   level is the largest one measured at gaps of 0.05 and 0.3 diameters, rounded
+#:   up to 0.01. In a smaller gap to the ground or to a second body, a correct
+#:   solution on a coarse mesh can have a larger force. The level is below the
+#:   force of a solution with an error of 5 % in the Munk moment from wrong
+#:   sources on one half of the body (up to a fineness of 8 at 4 deg). An error
+#:   that is the same at the nose and at the tail gives no force: the check
+#:   cannot see it.
 #: * A linear body (straight lines between stations) has corners at its
 #:   stations. The exact pressure is singular there, so a correct solution
 #:   has a corner force. It changes sign with the mesh and grows with the turn
 #:   at the corner. The level is the largest force of a mesh with a Munk moment
-#:   error below 5 %, rounded up to 0.1.
+#:   error below 5 %, rounded up to 0.1. So the penalty sees gross errors only,
+#:   and it does not act on ordinary hulls: the wrong solutions of three hulls in
+#:   the script are all below the level. The graded body mesh rule does not see
+#:   the angle of a corner. It rates many meshes with a corner of 45 deg or more
+#:   too high (the script counts them).
 #:
 #: Several bodies get the level of a linear body when one of them is linear. With
 #: body rates the pressure force is physical (the momentum of the fluid turns
@@ -2373,6 +2380,8 @@ def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> t
     ----------
     force : float
         Magnitude of the pressure drag on q times the largest section area [-].
+        Above a ground plane that is not parallel to the stream it is the
+        pressure force along the plane.
     entries : sequence of mapping
         Entries ``body_meshes`` of the mesh statistics. The key ``profile``
         selects the level (``_PANEL3D_BODY_FORCE_LEVELS``). An entry without
@@ -2388,13 +2397,15 @@ def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> t
     limit = _PANEL3D_BODY_FORCE_LEVELS["spheroid" if smooth else "linear"]
     if force <= (limit if smooth else _PANEL3D_BODY_FORCE_NOTE_LEVEL):
         return 0, [], []
-    size = f"the magnitude of the near-field pressure drag is {force:.4f} times q times the largest body section area"
+    size = ("the magnitude of the near-field pressure drag (above a ground plane that is not parallel to the stream, of the "
+            f"pressure force along the plane) is {force:.4f} times q times the largest body section area")
     source = "(validation/panel3d_body_mesh.py --force-table)"
-    law = "A closed body without a wake has no pressure force in steady potential flow (d'Alembert's paradox)"
+    law = "A closed body without a wake has no such force in steady potential flow (d'Alembert's paradox)"
     if smooth:
         return 2, [
             f"Body pressure force check: {size}, above the level {limit:g} of a spheroid {source}. {law}. A correct "
-            "solution of a spheroid has no such force, so this is probably a wrong solution."
+            "solution of a spheroid has a force above this level only on a coarse body mesh very close to the ground or to "
+            "another body. In each other case this is probably a wrong solution."
         ], ["Solve the body again with another body mesh (panel_body_n_rings, panel_body_n_circ) and with another "
             "kernel backend (panel_backend), and compare."]
     law += "; a blunt base or a sharp edge gives a spurious force"
@@ -2403,7 +2414,8 @@ def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> t
     if force > limit:
         return 2, [
             f"Body pressure force check: {size}, above the level {limit:g} of a body with straight lines between its "
-            f"stations {source}. {law}. Each measured mesh with such a force had a Munk moment error of 5 % or more."
+            f"stations {source}. {law}. Each mesh of this script with a Munk moment error below 5 % had a smaller force, so "
+            "this is probably a wrong solution or a body mesh that is too coarse."
         ], advice
     return 0, [
         f"Body pressure force note: {size}, above {_PANEL3D_BODY_FORCE_NOTE_LEVEL:g} {source}. {law}. The corners at the "

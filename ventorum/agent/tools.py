@@ -890,8 +890,11 @@ def _fit_body_counts(ac: Aircraft) -> tuple[int, int, str] | None:
     The 3D panel solver refuses a body mesh above
     :data:`ventorum.core.trust.PANEL3D_BODY_PANEL_CAP` panels. A slender body
     or a body with many stations is above it at the default counts. The
-    counts are those of the refusal message of the solver. One pair of counts
-    applies to all bodies, so it fits the body that needs the smallest mesh.
+    counts come from the same function as those of the refusal message of the
+    solver. For one body on a half mesh they are equal. On a full mesh the
+    message can give an odd count around the body, and this function gives an
+    even one. One pair of counts applies to all bodies, so it fits the body
+    that needs the smallest mesh.
 
     Parameters
     ----------
@@ -1137,7 +1140,7 @@ def panel_analysis(
     settings : dict or None
         Panel solver settings (n_chord, n_panels, spacing, panel_kutta, panel_backend, panel_ground_solver, panel_cache,
         panel_body_n_rings, panel_body_n_circ). Without the two body counts a body whose default mesh is above the
-        panel cap gets smaller counts, and a note gives them.
+        panel cap gets smaller counts, and a note gives them. An aircraft without bodies does not use the two counts.
     detail_level : 'summary', 'standard' or 'full'
         Detail level of the output.
     axes : 'body', 'stability', 'wind' or 'all'

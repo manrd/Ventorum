@@ -639,8 +639,11 @@ depends on the profile of the body.
 * Spheroid. The mesh is the same at the nose and at the tail, so a correct
   solution has no force in free air (to round-off). Near the ground or near a
   second body the flow is not the same at the two ends, and a correct solution
-  has a small force. The level is the largest force measured near the ground,
-  rounded up. A larger force shows a wrong solution.
+  has a small force. The level is the largest force measured at gaps to the
+  ground of 0.05 and 0.3 diameters, rounded up. A larger force is probably
+  from a wrong solution. There is one exception: in a smaller gap to the
+  ground or to a second body, a correct solution on a coarse mesh can also
+  have a larger force.
 * Linear body (straight lines between the stations). The body has a corner at
   each station where the slope changes. At a convex corner with the turn
   $\delta$ [rad] the exact speed grows like $d^{-\delta/(\pi+\delta)}$ with the
@@ -662,19 +665,31 @@ reference, the boundary solution of `validation/open_end.py`:
 :end-before: <!-- body-force-levels:end -->
 :::
 
-The check has two limits. An error that is the same at the nose and at the tail
-of a symmetric body changes the moment without a force, so the check cannot see
-it. For example, a wrong scale of all sources gives such an error. And on a
-linear body the penalty sees gross errors only: most meshes with a large moment
-error are below its level. The graded body mesh rule (`body_resolution`) rates
-the mesh of these bodies.
+The check has these limits:
+
+* An error that is the same at the nose and at the tail of a symmetric body
+  changes the moment without a force, so the check cannot see it. For example,
+  a wrong scale of all sources gives such an error.
+* On a linear body the penalty sees gross errors only. It does not act on
+  ordinary hulls: the wrong solutions of the three hulls above are all below its
+  level.
+* On a linear body no rule sees each mesh with a large moment error. Most of
+  these meshes are below the level of the penalty. The graded body mesh rule
+  (`body_resolution`) reads the volume of the mesh and not the angle of a
+  corner. It rates many meshes of bodies with a corner of 45 deg or more too
+  high, as the table above shows. This is a known gap. Compare the moment of
+  such a body with that of a finer body mesh, also when the rating is MODERATE
+  or HIGH.
 
 The check does not act with body rates. In a steady turn the momentum of the
 fluid about the body turns too, and its change is a real force on the body
 (Lamb 1932, chapter VI). With the angular velocity $q$ [rad/s], the drag of a
 closed body of revolution is $\rho V q\,(k_2-k_1)\,\mathcal V\sin\alpha\cos\alpha$
 [N], with the volume $\mathcal V$ [m$^3$] and the factors of
-[Slender bodies](bodies.md). A ground plane that is not parallel to the stream
+[Slender bodies](bodies.md). The speed $V$ [m/s], the incidence $\alpha$ and the
+direction of the drag are those of the flow at the centre of the body. The body
+turns about the moment reference point. When this point is the centre of the
+body, they are those of the free stream. A ground plane that is not parallel to the stream
 is another case with a real force. The force is normal to the plane, so it has
 a part along the stream. The check then reads the part of the force along the
 plane, which is zero in the exact flow. `tests/test_panel3d_bodies.py` checks
