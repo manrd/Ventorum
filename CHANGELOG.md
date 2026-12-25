@@ -1319,7 +1319,8 @@ a minor version can change a public interface.
   follows. It gives such strips the chordwise speed of the free stream. A note
   and `details["onset_speed_strips"]` give the strips. The last solve can also
   move one strip that stops the iteration at the maximum of its lift curve, so
-  more cases converge past the maximum lift on all wings. Each state that
+  more cases converge past the maximum lift on all wings. A second note marks
+  such a state: the solution may not be unique. Each state that
   converged before keeps its result to the last bit. The sweeps, the batches, the
   low-memory path, the GPU solves (the CPU solves such cases again), ground
   effect and the gradients have the same rule. The lifting-line page gives the

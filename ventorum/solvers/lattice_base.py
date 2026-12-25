@@ -208,6 +208,24 @@ def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
             "The load of these strips is less accurate.")
 
 
+#: Start of the note of :func:`_last_solve_note`.
+_LAST_SOLVE_PREFIX = "Solve of the nonlinear lifting line"
+
+
+def _last_solve_note(strip_steps: int) -> str:
+    """Return the note about a state of the last solve that the strip rule does not explain.
+
+    The note is for a state with strip steps (*strip_steps* > 0, from
+    ``SolveInfo.strip_steps``) and for a state without marked strips. Such a
+    state without a strip step comes from the solution of the case before it
+    in a sweep. The usual solves did not find these states. See
+    :func:`ventorum.solvers.core.solve_llt_nonlinear`.
+    """
+    how = ("The last solve moved single strips." if strip_steps
+           else "The last solve found this state from the solution of the case before.")
+    return f"{_LAST_SOLVE_PREFIX}: the usual solves did not converge. {how} The solution may not be unique."
+
+
 def _result_start(result: SolverResult) -> np.ndarray | None:
     """Return the start of the next case of a sweep from *result*, or None (see ``ventorum.solvers.core._next_start``)."""
     info = SolveInfo(converged=result.converged, onset_speed_strips=result.details.get("onset_speed_strips"))
@@ -1204,8 +1222,12 @@ class LatticeSolver(BaseSolver):
         if ground is not None and cst["polar_heights"] is not None:
             notes.append(_ground_polar_note(self.name, cst["polar_heights"]))
         onset_strips = getattr(info, "onset_speed_strips", None)
-        if onset_strips is not None and len(onset_strips):
-            notes.append(_onset_speed_note(lattice, onset_strips))
+        if onset_strips is not None:
+            if len(onset_strips):
+                notes.append(_onset_speed_note(lattice, onset_strips))
+            strip_steps = getattr(info, "strip_steps", 0)
+            if strip_steps or not len(onset_strips):
+                notes.append(_last_solve_note(strip_steps))
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
@@ -1311,7 +1333,8 @@ class LatticeSolver(BaseSolver):
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
-                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX, _ONSET_SPEED_PREFIX))):
+                    or msg in quiet
+                    or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX, _ONSET_SPEED_PREFIX, _LAST_SOLVE_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.

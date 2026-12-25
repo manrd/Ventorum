@@ -112,6 +112,9 @@ class SolveInfo:
     # solve, and all strips have the full section relation. None: the solution
     # is not from the last solve.
     onset_speed_strips: np.ndarray | None = None
+    # Number of strip steps that the solve took (_own_circulation). Only the
+    # last solve of the nonlinear lifting line has strip steps.
+    strip_steps: int = 0
 
 
 def _next_start(info: SolveInfo, gamma: np.ndarray) -> np.ndarray | None:
@@ -1633,7 +1636,8 @@ def solve_llt_nonlinear(
         g[i] = x
         return g
 
-    strip_steps = 0 if _onset_strips is None else _STRIP_STEPS
+    strip_budget = 0 if _onset_strips is None else _STRIP_STEPS
+    strip_steps = 0  # the steps that were taken
 
     if isinstance(Vt, _LLTInfluenceBlocks):
         influence = Vt
@@ -1794,12 +1798,12 @@ def solve_llt_nonlinear(
                     g = vec
                     R, W, flow, cl, dcl = out
                     accepted = True
-            if not accepted and strip_steps > 0:
-                strip_steps -= 1
+            if not accepted and strip_steps < strip_budget:
                 vec = strip_step(g, R, flow, influence.own_velocity)
                 if vec is not None:
                     g = vec
                     R, W, flow, cl, dcl = complete_state(evaluate_blocks([g])[0][0], g)
+                    strip_steps += 1
                     accepted = True
             if not accepted:
                 # No step lowers the residual. The state did not change, so a new
@@ -1816,7 +1820,8 @@ def solve_llt_nonlinear(
         if umap.symmetric:
             left = np.flatnonzero(~lattice.strip_is_right)
             alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
-        info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
+        info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric,
+                         strip_steps=strip_steps)
         if _onset_strips is not None:
             info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
         if separate_force:
@@ -1886,12 +1891,12 @@ def solve_llt_nonlinear(
                     R, W, flow, cl, dcl = out
                     accepted = True
                     break
-        if not accepted and strip_steps > 0:
-            strip_steps -= 1
+        if not accepted and strip_steps < strip_budget:
             g_strip = strip_step(g, R, flow, lambda i: Vt[i, i])
             if g_strip is not None:
                 g = g_strip
                 R, W, flow, cl, dcl = evaluate(g)
+                strip_steps += 1
                 accepted = True
         if not accepted:
             # No step lowers the residual. The state did not change, so a new
@@ -1908,7 +1913,8 @@ def solve_llt_nonlinear(
     if umap.symmetric:
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
-    info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
+    info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric,
+                     strip_steps=strip_steps)
     if _onset_strips is not None:
         info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
     if separate_force:

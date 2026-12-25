@@ -17,6 +17,8 @@ from ventorum.solvers.linear import LLTSettings
 
 V = 30.0
 CAMBERED = vt.LinearAirfoil(alpha_L0=math.radians(-3.0))
+SOLVE_NOTE = "Solve of the nonlinear lifting line:"
+STEP_NOTE = "The last solve moved single strips. The solution may not be unique."
 
 
 def _stall_polar():
@@ -25,6 +27,13 @@ def _stall_polar():
     weight = 1.0 / (1.0 + np.exp((np.abs(np.degrees(alpha)) - 14.0) / 0.8))
     lift = weight * 2.0 * math.pi * np.sin(alpha) * np.cos(alpha) + (1.0 - weight) * np.sin(2.0 * alpha)
     return vt.TabulatedAirfoil(name="stall", alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha)
+
+
+def _noisy_polar():
+    """Return a linear section table with noise on the lift coefficient, in steps of 1 deg."""
+    alpha = np.radians(np.arange(-20.0, 20.5, 1.0))
+    lift = 2.0 * math.pi * alpha + 0.1 * np.random.default_rng(0).standard_normal(alpha.size)
+    return vt.TabulatedAirfoil(name="noisy", alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha)
 
 
 def _wing(y, chord, x_le, airfoil, name="Wing"):
@@ -274,6 +283,7 @@ def test_a_strip_at_its_maximum_lift_does_not_stop_the_solve():
     # All strips have the full relation, so the result has an empty record and no note.
     assert result.details["onset_speed_strips"].size == 0
     assert not any("Section relation" in note for note in result.details["notes"])
+    assert any(note.endswith(STEP_NOTE) for note in result.details["notes"])
     # The strip is past its maximum lift, and the rating says so.
     assert np.max(result.spanwise[0].alpha_eff) > math.radians(14.0)
     assert result.totals.trust.rating in ("LOW", "UNRELIABLE")
@@ -351,9 +361,32 @@ def test_the_result_names_the_strips():
     share = 100.0 * np.sum(lattice.area[[0, 39]]) / np.sum(lattice.area)
     assert "2 of 40 strips" in note and f"({share:.2g} % of the area)" in note
     assert note in result.totals.trust.warnings
+    # No strip step: the strips with the onset speed explain the state.
+    assert not any(note.startswith(SOLVE_NOTE) for note in result.details["notes"])
     first = _solve(_ellipse(4.0), 4.0)
     assert first.converged and "onset_speed_strips" not in first.details
     assert not any(note.startswith("Section relation") for note in first.details["notes"])
+
+
+def test_a_state_of_the_strip_steps_has_a_note():
+    """A noisy table stops the usual solves. A state that a strip step finds has a note, also without a mark."""
+    wing = _wing([0.0, 1.0], [1.0 / 3.0, 1.0 / 3.0], [0.0, 0.0], _noisy_polar())
+    with warnings.catch_warnings(record=True) as issued:
+        warnings.simplefilter("always")
+        result = _solve(wing, 3.0, n_panels=12)
+    assert result.converged and result.details["onset_speed_strips"].size == 0
+    note, = (note for note in result.details["notes"] if note.startswith(SOLVE_NOTE))
+    assert note.endswith(STEP_NOTE) and note in result.totals.trust.warnings
+    assert not any(SOLVE_NOTE in str(item.message) for item in issued)
+
+
+def test_a_state_with_marks_and_strip_steps_has_both_notes():
+    """A tip strip past its maximum lift needs a strip step also with the onset speed."""
+    result = _solve(SHAPES["round 4"](_stall_polar()), 12.0)
+    assert result.converged and result.details["onset_speed_strips"].size
+    notes = result.details["notes"]
+    assert any(note.startswith("Section relation") for note in notes)
+    assert any(note.startswith(SOLVE_NOTE) and note.endswith(STEP_NOTE) for note in notes)
 
 
 # ----------------------------------------------------------------------------------------------- sweeps and batches
@@ -367,6 +400,15 @@ def _batch(wing, alphas, n_panels=20, continuation=True, h=None):
     lattice = solver.build(aircraft, settings, _condition(alphas[0], h=h), None, ref_point)
     return solver.solve_batch(lattice, [_condition(a, h=h) for a in alphas], settings, aircraft.S_ref, aircraft.b_ref,
                               aircraft.c_ref, ref_point=ref_point, continuation=continuation)
+
+
+def test_a_state_from_the_case_before_has_a_note():
+    """Without a mark and a strip step, a sweep can reach a state only from the case before. It has a note."""
+    wing = _wing([0.0, 1.0], [1.0 / 3.0, 1.0 / 3.0], [0.0, 0.0], _noisy_polar())
+    first, second = _batch(wing, [3.0, 3.25], n_panels=12)
+    assert first.converged and second.converged and second.details["onset_speed_strips"].size == 0
+    note, = (note for note in second.details["notes"] if note.startswith(SOLVE_NOTE))
+    assert note.endswith("found this state from the solution of the case before. The solution may not be unique.")
 
 
 def test_a_sweep_keeps_the_path_of_the_other_cases():
