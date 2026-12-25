@@ -107,6 +107,16 @@ def test_body_in_ground_effect_matches_the_python_api():
     assert out["body_wash"] == "Body wash on Tail."
 
 
+@pytest.mark.parametrize("height", [0.02, 0.2])
+def test_body_that_crosses_the_ground_gives_an_error(height):
+    # The centre line of the hull is below the ground, or only its skin.
+    ac = dict(_AC, bodies=[dict(_BODY, position_m=[0., 0., -0.1])])
+    condition = {"alpha_deg": 0., "h_m": height}
+    out = call_tool("wing_analysis", json.dumps(dict(_ARGS, aircraft=ac, flight_condition=condition)))
+    assert out["status"] == "error", out
+    assert "touches or crosses the ground" in json.dumps(out)
+
+
 def test_body_work_budget(monkeypatch):
     estimates = []
     original = tools._check_call_work

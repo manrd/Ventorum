@@ -1301,6 +1301,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A slender body whose centre line is on or below the ground filled the host
+  memory without an end when the device was "auto" (the default) or "gpu", and
+  also in the agent tools. The work estimate divided the centre line into ever
+  smaller parts. The solve now gives the error of a ground strike, as on the CPU.
 - Two rules lower the trust rating by one band: two converged solutions, and
   reverse flow at a trailing edge with the pressure Kutta condition. Their
   step now keeps the order of the scores. Before, each LOW score became 0,

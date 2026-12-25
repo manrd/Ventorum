@@ -109,6 +109,10 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, gr
             plane = ground_plane_from_condition(lattice, condition, ref_point)
         if plane is not None:
             planes.append(plane)
+    from ventorum.bodies.geometry import _body_gap
+
+    # The solve refuses a case with a body that touches the ground, so it adds no work.
+    planes = [plane for plane in planes if all(_body_gap(body, plane) > 0 for body in model.bodies)]
     if not planes:
         return 0
     from ventorum.aero.loads import leg_segments

@@ -174,6 +174,32 @@ def test_body_strike_when_wing_is_clear():
         check_body_clearance(body, vt.GroundPlane([0, 0, 1], -0.45))
 
 
+@pytest.mark.parametrize("height", [-0.3, 0.0, 0.1])
+def test_body_that_crosses_the_ground_gives_no_endless_bisection(height):
+    # The centre line is below the plane, on it, and above it with the skin below it.
+    from ventorum.bodies.lattice import _quadrature, bind_bodies
+    from ventorum.gpu.pipeline import body_work_estimate
+
+    body = _float()
+    centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+    plane = vt.GroundPlane([0, 0, 1], float(np.min(body.centers()[:, 2])) - height)
+    if height <= 0:
+        with pytest.raises(GroundStrikeError, match="Float"):
+            _quadrature(body, None, centres, plane)
+    with pytest.raises(GroundStrikeError, match="Float"):
+        check_body_clearance(body, plane)
+    # The work estimate counts only the cases that the solver accepts.
+    ac = vt.Aircraft(bodies=[body])
+    lattice = vt.build_lattice(ac, vt.SolverSettings(n_panels=6))
+    bind_bodies(lattice, ac)
+    clear = vt.GroundPlane([0, 0, 1], plane.offset - 2.0)
+    conditions = [vt.FlightCondition()] * 2
+    work = body_work_estimate(lattice, conditions[:1], "vlm", grounds=[clear])
+    assert work > 0
+    assert body_work_estimate(lattice, conditions[:1], "vlm", grounds=[plane]) == 0
+    assert body_work_estimate(lattice, conditions, "vlm", grounds=[clear, plane]) == work
+
+
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
 def test_legacy_aircraft_and_empty_list_are_identical(solver):
     text = vt.aircraft_to_json(vt.Aircraft())
