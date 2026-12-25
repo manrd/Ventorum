@@ -81,7 +81,10 @@ the section plane of the strip: a point at the height ``h`` has the
 distance ``h / cos(Gamma_g)`` from that line, with ``Gamma_g`` the angle of
 the span axis from the ground plane (the 3D panel coupling uses the same
 line). The polar is read at the same section-plane height
-``h / (c cos(Gamma_g))`` in every coupling. A free-air polar is read with
+``h / (c cos(Gamma_g))`` in every coupling. The images lower the speed along
+the chord and thus the lift of the camber. A lattice section with camber then
+uses the full boundary condition of its panels (:func:`_camber_slopes`), so
+this loss is not counted twice. A free-air polar is read with
 the free-air section relation. A strip steeper than
 ``STEEP_STRIP_LIMIT_DEG`` (60 deg, a code setting) to the ground plane is not a section above a parallel ground: it uses
 free-air section data (a source runs without the height) and a section
@@ -210,6 +213,7 @@ from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
     _apply_post_stall_branch_trust,
+    _cap_ground_flap_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     _llt_weissinger_mask,
@@ -327,6 +331,19 @@ _GROUND_LIFT_NOTE = (
     "(Coulliette and Plotkin 1996) and the coupled lift is too low at small h/c."
 )
 
+#: Estimated relative lift error [-] above which :data:`_GROUND_FLAP_NOTE` applies.
+_GROUND_FLAP_LIMIT = 0.01
+
+#: Trust and runtime warning of the vortex-lattice coupling with deflected flaps and ground polars. The
+#: rating is then at most MODERATE (``ventorum.core.trust._cap_ground_flap_trust``).
+_GROUND_FLAP_NOTE = (
+    "The vortex-lattice coupling counts a part of the 2D ground effect twice on strips with a deflected flap. The "
+    "ground images lower the speed along the chord and thus the lift of the flap. The lattice and the section "
+    "polar of a ground height both hold this loss, and the section relation does not remove it. The lift is too "
+    "low with the flap down and too high with the flap up, probably by more than 1 % of CL. Compare with the "
+    "vortex lattice without polars or with model='llt'. The VLM rating is at most MODERATE."
+)
+
 _SECTION_COMPRESSIBILITY_NOTE = (
     "The viscous coupling has no section compressibility rule: the section relation "
     "has no Prandtl-Glauert factor at nonzero Mach. The effective angle and polar "
@@ -334,7 +351,7 @@ _SECTION_COMPRESSIBILITY_NOTE = (
 )
 
 #: Notes that warn once per call of :func:`solve_viscous`.
-_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE})
+_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE, _GROUND_FLAP_NOTE})
 
 _NACA_NAME = re.compile(r"^\s*(?:naca)?\s*(\d{4,5})\s*$", re.IGNORECASE)
 
@@ -1287,6 +1304,8 @@ def _vlm_section_lines(
     ``a = 2 sum(Gamma_alpha) / c`` and the zero-lift angle is
     ``alpha0 = -sum(Gamma_theta) / sum(Gamma_alpha)``. With
     ``with_images`` the section has its image vortices in the ground plane.
+    With camber, the section then takes the velocity along the chord too, as
+    the boundary condition of the lattice does (see :func:`_camber_slopes`).
     If supplied, fill ``flap_cm`` with the change in the quarter-chord
     moment coefficient [-] at zero incidence due to the flap.
     If supplied, fill ``mode2_shift`` with the ratio of the lift responses
@@ -1391,6 +1410,52 @@ def _section_line_key(
     return digest.digest()
 
 
+#: Largest panel angle [rad] of a section without camber: round-off of the normals. A code setting.
+_FLAT_ANGLE = 1e-12
+
+
+def _camber_slopes(theta: np.ndarray, base: np.ndarray) -> tuple[np.ndarray | None, np.ndarray]:
+    """Return the camber slopes and the panel slopes of a strip section near the ground [-].
+
+    The boundary condition of a lattice panel is the velocity along its
+    normal ``n_k``. Divide it by the component of ``n_k`` along the strip
+    normal. For a 2D section with the vortices ``Gamma_j`` it is then::
+
+        sum_j (w_kj - t_k u_kj) Gamma_j = -V (sin(alpha) - t_k cos(alpha))
+
+    with the slope ``t_k`` of the panel. ``w_kj`` and ``u_kj`` are the
+    velocities along the strip normal and along the chord per unit
+    circulation, of the own vortices and of their images. An image lowers the
+    speed along the chord. The flow follows the slope at this lower speed, so
+    the camber gives less lift. A section polar of a ground height holds the
+    same loss. The relation must therefore hold it too.
+
+    The points of the section are on the mean line, so the slope is
+    ``tan(base)``. The turn of a flap keeps the small-angle form of the
+    section in free air: the points of the section are those before the turn.
+    Its part of ``t_k u_kj`` is not in the relation (see
+    :data:`_GROUND_FLAP_NOTE`).
+
+    Parameters
+    ----------
+    theta : numpy.ndarray
+        Panel angles of the boundary normals, with the flap [rad].
+    base : numpy.ndarray
+        Panel angles before the flap turn: the camber [rad].
+
+    Returns
+    -------
+    tuple
+        The camber slope of each panel for the influence, and its slope with
+        the flap angle for the right-hand side. A section without camber
+        gives None and *theta*: it keeps the relation of the strip normal.
+    """
+    if not np.any(np.abs(base) > _FLAT_ANGLE):
+        return None, theta
+    slopes = np.tan(base)
+    return slopes, slopes + (theta - base)
+
+
 def _section_line_values(
     lattice: VortexLattice,
     strips: np.ndarray,
@@ -1455,11 +1520,8 @@ def _section_line_values(
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
         nb = lattice.normal_bc[pidx]
         theta = np.arctan2(-(nb @ cdir), nb @ nrm)
-        on_mean_line = (
-            lattice.normal_bc_clean is not None
-            and lattice.geometric_camber is not None
-            and bool(lattice.geometric_camber[s])
-        )
+        mean_line = lattice.geometric_camber is not None and bool(lattice.geometric_camber[s])
+        on_mean_line = lattice.normal_bc_clean is not None and mean_line
         theta_clean = clean = None
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
@@ -1467,14 +1529,22 @@ def _section_line_values(
         else:
             nb_clean = lattice.normal_bc_strip[s]
             clean = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
-        sections.append((chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean))
+        slopes = None
+        if xi is not None:
+            # A mean line of a lattice without chordwise flaps has no separate clean angles.
+            base = theta_clean if on_mean_line else theta if mean_line else np.full(len(theta), clean)
+            slopes, theta = _camber_slopes(theta, base)
+            if slopes is not None:
+                theta_clean = slopes if on_mean_line else None
+                clean = None if on_mean_line else math.tan(clean)
+        sections.append((chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean, slopes))
         signature = tuple(
             None if v is None else np.asarray(v, dtype=float).tobytes()
-            for v in (chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean)
+            for v in (chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean, slopes)
         )
         groups.setdefault(signature, []).append(i)
     for members in groups.values():
-        chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean = sections[members[0]]
+        chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean, slopes = sections[members[0]]
         rx = xp[:, None] - xq[None, :]
         rz = zp[:, None] - zq[None, :]
         M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
@@ -1482,6 +1552,10 @@ def _section_line_values(
             rxi = xp[:, None] - xi[None, :]
             rzi = zp[:, None] - zi[None, :]
             M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
+        if slopes is not None:
+            # Velocity along the chord of the own vortices and of the images.
+            u = rz / (2.0 * np.pi * (rx * rx + rz * rz)) - rzi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
+            M = M - slopes[:, None] * u
         rhs = [-np.ones(len(xq)), theta]
         if theta_clean is not None:
             rhs.append(theta_clean)
@@ -1511,6 +1585,61 @@ def _section_line_values(
         a0_out[members] = a0
         clean_out[members] = clean
     return a_out, a0_out, clean_out, flap_out, shift_out, moment_out
+
+
+def _ground_flap_effect(
+    lattice: VortexLattice,
+    aircraft: Aircraft,
+    strips: np.ndarray,
+    ground: GroundPlane | None,
+    with_images: np.ndarray,
+    weight: np.ndarray,
+) -> float:
+    """Estimate the relative lift error [-] of the ground section relation with a deflected flap.
+
+    :func:`_vlm_section_lines` takes the velocity of the ground images along
+    the chord times the slope of the camber (:func:`_camber_slopes`), but not
+    times the angle of a flap. Take one vortex at the quarter chord and one
+    control point at the three-quarter chord (Katz and Plotkin 2001, lumped
+    vortex) at the height ``H`` [chord]. The missing part of the influence is
+    then ``tau |phi| / (4 H)``, with the zero-lift shift ``tau phi`` [rad] of
+    the flap (Glauert 1927). The estimate is a 2D value: the error of a wing
+    is smaller at low aspect ratios. With one chordwise panel, the strip
+    normal holds the flap, so there is no error.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    aircraft : Aircraft
+        The geometry (controls of the strips).
+    strips : numpy.ndarray
+        Strip indices.
+    ground : GroundPlane or None
+        Ground plane, or None in free air.
+    with_images : numpy.ndarray
+        True for the strips whose polar holds the ground height.
+    weight : numpy.ndarray
+        Weight of each strip in the mean, for example its lift.
+
+    Returns
+    -------
+    float
+        Weighted mean over the strips [-]. Strips without a ground polar count as zero.
+    """
+    weight = np.abs(weight)
+    total = float(weight.sum())
+    if ground is None or lattice.n_chord == 1 or total <= 0.0:
+        return 0.0
+    effect = 0.0
+    for i in np.flatnonzero(with_images):
+        s = int(strips[i])
+        flap_deg, hinge = _strip_control(lattice, aircraft, s)
+        if flap_deg != 0.0 and hinge is not None:
+            shift = flap_effectiveness(hinge) * abs(math.radians(flap_deg))
+            height = float(ground.height(lattice.qc_mid[s])) / float(lattice.chord[s])
+            effect += shift / (4.0 * height) * float(weight[i])
+    return effect / total
 
 
 def _section_flap_shift(
@@ -1939,14 +2068,20 @@ class _Factorization:
 
 
 def _device_response(lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable,
-                     n_cases, in_ground):
-    """Select the device for this batch and prepare the current lattice system."""
+                     n_cases, in_ground, cpu_reason=None):
+    """Select the device for this batch and prepare the current lattice system.
+
+    With *cpu_reason* the CPU solves the case, and the dispatch record gives
+    this reason (see :func:`_solve_with_memory_fallback`).
+    """
+    n = lattice.n_panels
+    if cpu_reason is not None:
+        return None, _cpu_dispatch(n, 1, cpu_reason, solver.name)
     from ventorum import gpu
     from ventorum.gpu import pipeline
     from ventorum.hardware.profile import active_profile
     from ventorum.utils.parallel import _local
 
-    n = lattice.n_panels
     if gpu.get_device() == "auto" and getattr(_local, "worker_threads", None) is not None:
         use, reason = False, "called inside a CPU worker thread"
     else:
@@ -1977,8 +2112,37 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
     return None, _cpu_dispatch(n, 1, reason, solver.name)
 
 
+def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, resolver, fact, *args) -> SolverResult:
+    """Solve one condition (:func:`_solve_condition`), on the CPU after an out-of-memory error of the GPU.
+
+    A device memory that is short at its check sends the case to the CPU
+    before the first allocation (:func:`_device_response`). The GPU can also
+    run out of memory later, for example when another process takes memory.
+    The condition then runs again on the CPU, with one warning and the note
+    of the lattice fallback (:func:`_memory_fallback_note`). The result is
+    the one of a CPU solve with the same start. The parameters are those of
+    :func:`_solve_condition`.
+    """
+    count = fact.count
+    try:
+        return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args)
+    except (RuntimeError, MemoryError) as exc:
+        from ventorum.gpu.pipeline import is_out_of_memory
+
+        if not is_out_of_memory(exc):
+            raise
+        # Drop the traceback: its frames hold device tensors.
+        error = exc.with_traceback(None)
+    from ventorum.gpu import memory as gpu_memory
+
+    fact.count, fact.device_matrix, fact.device_lu = count, None, None
+    gpu_memory.trim()
+    reason = gpu_memory.warn_out_of_memory_fallback(error, "The viscous lattice solve")
+    return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args, cpu_reason=reason)
+
+
 def _memory_fallback_note(result, reason) -> None:
-    """Add the note of a GPU memory fallback (see :func:`_device_response`) to a CPU *result*.
+    """Add the note of a GPU memory fallback (see :func:`_solve_with_memory_fallback`) to a CPU *result*.
 
     The note gives the device reason (owner decision), in the notes and the
     trust warnings. Other CPU reasons add no note.
@@ -3131,12 +3295,14 @@ def _solve_condition(
     neighbour: SolverResult | None = None,
     fixed_lift: bool = False,
     state: dict | None = None,
+    cpu_reason: str | None = None,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling.
 
     When *state* is a dict, the function fills it with the converged coupling
     state (see :func:`_fill_state`) after the solve. The solve path is the
-    same, so the result is bit-identical.
+    same, so the result is bit-identical. *cpu_reason* sends the condition to
+    the CPU (see :func:`_solve_with_memory_fallback`).
     """
     t0 = time.perf_counter()
     S_ref, b_ref, c_ref = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
@@ -3154,6 +3320,7 @@ def _solve_condition(
     with solve_threads(lattice.n_panels):
         response, dispatch = _device_response(
             lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable, n_cases, in_ground,
+            cpu_reason,
         )
         if response is not None:
             umap = response.umap
@@ -3478,6 +3645,10 @@ def _solve_condition(
     refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
+    if model == "vlm":
+        lift = _strip_sums(primary_loads[1], unk_strip, strips) * lattice.width[strips]
+        if _ground_flap_effect(lattice, aircraft, strips, ground, uses_height, lift) > _GROUND_FLAP_LIMIT:
+            notes = [*notes, _GROUND_FLAP_NOTE]
     branches: list[tuple[dict, Any]] = []
     if "alternative" in primary:
         alternative = primary.pop("alternative")
@@ -3659,6 +3830,8 @@ def _solve_condition(
             totals.trust = _evaluate_aerodynamic_trust_case(**trust_inputs, **private_inputs)
         else:
             totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
+        if _GROUND_FLAP_NOTE in res_notes:
+            totals.trust = _cap_ground_flap_trust(totals.trust, totals.CL, totals.CDi, totals.CD_total)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,
@@ -4537,7 +4710,7 @@ def solve_viscous(
         if index not in seed_cache:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                seed_cache[index] = _solve_condition(
+                seed_cache[index] = _solve_with_memory_fallback(
                     solver, model_str, aircraft_obj, cond_list[index], sym_settings, resolver,
                     _Factorization(), rp, main_surface, None, int(max_iter), float(tol),
                     float(relaxation), set(), decambering == "two_variable", len(cond_list),
@@ -4565,7 +4738,7 @@ def solve_viscous(
                 base = np.zeros(n) if delta is None else np.asarray(delta, dtype=float).copy()
                 base[:seed_n] += seed_rad * seed_sign
                 case_delta = base
-            res = _solve_condition(
+            res = _solve_with_memory_fallback(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,

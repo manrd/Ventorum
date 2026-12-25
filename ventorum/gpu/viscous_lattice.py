@@ -22,7 +22,7 @@ from ventorum.aero.loads import (
 )
 from ventorum.aero.polar_table import _SourcePolar
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
-from ventorum.gpu import engine
+from ventorum.gpu import engine, linalg
 from ventorum.gpu.memory import DeviceMemoryShort
 from ventorum.panel3d import gpu as panel_gpu
 from ventorum.solvers.core import _vlm_rhs
@@ -112,15 +112,15 @@ class _Response:
             rhs0 = rhs[0]
         factorized = fact.device_matrix is None or not torch.equal(fact.device_matrix, matrix)
         if factorized:
-            fact.device_lu = torch.linalg.lu_factor(matrix.to(dl.T))
+            fact.device_lu = linalg.lu_factor(matrix.to(dl.T))
             fact.device_matrix = matrix
             fact.count += 1
         forcing = torch.cat((rhs0[:, None], engine._f64(B)), dim=1)
-        response = torch.linalg.lu_solve(*fact.device_lu, forcing.to(dl.T)).double()
+        response = linalg.lu_solve(*fact.device_lu, forcing.to(dl.T)).double()
         if dl.T == torch.float32:
             for _ in range(2):
                 defect = forcing - matrix @ response
-                response += torch.linalg.lu_solve(*fact.device_lu, defect.float()).double()
+                response += linalg.lu_solve(*fact.device_lu, defect.float()).double()
             scale = torch.linalg.vector_norm(forcing, dim=0).clamp_min(1e-300)
             error = torch.linalg.vector_norm(forcing - matrix @ response, dim=0)
             self.refinement_residual = float((error / scale).max())

@@ -539,62 +539,69 @@ symmetric.
 On the GPU path the dense arrays have the element size of the selected
 precision: 4 bytes in float32 and 8 bytes in float64 (`GPU_PRECISION_ITEMSIZE`
 in `ventorum.utils.validation`). The GPU device term of the estimate of the
-vortex lattice and the 3D panel method uses the counts of the table above:
+3D panel method uses the count of the table above:
 
 | solver | GPU float32 bytes per n^2 | GPU float64 bytes per n^2 |
 | --- | --- | --- |
-| vlm | 8 | 16 |
 | panel3d | 16 | 32 |
 
-The GPU lifting line (`linear` and `nonlinear`) holds more device arrays than
-its CPU count. A case has its velocity tensor, the system matrix and their
-copies in the dense solves. The nonlinear solve adds the chordwise
-projection, the Jacobian and its LU factors. The device lattice keeps the
-section polar tables. It also keeps its fixed velocity tensor with the normal
-part in the solve precision (two sets when the strips use section points). The
+The GPU lattice solvers (`vlm`, `linear` and `nonlinear`) hold more device
+arrays than their CPU counts. A case of a lifting line has its velocity
+tensor, the system matrix and their copies in the dense solves. The nonlinear
+solve adds the chordwise projection, the Jacobian and its LU factors. The
+device lattice keeps the section polar tables. It also keeps its fixed velocity
+tensor with the normal part in the solve precision (two sets when the strips
+use section points). The vortex lattice keeps the normal part of this tensor,
+and for its loads the fixed velocities at the load points in float64. The
 device term therefore comes from measured device peaks (owner decision).
 
 **The measurement.** The script `validation/gpu_memory_peaks.py` runs each
 solve in a new process and reads the peak with
-`torch.cuda.max_memory_allocated`. It solves four cases with 2000 to 4000
-unknowns:
+`torch.cuda.max_memory_allocated`. It solves each case with 2000 to 4000
+unknowns. The cases of the lifting lines are:
 
 - a tapered wing in free air;
 - a swept tapered wing in ground effect;
 - this swept wing with two section polars;
 - the tapered wing in ground effect with quarter-chord points.
 
+The cases of the vortex lattice are the first two of these and:
+
+- the tapered wing with a flap in ground effect (its legs have hinge nodes);
+- the swept wing in ground effect with fixed control points
+  (`VLMSettings(fixed_control_points=True)`).
+
 Each case runs with the Warp and with the PyTorch kernels. The PyTorch kernels
 compute their pair sums in chunks that shrink when less device memory is free.
 Their rows have the smallest chunk, so they give the memory that these kernels
-need when little memory is free. With more free memory they use more. In
-float32, and in the nonlinear solve, they need more than the Warp kernels,
-because they copy arrays of the size of the velocity tensor.
+need when little memory is free. With more free memory they use more. In many
+cases they need more than the Warp kernels, because they copy arrays of the size
+of the velocity tensor or of the matrices.
 
 The solve peak of a row is the device memory of a solve of a lattice without
 device data. It is the larger of two values. The first is the peak of the first
 solve. The second is the peak of a second solve plus the device lattice caches,
-which stay after a solve (column "caches"). The fixed tensors and the polar
-tables are parts of the caches and have their own columns. The script writes
-the records to `ventorum/utils/gpu_peak_records.py` and the tables below. Do not
-edit them by hand, run the script again.
+which stay after a solve (column "caches"). The fixed tensors, the polar
+tables and the load points are parts of the caches and have their own columns.
+The script writes the records to `ventorum/utils/gpu_peak_records.py` and the
+tables below. Do not edit them by hand, run the script again.
 
 **The term of one case.** The device term has two parts
 (`ventorum.utils.validation.gpu_dense_work_bytes`):
 
 - The largest solve peak per unknown squared over the measured sizes and cases,
-  without the polar tables. A margin of 5 % (`GPU_LLT_PEAK_MARGIN`) is added,
-  and the value is rounded up to a whole byte. It is the value of the kernel
-  backend that runs the solve. The optional Tenuon kernels are not measured, so
-  they use the larger value. The peak per unknown squared falls with the size,
-  because the arrays of size n and the constant workspace matter less. The
-  value is thus an upper bound for the larger systems, where the check
-  matters.
+  without the polar tables and the load points. A margin of 5 %
+  (`GPU_LLT_PEAK_MARGIN`) is added, and the value is rounded up to a whole byte.
+  It is the value of the kernel backend that runs the solve. The optional Tenuon
+  kernels are not measured, so they use the larger value. The peak per unknown
+  squared falls with the size, because the arrays of size n and the constant
+  workspace matter less. The value is thus an upper bound for the larger
+  systems, where the check matters.
 - The section polar tables of the lattice
   (`ventorum.gpu.memory.polar_table_bytes`), which do not grow with the square
   of the unknown count. They have one row per distinct section polar, with
-  8 bytes per table point and 128 bytes per interval. The linear solve has them
-  once and the nonlinear solve twice. A wing with one polar has one small row.
+  8 bytes per table point and 128 bytes per interval. The nonlinear solve has
+  them twice and the other solves once. A wing with one polar has one small row.
   A wing with other polars at two sections has a blended polar on each strip
   between them. Its tables have one row per strip, and they can be larger than
   the margin.
@@ -607,22 +614,52 @@ the PyTorch kernels this value is not below the value with section points less
 one set of fixed tensors. These kernels need more memory from the driver than
 the peak of their tensors shows.
 
-A lattice that the GPU solved before still holds its fixed velocity tensors
-and polar tables. The next solve does not allocate them again, so the check
-then counts only the rest of the term.
+**The loads of the vortex lattice.** The vortex lattice frees its matrices
+before the loads. The loads keep the fixed velocities at the load points on the
+GPU: 72 bytes per unknown squared on a lattice without hinge nodes (three point
+sets: the force points and the two leg midpoints) and 120 bytes per unknown
+squared on a lattice with hinge nodes (five point sets). They are most of the
+device memory of one solve. Above a limit of 768 MiB the loads keep no
+velocities. The limit is at 3,344 unknowns without hinge nodes and at 2,590
+unknowns with them (`ventorum.utils.validation.vlm_fixed_points_bytes`). The
+device term is the larger need of the two steps:
 
-**The term of a batch.** A sweep or another batch of the lifting line needs more
-device memory than one case. The check counts the cases that the GPU holds
-together: each further case adds the largest warm peak of the table below, with
-the same margin. The nonlinear GPU batch holds all its cases together, so its
-device memory grows with the number of cases. The linear GPU batch works in
-chunks of cases (`ventorum.gpu.engine.linear_chunks`), and the velocity tensors
-of a chunk live until those of the next chunk exist. For a linear chunk of four
-or more cases the count is on the safe side, because these cases share one
-factorisation. A batch that does not fit goes to the CPU as a whole, with the
-warning and the result note of the CPU fallback (see below). The text gives the
-number of cases. To keep a large sweep on the GPU, divide it into sweeps with
-fewer cases.
+- the solve, with the term above;
+- the loads: the largest caches of the table below with the load points, and the
+  same margin.
+
+A solve with fixed control points in ground effect also checks the section
+slope. This check solves the system of all panels in float64, one case at a
+time (`ventorum.gpu.engine.check_section_ground`), so this kind of solve has its
+own value.
+
+A lattice that the GPU solved before still holds its fixed velocity tensors,
+polar tables and load points. The next solve does not allocate them again, so
+the check then counts only the rest of the term.
+
+**The term of a batch.** A sweep or another batch needs more device memory than
+one case. The check counts the cases that the GPU holds together: each further
+case adds the largest warm peak of the table below, with the same margin. The
+nonlinear GPU batch holds all its cases together, so its device memory grows
+with the number of cases. The other GPU batches work in chunks of cases
+(`ventorum.gpu.engine.linear_chunks` and `ventorum.gpu.engine.vlm_chunks`), and
+each chunk uses the memory of the chunk before it. For a chunk of four or more
+cases the count is on the safe side, because these cases share one
+factorisation.
+
+A batch that does not fit is divided. The GPU solves it in parts, and each part
+has as many cases as fit in a fixed fraction of the free device memory
+(`ventorum.utils.validation.GPU_PART_FRACTION`), one case at least. A smaller
+part costs little time, and the rest of the memory is for the points below. The
+results of a part go to the host before the next part starts. In a nonlinear
+sweep out of ground effect, the first case of a part starts from the last case
+of the part before it. When the GPU runs out of memory in a part, the path
+releases the cached GPU data and tries this part once more. After a second
+error, the parts get half the number of cases. The dispatch reason of the
+results gives the number of parts. The results agree with those of the whole batch to round-off. Past
+maximum lift, a sweep can have several roots, and round-off can change the root
+that it finds (see [GPU guide](how_to_gpu.md)). Only a batch that does not fit is
+divided, so a batch with enough memory keeps its bits.
 
 **Near the limit.** The term counts the bytes of the tensors. A solve takes more
 memory from the driver, so the check is not exact when the free memory is only
@@ -632,12 +669,14 @@ a little above the term:
   them. The margin covers this for the larger systems. A small system, a batch,
   or a wing with many polar tables can pass the check and then run out of
   memory.
-- The PyTorch kernels make large float64 copies, which often need a new segment.
-  With these kernels a repeated solve can pass the check, run out of memory,
-  release the GPU data and then solve on the GPU. Each such solve builds its
-  device data again, so it is slower. With more free memory this does not
-  occur. The Warp kernels make no such copies, and this range of the free memory
-  is much smaller for them.
+- The PyTorch kernels copy the matrices of several cases to float64 in one block
+  (at most `ventorum.gpu.kernels_torch.BLOCK_BYTES`), which often needs a new
+  segment. When a block does not fit, the kernels halve its number of cases,
+  down to one case. The copy of one large case can still be too large:
+  a repeated solve can then pass the check, run out of memory, release the GPU
+  data and solve on the GPU. Each such solve builds its device data again, so it
+  is slower. With more free memory this does not occur. The Warp kernels make no
+  such copies, and this range of the free memory is much smaller for them.
 - The first GPU solve of a process also takes device memory outside the PyTorch
   allocator: the CUDA linear-algebra libraries put their code and their buffers
   there. The term does not count it. The last table below gives the measured
@@ -654,127 +693,183 @@ the system memory. The check before the solve is then the only guard.
 <!-- gpu-memory-peaks:start -->
 <!-- Generated by validation/gpu_memory_peaks.py from ventorum/utils/gpu_peak_records.py. Do not edit: run the script again. -->
 
-Measured on 2026-12-24 on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, CUDA 12.4, NVIDIA Warp 1.17.0, Python 3.12.10). Bytes per unknown squared [B]; n is the number of unknowns after the symmetry fold. The solve peak is the larger of the first-solve peak and the warm peak plus the caches. The fixed tensors and the polar tables are parts of the caches. The two polars have 200 points each. The PyTorch rows use the smallest chunk of their pair sums.
+Measured on 2026-12-24 (linear, nonlinear) and 2026-12-25 (vlm) on the GPU NVIDIA GeForce GTX 1660 SUPER (PyTorch 2.6.0, CUDA 12.4, NVIDIA Warp 1.17.0, Python 3.12.10). Bytes per unknown squared [B]; n is the number of unknowns after the symmetry fold (the number of all panels for the fixed control points in ground effect). The solve peak is the larger of the first-solve peak and the warm peak plus the caches. The fixed tensors, the polar tables and the load points are parts of the caches. The two polars have 200 points each. The vortex lattice has 4 chordwise panels. The PyTorch rows use the smallest chunk of their pair sums.
 
-| solver | precision | kernels | case | n | first-solve peak | caches | fixed tensors | polar tables | warm peak | solve peak |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| linear | float32 | warp | tapered wing in free air | 2000 | 60.47 | 35.87 | 32.00 | 0.00 | 24.79 | 60.66 |
-| linear | float32 | warp | tapered wing in free air | 3000 | 57.74 | 33.77 | 32.00 | 0.00 | 24.10 | 57.87 |
-| linear | float32 | warp | tapered wing in free air | 4000 | 57.62 | 33.39 | 32.00 | 0.00 | 24.32 | 57.71 |
-| linear | float32 | warp | swept tapered wing in ground effect | 2000 | 60.59 | 35.88 | 32.00 | 0.00 | 24.91 | 60.80 |
-| linear | float32 | warp | swept tapered wing in ground effect | 3000 | 57.82 | 33.78 | 32.00 | 0.00 | 24.18 | 57.96 |
-| linear | float32 | warp | swept tapered wing in ground effect | 4000 | 57.68 | 33.40 | 32.00 | 0.00 | 24.38 | 57.78 |
-| linear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 74.12 | 49.42 | 32.00 | 13.54 | 24.91 | 74.33 |
-| linear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 66.84 | 42.80 | 32.00 | 9.02 | 24.18 | 66.98 |
-| linear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 64.44 | 40.16 | 32.00 | 6.76 | 24.38 | 64.54 |
-| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 44.26 | 19.59 | 16.00 | 0.00 | 24.88 | 44.47 |
-| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 41.77 | 17.75 | 16.00 | 0.00 | 24.16 | 41.91 |
-| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 41.52 | 17.26 | 16.00 | 0.00 | 24.37 | 41.62 |
-| linear | float32 | torch | tapered wing in free air | 2000 | 76.08 | 35.87 | 32.00 | 0.00 | 40.41 | 76.28 |
-| linear | float32 | torch | tapered wing in free air | 3000 | 73.66 | 33.77 | 32.00 | 0.00 | 40.03 | 73.79 |
-| linear | float32 | torch | tapered wing in free air | 4000 | 73.43 | 33.39 | 32.00 | 0.00 | 40.14 | 73.53 |
-| linear | float32 | torch | swept tapered wing in ground effect | 2000 | 76.08 | 35.88 | 32.00 | 0.00 | 40.41 | 76.29 |
-| linear | float32 | torch | swept tapered wing in ground effect | 3000 | 73.66 | 33.78 | 32.00 | 0.00 | 40.03 | 73.80 |
-| linear | float32 | torch | swept tapered wing in ground effect | 4000 | 73.43 | 33.40 | 32.00 | 0.00 | 40.14 | 73.54 |
-| linear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 89.62 | 49.42 | 32.00 | 13.54 | 40.41 | 89.83 |
-| linear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 82.69 | 42.80 | 32.00 | 9.02 | 40.03 | 82.83 |
-| linear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 80.20 | 40.16 | 32.00 | 6.76 | 40.14 | 80.30 |
-| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 59.79 | 19.59 | 16.00 | 0.00 | 40.41 | 60.00 |
-| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 57.64 | 17.75 | 16.00 | 0.00 | 40.03 | 57.78 |
-| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 57.29 | 17.26 | 16.00 | 0.00 | 40.14 | 57.40 |
-| linear | float64 | warp | tapered wing in free air | 2000 | 115.56 | 67.60 | 64.00 | 0.00 | 48.17 | 115.77 |
-| linear | float64 | warp | tapered wing in free air | 3000 | 113.66 | 65.77 | 64.00 | 0.00 | 48.03 | 113.80 |
-| linear | float64 | warp | tapered wing in free air | 4000 | 113.07 | 65.15 | 64.00 | 0.00 | 48.02 | 113.17 |
-| linear | float64 | warp | swept tapered wing in ground effect | 2000 | 115.56 | 67.62 | 64.00 | 0.00 | 48.17 | 115.79 |
-| linear | float64 | warp | swept tapered wing in ground effect | 3000 | 113.66 | 65.79 | 64.00 | 0.00 | 48.03 | 113.82 |
-| linear | float64 | warp | swept tapered wing in ground effect | 4000 | 113.07 | 65.16 | 64.00 | 0.00 | 48.02 | 113.18 |
-| linear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.16 | 64.00 | 13.54 | 48.17 | 129.33 |
-| linear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 122.69 | 74.81 | 64.00 | 9.02 | 48.03 | 122.84 |
-| linear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.95 |
-| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 83.39 | 35.45 | 32.00 | 0.00 | 48.17 | 83.62 |
-| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 81.63 | 33.75 | 32.00 | 0.00 | 48.03 | 81.78 |
-| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.16 |
-| linear | float64 | torch | tapered wing in free air | 2000 | 115.56 | 67.60 | 64.00 | 0.00 | 48.17 | 115.77 |
-| linear | float64 | torch | tapered wing in free air | 3000 | 113.66 | 65.77 | 64.00 | 0.00 | 48.03 | 113.80 |
-| linear | float64 | torch | tapered wing in free air | 4000 | 113.07 | 65.15 | 64.00 | 0.00 | 48.02 | 113.17 |
-| linear | float64 | torch | swept tapered wing in ground effect | 2000 | 115.56 | 67.62 | 64.00 | 0.00 | 48.17 | 115.79 |
-| linear | float64 | torch | swept tapered wing in ground effect | 3000 | 113.66 | 65.79 | 64.00 | 0.00 | 48.03 | 113.82 |
-| linear | float64 | torch | swept tapered wing in ground effect | 4000 | 113.07 | 65.16 | 64.00 | 0.00 | 48.02 | 113.18 |
-| linear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.16 | 64.00 | 13.54 | 48.17 | 129.33 |
-| linear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 122.69 | 74.81 | 64.00 | 9.02 | 48.03 | 122.84 |
-| linear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 48.02 | 119.95 |
-| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 83.39 | 35.45 | 32.00 | 0.00 | 48.17 | 83.62 |
-| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 81.63 | 33.75 | 32.00 | 0.00 | 48.03 | 81.78 |
-| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 48.02 | 81.16 |
-| nonlinear | float32 | warp | tapered wing in free air | 2000 | 72.54 | 35.89 | 32.00 | 0.01 | 36.84 | 72.73 |
-| nonlinear | float32 | warp | tapered wing in free air | 3000 | 69.74 | 33.78 | 32.00 | 0.00 | 36.09 | 69.87 |
-| nonlinear | float32 | warp | tapered wing in free air | 4000 | 69.68 | 33.40 | 32.00 | 0.00 | 36.38 | 69.78 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect | 2000 | 72.66 | 35.91 | 32.00 | 0.01 | 36.96 | 72.87 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect | 3000 | 69.82 | 33.79 | 32.00 | 0.00 | 36.17 | 69.96 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect | 4000 | 69.74 | 33.41 | 32.00 | 0.00 | 36.44 | 69.84 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 99.73 | 62.98 | 32.00 | 27.07 | 36.96 | 99.94 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 87.87 | 51.84 | 32.00 | 18.04 | 36.17 | 88.01 |
-| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 83.27 | 46.94 | 32.00 | 13.53 | 36.44 | 83.37 |
-| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 48.59 | 19.61 | 16.00 | 0.01 | 29.18 | 48.80 |
-| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 45.86 | 17.76 | 16.00 | 0.00 | 28.23 | 46.00 |
-| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 45.65 | 17.27 | 16.00 | 0.00 | 28.49 | 45.75 |
-| nonlinear | float32 | torch | tapered wing in free air | 2000 | 96.37 | 35.83 | 32.00 | 0.01 | 60.74 | 96.57 |
-| nonlinear | float32 | torch | tapered wing in free air | 3000 | 93.69 | 33.78 | 32.00 | 0.00 | 60.04 | 93.82 |
-| nonlinear | float32 | torch | tapered wing in free air | 4000 | 93.46 | 33.34 | 32.00 | 0.00 | 60.21 | 93.55 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect | 2000 | 96.37 | 35.85 | 32.00 | 0.01 | 60.74 | 96.58 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect | 3000 | 93.69 | 33.79 | 32.00 | 0.00 | 60.04 | 93.83 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect | 4000 | 93.46 | 33.35 | 32.00 | 0.00 | 60.21 | 93.56 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 123.33 | 62.92 | 32.00 | 27.07 | 60.62 | 123.54 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 111.73 | 51.84 | 32.00 | 18.04 | 60.04 | 111.87 |
-| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 106.99 | 46.88 | 32.00 | 13.53 | 60.21 | 107.09 |
-| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 68.32 | 19.61 | 16.00 | 0.01 | 48.91 | 68.53 |
-| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 65.73 | 17.76 | 16.00 | 0.00 | 48.10 | 65.87 |
-| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 65.49 | 17.27 | 16.00 | 0.00 | 48.33 | 65.59 |
-| nonlinear | float64 | warp | tapered wing in free air | 2000 | 139.69 | 67.62 | 64.00 | 0.01 | 72.28 | 139.90 |
-| nonlinear | float64 | warp | tapered wing in free air | 3000 | 137.68 | 65.78 | 64.00 | 0.00 | 72.03 | 137.81 |
-| nonlinear | float64 | warp | tapered wing in free air | 4000 | 137.08 | 65.16 | 64.00 | 0.00 | 72.02 | 137.18 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect | 2000 | 139.69 | 67.65 | 64.00 | 0.01 | 72.28 | 139.92 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect | 3000 | 137.68 | 65.80 | 64.00 | 0.00 | 72.03 | 137.83 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect | 4000 | 137.08 | 65.17 | 64.00 | 0.00 | 72.02 | 137.19 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 166.77 | 94.72 | 64.00 | 27.07 | 72.28 | 167.00 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 155.72 | 83.85 | 64.00 | 18.04 | 72.03 | 155.87 |
-| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 150.60 | 78.70 | 64.00 | 13.53 | 72.02 | 150.72 |
-| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 91.91 | 35.48 | 32.00 | 0.01 | 56.66 | 92.14 |
-| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 89.71 | 33.76 | 32.00 | 0.00 | 56.10 | 89.87 |
-| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 89.23 | 33.14 | 32.00 | 0.00 | 56.20 | 89.35 |
-| nonlinear | float64 | torch | tapered wing in free air | 2000 | 140.49 | 67.62 | 64.00 | 0.01 | 73.08 | 140.70 |
-| nonlinear | float64 | torch | tapered wing in free air | 3000 | 137.98 | 65.78 | 64.00 | 0.00 | 72.33 | 138.11 |
-| nonlinear | float64 | torch | tapered wing in free air | 4000 | 137.30 | 65.16 | 64.00 | 0.00 | 72.25 | 137.40 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect | 2000 | 140.96 | 67.65 | 64.00 | 0.01 | 73.55 | 141.20 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect | 3000 | 138.14 | 65.80 | 64.00 | 0.00 | 72.49 | 138.30 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect | 4000 | 137.42 | 65.17 | 64.00 | 0.00 | 72.37 | 137.54 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 168.04 | 94.72 | 64.00 | 27.07 | 77.95 | 172.67 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 156.19 | 83.85 | 64.00 | 18.04 | 72.49 | 156.34 |
-| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 150.95 | 78.70 | 64.00 | 13.53 | 72.37 | 151.07 |
-| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 107.51 | 35.48 | 32.00 | 0.01 | 72.26 | 107.74 |
-| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 105.70 | 33.76 | 32.00 | 0.00 | 72.10 | 105.86 |
-| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 105.10 | 33.14 | 32.00 | 0.00 | 72.07 | 105.21 |
+| solver | precision | kernels | case | n | first-solve peak | caches | fixed tensors | polar tables | load points | warm peak | solve peak |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | warp | tapered wing in free air | 2000 | 60.47 | 35.87 | 32.00 | 0.00 | 0.00 | 24.79 | 60.66 |
+| linear | float32 | warp | tapered wing in free air | 3000 | 57.74 | 33.77 | 32.00 | 0.00 | 0.00 | 24.10 | 57.87 |
+| linear | float32 | warp | tapered wing in free air | 4000 | 57.62 | 33.39 | 32.00 | 0.00 | 0.00 | 24.32 | 57.71 |
+| linear | float32 | warp | swept tapered wing in ground effect | 2000 | 60.59 | 35.88 | 32.00 | 0.00 | 0.00 | 24.91 | 60.80 |
+| linear | float32 | warp | swept tapered wing in ground effect | 3000 | 57.82 | 33.78 | 32.00 | 0.00 | 0.00 | 24.18 | 57.96 |
+| linear | float32 | warp | swept tapered wing in ground effect | 4000 | 57.68 | 33.40 | 32.00 | 0.00 | 0.00 | 24.38 | 57.78 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 74.12 | 49.42 | 32.00 | 13.54 | 0.00 | 24.91 | 74.33 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 66.84 | 42.80 | 32.00 | 9.02 | 0.00 | 24.18 | 66.98 |
+| linear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 64.44 | 40.16 | 32.00 | 6.76 | 0.00 | 24.38 | 64.54 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 44.26 | 19.59 | 16.00 | 0.00 | 0.00 | 24.88 | 44.47 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 41.77 | 17.75 | 16.00 | 0.00 | 0.00 | 24.16 | 41.91 |
+| linear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 41.52 | 17.26 | 16.00 | 0.00 | 0.00 | 24.37 | 41.62 |
+| linear | float32 | torch | tapered wing in free air | 2000 | 76.08 | 35.87 | 32.00 | 0.00 | 0.00 | 40.41 | 76.28 |
+| linear | float32 | torch | tapered wing in free air | 3000 | 73.66 | 33.77 | 32.00 | 0.00 | 0.00 | 40.03 | 73.79 |
+| linear | float32 | torch | tapered wing in free air | 4000 | 73.43 | 33.39 | 32.00 | 0.00 | 0.00 | 40.14 | 73.53 |
+| linear | float32 | torch | swept tapered wing in ground effect | 2000 | 76.08 | 35.88 | 32.00 | 0.00 | 0.00 | 40.41 | 76.29 |
+| linear | float32 | torch | swept tapered wing in ground effect | 3000 | 73.66 | 33.78 | 32.00 | 0.00 | 0.00 | 40.03 | 73.80 |
+| linear | float32 | torch | swept tapered wing in ground effect | 4000 | 73.43 | 33.40 | 32.00 | 0.00 | 0.00 | 40.14 | 73.54 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 89.62 | 49.42 | 32.00 | 13.54 | 0.00 | 40.41 | 89.83 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 82.69 | 42.80 | 32.00 | 9.02 | 0.00 | 40.03 | 82.83 |
+| linear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 80.20 | 40.16 | 32.00 | 6.76 | 0.00 | 40.14 | 80.30 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 59.79 | 19.59 | 16.00 | 0.00 | 0.00 | 40.41 | 60.00 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 57.64 | 17.75 | 16.00 | 0.00 | 0.00 | 40.03 | 57.78 |
+| linear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 57.29 | 17.26 | 16.00 | 0.00 | 0.00 | 40.14 | 57.40 |
+| linear | float64 | warp | tapered wing in free air | 2000 | 115.56 | 67.60 | 64.00 | 0.00 | 0.00 | 48.17 | 115.77 |
+| linear | float64 | warp | tapered wing in free air | 3000 | 113.66 | 65.77 | 64.00 | 0.00 | 0.00 | 48.03 | 113.80 |
+| linear | float64 | warp | tapered wing in free air | 4000 | 113.07 | 65.15 | 64.00 | 0.00 | 0.00 | 48.02 | 113.17 |
+| linear | float64 | warp | swept tapered wing in ground effect | 2000 | 115.56 | 67.62 | 64.00 | 0.00 | 0.00 | 48.17 | 115.79 |
+| linear | float64 | warp | swept tapered wing in ground effect | 3000 | 113.66 | 65.79 | 64.00 | 0.00 | 0.00 | 48.03 | 113.82 |
+| linear | float64 | warp | swept tapered wing in ground effect | 4000 | 113.07 | 65.16 | 64.00 | 0.00 | 0.00 | 48.02 | 113.18 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.16 | 64.00 | 13.54 | 0.00 | 48.17 | 129.33 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 122.69 | 74.81 | 64.00 | 9.02 | 0.00 | 48.03 | 122.84 |
+| linear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 0.00 | 48.02 | 119.95 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 83.39 | 35.45 | 32.00 | 0.00 | 0.00 | 48.17 | 83.62 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 81.63 | 33.75 | 32.00 | 0.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 0.00 | 48.02 | 81.16 |
+| linear | float64 | torch | tapered wing in free air | 2000 | 115.56 | 67.60 | 64.00 | 0.00 | 0.00 | 48.17 | 115.77 |
+| linear | float64 | torch | tapered wing in free air | 3000 | 113.66 | 65.77 | 64.00 | 0.00 | 0.00 | 48.03 | 113.80 |
+| linear | float64 | torch | tapered wing in free air | 4000 | 113.07 | 65.15 | 64.00 | 0.00 | 0.00 | 48.02 | 113.17 |
+| linear | float64 | torch | swept tapered wing in ground effect | 2000 | 115.56 | 67.62 | 64.00 | 0.00 | 0.00 | 48.17 | 115.79 |
+| linear | float64 | torch | swept tapered wing in ground effect | 3000 | 113.66 | 65.79 | 64.00 | 0.00 | 0.00 | 48.03 | 113.82 |
+| linear | float64 | torch | swept tapered wing in ground effect | 4000 | 113.07 | 65.16 | 64.00 | 0.00 | 0.00 | 48.02 | 113.18 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 129.09 | 81.16 | 64.00 | 13.54 | 0.00 | 48.17 | 129.33 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 122.69 | 74.81 | 64.00 | 9.02 | 0.00 | 48.03 | 122.84 |
+| linear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 119.83 | 71.92 | 64.00 | 6.76 | 0.00 | 48.02 | 119.95 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 83.39 | 35.45 | 32.00 | 0.00 | 0.00 | 48.17 | 83.62 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 81.63 | 33.75 | 32.00 | 0.00 | 0.00 | 48.03 | 81.78 |
+| linear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 81.04 | 33.13 | 32.00 | 0.00 | 0.00 | 48.02 | 81.16 |
+| nonlinear | float32 | warp | tapered wing in free air | 2000 | 72.54 | 35.89 | 32.00 | 0.01 | 0.00 | 36.84 | 72.73 |
+| nonlinear | float32 | warp | tapered wing in free air | 3000 | 69.74 | 33.78 | 32.00 | 0.00 | 0.00 | 36.09 | 69.87 |
+| nonlinear | float32 | warp | tapered wing in free air | 4000 | 69.68 | 33.40 | 32.00 | 0.00 | 0.00 | 36.38 | 69.78 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 2000 | 72.66 | 35.91 | 32.00 | 0.01 | 0.00 | 36.96 | 72.87 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 3000 | 69.82 | 33.79 | 32.00 | 0.00 | 0.00 | 36.17 | 69.96 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect | 4000 | 69.74 | 33.41 | 32.00 | 0.00 | 0.00 | 36.44 | 69.84 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 2000 | 99.73 | 62.98 | 32.00 | 27.07 | 0.00 | 36.96 | 99.94 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 3000 | 87.87 | 51.84 | 32.00 | 18.04 | 0.00 | 36.17 | 88.01 |
+| nonlinear | float32 | warp | swept tapered wing in ground effect, two polars | 4000 | 83.27 | 46.94 | 32.00 | 13.53 | 0.00 | 36.44 | 83.37 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 48.59 | 19.61 | 16.00 | 0.01 | 0.00 | 29.18 | 48.80 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 45.86 | 17.76 | 16.00 | 0.00 | 0.00 | 28.23 | 46.00 |
+| nonlinear | float32 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 45.65 | 17.27 | 16.00 | 0.00 | 0.00 | 28.49 | 45.75 |
+| nonlinear | float32 | torch | tapered wing in free air | 2000 | 96.37 | 35.83 | 32.00 | 0.01 | 0.00 | 60.74 | 96.57 |
+| nonlinear | float32 | torch | tapered wing in free air | 3000 | 93.69 | 33.78 | 32.00 | 0.00 | 0.00 | 60.04 | 93.82 |
+| nonlinear | float32 | torch | tapered wing in free air | 4000 | 93.46 | 33.34 | 32.00 | 0.00 | 0.00 | 60.21 | 93.55 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 2000 | 96.37 | 35.85 | 32.00 | 0.01 | 0.00 | 60.74 | 96.58 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 3000 | 93.69 | 33.79 | 32.00 | 0.00 | 0.00 | 60.04 | 93.83 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect | 4000 | 93.46 | 33.35 | 32.00 | 0.00 | 0.00 | 60.21 | 93.56 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 2000 | 123.33 | 62.92 | 32.00 | 27.07 | 0.00 | 60.62 | 123.54 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 3000 | 111.73 | 51.84 | 32.00 | 18.04 | 0.00 | 60.04 | 111.87 |
+| nonlinear | float32 | torch | swept tapered wing in ground effect, two polars | 4000 | 106.99 | 46.88 | 32.00 | 13.53 | 0.00 | 60.21 | 107.09 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 68.32 | 19.61 | 16.00 | 0.01 | 0.00 | 48.91 | 68.53 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 65.73 | 17.76 | 16.00 | 0.00 | 0.00 | 48.10 | 65.87 |
+| nonlinear | float32 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 65.49 | 17.27 | 16.00 | 0.00 | 0.00 | 48.33 | 65.59 |
+| nonlinear | float64 | warp | tapered wing in free air | 2000 | 139.69 | 67.62 | 64.00 | 0.01 | 0.00 | 72.28 | 139.90 |
+| nonlinear | float64 | warp | tapered wing in free air | 3000 | 137.68 | 65.78 | 64.00 | 0.00 | 0.00 | 72.03 | 137.81 |
+| nonlinear | float64 | warp | tapered wing in free air | 4000 | 137.08 | 65.16 | 64.00 | 0.00 | 0.00 | 72.02 | 137.18 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 2000 | 139.69 | 67.65 | 64.00 | 0.01 | 0.00 | 72.28 | 139.92 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 3000 | 137.68 | 65.80 | 64.00 | 0.00 | 0.00 | 72.03 | 137.83 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect | 4000 | 137.08 | 65.17 | 64.00 | 0.00 | 0.00 | 72.02 | 137.19 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 2000 | 166.77 | 94.72 | 64.00 | 27.07 | 0.00 | 72.28 | 167.00 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 3000 | 155.72 | 83.85 | 64.00 | 18.04 | 0.00 | 72.03 | 155.87 |
+| nonlinear | float64 | warp | swept tapered wing in ground effect, two polars | 4000 | 150.60 | 78.70 | 64.00 | 13.53 | 0.00 | 72.02 | 150.72 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 2000 | 91.91 | 35.48 | 32.00 | 0.01 | 0.00 | 56.66 | 92.14 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 3000 | 89.71 | 33.76 | 32.00 | 0.00 | 0.00 | 56.10 | 89.87 |
+| nonlinear | float64 | warp | tapered wing in ground effect, quarter-chord points | 4000 | 89.23 | 33.14 | 32.00 | 0.00 | 0.00 | 56.20 | 89.35 |
+| nonlinear | float64 | torch | tapered wing in free air | 2000 | 140.49 | 67.62 | 64.00 | 0.01 | 0.00 | 73.08 | 140.70 |
+| nonlinear | float64 | torch | tapered wing in free air | 3000 | 137.98 | 65.78 | 64.00 | 0.00 | 0.00 | 72.33 | 138.11 |
+| nonlinear | float64 | torch | tapered wing in free air | 4000 | 137.30 | 65.16 | 64.00 | 0.00 | 0.00 | 72.25 | 137.40 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 2000 | 140.96 | 67.65 | 64.00 | 0.01 | 0.00 | 73.55 | 141.20 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 3000 | 138.14 | 65.80 | 64.00 | 0.00 | 0.00 | 72.49 | 138.30 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect | 4000 | 137.42 | 65.17 | 64.00 | 0.00 | 0.00 | 72.37 | 137.54 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 2000 | 168.04 | 94.72 | 64.00 | 27.07 | 0.00 | 77.95 | 172.67 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 3000 | 156.19 | 83.85 | 64.00 | 18.04 | 0.00 | 72.49 | 156.34 |
+| nonlinear | float64 | torch | swept tapered wing in ground effect, two polars | 4000 | 150.95 | 78.70 | 64.00 | 13.53 | 0.00 | 72.37 | 151.07 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 2000 | 107.51 | 35.48 | 32.00 | 0.01 | 0.00 | 72.26 | 107.74 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 3000 | 105.70 | 33.76 | 32.00 | 0.00 | 0.00 | 72.10 | 105.86 |
+| nonlinear | float64 | torch | tapered wing in ground effect, quarter-chord points | 4000 | 105.10 | 33.14 | 32.00 | 0.00 | 0.00 | 72.07 | 105.21 |
+| vlm | float32 | warp | tapered wing in free air | 2000 | 79.68 | 79.39 | 4.00 | 0.00 | 72.00 | 8.51 | 87.89 |
+| vlm | float32 | warp | tapered wing in free air | 3000 | 77.85 | 77.66 | 4.00 | 0.00 | 72.00 | 8.08 | 85.73 |
+| vlm | float32 | warp | tapered wing in free air | 4000 | 13.17 | 5.12 | 4.00 | 0.00 | 0.00 | 8.18 | 13.31 |
+| vlm | float32 | warp | swept tapered wing in ground effect | 2000 | 79.84 | 79.39 | 4.00 | 0.00 | 72.00 | 8.42 | 87.81 |
+| vlm | float32 | warp | swept tapered wing in ground effect | 3000 | 77.96 | 77.66 | 4.00 | 0.00 | 72.00 | 8.32 | 85.98 |
+| vlm | float32 | warp | swept tapered wing in ground effect | 4000 | 13.22 | 5.13 | 4.00 | 0.00 | 0.00 | 8.24 | 13.36 |
+| vlm | float32 | warp | tapered wing with a flap in ground effect | 2000 | 128.23 | 127.67 | 4.00 | 0.00 | 120.00 | 8.42 | 136.08 |
+| vlm | float32 | warp | tapered wing with a flap in ground effect | 3000 | 13.79 | 5.80 | 4.00 | 0.00 | 0.00 | 8.32 | 14.12 |
+| vlm | float32 | warp | tapered wing with a flap in ground effect | 4000 | 13.22 | 5.23 | 4.00 | 0.00 | 0.00 | 8.24 | 13.47 |
+| vlm | float32 | warp | swept tapered wing in ground effect, fixed control points | 2000 | 35.12 | 25.92 | 5.00 | 0.00 | 18.00 | 27.34 | 53.26 |
+| vlm | float32 | warp | swept tapered wing in ground effect, fixed control points | 3000 | 33.54 | 24.34 | 5.00 | 0.00 | 18.00 | 27.20 | 51.54 |
+| vlm | float32 | warp | swept tapered wing in ground effect, fixed control points | 4000 | 33.06 | 23.94 | 5.00 | 0.00 | 18.00 | 27.19 | 51.13 |
+| vlm | float32 | torch | tapered wing in free air | 2000 | 80.06 | 79.39 | 4.00 | 0.00 | 72.00 | 18.41 | 97.80 |
+| vlm | float32 | torch | tapered wing in free air | 3000 | 78.10 | 77.66 | 4.00 | 0.00 | 72.00 | 18.11 | 95.77 |
+| vlm | float32 | torch | tapered wing in free air | 4000 | 23.13 | 5.12 | 4.00 | 0.00 | 0.00 | 18.14 | 23.26 |
+| vlm | float32 | torch | swept tapered wing in ground effect | 2000 | 80.06 | 79.39 | 4.00 | 0.00 | 72.00 | 24.41 | 103.81 |
+| vlm | float32 | torch | swept tapered wing in ground effect | 3000 | 78.11 | 77.66 | 4.00 | 0.00 | 72.00 | 24.21 | 101.87 |
+| vlm | float32 | torch | swept tapered wing in ground effect | 4000 | 29.19 | 5.13 | 4.00 | 0.00 | 0.00 | 24.20 | 29.33 |
+| vlm | float32 | torch | tapered wing with a flap in ground effect | 2000 | 128.48 | 127.67 | 4.00 | 0.00 | 120.00 | 24.41 | 152.08 |
+| vlm | float32 | torch | tapered wing with a flap in ground effect | 3000 | 29.68 | 5.80 | 4.00 | 0.00 | 0.00 | 24.21 | 30.01 |
+| vlm | float32 | torch | tapered wing with a flap in ground effect | 4000 | 29.19 | 5.23 | 4.00 | 0.00 | 0.00 | 24.20 | 29.43 |
+| vlm | float32 | torch | swept tapered wing in ground effect, fixed control points | 2000 | 35.00 | 25.73 | 5.00 | 0.00 | 18.00 | 27.77 | 53.50 |
+| vlm | float32 | torch | swept tapered wing in ground effect, fixed control points | 3000 | 33.36 | 24.34 | 5.00 | 0.00 | 18.00 | 27.02 | 51.36 |
+| vlm | float32 | torch | swept tapered wing in ground effect, fixed control points | 4000 | 33.06 | 23.94 | 5.00 | 0.00 | 18.00 | 27.19 | 51.13 |
+| vlm | float64 | warp | tapered wing in free air | 2000 | 83.36 | 83.20 | 8.00 | 0.00 | 72.00 | 16.04 | 99.23 |
+| vlm | float64 | warp | tapered wing in free air | 3000 | 81.77 | 81.66 | 8.00 | 0.00 | 72.00 | 16.02 | 97.68 |
+| vlm | float64 | warp | tapered wing in free air | 4000 | 24.93 | 9.06 | 8.00 | 0.00 | 0.00 | 16.02 | 25.08 |
+| vlm | float64 | warp | swept tapered wing in ground effect | 2000 | 83.37 | 83.20 | 8.00 | 0.00 | 72.00 | 16.40 | 99.60 |
+| vlm | float64 | warp | swept tapered wing in ground effect | 3000 | 81.77 | 81.66 | 8.00 | 0.00 | 72.00 | 16.02 | 97.68 |
+| vlm | float64 | warp | swept tapered wing in ground effect | 4000 | 25.04 | 9.06 | 8.00 | 0.00 | 0.00 | 16.13 | 25.20 |
+| vlm | float64 | warp | tapered wing with a flap in ground effect | 2000 | 131.71 | 131.49 | 8.00 | 0.00 | 120.00 | 16.40 | 147.89 |
+| vlm | float64 | warp | tapered wing with a flap in ground effect | 3000 | 25.48 | 9.81 | 8.00 | 0.00 | 0.00 | 16.02 | 25.83 |
+| vlm | float64 | warp | tapered wing with a flap in ground effect | 4000 | 25.04 | 9.18 | 8.00 | 0.00 | 0.00 | 16.13 | 25.31 |
+| vlm | float64 | warp | swept tapered wing in ground effect, fixed control points | 2000 | 36.61 | 30.74 | 10.00 | 0.00 | 18.00 | 24.02 | 54.76 |
+| vlm | float64 | warp | swept tapered wing in ground effect, fixed control points | 3000 | 35.65 | 29.45 | 10.00 | 0.00 | 18.00 | 24.31 | 53.75 |
+| vlm | float64 | warp | swept tapered wing in ground effect, fixed control points | 4000 | 34.77 | 28.84 | 10.00 | 0.00 | 18.00 | 24.01 | 52.85 |
+| vlm | float64 | torch | tapered wing in free air | 2000 | 84.27 | 83.20 | 8.00 | 0.00 | 72.00 | 36.47 | 119.67 |
+| vlm | float64 | torch | tapered wing in free air | 3000 | 82.11 | 81.66 | 8.00 | 0.00 | 72.00 | 36.09 | 117.75 |
+| vlm | float64 | torch | tapered wing in free air | 4000 | 44.99 | 9.06 | 8.00 | 0.00 | 0.00 | 36.08 | 45.14 |
+| vlm | float64 | torch | swept tapered wing in ground effect | 2000 | 84.32 | 83.20 | 8.00 | 0.00 | 72.00 | 48.67 | 131.87 |
+| vlm | float64 | torch | swept tapered wing in ground effect | 3000 | 82.11 | 81.66 | 8.00 | 0.00 | 72.00 | 48.09 | 129.76 |
+| vlm | float64 | torch | swept tapered wing in ground effect | 4000 | 57.05 | 9.06 | 8.00 | 0.00 | 0.00 | 48.14 | 57.20 |
+| vlm | float64 | torch | tapered wing with a flap in ground effect | 2000 | 132.59 | 131.49 | 8.00 | 0.00 | 120.00 | 48.67 | 180.16 |
+| vlm | float64 | torch | tapered wing with a flap in ground effect | 3000 | 57.55 | 9.81 | 8.00 | 0.00 | 0.00 | 48.09 | 57.90 |
+| vlm | float64 | torch | tapered wing with a flap in ground effect | 4000 | 57.05 | 9.18 | 8.00 | 0.00 | 0.00 | 48.14 | 57.32 |
+| vlm | float64 | torch | swept tapered wing in ground effect, fixed control points | 2000 | 50.60 | 30.74 | 10.00 | 0.00 | 18.00 | 38.21 | 68.95 |
+| vlm | float64 | torch | swept tapered wing in ground effect, fixed control points | 3000 | 49.64 | 29.45 | 10.00 | 0.00 | 18.00 | 38.30 | 67.75 |
+| vlm | float64 | torch | swept tapered wing in ground effect, fixed control points | 4000 | 48.76 | 28.84 | 10.00 | 0.00 | 18.00 | 38.01 | 66.84 |
 
-The largest values over the cases and sizes, without the polar tables, and the device term of the code. The section points are those of the section equations of the lattice. The code adds the polar tables of the lattice of each solve.
+The largest values over the cases and sizes, without the polar tables and the load points, and the device term of the code for one case. The code adds the polar tables of the lattice of each solve. The term of the loads of the vortex lattice is the one with three sets of load points below the size limit. The larger of the two terms counts.
 
-| solver | precision | kernels | section points | largest solve peak | largest caches | largest warm peak | device term of the code |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| linear | float32 | torch | quarter chord | 60.00 | 19.59 | 40.41 | 65 |
-| linear | float32 | torch | three-quarter chord | 76.30 | 35.88 | 40.41 | 81 |
-| linear | float32 | warp | quarter chord | 44.47 | 19.59 | 24.88 | 47 |
-| linear | float32 | warp | three-quarter chord | 60.80 | 35.88 | 24.91 | 64 |
-| linear | float64 | torch | quarter chord | 83.62 | 35.45 | 48.17 | 90 |
-| linear | float64 | torch | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
-| linear | float64 | warp | quarter chord | 83.62 | 35.45 | 48.17 | 88 |
-| linear | float64 | warp | three-quarter chord | 115.79 | 67.62 | 48.17 | 122 |
-| nonlinear | float32 | torch | quarter chord | 68.52 | 19.61 | 48.91 | 86 |
-| nonlinear | float32 | torch | three-quarter chord | 96.58 | 35.85 | 60.74 | 102 |
-| nonlinear | float32 | warp | quarter chord | 48.79 | 19.61 | 29.18 | 52 |
-| nonlinear | float32 | warp | three-quarter chord | 72.87 | 35.91 | 36.96 | 77 |
-| nonlinear | float64 | torch | quarter chord | 107.73 | 35.47 | 72.26 | 121 |
-| nonlinear | float64 | torch | three-quarter chord | 145.59 | 67.65 | 77.95 | 153 |
-| nonlinear | float64 | warp | quarter chord | 92.13 | 35.47 | 56.66 | 97 |
-| nonlinear | float64 | warp | three-quarter chord | 139.93 | 67.65 | 72.28 | 147 |
+| solver | precision | kernels | kind of the solve | largest solve peak | largest caches | largest warm peak | device term, solve | device term, loads |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| linear | float32 | torch | quarter-chord points | 60.00 | 19.59 | 40.41 | 65 | - |
+| linear | float32 | torch | three-quarter-chord points | 76.30 | 35.88 | 40.41 | 81 | - |
+| linear | float32 | warp | quarter-chord points | 44.47 | 19.59 | 24.88 | 47 | - |
+| linear | float32 | warp | three-quarter-chord points | 60.80 | 35.88 | 24.91 | 64 | - |
+| linear | float64 | torch | quarter-chord points | 83.62 | 35.45 | 48.17 | 90 | - |
+| linear | float64 | torch | three-quarter-chord points | 115.79 | 67.62 | 48.17 | 122 | - |
+| linear | float64 | warp | quarter-chord points | 83.62 | 35.45 | 48.17 | 88 | - |
+| linear | float64 | warp | three-quarter-chord points | 115.79 | 67.62 | 48.17 | 122 | - |
+| nonlinear | float32 | torch | quarter-chord points | 68.52 | 19.61 | 48.91 | 86 | - |
+| nonlinear | float32 | torch | three-quarter-chord points | 96.58 | 35.85 | 60.74 | 102 | - |
+| nonlinear | float32 | warp | quarter-chord points | 48.79 | 19.61 | 29.18 | 52 | - |
+| nonlinear | float32 | warp | three-quarter-chord points | 72.87 | 35.91 | 36.96 | 77 | - |
+| nonlinear | float64 | torch | quarter-chord points | 107.73 | 35.47 | 72.26 | 121 | - |
+| nonlinear | float64 | torch | three-quarter-chord points | 145.59 | 67.65 | 77.95 | 153 | - |
+| nonlinear | float64 | warp | quarter-chord points | 92.13 | 35.47 | 56.66 | 97 | - |
+| nonlinear | float64 | warp | three-quarter-chord points | 139.93 | 67.65 | 72.28 | 147 | - |
+| vlm | float32 | torch | all other cases | 32.08 | 7.66 | 24.41 | 34 | 84 |
+| vlm | float32 | torch | fixed control points in ground effect | 35.49 | 7.73 | 27.77 | 38 | 28 |
+| vlm | float32 | warp | all other cases | 16.08 | 7.66 | 8.51 | 17 | 84 |
+| vlm | float32 | warp | fixed control points in ground effect | 35.26 | 7.92 | 27.34 | 38 | 28 |
+| vlm | float64 | torch | all other cases | 60.16 | 11.49 | 48.67 | 64 | 88 |
+| vlm | float64 | torch | fixed control points in ground effect | 50.94 | 12.74 | 38.30 | 54 | 33 |
+| vlm | float64 | warp | all other cases | 27.89 | 11.49 | 16.40 | 30 | 88 |
+| vlm | float64 | warp | fixed control points in ground effect | 36.76 | 12.74 | 24.31 | 39 | 33 |
 
 These values leave out the device memory that the PyTorch allocator does not count. The next table gives this memory for the first solve of a new process (nonlinear, float32, 500 unknowns; the script takes the median over several processes).
 
@@ -892,13 +987,15 @@ trim or a mesh study, gives one warning for each of them. This covers the
 lattice, lifting-line, viscous and 3D panel solves and the time marches.
 
 The lattice and lifting-line GPU path first releases the cached GPU data, reads
-the free device memory again and tries once more. Only a second short device
-memory sends the case to the CPU. Some cases are too large also without the
-cached data: their full need is above the free memory plus all live GPU tensors
-of the process. Such a case goes to the CPU at once, and the other cached
-lattices keep their GPU data. The cases of a batch that differ in their unknowns
-or in the ground presence form groups. Each group has its own check, with the
-free memory after the groups before it.
+the free device memory again and tries once more. After a second short device
+memory, a batch is divided into parts (see above), and a single case goes to the
+CPU. A batch goes to the CPU only when the memory is too small for one of its
+cases alone. Some cases are too large also without the cached data: their full
+need is above the free memory plus all live GPU tensors of the process. Such a
+case goes to the CPU at once (and such a batch to its parts), and the other
+cached lattices keep their GPU data. The cases of a batch that differ in their
+unknowns or in the ground presence form groups. Each group has its own check,
+with the free memory after the groups before it.
 
 The warning gives the estimate, the free device memory and the device. The
 dispatch record of a lattice, lifting-line, viscous or 3D panel result gives the
@@ -925,18 +1022,6 @@ text of one GPU out-of-memory error. The places of the note are:
 The lattice fallback after two GPU out-of-memory errors has its own note
 (`ventorum.gpu.pipeline.NOTE_OUT_OF_MEMORY`), and so do the harmonic and
 time-domain marches after two out-of-memory errors.
-
-The device term of the vortex lattice does not count the additional device
-caches of its path: the cached device lattice keeps its fixed velocity tensor
-in the solve precision, and the VLM path keeps a float64 fixed-points cache of
-72 bytes per unknown squared on a lattice without hinge nodes (three point
-sets: the force points and the two leg midpoints; about 275 MiB at 2,000
-unknowns, and at most 3,344 unknowns) and 120 bytes per unknown squared on
-a lattice with hinge nodes (five point sets; about 458 MiB at 2,000 unknowns,
-and at most 2,590 unknowns). While that cache is at most 768 MiB the VLM path
-builds it; above the limit it builds no cache
-(`ventorum.utils.validation.vlm_fixed_points_bytes`, with `point_sets` 3
-without hinge nodes and 5 with them).
 
 The GPU lattice paths (vlm, linear, nonlinear) and the 3D panel path also use
 host memory. The host term of a GPU solve is the constant

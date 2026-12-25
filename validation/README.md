@@ -86,6 +86,23 @@
   code does not separate the correct states from the defects. `--groups`
   and `--configs` select a part of the cases.
 
+* **Limits of the backward-error checks of the gradients**:
+  `python -m validation.gradient_check_scale` measures the backward-error
+  checks of the inviscid and of the V1 gradients (see
+  `docs/theory/gradients.md`): on correct states (random wings, wings very
+  near the ground, close surfaces, a wing at zero lift beside a small fin,
+  lifting lines, the worst case of a high sweep), and on reference copies
+  with a defect made on purpose. For each defect the script finds the
+  largest change that passes, and the error of its gradient. `--write` writes
+  the tables and the text on the limits of that page to
+  `docs/_gradient_check_scale.inc`. It needs an NVIDIA GPU. The script stops
+  with an error when a correct state is above a limit of the code, or when
+  the gradient of a copy that passes has an error above `LARGEST_ERROR` of
+  the script. This holds for the float32 limit, for its note and for the
+  float64 limit, on the states of the script only. `--checks`, `--configs`
+  and `--wings` select a part of the cases. `--json` keeps the measured
+  values, and `--records` makes the tables from them again.
+
 * **Wing on a body in the 3D panel solver**:
   `python validation/panel3d_wing_body.py --analysis` measures the
   acceptance table of the wing-body mesh through `ventorum.analyze`, on two
@@ -107,11 +124,13 @@
   "GPU gate: INCOMPLETE" and the exit code is 3.
 
 * **GPU memory peaks**: `python validation/gpu_memory_peaks.py` measures the
-  device memory of the GPU lifting-line solves on an NVIDIA GPU. It writes
+  device memory of the GPU lattice solves on an NVIDIA GPU. It writes
   `ventorum/utils/gpu_peak_records.py`, which the device memory check reads,
   and the tables of `docs/user/performance_limits.md`. Run it again after a
-  change of the device arrays of these solves. The run stops when the section
-  polar tables on the GPU do not have the size that the code counts. The run
+  change of the device arrays of these solves; `--solvers vlm` measures only
+  one solver and keeps the rows of the others. The run stops when the section
+  polar tables or the load points on the GPU do not have the size that the
+  code counts. The run
   also measures the device memory of a first solve that the PyTorch allocator
   does not count. The guide gives this value, and the check does not use it.
   `--check` measures and compares, and changes no file. The PyTorch rows use

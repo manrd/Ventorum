@@ -109,6 +109,10 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, gr
             plane = ground_plane_from_condition(lattice, condition, ref_point)
         if plane is not None:
             planes.append(plane)
+    from ventorum.bodies.geometry import _body_gap
+
+    # The solve refuses a case with a body that touches the ground, so it adds no work.
+    planes = [plane for plane in planes if all(_body_gap(body, plane) > 0 for body in model.bodies)]
     if not planes:
         return 0
     from ventorum.aero.loads import leg_segments
@@ -172,6 +176,33 @@ def _case_unknown_map(lattice, condition, ground, use_symmetry):
     return _unknown_map(surface_lattice(lattice), condition, ground, bool(use_symmetry) and model.symmetric)
 
 
+def _case_groups(lattice, conditions: list, setups: list, use_sym: bool) -> list:
+    """Return the groups of cases that one GPU batch can hold, as ``(unknown map, case indices)``.
+
+    The cases of a group have the same unknown map, ground presence and
+    symmetry. Cases with different Mach numbers or different free-stream
+    directions at a Mach number above zero form separate groups. The map
+    depends only on the symmetry of a case, so it is made once per kind of
+    case and not for each case. The groups compare maps by their content
+    (the unknown count and the symmetry flag).
+    """
+    from ventorum.aero.system import is_symmetric_condition
+
+    maps: dict = {}
+    groups: dict[tuple, tuple] = {}
+    for k, (condition, setup) in enumerate(zip(conditions, setups)):
+        ground = setup[0]
+        symmetric = is_symmetric_condition(condition, ground)
+        umap = maps.get(symmetric)
+        if umap is None:
+            umap = maps[symmetric] = _case_unknown_map(lattice, condition, ground, use_sym)
+        has_mach = getattr(condition, "mach", None) is not None and condition.mach > 0.0
+        mach_key = (float(condition.mach), float(condition.alpha), float(condition.beta)) if has_mach else None
+        key = (int(umap.n), bool(umap.symmetric), ground is not None, symmetric, mach_key)
+        groups.setdefault(key, (umap, []))[1].append(k)
+    return list(groups.values())
+
+
 def report_condition_on_cpu(solver_name: str, settings) -> bool:
     """Return True if the automatic device must keep the solve on the CPU for the condition estimate.
 
@@ -231,18 +262,29 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     -----
     GPU memory: after a GPU solve, :func:`ventorum.gpu.memory.trim` applies
     the byte limit of the GPU data of the cached lattices. Each group of
-    cases (one unknown map, ground presence and symmetry) has its own device
-    check with the free memory of that time. A memory problem is an
-    out-of-memory error of the GPU (:func:`is_out_of_memory`) or a short
-    device memory at the device check of a group
-    (:class:`ventorum.gpu.memory.DeviceMemoryShort`). After the first
-    problem, the GPU data of all cached lattices and of *lattice* are
-    released (:func:`ventorum.gpu.memory.release`) and the solve runs once
+    cases (one unknown map, ground presence and symmetry,
+    :func:`_case_groups`) has its own device check with the free memory of
+    that time. A memory problem is an out-of-memory error of the GPU
+    (:func:`is_out_of_memory`) or a short device memory at the device check
+    of a group (:class:`ventorum.gpu.memory.DeviceMemoryShort`). After the
+    first problem, the GPU data of all cached lattices and of *lattice* are
+    released (:func:`ventorum.gpu.memory.release`) and the group runs once
     more. A short device memory that a release cannot help
     (:func:`ventorum.gpu.memory.release_can_help`) gets no release and no
     second try, so the other lattices keep their GPU data.
 
-    The last problem gives one RuntimeWarning, and the function returns None
+    A group that still does not fit is divided. Each part has as many cases
+    as the free device memory allows
+    (:func:`ventorum.utils.validation.gpu_part_cases`), one case at least,
+    and the results of a part go to the host before the next part starts. In
+    a sweep with continuation, the first case of a part starts from the last
+    case of the part before it. The first problem in a part also gives a
+    release and a second try, and the next one halves the number of cases. A
+    group that fits as a whole is never divided, so its results do not depend
+    on this rule.
+
+    The second memory problem of one case alone is the last one. It gives one
+    RuntimeWarning, and the function returns None
     with the reason: the caller solves the cases on the CPU, gives the
     reason in the dispatch record of each result
     (``details["dispatch"]["reason"]``) and adds a note. The reasons are
@@ -278,87 +320,101 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         if "body_model" in getattr(lattice, "geom_cache", {}):
             use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
-    from ventorum.aero.system import is_symmetric_condition
-    from ventorum.gpu import memory
+    from ventorum.gpu import bodies as gpu_bodies
+    from ventorum.gpu import linalg_tenuon, memory
     from ventorum.gpu.memory import DeviceMemoryShort
-    from ventorum.utils.validation import _forget_free_device_memory
+    from ventorum.utils.validation import _forget_free_device_memory, gpu_part_cases
 
     if solver.name in ("linear", "nonlinear"):
         from ventorum.solvers.linear import _section_lattice
 
         lattice = _section_lattice(lattice, settings)
+    precision = gpu.get_precision()
+    use_sym = getattr(settings, "use_symmetry", True)
+    setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
+    groups = _case_groups(lattice, conditions, setups, use_sym)
+    if len(groups) > 1 and continuation and solver.name == "nonlinear":
+        return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
 
-    # One more try after a memory problem of the GPU, with the GPU data of the
-    # cached lattices released (see ventorum.gpu.memory). A second problem
-    # sends the cases to the CPU path. The loop is in this function, so the
-    # warnings of the solve keep their stack levels.
-    message = ""
-    short = None
-    n_errors = 0
-    for attempt in range(2):
-        try:
-            precision = gpu.get_precision()
-            use_sym = getattr(settings, "use_symmetry", True)
-            setups = [solver._case_setup(lattice, c, settings, c_ref, g, ref_point) for c, g in zip(conditions, explicit)]
-            # Groups of cases with the same unknown map, ground presence and symmetry:
-            # each group is one GPU batch. Cases with different Mach numbers or
-            # different free-stream directions form separate groups. The map is
-            # identified by its content (the unknown count and symmetry flag),
-            # because a body lattice gets a new map object on every call.
-            groups: dict[tuple, list[int]] = {}
-            for k, (c, st) in enumerate(zip(conditions, setups)):
-                umap = _case_unknown_map(lattice, c, st[0], use_sym)
-                has_mach = getattr(c, "mach", None) is not None and c.mach > 0.0
-                mach_key = (float(c.mach), float(c.alpha), float(c.beta)) if has_mach else None
-                key = (int(umap.n), bool(umap.symmetric), st[0] is not None,
-                       is_symmetric_condition(c, st[0]), mach_key)
-                groups.setdefault(key, []).append(k)
-            if len(groups) > 1 and continuation and solver.name == "nonlinear":
-                return (None, "continuation needs the cases in order: the CPU path") if return_reason else None
-            solved = []
-            from ventorum.gpu import bodies as gpu_bodies
-            from ventorum.gpu import linalg_tenuon
-
-            for idx in groups.values():
+    # Each group is one GPU batch, or several parts when the device memory is
+    # short (see the notes). The loop is in this function, so the warnings of
+    # the solve keep their stack levels.
+    solved: list = []
+    short, message = None, ""
+    gave_up = False
+    for umap, group in groups:
+        todo, parts, previous = group, 0, None
+        problems = n_errors = 0    # memory problems since the last solved part, and the out-of-memory errors of these
+        largest = None             # largest number of cases of a part, or None for the whole group
+        while todo:
+            size = len(todo)
+            if largest is not None:
+                k = todo[0]
+                size = min(largest, gpu_part_cases(umap.n, solver.name, dtype=precision, lattice=lattice, cases=size,
+                                                   condition=conditions[k], ground=setups[k][0]))
+            idx = todo[:size]
+            try:
                 gpu_bodies.reset_tenuon_line_run()
                 linalg_tenuon.reset_solve_run()
-                sub, group_reason = _solve_group(solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings,
-                                                 S_ref, b_ref, c_ref, ref_point, continuation, gamma0, precision, use_sym)
+                sub, group_reason = _solve_group(
+                    solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings, S_ref, b_ref,
+                    c_ref, ref_point, continuation, gamma0, precision, umap, previous=previous, first=not solved)
+            except DeviceMemoryShort as exc:
+                # A short device memory is not a refusal (owner decision).
+                # Drop the traceback: it can hold device tensors.
+                short = exc.with_traceback(None)
+            except Exception as exc:  # noqa: BLE001 - only the out-of-memory errors are caught
+                if not is_out_of_memory(exc):
+                    raise
+                short = None
+                n_errors += 1
+                message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            else:
                 if sub is None:
                     return (None, group_reason) if return_reason else None
                 solved.append((idx, sub, gpu_bodies.consume_tenuon_line_run(), linalg_tenuon.consume_solve_run()))
-                # The device data of this group stay on the GPU: the check of
-                # the next group must read the free memory again.
+                todo = todo[size:]
+                parts += 1
+                problems = n_errors = 0
+                if continuation and sub[1] is not None and sub[1][-1].converged:
+                    previous = sub[0]["gamma"][-1]
+                else:
+                    previous = None
+                # The device data of this part stay on the GPU: the next check
+                # must read the free memory again.
                 _forget_free_device_memory()
-            share = (time.perf_counter() - t0) / K
-            out: list = [None] * K
-            reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
-            for idx, (arrays, infos, umap, cpu_cases), bodies_tenuon, dense_tenuon in solved:
-                res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
-                               c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,
-                               dispatch_reason=reason, cpu_cases=cpu_cases, bodies_tenuon=bodies_tenuon,
-                               dense_tenuon=dense_tenuon)
-                for k, r in zip(idx, res):
-                    out[k] = r
-            memory.trim()
-            return (out, reason) if return_reason else out
-        except DeviceMemoryShort as exc:
-            # A short device memory is not a refusal (owner decision):
-            # release the GPU data and try once more; then solve on the CPU.
-            # Drop the traceback: it can hold device tensors.
-            short = exc.with_traceback(None)
-        except Exception as exc:  # noqa: BLE001 - only the out-of-memory errors are caught
-            if not is_out_of_memory(exc):
-                raise
-            short = None
-            n_errors += 1
-            message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        # Outside the except block: the traceback (and the tensors of its
-        # frames) is free before the GPU data are released.
-        if attempt == 1 or (short is not None and not memory.release_can_help(short)):
+                continue
+            # Outside the except block: the traceback (and the tensors of its
+            # frames) is free before the GPU data are released.
+            problems += 1
+            again = problems == 1 and (short is None or memory.release_can_help(short))
+            if not again:
+                if size == 1:
+                    gave_up = True
+                    break
+                # The free memory gives the size of the parts. A problem in spite of the check halves it.
+                largest = size if short is not None and largest is None else size // 2
+            if again or short is None:
+                memory.drop(lattice)
+                memory.release()
+        if gave_up:
             break
-        memory.drop(lattice)
-        memory.release()
+        if parts > 1:
+            solved[-parts:] = [(*entry[:4], parts) for entry in solved[-parts:]]
+    else:
+        share = (time.perf_counter() - t0) / K
+        out: list = [None] * K
+        reason = _dispatch_reason(use_gpu_reason if gpu.get_device() == "auto" else "device setting is gpu")
+        for idx, (arrays, infos, umap, cpu_cases), bodies_tenuon, dense_tenuon, *divided in solved:
+            why = f"{reason}; solved in {divided[0]} parts for the free device memory" if divided else reason
+            res = _results(solver, lattice, [conditions[k] for k in idx], arrays, [setups[k] for k in idx], umap, b_ref,
+                           c_ref, main_surface, t0, share, precision, infos=infos, ref_point=ref_point, S_ref=S_ref,
+                           dispatch_reason=why, cpu_cases=cpu_cases, bodies_tenuon=bodies_tenuon,
+                           dense_tenuon=dense_tenuon)
+            for k, r in zip(idx, res):
+                out[k] = r
+        memory.trim()
+        return (out, reason) if return_reason else out
     if short is not None:
         # The check comes before the allocations of a group, so only the data
         # of the groups before it are on the GPU: the cache limit applies.
@@ -437,8 +493,15 @@ def is_out_of_memory(exc: BaseException) -> bool:
 
 
 def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_ref: float, b_ref: float,
-                 c_ref: float, ref_point, continuation: bool, gamma0, precision: str, use_sym: bool):
-    """Solve one group of cases (one unknown map, ground presence and symmetry) on the GPU.
+                 c_ref: float, ref_point, continuation: bool, gamma0, precision: str, umap, *,
+                 previous=None, first: bool = True):
+    """Solve one group of cases (one unknown map, ground presence and symmetry) on the GPU, or one part of it.
+
+    *umap* is the unknown map of the group. *previous* is the circulation of
+    every panel [m^2/s] of the converged case before the first one, for a
+    part of a divided sweep with continuation, or None. *first* is False for
+    the later parts and groups of a batch: they do not repeat the warning of
+    the tabulated polars.
 
     Returns
     -------
@@ -457,14 +520,13 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     K = len(conditions)
     grounds = [st[0] for st in setups]
     wds = np.array([st[3] for st in setups], dtype=float).reshape(K, 3)
-    umap = _case_unknown_map(lattice, conditions[0], grounds[0], use_sym)
     # The dense matrices live in device memory: check the device memory with
     # the element size of the selected precision, not the host memory with
     # float64 (the host check is not the right limit for a GPU solve). A
     # short device memory raises DeviceMemoryShort: solve_batch releases the
     # GPU data, tries once more, and then solves the case on the CPU with the
     # device reason. The host term still warns and continues. The device term
-    # of the lifting line counts the cases that the GPU holds together.
+    # counts the cases that the GPU holds together.
     from ventorum.utils.validation import check_solve_memory
 
     low_memory = solver.name == "nonlinear" and bool(getattr(settings, "nonlinear_low_memory", False))
@@ -476,7 +538,8 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
 
         full_tensor = any(_full_tensor_case(lattice, g) for g in grounds)
     check_solve_memory(umap.n, solver.name, device="gpu", dtype=precision, batch=K > 1, raise_short=True,
-                       lattice=lattice, low_memory=low_memory, full_tensor=full_tensor, cases=K)
+                       lattice=lattice, low_memory=low_memory, full_tensor=full_tensor, cases=K,
+                       condition=conditions[0], ground=grounds[0])
     has_mach = getattr(conditions[0], "mach", None) is not None and conditions[0].mach > 0.0
     if has_mach:
         mt = engine.MachTransform(conditions[0].mach, conditions[0].alpha, conditions[0].beta, ref_point=ref_point)
@@ -532,12 +595,12 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     elif solver.name == "nonlinear":
         G, vp, alpha_eff, infos, cpu_cases = _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings,
                                                         grounds, wds, Dfs, V, umap, continuation, gamma0,
-                                                        omega=omega, ref_point=ref_point)
+                                                        omega=omega, ref_point=ref_point, previous=previous)
         v_points = [vp]
     else:
         from ventorum.solvers.horseshoe import _has_tabulated
 
-        if _has_tabulated(lattice):
+        if first and _has_tabulated(lattice):
             warnings.warn(
                 "The VLM uses the linear part of the tabulated polars (lift slope and zero-lift "
                 "angle from a fit). Stall is not modelled; for the start of stall on an unswept wing use solver='nonlinear'.",
@@ -586,7 +649,7 @@ MAX_CONTINUATION_PASSES = 3
 
 
 def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap,
-               continuation: bool, gamma0, omega=None, ref_point=None):
+               continuation: bool, gamma0, omega=None, ref_point=None, previous=None):
     """Newton solves of the nonlinear lifting line on the GPU; return panel circulation, velocity, alpha and infos.
 
     With *continuation* (a sweep out of ground effect), the CPU solver starts
@@ -600,6 +663,9 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     the GPU hands over) are solved on the CPU, in order, each from the
     solution of the case before it, with the restarts of
     :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`.
+    *previous* is the circulation of the case before the first one, when
+    these cases are a later part of a sweep (see :func:`_solve_group`): the
+    first case then continues from it.
 
     The fifth return value maps the index of each case that the CPU solved
     again to its CPU dispatch record (made inside the thread policy of the
@@ -623,15 +689,19 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     out = engine.llt_nonlinear(prep, tol, max_it, g_start, handover=handover)
     ok = out["converged"] & ~out["unresolved"]
     unsettled = torch.zeros(K, dtype=torch.bool, device=ok.device)
-    if continuation and K > 1:
+    before = None
+    if continuation and previous is not None:
+        before = engine._f64(np.asarray(previous, dtype=float))[md["unknown_panels"]][None, :]
+    if continuation and (K > 1 or before is not None):
         for p in range(MAX_CONTINUATION_PASSES + 1):
             cand = torch.zeros(K, dtype=torch.bool, device=ok.device)
+            cand[0] = before is not None
             cand[1:] = ok[:-1]
             if p == MAX_CONTINUATION_PASSES:
                 # Not settled after the passes: the CPU solves from the first such case on.
                 break
             g1 = out["g"]
-            start = torch.cat([g1[:1], g1[:-1]], dim=0)
+            start = torch.cat([g1[:1] if before is None else before, g1[:-1]], dim=0)
             if p == 0:
                 strips = md["strip"].cpu().numpy()
                 cl_per_g = 2.0 / (V[:, None] * engine._f64(lattice.chord[strips])[None, :])
@@ -692,6 +762,8 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                     g_prev = np.asarray(gamma0, dtype=float)
                 elif continuation and k > 0 and infos[k - 1].converged:
                     g_prev = G[k - 1].cpu().numpy()
+                elif continuation and k == 0 and previous is not None:
+                    g_prev = np.asarray(previous, dtype=float)
                 ground = grounds[k]
                 case = lattice
                 if model is not None and ground is not None:

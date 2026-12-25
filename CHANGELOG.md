@@ -251,6 +251,13 @@ a minor version can change a public interface.
 
 ### Added
 
+- The agent tool `ventorum_panel_analysis` takes the body mesh counts
+  `panel_body_n_rings` and `panel_body_n_circ` in `settings`. Before, the
+  solver refused a slender body or a body with many stations above its cap of
+  2000 panels for one body, and the message named two settings that the tool
+  did not take. When a call gives no body counts, the tool now solves such a
+  body with smaller counts that fit, and a note gives them. The solver itself
+  still refuses the body.
 - `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
   `PolarTable.at` and the live 2D solver source set it, and copies, blends,
   control deflections and the JSON files keep it. None is free air. A section
@@ -284,8 +291,8 @@ a minor version can change a public interface.
   GPU: the fixed control points without the section slope rows of the
   inviscid solve. Each V1 gradient call checks that the production state,
   and its response to one equal correction of all strips, solve the lattice
-  system of this copy (componentwise backward error). Above 1e-6 for a
-  float64 production solve, or 2e-5 for a float32 one, the call raises
+  system of this copy (componentwise backward error). Above 1e-9 for a
+  float64 production solve, or 1e-5 for a float32 one, the call raises
   `GradientScopeError`. The notes of the result give the two values.
   `validation/v1_backward_error.py` measures them.
 - Reference cases: a result can hold the loads of a part of the
@@ -705,6 +712,25 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The pressure force check of a body alone in the 3D panel method has one
+  level for each body profile, on q times the largest section area. Before, all
+  bodies had a warning level of 0.07 and a strong level of 0.21.
+  - A spheroid gets the penalty 0.40 above 0.01. Its mesh is the same at the
+    nose and at the tail, so a correct solution has such a force only on a
+    coarse mesh in a very small gap to the ground or to another body. Before,
+    a wrong solution of a spheroid could have the rating HIGH.
+  - A body with straight lines between its stations gets the penalty 0.40 above
+    0.4, and a note without a penalty above 0.07. Its corners give a force also
+    on a correct solution. Before, a body with a steep nose could be LOW or
+    UNRELIABLE on one mesh and MODERATE on the next one.
+  - The ratings of bodies with steep corners go up, for example from LOW to
+    MODERATE. This is a known gap: the ratings of many bodies with a corner of
+    45 deg or more are now too high for the error of their moment. The graded
+    body mesh rule does not see the angle of a corner. The manual gives the
+    counts (Ventorum-3DP, Pressure force of a body alone). Compare the moment
+    of such a body with that of a finer body mesh.
+  - With body rates, and above a ground plane that is not parallel to the
+    stream, a body has a real drag. The check no longer reads it as an error.
 - The nonlinear lifting line takes the section lift at the local speed and the
   local angle in the section plane: `G = 1/2 c W_s Cl(alpha_s)` (M. Drela,
   "QPROP Formulation", 2006, equation 16; A. van Garrel, ECN-C--03-079, 2003).
@@ -1047,13 +1073,22 @@ a minor version can change a public interface.
   to the CPU at once. A forced GPU follows the same rule. Before, only an
   out-of-memory error of the GPU started this fallback. The results are
   those of a CPU solve.
-- The device memory estimate of the GPU lifting line comes from measured
-  device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
-  has a value for each solver, precision, kernel backend and kind of section
-  points. It counts the data that stay on the GPU between two solves, the
-  section polar tables, and each case that a batch holds together. A large
-  sweep that does not fit goes to the CPU as a whole, and its results say
-  so. The estimates of the CPU solves do not change.
+- The device memory estimate of the GPU lattice solvers (the lifting lines
+  and the vortex lattice) comes from measured device peaks with a margin of
+  5 % (`validation/gpu_memory_peaks.py`). It has a value for each solver,
+  precision, kernel backend and kind of solve. It counts the data that stay
+  on the GPU between two solves, the section polar tables, and each case
+  that a batch holds together. For the vortex lattice it also counts the
+  velocities at the load points. A vortex lattice that does not fit now goes
+  to the CPU before the GPU allocates; before, the GPU ran out of memory
+  twice first. The estimates of the CPU solves do not change.
+- A GPU sweep or batch of a lattice solver that does not fit in the free
+  device memory runs on the GPU in parts, each with as many cases as fit. A
+  nonlinear sweep starts each part from the last case of the part before it.
+  A part that runs out of memory twice is halved. Before, the CPU solved the
+  whole batch; now it does so only when one case alone does not fit. The
+  dispatch reason gives the number of parts. A batch that fits is not
+  divided, so its results do not change.
 - The tuner adds the one-time PyTorch import to the time of the PyTorch LU
   of the 3D panel solver when the import has no other use: on a machine
   without a GPU driver and in a `--no-gpu` run. It measures the import in a
@@ -1288,6 +1323,80 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A slender body whose centre line is on or below the ground filled the host
+  memory without an end when the device was "auto" (the default) or "gpu", and
+  also in the agent tools. The work estimate divided the centre line into ever
+  smaller parts. The solve now gives the error of a ground strike, as on the CPU.
+- Two rules lower the trust rating by one band: two converged solutions, and
+  reverse flow at a trailing edge with the pressure Kutta condition. Their
+  step now keeps the order of the scores. Before, each LOW score became 0,
+  while an UNRELIABLE score did not change, so a LOW result ended below an
+  UNRELIABLE one and got the wider uncertainty bands. The step is now that of
+  the body incidence rule: a score below MODERATE is multiplied by 0.40/0.65.
+  The ratings do not change; the scores and the uncertainty bands of LOW and
+  UNRELIABLE results with one of the two rules do.
+- A rule that acts on a finished trust score never improves the result.
+  Three cases were wrong:
+  - After a rule of one band, a second branch from a hysteresis pass or from
+    a seeded search of the viscous coupling could give a higher score and
+    narrower uncertainty bands.
+  - The stall, Mach number and convergence rules of a time history gave an
+    ill-conditioned lattice the rating of its score, for example HIGH in
+    place of UNRELIABLE.
+  - Open separation of the strip layers on the 3D panels gave the drag a
+    narrower band at a small ground clearance, where the drag rating is
+    UNRELIABLE.
+- The stall rule of a wing no longer acts on a body alone in the 3D panel
+  method. The rule read 1.25 times the total lift coefficient as the load of
+  a wing section. A body close to the ground with a small reference area
+  could thus get a stall warning and a lower rating, and the rating changed
+  with the reference area.
+- The viscous coupling of the vortex lattice counts the loss of camber lift
+  near the ground once. The ground images lower the speed along the chord. The
+  lattice and a section polar of a ground height both hold this loss, and the
+  section relation did not take it out, so the lift was too small with positive
+  camber. At 4 deg with a zero-lift angle of -4 deg, the lift of a long wing
+  was 1.4 % below its own ground polar at h/c 1.2 and 4.6 % below at h/c 0.3
+  (now 0.14 %). At aspect ratio 8, `CL` was 0.8 % and 3.2 % below the lattice
+  without polars (now less than 0.4 % above). The change applies to sections
+  with camber (a zero-lift angle or a mean line) and ground polars, also in
+  unsteady runs. It also applies to a deflected flap on a lattice with one
+  chordwise row of panels, with or without camber: the normal of the strip holds
+  the flap there, as it holds a zero-lift angle. A long flat wing with a flap of
+  10 deg was then 1.9 % (h/c 1.2) to 5.9 % (h/c 0.3) below its ground polar (now
+  within 0.13 %). Free air, free-air polars, all other sections without camber
+  and the lifting line keep every digit.
+- The same coupling gives a warning when a deflected flap has ground polars, and
+  the rating is at most MODERATE. The section relation does not take out the
+  loss of flap lift near the ground, so the lift is too small with the flap
+  down. Before, such a result could have the rating HIGH. The rule applies
+  above an estimated error of 1 % of the lift, also in unsteady runs. The lift
+  does not change.
+- Solver instances that use the GPU from parallel threads
+  (`run_parallel_instances`, or your own threads) give the results of serial
+  runs. Before, a sweep of a small lattice (a few tens of unknowns), or another
+  solve at the same time, could have a wrong lift without a warning: the
+  batched LU factorisation of PyTorch gives wrong pivots now and then when
+  several threads call it together. A height sweep near the ground could
+  also give NaN or a very large lift: the GPU had not yet read the data of a
+  large float64 batch when the next thread changed them. On Linux, instances
+  could also stop with
+  "lazy wrapper should be called at most once", because the first dense GPU
+  solve of a process is not safe for threads in PyTorch. All dense GPU solves
+  now go through `ventorum.gpu.linalg`, which lets one thread at a time call
+  PyTorch. Runs without parallel GPU threads keep their bits.
+- The viscous coupling with the vortex lattice or the linear lifting line
+  (`solve_viscous`, models `"vlm"` and `"llt"`) goes to the CPU when the GPU
+  runs out of memory during a condition. It gives one warning, and the result
+  has the note and the dispatch reason of the other memory fallbacks. Before,
+  the error stopped the call, also in a sweep. The 3D panel model had this
+  fallback already.
+- A GPU batch with the PyTorch kernels no longer runs out of memory, and then
+  goes to the CPU, when the device memory check has just passed (seen on a GPU
+  with more memory than the one of the measurement). These kernels copy the
+  matrices of several cases to float64 in one block. A block that does not fit
+  in one free part of the memory now runs with half the number of cases.
+  Batches with enough memory keep their bits.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its
@@ -1400,6 +1509,28 @@ a minor version can change a public interface.
   `PolarCache.clear` also removes the temporary files of stopped writes.
 - `load_database` ignores a `README.md` in the folder of the reference cases
   (upper or lower case). Before, this file stopped the load of all cases.
+- The backward-error check of the adjoint gradients no longer refuses a correct
+  float32 state very near the ground. A matrix entry is the sum of the influence
+  of the lattice and of its ground image, and very near the ground these two
+  parts almost cancel. The check compared the float32 round-off of an entry with
+  this small sum. The scale is now the sum of the magnitudes of the two parts, in the
+  inviscid check and in the check of the V1 coupling. The limits come from
+  measured values (`validation/gradient_check_scale.py`), and both checks now
+  have the same ones: 1e-5 for a float32 production solve (1.9e-6 before in the
+  inviscid check) and 1e-9 for a float64 one (1e-6 before). The inviscid check
+  also accepts lattices with a leading-edge sweep of about 80 deg, whose
+  float32 round-off can be larger. A float32 state above 1.9e-6 gets a
+  note that recommends to repeat the call in float64. No gradient changes.
+- The backward-error check of the adjoint gradients accepts a surface without
+  load beside a loaded one, for example a wing at zero lift with a small fin
+  in sideslip. In float32 on the GPU the check refused such correct states.
+  The equations of the wing then have a very small scale, and their round-off
+  is relative to the largest scale of the system. The scale of each equation
+  now has a floor of 1e-4 of the largest one. An error of the reference copy
+  in these small equations is visible only above this level.
+- The note on the boundary-condition check of the nonlinear lifting line gives
+  the limit that the check uses (at least 100 times the solver tolerance).
+  Before, it gave the limit of the linear solvers.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and

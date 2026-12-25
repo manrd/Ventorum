@@ -10,6 +10,7 @@ fits, for each solver and with and without symmetry.
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -457,13 +458,31 @@ def test_dense_work_bytes_refuses_an_unknown_solver():
         validation.dense_work_bytes(10, "no-such-solver")
 
 
+def _vlm_terms(itemsize, kernels=None, points=72.0, section_check=False):
+    """Return the device terms of the solve and of the loads of the vortex lattice per unknown squared [B].
+
+    *points* is the size of the velocities that the loads keep [B], per
+    unknown squared. A kernel backend without a record has the largest values.
+    """
+    from ventorum import gpu
+    from ventorum.utils import gpu_peak_records as records
+
+    precision = {4: "float32", 8: "float64"}[itemsize]
+    kernels = gpu.kernel_backend("lattice") if kernels is None else kernels
+    names = (kernels,) if kernels in ("warp", "torch") else ("warp", "torch")
+    keys = [("vlm", precision, name, "section_check" if section_check else "lattice") for name in names]
+    solve = max(records.PEAK_BYTES_PER_UNKNOWN2[key] for key in keys)
+    caches = max(records.CACHE_BYTES_PER_UNKNOWN2[key] for key in keys)
+    return math.ceil(1.05 * solve), math.ceil(1.05 * (caches + points))
+
+
 def test_gpu_device_term_per_precision(monkeypatch):
     """The device term is 4 bytes per value in float32 and 8 bytes in float64.
 
-    The device check of the vortex lattice and the 3D panel method uses the
+    The device check of the 3D panel method uses the
     count of dense work arrays of the table and the element size of the
-    precision; the lifting line uses its measured device term in that
-    precision (see the next test). A free device memory of exactly the
+    precision; the lattice solvers use their measured device term in that
+    precision (see the next tests). A free device memory of exactly the
     estimate fits; one byte less gives the device warning with the estimate,
     the precision name and the device memory.
     """
@@ -474,7 +493,9 @@ def test_gpu_device_term_per_precision(monkeypatch):
     n = 120
     for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
         for solver, count in validation.DENSE_WORK_MATRICES.items():
-            if solver in validation.GPU_MEASURED_SOLVERS:
+            if solver == "vlm":
+                need = _vlm_terms(itemsize)[1] * n * n
+            elif solver in validation.GPU_MEASURED_SOLVERS:
                 need = validation.gpu_bytes_per_unknown2(solver, itemsize) * n * n
             else:
                 need = itemsize * n * n * count
@@ -505,18 +526,17 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
     without section points has its own records; with the PyTorch kernels its
     term is not below the term with section points less one fixed set (four
     values per unknown squared). The CPU estimates do not change, and the
-    vortex lattice and the 3D panel method keep the CPU counts with the GPU
-    element size.
+    3D panel method keeps the CPU counts with the GPU element size.
     """
     import math
 
     from ventorum import gpu
     from ventorum.utils import gpu_peak_records as records
 
-    assert validation.GPU_MEASURED_SOLVERS == ("linear", "nonlinear")
+    assert validation.GPU_MEASURED_SOLVERS == ("vlm", "linear", "nonlinear")
     assert validation.GPU_LLT_PEAK_MARGIN == 0.05
     n = 1000
-    for solver in validation.GPU_MEASURED_SOLVERS:
+    for solver in ("linear", "nonlinear"):
         for precision, itemsize in validation.GPU_PRECISION_ITEMSIZE.items():
             for points in ("weissinger", "quarter_chord"):
                 section = points == "weissinger"
@@ -538,15 +558,14 @@ def test_gpu_lifting_line_device_term_is_the_measured_peak_with_the_margin(monke
                     monkeypatch.setattr(gpu, "kernel_backend", lambda family, name=selected: name)
                     assert (validation.gpu_bytes_per_unknown2(solver, itemsize, section_points=section)
                             == terms.get(selected, max(terms.values())))
-    for solver in ("vlm", "panel3d"):
-        for itemsize in (4, 8):
-            assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize)
-                    == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+    for itemsize in (4, 8):
+        assert (validation.gpu_dense_work_bytes(n, "panel3d", itemsize=itemsize)
+                == validation.dense_work_bytes(n, "panel3d", itemsize=itemsize))
     # The CPU estimates (float64 host arrays) keep the code counts.
     assert validation.DENSE_WORK_MATRICES == {"vlm": 2, "linear": 4, "nonlinear": 6, "panel3d": 4}
     assert validation.DENSE_WORK_MATRICES_BATCH["linear"] == 7
     with pytest.raises(ValueError, match="No measured GPU device term"):
-        validation.gpu_bytes_per_unknown2("vlm", 4)
+        validation.gpu_bytes_per_unknown2("panel3d", 4)
     with pytest.raises(ValueError, match="Unknown solver"):
         validation.gpu_dense_work_bytes(n, "no-such-solver", itemsize=4)
 
@@ -558,11 +577,9 @@ def test_gpu_batch_device_term_counts_the_cases_from_the_records(monkeypatch, pr
     """Each further case that the GPU computes together adds the measured warm peak; the margin is on the sum.
 
     The nonlinear batch holds all its cases. The linear batch works in
-    chunks (the chunk rule of the engine), and the tensors of a second chunk
-    are made while those of the first one are alive: four values per unknown
-    squared and case, and a second matrix with section points in the new
-    chunk. One case keeps its term, and so do the solvers without measured
-    peaks.
+    chunks (the chunk rule of the engine), and each chunk uses the memory of
+    the one before it, so the cases of one chunk count. One case keeps its
+    term, and so does the 3D panel method, which has no measured peaks.
     """
     import math
     from types import SimpleNamespace
@@ -599,15 +616,206 @@ def test_gpu_batch_device_term_counts_the_cases_from_the_records(monkeypatch, pr
     # Chunks of three linear cases. The chunk rule counts 12 values per unknown squared and case.
     monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * itemsize)
     peak, warm = record("linear")
-    new = 5 if points == "weissinger" else 4
-    for cases, sizes in ((3, (3, 0)), (4, (3, 1)), (5, (3, 2)), (6, (3, 3)), (9, (3, 3))):
-        assert validation.gpu_batch_chunks(cases, n, "linear", itemsize) == sizes
-        tensors = (4 * 3 + new * sizes[1]) * itemsize if sizes[1] else 0
-        assert term("linear", cases) == math.ceil(1.05 * (peak - warm + max(3 * warm, tensors))), cases
-    assert validation.gpu_batch_chunks(9, n, "nonlinear", itemsize) == (9, 0)
-    for solver in ("vlm", "panel3d"):
-        assert (validation.gpu_dense_work_bytes(n, solver, itemsize=itemsize, cases=33)
-                == validation.dense_work_bytes(n, solver, itemsize=itemsize))
+    for cases, together in ((1, 1), (2, 2), (3, 3), (4, 3), (9, 3)):
+        assert validation.gpu_cases_together(cases, n, "linear", itemsize) == together
+        assert term("linear", cases) == math.ceil(1.05 * (peak + (together - 1) * warm)), cases
+    assert validation.gpu_cases_together(9, n, "nonlinear", itemsize) == 9
+    assert (validation.gpu_dense_work_bytes(n, "panel3d", itemsize=itemsize, cases=33)
+            == validation.dense_work_bytes(n, "panel3d", itemsize=itemsize))
+
+
+def _vlm_lattice(n_panels=6, *, hinge=False, **options):
+    """Return a small vortex lattice (4 chordwise panels) and its aircraft, for the device term."""
+    from ventorum.solvers.vlm_settings import VLMSettings
+
+    controls = [vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.75, deflection=0.2)] if hinge else []
+    wing = vt.LiftingSurface(semi_span=3.0, n_panels=n_panels, controls=controls,
+                             sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    settings = VLMSettings(solver_type="vlm", n_panels=n_panels, n_chord=4, **options)
+    return make_solver("vlm").build(aircraft, settings, vt.FlightCondition(alpha=0.02), None, aircraft.moment_reference())
+
+
+@pytest.mark.parametrize("kernels", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_vortex_lattice_term_is_the_larger_of_the_solve_and_the_loads(monkeypatch, precision, kernels):
+    """The vortex lattice frees its matrices before the loads, which keep the velocities at the load points.
+
+    Three point sets, or five with hinge nodes, of 24 bytes per unknown
+    squared, up to 768 MiB. Above the limit only the solve counts. Before the
+    change the term was two matrices.
+    """
+    from ventorum.aero.system import GroundPlane
+    from ventorum.gpu import engine
+    from ventorum.gpu import memory as gpu_memory
+
+    itemsize = validation.GPU_PRECISION_ITEMSIZE[precision]
+    solve, loads = _vlm_terms(itemsize, kernels)
+
+    def term(n, **options):
+        return validation.gpu_dense_work_bytes(n, "vlm", itemsize=itemsize, kernels=kernels, **options)
+
+    assert validation.gpu_bytes_per_unknown2("vlm", itemsize, kernels) == solve < 72 < loads
+    assert term(3344) == loads * 3344**2 and term(3345) == solve * 3345**2
+    # Each further case of a chunk adds the matrices of one case. The chunk rule counts three values per unknown squared.
+    peak, _, warm = validation._gpu_peak_records("vlm", itemsize, kernels, "lattice")
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 5 * 3 * 4000**2 * itemsize)
+    for cases, together in ((1, 1), (2, 2), (5, 5), (40, 5)):
+        assert validation.gpu_cases_together(cases, 4000, "vlm", itemsize) == together
+        assert term(4000, cases=cases) == math.ceil(1.05 * (peak + (together - 1) * warm)) * 4000**2
+    assert term(100, cases=2) == max(loads, math.ceil(1.05 * (peak + warm))) * 100**2
+
+    symmetric, slip = vt.FlightCondition(alpha=0.02), vt.FlightCondition(alpha=0.02, beta=0.1)
+    ground = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-1.0)
+    lattice = _vlm_lattice()
+    n, full = 24, 48
+    assert lattice.n_panels == full
+    tables = gpu_memory.polar_table_bytes(lattice, "vlm", n)
+    assert term(n, lattice=lattice, condition=symmetric) == loads * n**2 + tables
+    assert term(full, lattice=lattice, condition=slip) == loads * full**2 + tables
+    # A symmetric case without the symmetry of the unknowns still evaluates the loads of one half.
+    assert gpu_memory.load_panels(lattice, full, symmetric, None) == n
+    half = _vlm_terms(itemsize, kernels, points=18.0)[1]
+    assert term(full, lattice=lattice, condition=symmetric) == max(solve, half) * full**2 + tables
+    hinge = _vlm_lattice(hinge=True)
+    assert hinge.a_kink is not None
+    tables = gpu_memory.polar_table_bytes(hinge, "vlm", n)
+    assert term(n, lattice=hinge, condition=symmetric) == _vlm_terms(itemsize, kernels, points=120.0)[1] * n**2 + tables
+    # Fixed control points in ground effect: the check of the section slope solves the system of both halves.
+    fixed = _vlm_lattice(fixed_control_points=True)
+    tables = gpu_memory.polar_table_bytes(fixed, "vlm", n)
+    check = validation._gpu_peak_records("vlm", itemsize, kernels, "section_check")[0]
+    assert validation.gpu_bytes_per_unknown2("vlm", itemsize, kernels, section_check=True) == math.ceil(1.05 * check)
+    assert term(n, lattice=fixed, condition=symmetric) == loads * n**2 + tables
+    need = math.ceil(1.05 * 4 * check) * n**2 + tables
+    assert need > loads * n**2 + tables
+    assert term(n, lattice=fixed, condition=symmetric, ground=ground) == need
+    # The check works on one case at a time: a further case adds only its own matrices.
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 10**9)
+    assert (term(n, lattice=fixed, condition=symmetric, ground=ground, cases=3)
+            == math.ceil(1.05 * (4 * check + 2 * warm)) * n**2 + tables)
+
+
+def test_gpu_vortex_lattice_term_with_tenuon_keeps_no_load_points(monkeypatch):
+    """The Tenuon kernels compute the velocities of the loads without a kept tensor, in float64 and without leg chains."""
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "tenuon")
+    monkeypatch.setattr(gpu, "warp_available", lambda: True)
+    n = 1000
+    assert validation.gpu_dense_work_bytes(n, "vlm", itemsize=8) == _vlm_terms(8, "tenuon")[0] * n**2
+    assert validation.gpu_dense_work_bytes(n, "vlm", itemsize=4) == _vlm_terms(4, "tenuon")[1] * n**2
+
+
+@pytest.mark.parametrize("mach", [0.0, 0.2])
+def test_gpu_vortex_lattice_check_leaves_out_the_data_that_the_lattice_holds(monkeypatch, mach):
+    """A repeated solve needs only its matrices; a lattice without its load points still needs these (CPU test).
+
+    A solve at a Mach number uses the stretched lattice data, and not those
+    of a solve without a Mach number.
+    """
+    from types import SimpleNamespace
+
+    from ventorum import gpu
+    from ventorum.gpu.memory import DeviceMemoryShort, polar_table_bytes
+    from ventorum.panel3d import gpu as panel_gpu
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 10**15)
+    lattice, n = _vlm_lattice(), 24
+    # The copies of a cached lattice share this dictionary: keep the data of the test out of it.
+    monkeypatch.setattr(lattice, "geom_cache", {})
+    condition = vt.FlightCondition(alpha=0.02, mach=mach)
+    solve, loads = _vlm_terms(4)
+    tables = polar_table_bytes(lattice, "vlm", n)
+    data = SimpleNamespace(_cache={}, _fixed={
+        (True, False, False): (torch.empty((1, 1, 3), dtype=torch.float32), torch.empty((n, n), dtype=torch.float32))})
+    held = 4 * n * n + 12
+    points = (torch.empty((3 * n * 3, n), dtype=torch.float64), None)
+    keys = ("gpu_lattice", "cuda:0", "float32", "warp"), ("gpu_lattice_mach", "cuda:0", "float32", "warp")
+    values = data, (("the stretched axes",), data)
+    k = 1 if mach else 0
+
+    def need():
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: 0)
+        with pytest.raises(DeviceMemoryShort) as info:
+            validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32", raise_short=True, lattice=lattice,
+                                          condition=condition)
+        assert info.value.full_bytes == loads * n * n + tables
+        return info.value.need_bytes
+
+    assert need() == loads * n * n + tables
+    lattice.geom_cache[keys[1 - k]] = values[1 - k]
+    assert need() == loads * n * n + tables
+    lattice.geom_cache[keys[k]] = values[k]
+    assert need() == loads * n * n + tables - held
+    data._cache[("fixed_points", True)] = points
+    assert need() == solve * n * n + tables - held
+    data._cache[("fixed_points", True)] = None   # A tensor above the size limit is not kept.
+    assert need() == loads * n * n + tables - held
+
+
+def test_part_of_a_vortex_lattice_batch(monkeypatch):
+    """The parts of a vortex-lattice batch follow the memory of its matrices; the loads need their memory once."""
+    from ventorum import gpu
+    from ventorum.gpu import engine
+    from ventorum.panel3d import gpu as panel_gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    lattice, n = _vlm_lattice(), 24
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 30 * 3 * n**2 * 4)
+    case = dict(lattice=lattice, condition=vt.FlightCondition(alpha=0.02))
+    loads = validation.gpu_dense_work_bytes(n, "vlm", itemsize=4, **case)
+
+    def part(free):
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: free)
+        return validation.gpu_part_cases(n, "vlm", dtype="float32", cases=40, **case)
+
+    need = validation.gpu_dense_work_bytes(n, "vlm", itemsize=4, cases=20, **case)
+    assert need > loads
+    assert part(math.ceil(need / 0.8)) == 20 and part(math.ceil(need / 0.8) - 2) == 19
+    assert part(math.ceil(loads / 0.8) - 2) == 1
+    assert part(math.ceil(validation.gpu_dense_work_bytes(n, "vlm", itemsize=4, cases=30, **case) / 0.8)) == 40
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_part_of_a_batch_is_the_largest_one_that_fits(monkeypatch, solver):
+    """A part has the largest number of cases whose device term fits in 80 % of the free memory, one case at least.
+
+    The device data that the lattice holds already do not count. The linear
+    batch solves its cases in chunks: when one chunk fits, all cases fit.
+    """
+    from types import SimpleNamespace
+
+    from ventorum import gpu
+    from ventorum.gpu import engine
+    from ventorum.gpu import memory as gpu_memory
+    from ventorum.panel3d import gpu as panel_gpu
+
+    n, cases, held = 100, 40, 5000
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
+    monkeypatch.setattr(gpu_memory, "uses_section_points", lambda lattice: True)
+    monkeypatch.setattr(gpu_memory, "polar_table_bytes", lambda lattice, solver, n: 1000)
+    monkeypatch.setattr(gpu_memory, "held_bytes", lambda lattice, precision, solver, n, stretched: held)
+    monkeypatch.setattr(engine, "CHUNK_BYTES", 10 * 12 * n**2 * 4)
+    lattice = SimpleNamespace()
+    assert validation.GPU_PART_FRACTION == 0.8
+
+    def term(k):
+        return validation.gpu_dense_work_bytes(n, solver, itemsize=4, lattice=lattice, cases=k)
+
+    def part(free):
+        monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: free)
+        return validation.gpu_part_cases(n, solver, dtype="float32", lattice=lattice, cases=cases)
+
+    for k in (1, 2, 5, 9):
+        free = math.ceil((term(k) - held) / 0.8)
+        assert part(free) == k and part(math.ceil((term(k + 1) - held) / 0.8) - 2) == k
+    whole = 10 if solver == "linear" else cases
+    assert part(math.ceil((term(whole) - held) / 0.8)) == cases
+    assert part(0) == 1
 
 
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
@@ -626,7 +834,7 @@ def test_gpu_batch_device_check_names_its_cases(monkeypatch, solver):
     monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
     monkeypatch.setattr(engine, "CHUNK_BYTES", 3 * 12 * n**2 * 4)
     need = validation.gpu_dense_work_bytes(n, solver, itemsize=4, cases=cases)
-    assert need > 2 * validation.gpu_dense_work_bytes(n, solver, itemsize=4)
+    assert need > 1.5 * validation.gpu_dense_work_bytes(n, solver, itemsize=4)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: validation.gpu_host_bytes(n, solver, batch=True))
     check = dict(device="gpu", dtype="float32", batch=True, raise_short=True, cases=cases)
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: need)
@@ -694,11 +902,11 @@ def test_gpu_precision_itemsize_table_drives_the_device_term(monkeypatch):
     assert validation._solve_memory_device("gpu", "float32")[3] == 2
     assert validation._solve_memory_device("gpu", "float64")[3] == 16
     n = 120
-    need = 2 * n * n * validation.DENSE_WORK_MATRICES["vlm"]
+    need = 2 * n * n * validation.DENSE_WORK_MATRICES["panel3d"]
     monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None, v=need - 1: v)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        validation.check_solve_memory(n, "vlm", device="gpu", dtype="float32")
+        validation.check_solve_memory(n, "panel3d", device="gpu", dtype="float32")
     messages = [str(w.message) for w in _memory_warnings(caught)]
     assert any(f"{need} bytes" in message and "device memory" in message for message in messages), messages
 
@@ -1076,8 +1284,12 @@ def test_docs_name_the_gpu_host_term_and_the_vlm_cache():
     assert f"{validation.GPU_HOST_FIXED_BYTES // 2**20} MiB" in text
     assert f"{validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2} bytes per unknown squared" in text
     hinge = 5 * validation.VLM_FIXED_POINTS_BYTES_PER_POINT_SET
-    assert f"{hinge} bytes per unknown squared" in text
-    assert f"{validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES // 2**20} MiB" in text
+    words = " ".join(text.split())
+    assert f"{hinge} bytes per unknown squared" in words
+    limit = validation.VLM_FIXED_POINTS_CACHE_LIMIT_BYTES
+    assert f"a limit of {limit // 2**20} MiB" in words
+    plain, kinked = (math.isqrt(limit // per) for per in (validation.VLM_FIXED_POINTS_BYTES_PER_UNKNOWN2, hinge))
+    assert (f"The limit is at {plain:,} unknowns without hinge nodes and at {kinked:,} unknowns with them") in words
 
 
 def test_docs_gpu_host_term_notes_the_matplotlib_import():

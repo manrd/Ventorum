@@ -98,8 +98,30 @@ The graded body mesh rule gives these default spheroid meshes the penalty 0.096 
 <!-- body-mesh-penalty:end -->
 
 <!-- body-trust-rules:start -->
-The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the warning penalty above 0.07 and the strong penalty above 0.21 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
+The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the penalty 0.40 above 0.01 for a spheroid and above 0.4 for a linear body, and a linear body gets a note without a penalty above 0.07 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
 <!-- body-trust-rules:end -->
+
+<!-- body-force-levels:start -->
+Linear bodies: 211 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 133 meshes. Of these, 31 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 78 meshes. Of these, 61 are above the note level, and 77 are below the level of the penalty.
+
+The ratings of the same meshes against the error of the moment. A rating of MODERATE or HIGH says that the error is below 5 %, so it is too high for the meshes of the last column:
+
+| Largest corner | Meshes | Error of 5 % or more | Of these, rated MODERATE or HIGH |
+| --- | ---: | ---: | ---: |
+| below 45 deg | 141 | 24 | 4 |
+| 45 deg or more | 70 | 54 | 33 |
+
+Wrong solutions of ordinary hulls: wrong sources on one half of 3 hulls with corners of up to 14 to 20 deg (24 solutions). The error of the Munk moment was 10 to 110 %, and the largest force was 0.28. 16 solutions are above the note level and 0 above the level of the penalty.
+
+Spheroids: near the ground, the largest force of a correct solution was 0.0096. In gaps of 0.01 and 0.03 diameters to the ground or to a second spheroid it was 0.0044 on the default mesh and 0.0373 on meshes of 16 x 16 and coarser. The table gives the force of a wrong solution, when wrong sources on one half of the body change the Munk moment by 5 %:
+
+| Fineness | Force at 4 deg | Force at 8 deg |
+| ---: | ---: | ---: |
+| 2 | 0.046 | 0.049 |
+| 4 | 0.024 | 0.030 |
+| 8 | 0.011 | 0.018 |
+| 16 | 0.006 | 0.014 |
+<!-- body-force-levels:end -->
 
 <!-- body-length-factor:start -->
 | Nose, cylinder, tail [diameters] | Fineness | Panel method | Factor | Difference |
@@ -202,6 +224,26 @@ For a tapered wing with a tail, the float32 results of the GPU and the float64 r
 
 The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
 <!-- v1-line-ground-polar:end -->
+
+<!-- v1-ground-camber:start -->
+The middle strip of a rectangular wing of aspect ratio 150 at 4 deg has the lift of its polar within 0.14 %. The rest is the small-angle form of the relation. The first table gives the difference in per cent.
+
+| Section | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: |
+| no camber | -0.07 | -0.07 | -0.06 |
+| zero-lift angle -4 deg | -0.14 | -0.14 | -0.14 |
+| NACA 4402 mean line | -0.14 | -0.14 | -0.13 |
+
+The second table compares the coupled `CL` of a wing of aspect ratio 8 with the lattice without polars, in per cent. The flap has 25 % of the chord. The lattice has 8 chordwise panels.
+
+| Section | free air | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: | ---: |
+| no camber | -0.04 | +0.13 | +0.18 | +0.17 |
+| zero-lift angle -4 deg | +0.03 | +0.27 | +0.36 | +0.35 |
+| NACA 4402 mean line | -0.45 | +0.24 | +0.36 | +0.38 |
+| no camber, flap 5 deg down | -0.31 | -0.89 | -1.44 | -2.16 |
+| no camber, flap 10 deg down | -0.59 | -1.92 | -3.02 | -4.32 |
+<!-- v1-ground-camber:end -->
 
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |

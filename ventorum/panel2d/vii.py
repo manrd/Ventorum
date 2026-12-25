@@ -982,13 +982,17 @@ class _Backend:
         """Solve batched linear systems A x = b (b of shape (B, n)); numpy arrays use :func:`_host_solve`."""
         if not self.torch:
             return _host_solve(A, b)
-        return self.xp.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)
+        from ventorum.gpu import linalg
+
+        return linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)
 
     def solve_mat(self, A, b):
         """Solve batched linear systems A X = B (B of shape (B, n, k))."""
         if not self.torch:
             return np.linalg.solve(A, b)
-        return self.xp.linalg.solve(A, b)
+        from ventorum.gpu import linalg
+
+        return linalg.solve(A, b)
 
     def stack(self, arrays):
         """Stack arrays of this backend along a new first axis."""

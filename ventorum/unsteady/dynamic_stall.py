@@ -28,6 +28,9 @@ from ventorum.viscous._strip_reads import gap_flags, read_strips, resolve_strips
 from ventorum.viscous.alpha_correction import (
     _chord_position,
     _clean_section_points,
+    _ground_flap_effect,
+    _GROUND_FLAP_LIMIT,
+    _GROUND_FLAP_NOTE,
     _GROUND_LIFT_NOTE,
     _StripPolars,
 )
@@ -336,6 +339,15 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     return lift, slope, x, delayed, drag, arm * normal, arm * d_normal, lag, target, age
 
 
+def _dense(xp):
+    """Return the module of the dense solves of *xp*: numpy, or PyTorch with one GPU call at a time."""
+    if xp is np:
+        return np.linalg
+    from ventorum.gpu import linalg
+
+    return linalg
+
+
 def _match(data, base, response, previous, model, ds, rate, xp):
     """Match circulation lift and, with two modes, the 2D pitch couple.
 
@@ -387,7 +399,7 @@ def _match(data, base, response, previous, model, ds, rate, xp):
             if float(xp.abs(residual).max()) < 1e-12:
                 break
             try:
-                step = xp.linalg.solve(jac, -residual)
+                step = _dense(xp).solve(jac, -residual)
             except xp.linalg.LinAlgError:
                 break
             cost = residual @ residual
@@ -512,6 +524,9 @@ class _StripCoupling:
             notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
             if np.any(data["uses_height"] & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
+            if _ground_flap_effect(lattice, self.resolver.aircraft, np.arange(lattice.n_strips), ground,
+                                   data["uses_height"], lattice.area) > _GROUND_FLAP_LIMIT:
+                notes.append(_GROUND_FLAP_NOTE)
             if isinstance(self.model, ShengGalbraithCoton):
                 notes.append(_late_onset_note(data, self.model))
             for note in notes:
@@ -544,7 +559,7 @@ class _StripCoupling:
                     block = np.hstack((block, self.shape[:, None] * block))
                 rhs.append(block)
             basis = upload(np.hstack(rhs))
-            change = sl.lu_solve(lu, basis) if xp is np else xp.linalg.lu_solve(*lu, basis)
+            change = sl.lu_solve(lu, basis) if xp is np else _dense(xp).lu_solve(*lu, basis)
             store["strip_basis"] = change
             store["strip_lu"] = lu[0]
             store["two_modes"] = self.plan.two

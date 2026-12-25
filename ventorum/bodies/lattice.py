@@ -23,6 +23,7 @@ from ventorum.bodies.induced import (
     surface_vortices,
 )
 from ventorum.core.datatypes import Aircraft, FlightCondition
+from ventorum.core.errors import GroundStrikeError
 from ventorum.core.trust import _body_field_notes
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
@@ -118,6 +119,10 @@ def _quadrature(body, targets, z, ground=None):
     edges = body.x
     if ground is not None:
         heights = ground.height(body.centers())
+        if np.min(heights) <= 0:
+            # No interval is shorter than a distance of zero or less: the bisection would not stop.
+            raise GroundStrikeError(f"Body '{body.name}' touches or crosses the ground. "
+                                    f"Minimum clearance {_body_gap(body, ground):g} m.")
         if body.separation_x is not None:
             edges = np.union1d(edges, [body.separation_x])
     while True:

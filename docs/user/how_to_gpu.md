@@ -113,9 +113,9 @@ for the choice. For a float32 GPU solve, check `refinement_residual` and
 warning to `result.totals.trust` and caps the rating at MODERATE, or at
 UNRELIABLE above 1e-3. See
 [V1 precision and refinement](../theory/viscous_alpha_correction.md#hardware).
-If the dense system needs more GPU memory than is available, the coupling
-raises `MemoryError`. Use a coarser mesh or call `gpu.set_device("cpu")`
-with the default panel backend.
+If the coupling needs more GPU memory than is available, the CPU solves the
+condition. Ventorum gives one warning, and the result has the note and the
+dispatch reason of a memory fallback (see [Memory](#memory)).
 
 ## Select the kernel backend
 
@@ -215,11 +215,13 @@ These pipelines use the GPU batches:
 
 A solve inside a pool of CPU workers (cases in parallel) stays on the CPU with the `"auto"` device: the pool was chosen for the CPU.
 
+Independent instances can use the GPU from the threads of one process (`run_parallel_instances`). The dense GPU solvers of PyTorch are not safe for threads: the first call of a process can fail ([PyTorch issue 90613](https://github.com/pytorch/pytorch/issues/90613)), and batches of small systems, large batches in float64, or other solves at the same time, can get a wrong solution. Ventorum therefore lets one thread at a time call them (`ventorum.gpu.linalg`). Its lock does not cover your own calls of `torch.linalg`: do not make them on the GPU while a solve of Ventorum runs in another thread, or call the functions of `ventorum.gpu.linalg` instead. Do not allocate pinned memory of PyTorch in another thread at that time either (`pin_memory=True`, also in a `DataLoader`): the solvers of PyTorch use the same memory pool, and the solution can be wrong without an error.
+
 The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. Only a float64 sweep gives the CPU sweep results to round-off. Past maximum lift, a CPU restart can take its starting solution from the previous float32 GPU case. A small change in that solution can lead to a different root, even when the CPU repeats the solve in float64.
 
 ## Memory
 
-The vortex lattice and the linear lifting line split large batches into chunks of cases, so their GPU memory stays bounded. The results do not depend on the chunks. The nonlinear lifting line holds all cases of a batch in the GPU memory together, so its memory grows with the number of cases. A lifting-line batch that does not fit in the free memory is solved on the CPU, and its results say so (see [Performance limits](performance_limits.md)). To keep a large nonlinear sweep on the GPU, divide it into sweeps with fewer cases.
+The vortex lattice and the linear lifting line split large batches into chunks of cases, so their GPU memory stays bounded. The results do not depend on the chunks. The nonlinear lifting line holds all cases of a batch in the GPU memory together, so its memory grows with the number of cases. When a batch does not fit in the free memory, the GPU solves it in parts, each with as many cases as fit, and `details["dispatch"]["reason"]` gives the number of parts. A nonlinear sweep continues from part to part as from case to case. The CPU solves a batch only when the memory is too small for one case, and its results say so (see [Performance limits](performance_limits.md)).
 
 The Tenuon lattice tables (vertex tables and column maps) are kept in the GPU data of the cached lattice and leave with it; the Tenuon panel geometry handles count in `gpu.cache_bytes()` and leave with `gpu.release()`. A change of the Tenuon capability set drops the cached geometry handles.
 
@@ -231,7 +233,7 @@ The GPU keeps the data of each cached lattice (the lattice arrays and the GPU ke
 * After each GPU batch, the least recently used lattices lose their GPU data until the total is at or below the limit. The CPU lattice stays in the lattice cache. The most recent lattice loses its GPU data only when it alone is above the limit. A limit of 0 keeps no GPU data after a batch.
 * A lattice that leaves the lattice cache also loses its GPU data. Thus a result that you keep (it keeps its lattice in `details["lattice"]`) does not keep GPU memory.
 * `gpu.release()` frees the GPU data of all cached lattices and of the 3D panel cache, and gives the cached blocks of the PyTorch memory pool back to the driver. CPU lattices and CPU-only panel entries stay cached. Use it in a long-lived process (for example the MCP server) before other GPU work.
-* Before a GPU solve allocates, it compares its memory estimate with the free GPU memory. When the free memory is too short, or when the solve runs out of memory, Ventorum releases the GPU data of the cached lattices and tries once more. If the second try fails too, the CPU solves the cases, with one `RuntimeWarning`. Each result then gives the reason in `details["dispatch"]["reason"]` (device `"cpu"`) and in a note. A case that is too large also without the cached data goes to the CPU at once (see [Performance limits](performance_limits.md)).
+* Before a GPU solve allocates, it compares its memory estimate with the free GPU memory. When the free memory is too short, or when the solve runs out of memory, Ventorum releases the GPU data of the cached lattices and tries once more. If the second try fails too, a batch runs in parts. If one case alone does not fit, the CPU solves the cases, with one `RuntimeWarning`. Each result then gives the reason in `details["dispatch"]["reason"]` (device `"cpu"`) and in a note. A case that is too large also without the cached data goes to the CPU at once (see [Performance limits](performance_limits.md)).
 
 ```python
 import ventorum as vt

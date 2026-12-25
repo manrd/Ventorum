@@ -515,16 +515,24 @@ def lattice_bytes(lattice: Any) -> int:
     return sum(_tensor_bytes(v, seen) for k, v in list(cache.items()) if _is_gpu_key(k))
 
 
-def _device_data(lattice: Any, precision: str) -> list:
-    """Return the device data of *lattice* that a solve with *precision* and the present kernel backend uses again."""
+def _device_data(lattice: Any, precision: str, stretched: bool = False) -> list:
+    """Return the device data of *lattice* that a solve with *precision* and the present kernel backend uses again.
+
+    With *stretched*, these are the data of the stretched lattice of a solve
+    at a Mach number above zero. The lattice keeps one of them
+    (:func:`ventorum.gpu.engine.device_lattice`). A solve at another Mach
+    number or direction replaces it, so its memory is free for this solve too.
+    """
     from ventorum import gpu
 
     backend = gpu.kernel_backend("lattice") or "torch"
-    return [value for key, value in list((getattr(lattice, "geom_cache", None) or {}).items())
-            if _is_gpu_key(key) and key[0] == "gpu_lattice" and key[2:4] == (precision, backend)]
+    name = GPU_KEYS[1] if stretched else GPU_KEYS[0]
+    data = [value for key, value in list((getattr(lattice, "geom_cache", None) or {}).items())
+            if _is_gpu_key(key) and key[0] == name and key[2:4] == (precision, backend)]
+    return [value[1] for value in data] if stretched else data
 
 
-def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
+def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int, stretched: bool = False) -> int:
     """Return the bytes of the fixed velocity tensors on the GPU that a solve of *lattice* can use again [B].
 
     A lattice that the GPU solved before keeps these tensors (see
@@ -540,6 +548,8 @@ def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
         Precision of the solve, ``"float32"`` or ``"float64"``.
     n_unknowns : int
         Number of unknowns of the solve after symmetry [-].
+    stretched : bool, optional
+        True for a solve at a Mach number above zero. Default False.
 
     Returns
     -------
@@ -547,7 +557,7 @@ def fixed_tensor_bytes(lattice: Any, precision: str, n_unknowns: int) -> int:
         Bytes of the tensors [B]; 0 for a lattice without such device data.
     """
     total = 0
-    for data in _device_data(lattice, precision):
+    for data in _device_data(lattice, precision, stretched):
         for tensors in list(data._fixed.values()):
             if tensors[1].shape[0] == int(n_unknowns):
                 total += sum(int(t.numel()) * int(t.element_size()) for t in tensors)
@@ -601,8 +611,57 @@ def _table_bytes(airfoils) -> int:
     return max(len(points), 1) * (_POLAR_POINT_BYTES * size + _POLAR_INTERVAL_BYTES * (size - 1))
 
 
+def load_panels(lattice: Any, n_unknowns: int, condition: Any, ground: Any) -> int:
+    """Return the number of panels at which the GPU loads of the vortex lattice evaluate the velocity [-].
+
+    A symmetric case evaluates only the panels of the right half, also when
+    its solve does not fold the unknowns (``use_symmetry=False``).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the solve.
+    n_unknowns : int
+        Number of unknowns of the solve after symmetry [-].
+    condition : FlightCondition or None
+        A flight condition of the solve. None gives *n_unknowns*.
+    ground : GroundPlane or None
+        The ground plane of the solve.
+
+    Returns
+    -------
+    int
+        Number of panels [-].
+    """
+    if condition is None or int(n_unknowns) < int(lattice.n_panels):
+        return int(n_unknowns)
+    from ventorum.aero.system import is_symmetric_condition
+
+    body = lattice.geom_cache.get("body_model")
+    if is_symmetric_condition(condition, ground) and (body is None or body.symmetric) and lattice.can_fold_symmetry():
+        return int(lattice.strip_is_right[lattice.panel_strip].sum())
+    return int(n_unknowns)
+
+
+def held_point_bytes(lattice: Any, precision: str, panels: int, stretched: bool = False) -> int:
+    """Return the bytes of the fixed velocities at the load points that a vortex-lattice solve can use again [B].
+
+    The GPU loads keep this tensor in the device data of the lattice
+    (:func:`ventorum.gpu.engine._fixed_points`). *panels* is the result of
+    :func:`load_panels`; the other parameters are those of
+    :func:`fixed_tensor_bytes`.
+    """
+    total = 0
+    for data in _device_data(lattice, precision, stretched):
+        for fold in (False, True):
+            kept = data._cache.get(("fixed_points", fold))
+            if kept is not None and kept[0].shape[1] == int(panels):
+                total += int(kept[0].numel()) * int(kept[0].element_size())
+    return total
+
+
 def _polar_lists(lattice: Any, solver: str, n_unknowns: int) -> dict:
-    """Return the airfoil lists of the polar tables that a lifting-line solve keeps on the GPU.
+    """Return the airfoil lists of the polar tables that a lattice solve keeps on the GPU.
 
     The loads read the polars of all strips. The nonlinear solve reads the
     polars of the strips of its unknowns (the right half of a folded solve),
@@ -620,21 +679,22 @@ def _polar_lists(lattice: Any, solver: str, n_unknowns: int) -> dict:
 
 
 def polar_table_bytes(lattice: Any, solver: str, n_unknowns: int) -> int:
-    """Return the device bytes of the section polar tables of a lifting-line solve [B].
+    """Return the device bytes of the section polar tables of a lattice solve [B].
 
     The tables have one row per distinct section polar. A wing with one
     polar has one row. A wing with other polars at two sections has a
     blended polar on each strip between them, so the tables have about one
     row per strip, and their size is not small next to the dense arrays:
     8 bytes per table point and 128 bytes per interval for each strip, once
-    for the linear and twice for the nonlinear lifting line.
+    for the vortex lattice and the linear lifting line, and twice for the
+    nonlinear lifting line.
 
     Parameters
     ----------
     lattice : VortexLattice
         The lattice of the solve.
     solver : str
-        ``"linear"`` or ``"nonlinear"``.
+        ``"vlm"``, ``"linear"`` or ``"nonlinear"``.
     n_unknowns : int
         Number of unknowns of the solve after symmetry [-].
 
@@ -646,7 +706,7 @@ def polar_table_bytes(lattice: Any, solver: str, n_unknowns: int) -> int:
     return sum(_table_bytes(airfoils) for airfoils in _polar_lists(lattice, solver, n_unknowns).values())
 
 
-def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int) -> int:
+def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int, stretched: bool = False) -> int:
     """Return the bytes of the section polar tables on the GPU that a solve of *lattice* can use again [B].
 
     The device data of a lattice that the GPU solved before keep the tables
@@ -661,16 +721,18 @@ def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int)
     precision : str
         Precision of the solve, ``"float32"`` or ``"float64"``.
     solver : str
-        ``"linear"`` or ``"nonlinear"``.
+        ``"vlm"``, ``"linear"`` or ``"nonlinear"``.
     n_unknowns : int
         Number of unknowns of the solve after symmetry [-].
+    stretched : bool, optional
+        True for a solve at a Mach number above zero. Default False.
 
     Returns
     -------
     int
         Bytes of the tables [B]; 0 for a lattice without such device data.
     """
-    held = _device_data(lattice, precision)
+    held = _device_data(lattice, precision, stretched)
     if not held:
         return 0
     from ventorum.gpu.engine import _airfoil_token
@@ -680,6 +742,18 @@ def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int)
         token = _airfoil_token(airfoils)[0]
         total += sum(_table_bytes(airfoils) for data in held if data._cache.get(key, (None,))[0] == token)
     return total
+
+
+def held_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int, stretched: bool = False) -> int:
+    """Return the bytes on the GPU that the device term counts and that a solve of *lattice* can use again [B].
+
+    The parameters are those of :func:`held_polar_bytes`. The result is the
+    sum of :func:`fixed_tensor_bytes` and :func:`held_polar_bytes`. The fixed
+    velocities at the load points of the vortex lattice are not in it
+    (:func:`held_point_bytes`): only the loads need them.
+    """
+    return (fixed_tensor_bytes(lattice, precision, n_unknowns, stretched)
+            + held_polar_bytes(lattice, precision, solver, n_unknowns, stretched))
 
 
 def drop(lattice: Any) -> bool:

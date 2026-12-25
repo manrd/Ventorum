@@ -1502,6 +1502,10 @@ PANEL_SETTINGS_PROPS: dict[str, dict[str, Any]] = {
         "type": "boolean",
         "description": "True (default) to cache factorized systems and meshes.",
     },
+    "panel_body_n_rings": _int("Axial panel intervals of the mesh of each body [-]. Default 32. One body mesh has at "
+                               "most 2000 panels. Not used without bodies.", minimum=4, maximum=200),
+    "panel_body_n_circ": _int("Panels around each body [-]. Default 32. Give an even number, and a multiple of 4 for a "
+                              "wing on a body. Not used without bodies.", minimum=16, maximum=200),
 }
 
 PANEL_SETTINGS_SCHEMA: dict[str, Any] = {
@@ -1564,9 +1568,10 @@ def parse_march_settings(spec: Any) -> SolverSettings:
     return s
 
 
-# The error-bar study has a separate panel_settings argument.
+# The error-bar study has a separate panel_settings argument. It uses the default body mesh.
 PANEL_BAR_SETTINGS_PROPS = {
-    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items() if key != "spacing"},
+    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items()
+       if key not in ("spacing", "panel_body_n_rings", "panel_body_n_circ")},
     "panel_kutta": {"type": "string", "enum": ["morino"], "description": "The study uses the Morino Kutta condition."},
 }
 
@@ -2352,7 +2357,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "one body of revolution (a wing-body junction) is solved in free air and in ground "
                        "effect, up to a body radius of 0.2 of the semi-span; each other contact is refused "
                        "with the reasons. An "
-                       "aircraft with neither surfaces nor bodies is refused. The body panels count in the "
+                       "aircraft with neither surfaces nor bodies is refused. When the default mesh of a body has "
+                       "more than 2000 panels and settings gives no body counts, the call uses counts that fit, and "
+                       "a note gives them. The body panels count in the "
                        "N^3 / 3 work estimate and the mesh limit, and component_loads gives the force, the "
                        "moment and the coefficients of each surface and body. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "

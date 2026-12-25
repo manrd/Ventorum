@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import torch
 
+from ventorum.gpu import linalg
 from ventorum.panel3d import gpu as panel_gpu
 
 # The time derivative amplifies the error of successive solutions. Require
@@ -60,7 +61,7 @@ def _gmres(apply, inverse, rhs, initial, scale):
         h[size, j] = torch.linalg.vector_norm(v)
         block = h[:size + 1, :size]
         target = projected[:size + 1]
-        weights = torch.linalg.lstsq(block, target).solution
+        weights = linalg.lstsq(block, target).solution
         if torch.linalg.vector_norm(target - block @ weights) <= _GMRES_RTOL * scale:
             mu = initial + directions[:size].T @ weights
             error = torch.linalg.vector_norm(rhs - apply(mu)) / scale

@@ -1703,7 +1703,7 @@ def test_backward_error_check_refuses_a_defective_reference_copy(
     the production circulation. The backward error of the production state in
     the system of the copy is 3.8e-2 or more for the shifted points and 5.3e-5
     or more for the section slope rows (at a0 = 2 pi on a cambered wing), far
-    above the limit of 1e-6.
+    above the limit of 1e-9.
     """
     defective_reference(monkeypatch, defect)
     wing, polar, settings = fixed_point_case(kind, a0)
@@ -1898,7 +1898,7 @@ def test_gpu_float64_backward_error_check_refuses_the_section_rows(
 
     This was the copy of the former GPU path: its gradient was wrong by 2e-4
     to 1e-3 at a0 = 2 pi, without a refusal. The backward error of the
-    tapered wing is 1.6e-4, far above the float64 limit of 1e-6.
+    tapered wing is 1.6e-4, far above the float64 limit of 1e-9.
     """
     defective_reference(monkeypatch, "section_rows")
     wing, polar, settings = fixed_point_case("tapered", TWO_PI)
@@ -1931,11 +1931,12 @@ def test_gpu_float32_backward_error_check_refuses_a_defective_reference_copy(
 
 
 @pytest.mark.gpu
-def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> None:
-    """A correct float32 state at h/c 0.02 is above the float32 floor, so it gets the note.
+def test_gpu_float32_state_very_near_the_ground_gets_no_note_and_no_refusal() -> None:
+    """Regression: a correct float32 state at h/c 0.02 is below the float32 floor, so it gets no note.
 
     The influences of the wing and of its image almost cancel in the matrix.
-    The float32 error of an entry is then large relative to the entry. The
+    The float32 error of an entry is then large relative to the entry, but
+    not relative to its two parts, which are the scale of the check. The
     wing is rectangular with 10 x 8 panels, at 1 deg. Its gradient passes the
     float32 gate against the CPU gradient in float64.
     """
@@ -1950,8 +1951,8 @@ def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> 
     result = gpu_gradient("float32", wing, condition, settings, **kwargs)
     omega, limit = backward_error_note(result)
     assert result.precision_primal == "float32"
-    assert _RESIDUAL_FLOOR_FLOAT32 < omega < limit
-    assert any("above the float32 round-off floor" in note for note in result.notes)
+    assert 0.0 < omega < _RESIDUAL_FLOOR_FLOAT32 < limit
+    assert not any("above the float32 round-off floor" in note for note in result.notes)
     reference = gpu_gradient("float64", wing, condition, settings, **kwargs)
     assert backward_error_note(reference)[0] <= 1e-12
     for name in kwargs["outputs"]:
@@ -1963,10 +1964,9 @@ def test_gpu_float32_state_very_near_the_ground_gets_a_note_and_no_refusal() -> 
 
 @pytest.mark.gpu
 def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The refusal of a float32 state says that the float64 call decides.
+    """The refusal of a float32 state recommends float64 and does not say that the reference copy is wrong.
 
-    A correct float32 state of a coarse lattice very near the ground can be
-    above the float32 limit. The test lowers the limit to get the message.
+    The test lowers the limit to get the message for a correct state.
     """
     from ventorum.sensitivity import viscous
 
@@ -1976,7 +1976,8 @@ def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch)
     kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
     with pytest.raises(GradientScopeError, match="Repeat the call in float64") as info:
         gpu_gradient("float32", wing, condition, settings, **kwargs)
-    assert "near the ground" in str(info.value)
+    assert "very high sweep" in str(info.value)
+    assert "reference copy is wrong" not in str(info.value)
     assert np.isfinite(gpu_gradient("float64", wing, condition, settings, **kwargs).jacobian["CL"]["alpha"])
 
 
@@ -2092,15 +2093,15 @@ def test_backward_error_check_passes_correct_states_with_a_note(case: str) -> No
                               coupling="v1", polars=polar, tol=1e-13)
     omega, limit = backward_error_note(result)
     assert omega <= 1e-14, (case, omega)
-    assert limit == pytest.approx(1e-6)
+    assert limit == pytest.approx(1e-9)
 
 
 def test_backward_error_limit_follows_the_primal_precision() -> None:
-    """The refusal limit is 1e-6 in float64 and 2e-5 in float32; the float32 floor is 32 u."""
+    """The refusal limit is 1e-9 in float64 and 1e-5 in float32; the float32 floor is 32 u."""
     from ventorum.sensitivity.viscous import _RESIDUAL_FLOOR_FLOAT32, _residual_limit
 
-    assert _residual_limit("float64") == 1e-6
-    assert _residual_limit("float32") == 2e-5
+    assert _residual_limit("float64") == 1e-9
+    assert _residual_limit("float32") == 1e-5
     assert _RESIDUAL_FLOOR_FLOAT32 == pytest.approx(32.0 * 2.0 ** -24, rel=1e-15)
 
 
@@ -2110,12 +2111,12 @@ def test_float64_note_gives_a_limit_and_no_floor() -> None:
     result = vt.gradients(wing, FlightCondition(V_inf=40.0, alpha=np.radians(5.0)), settings,
                           outputs=("CL",), wrt=("alpha",), coupling="v1", polars=polar)
     note = next(n for n in result.notes if n.startswith("Backward-error check"))
-    assert "(limit 1e-06; " in note
+    assert "(limit 1e-09; " in note
     assert "floor" not in note
 
 
 def test_pages_say_what_the_backward_error_check_does_not_show() -> None:
-    """Both pages say that the check does not see the section part, and that 1e-6 is a limit."""
+    """Both pages say that the check does not see the section part, and that the float64 value is a limit."""
     from pathlib import Path
 
     docs = Path(__file__).resolve().parents[1] / "docs"
@@ -2124,7 +2125,7 @@ def test_pages_say_what_the_backward_error_check_does_not_show() -> None:
     assert "They do not show an error in the section part of the adjoint" in theory
     assert "holds for each correction `delta`" in theory
     assert "a state that does not satisfy the strip relation" in theory
-    assert "1e-6 for a float64 solve" not in theory
+    assert "1e-9 for a float64 solve" not in theory
     assert "round-off floor of a correct state follows the precision" not in theory
     user = " ".join((docs / "user" / "how_to_gradients.md").read_text(encoding="utf-8").split())
     assert "So the section lift slope of the wing airfoils does not enter the coupling or its gradient." in user
