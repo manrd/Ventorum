@@ -117,7 +117,7 @@ def test_the_loss_of_camber_lift_has_the_size_of_the_lumped_vortex():
 def test_other_strips_keep_every_bit(section, h, flap_deg, images, monkeypatch):
     """A flat section, a free-air polar and free air use the influence along the strip normal."""
     new = _relation(section, h, flap_deg, images)
-    monkeypatch.setattr(alpha_correction, "_normal_slopes", lambda theta, base: None)
+    monkeypatch.setattr(alpha_correction, "_normal_slopes", lambda theta, base: (None, theta))
     np.testing.assert_array_equal(new, _relation(section, h, flap_deg, images))
 
 
@@ -125,7 +125,7 @@ def test_other_strips_keep_every_bit(section, h, flap_deg, images, monkeypatch):
 def test_camber_near_the_ground_changes_the_relation(section, flap_deg, monkeypatch):
     """Control of the test above: the replaced function acts on a strip with camber or a flap."""
     new = _relation(section, 0.3, flap_deg)
-    monkeypatch.setattr(alpha_correction, "_normal_slopes", lambda theta, base: None)
+    monkeypatch.setattr(alpha_correction, "_normal_slopes", lambda theta, base: (None, theta))
     assert _relation(section, 0.3, flap_deg)[0] / new[0] - 1.0 > 0.05
 
 

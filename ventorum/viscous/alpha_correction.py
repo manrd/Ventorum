@@ -1455,6 +1455,7 @@ def _vlm_section_lines(
     mode2_shift: np.ndarray | None = None,
     section_moment: np.ndarray | None = None,
     polar_lines: np.ndarray | None = None,
+    without_flap: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
@@ -1472,7 +1473,8 @@ def _vlm_section_lines(
     polar instead, also in free air (:func:`_polar_ground_lines`).
     With camber or a flap, the section then takes the velocity along the chord
     too, as the boundary condition of the lattice does (see
-    :func:`_normal_slopes`).
+    :func:`_normal_slopes`). With ``without_flap`` a section with images has
+    the panel normals before the flap turn.
     If supplied, fill ``flap_cm`` with the change in the quarter-chord
     moment coefficient [-] at zero incidence due to the flap.
     If supplied, fill ``mode2_shift`` with the ratio of the lift responses
@@ -1510,7 +1512,7 @@ def _vlm_section_lines(
     images = np.zeros(n, dtype=bool)
     if ground is not None:
         images[:] = [bool(with_images[i]) for i in range(n)]
-    outputs = (flap_cm is not None, second_mode, section_moment is not None)
+    outputs = (flap_cm is not None, second_mode, section_moment is not None, without_flap)
     key = _section_line_key(lattice, strips, ground, images, polar_lines, outputs, (pa, pb, pc, le, chord_at_cp, slope))
     store = None if key is None else lattice.geom_cache.setdefault("vlm_section_lines", {})
     values = None if store is None else store.get(key)
@@ -1538,7 +1540,7 @@ def _section_line_key(
     ground: GroundPlane | None,
     images: np.ndarray,
     polar_lines: np.ndarray | None,
-    outputs: tuple[bool, bool, bool],
+    outputs: tuple[bool, bool, bool, bool],
     arrays: tuple[np.ndarray, ...],
 ) -> bytes | None:
     """Return a digest of every input of the strip section relation, or None for no cache.
@@ -1585,8 +1587,8 @@ def _section_line_key(
 _FLAT_ANGLE = 1e-12
 
 
-def _normal_slopes(theta: np.ndarray, base: np.ndarray) -> np.ndarray | None:
-    """Return the slopes of the panels of a strip section near the ground [-].
+def _normal_slopes(theta: np.ndarray, base: np.ndarray) -> tuple[np.ndarray | None, np.ndarray]:
+    """Return the slopes of the panels of a strip section near the ground [-], for the influence and for the onset.
 
     The boundary condition of a lattice panel is the velocity along its
     normal ``n_k``. Divide it by the component of ``n_k`` along the strip
@@ -1615,13 +1617,17 @@ def _normal_slopes(theta: np.ndarray, base: np.ndarray) -> np.ndarray | None:
 
     Returns
     -------
-    numpy.ndarray or None
-        The slopes. None for a section without camber and without a flap: it
-        keeps the relation of the strip normal.
+    tuple
+        The slope of each panel for the influence and for the right-hand
+        side. A section without camber and without a flap gives None and
+        *theta*: it keeps the relation of the strip normal.
     """
-    if not np.any(np.abs(theta) > _FLAT_ANGLE) and not np.any(np.abs(base) > _FLAT_ANGLE):
-        return None
-    return np.tan(base) + (theta - base)
+    turned = np.any(np.abs(theta - base) > _FLAT_ANGLE)
+    if not turned and not np.any(np.abs(base) > _FLAT_ANGLE):
+        return None, theta
+    slopes = np.tan(base) + (theta - base)
+    # Without a flap, theta - base is the round-off of the normals.
+    return slopes if turned else np.tan(base), slopes
 
 
 def _section_line_values(
@@ -1630,7 +1636,7 @@ def _section_line_values(
     ground: GroundPlane | None,
     images: np.ndarray,
     polar_lines: np.ndarray | None,
-    outputs: tuple[bool, bool, bool],
+    outputs: tuple[bool, bool, bool, bool],
     pa: np.ndarray,
     pb: np.ndarray,
     pc: np.ndarray,
@@ -1654,7 +1660,7 @@ def _section_line_values(
         (or None) and the three section moment values (or None), one row
         per strip of *strips*.
     """
-    want_flap, second_mode, want_moment = outputs
+    want_flap, second_mode, want_moment, without_flap = outputs
     n = len(strips)
     a_out = np.empty(n)
     a0_out = np.empty(n)
@@ -1704,9 +1710,9 @@ def _section_line_values(
         if xi is not None:
             # A mean line of a lattice without chordwise flaps has no separate clean angles.
             base = theta_clean if on_mean_line else theta if mean_line else np.full(len(theta), clean)
-            slopes = _normal_slopes(theta, base)
+            theta = base if without_flap else theta
+            slopes, theta = _normal_slopes(theta, base)
             if slopes is not None:
-                theta = slopes
                 theta_clean = np.tan(theta_clean) if on_mean_line else None
                 clean = None if on_mean_line else math.tan(clean)
         sections.append((chord, xq, zq, xp, zp, xi, zi, theta, theta_clean, clean, slopes))
@@ -1923,8 +1929,8 @@ def _clean_section_lift(
     """
     angle = np.arctan2(-polar_lines[:, 0], polar_lines[:, 1])
     lines = _ground_lines_at(angle + shift, polar_lines[:, 2], strips)
-    clean = lattice if lattice.normal_bc_clean is None else dataclasses.replace(lattice, normal_bc=lattice.normal_bc_clean)
-    slope, zero, _ = _vlm_section_lines(clean, strips, None, np.zeros(len(strips), dtype=bool), polar_lines=lines)
+    slope, zero, _ = _vlm_section_lines(lattice, strips, None, np.zeros(len(strips), dtype=bool), polar_lines=lines,
+                                        without_flap=True)
     return angle, slope * (angle + shift - zero)
 
 

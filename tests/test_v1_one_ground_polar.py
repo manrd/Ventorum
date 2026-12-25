@@ -377,6 +377,23 @@ def test_an_unsteady_run_reads_one_polar_as_the_steady_coupling():
         assert other.CL[-1] / free.CL[-1] == pytest.approx(steady / steady_free, rel=2e-4)
 
 
+@pytest.mark.parametrize("h", [0.5, None])
+@pytest.mark.parametrize("section", [FLAT, TURNED], ids=NAMES.get)
+def test_a_commanded_flap_with_one_polar_gives_the_result_of_a_built_flap(section, h):
+    """The lattice of a control that starts at 0 deg has no separate normals of the clean section."""
+    from ventorum.unsteady.response import time_response
+
+    settings, lift = dataclasses.replace(SETTINGS["vlm"], n_panels=4, n_chord=4), []
+    for built_deg in (6.0, 0.0):
+        wing = make_wing(section, 6.0, 6.0)
+        wing.surfaces[0].controls[0].deflection = math.radians(built_deg)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            lift.append(time_response(wing, _case(h), settings, n_steps=2, initial_wake="steady", polars=one_polar(section, 0.5),
+                                      controls={"flap": np.full(3, math.radians(6.0))}).CL)
+    np.testing.assert_allclose(lift[1], lift[0], rtol=1e-9)
+
+
 def test_the_ground_line_of_the_polar_follows_a_pitch_motion(monkeypatch):
     """The unsteady reads keep their values while the inputs do not change. The attitude is such an input."""
     from ventorum.unsteady.response import time_response
