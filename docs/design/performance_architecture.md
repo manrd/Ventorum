@@ -128,6 +128,12 @@ How a batch runs:
 8. One transfer brings all arrays to the host. `loads.loads_result` and `_case_result` make the result objects (the same functions as the CPU path); the statistics of the trust score come from the per-case kernel (the same rules as `trust.spanwise_stats_batch`). Each result includes the `dispatch` dictionary.
 9. The ground-effect sweeps (`ground_effect.sweep._gpu_batch`) check each case and place its ground as `analyze_ground_effect` does (`prepare_ground_case`), solve the valid cases as one batch with explicit ground planes, and make the results with `ground_case_result`. When the GPU does not take the batch, the CPU path batches small lattices and serial runs in chunks, and larger lattices keep the worker pool.
 
+A short sweep and a small single solve need most of their time for the host work, so a solve does the work that does not depend on the case or the kernel once:
+
+* The device lattice keeps the backend of its kernels (`DeviceLattice.backend`). A step (`engine.step_backend`) and a view (`engine.view_fold`) take it from the lattice or the kernel set. Only the memory check, `engine.device_lattice` and the dispatch record read the setting.
+* `engine.solve_stream` reads the current PyTorch stream at the first launch, and all kernels of the block run on it. The code of a solve must not change the current stream. A stream that the user sets around a solve is the stream of the solve.
+* A chain of small PyTorch operations costs more host time than one kernel, because each operation is a launch of its own.
+
 ## Float32 panel kernels: a developer path only
 
 The 3D panel kernels refuse float32 inputs and float32 Warp arithmetic (see `docs/user/performance_limits.md`, PL-7): the float32 on-plane band zeroes real influences near long panels. The float32 behaviour stays runnable for the investigation of that band, through a path that a user cannot open by accident:

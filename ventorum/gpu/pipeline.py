@@ -183,8 +183,7 @@ def _case_groups(lattice, conditions: list, setups: list, use_sym: bool) -> list
     symmetry. Cases with different Mach numbers or different free-stream
     directions at a Mach number above zero form separate groups. The map
     depends only on the symmetry of a case, so it is made once per kind of
-    case and not for each case. The groups compare maps by their content
-    (the unknown count and the symmetry flag).
+    case and not for each case.
     """
     from ventorum.aero.system import is_symmetric_condition
 
@@ -193,13 +192,16 @@ def _case_groups(lattice, conditions: list, setups: list, use_sym: bool) -> list
     for k, (condition, setup) in enumerate(zip(conditions, setups)):
         ground = setup[0]
         symmetric = is_symmetric_condition(condition, ground)
-        umap = maps.get(symmetric)
-        if umap is None:
-            umap = maps[symmetric] = _case_unknown_map(lattice, condition, ground, use_sym)
-        has_mach = getattr(condition, "mach", None) is not None and condition.mach > 0.0
-        mach_key = (float(condition.mach), float(condition.alpha), float(condition.beta)) if has_mach else None
-        key = (int(umap.n), bool(umap.symmetric), ground is not None, symmetric, mach_key)
-        groups.setdefault(key, (umap, []))[1].append(k)
+        mach = getattr(condition, "mach", None)
+        has_mach = mach is not None and mach > 0.0
+        mach_key = (float(mach), float(condition.alpha), float(condition.beta)) if has_mach else None
+        key = (symmetric, ground is not None, mach_key)
+        group = groups.get(key)
+        if group is None:
+            if symmetric not in maps:
+                maps[symmetric] = _case_unknown_map(lattice, condition, ground, use_sym)
+            group = groups[key] = (maps[symmetric], [])
+        group[1].append(k)
     return list(groups.values())
 
 
@@ -321,7 +323,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             use_gpu_reason += ". The CPU solves the lifting surfaces and slender bodies together."
         return (None, use_gpu_reason) if return_reason else None
     from ventorum.gpu import bodies as gpu_bodies
-    from ventorum.gpu import linalg_tenuon, memory
+    from ventorum.gpu import engine, linalg_tenuon, memory
     from ventorum.gpu.memory import DeviceMemoryShort
     from ventorum.utils.validation import _forget_free_device_memory, gpu_part_cases
 
@@ -356,9 +358,11 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
             try:
                 gpu_bodies.reset_tenuon_line_run()
                 linalg_tenuon.reset_solve_run()
-                sub, group_reason = _solve_group(
-                    solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings, S_ref, b_ref,
-                    c_ref, ref_point, continuation, gamma0, precision, umap, previous=previous, first=not solved)
+                with engine.solve_stream():
+                    sub, group_reason = _solve_group(
+                        solver, lattice, [conditions[k] for k in idx], [setups[k] for k in idx], settings, S_ref,
+                        b_ref, c_ref, ref_point, continuation, gamma0, precision, umap, previous=previous,
+                        first=not solved)
             except DeviceMemoryShort as exc:
                 # A short device memory is not a refusal (owner decision).
                 # Drop the traceback: it can hold device tensors.
@@ -830,7 +834,9 @@ def _backends(name: str, precision: str | None = None, chains: bool = False) -> 
     """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
     from ventorum.gpu import engine
 
-    return {step: (engine.step_backend(step, precision, chains=chains) if value == "warp" else value)
+    selected = engine.backend()
+    return {step: value if value != "warp" else selected if selected != "tenuon"
+            else engine.step_backend(step, precision, chains=chains)
             for step, value in GPU_BACKENDS[name].items()}
 
 

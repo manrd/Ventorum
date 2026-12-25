@@ -237,6 +237,117 @@ def _sweep(solver, angles=(0.0, 2.0, 4.0, 6.0), panels=12):
     return vt.analyze_sweep(_wing(), np.array(angles), settings=vt.SolverSettings(solver_type=solver, n_panels=panels))
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_a_gpu_sweep_selects_its_kernels_a_few_times(gpu_device, monkeypatch, precision, solver):
+    """The memory check, the device lattice and the dispatch record ask for the backend, not each kernel."""
+    gpu.set_precision(precision)
+    first = _sweep(solver)
+    calls = []
+    real = gpu.kernel_backend
+    monkeypatch.setattr(gpu, "kernel_backend", lambda *a: calls.append(a) or real(*a))
+    second = _sweep(solver)
+    assert 1 <= len(calls) <= 3
+    assert second[0].details["dispatch"]["backends"] == first[0].details["dispatch"]["backends"]
+    _same_results(first, second)
+
+
+@pytest.mark.gpu
+def test_the_device_lattice_gives_the_backend_of_its_steps(gpu_device, monkeypatch):
+    """The steps of a solve use the backend of its device lattice. Without one they read the setting."""
+    from types import SimpleNamespace
+
+    from ventorum.geometry.lattice import build_lattice
+    from ventorum.gpu import engine
+
+    lattice = build_lattice(vt.Aircraft(surfaces=[_wing()]), vt.SolverSettings(n_panels=8), collocation="llt")
+    dl = engine.device_lattice(lattice, "float64")
+    assert dl.backend == "warp" == engine.step_backend("tensor", "float64", dl)
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family="lattice": "tenuon")
+    assert engine.step_backend("tensor", "float64", dl) == "warp"
+    assert engine.step_backend("tensor", "float64") == "tenuon"
+    assert engine.step_backend("tensor", "float64", SimpleNamespace(leg_next=None)) == "tenuon"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+def test_a_gpu_solve_reads_the_current_stream_once(gpu_device, monkeypatch, solver):
+    """All kernels of a solve run on the stream of the first one. The next solve reads the stream again."""
+    from ventorum.gpu import engine
+
+    first = _sweep(solver)
+    reads, launches = [], []
+    read, launch = engine._wp_stream, engine.wp.launch
+    monkeypatch.setattr(engine, "_wp_stream", lambda: reads.append(1) or read())
+    monkeypatch.setattr(engine.wp, "launch", lambda *a, **k: launches.append(k["stream"]) or launch(*a, **k))
+    second = _sweep(solver)
+    assert len(reads) == 1 and len(launches) > 5 and all(s is launches[0] for s in launches)
+    _sweep(solver)
+    assert len(reads) == 2 and engine._solve_stream.stream is None and engine._solve_stream.depth == 0
+    _same_results(first, second)
+
+
+@pytest.mark.gpu
+def test_a_solve_runs_on_the_stream_of_the_user(gpu_device, monkeypatch):
+    """A stream that the user sets around a solve is the stream of its kernels, and only of this solve."""
+    import torch
+
+    from ventorum.gpu import engine
+
+    seen = []
+    launch = engine.wp.launch
+    monkeypatch.setattr(engine.wp, "launch", lambda *a, **k: seen.append(k["stream"]) or launch(*a, **k))
+    first = _sweep("nonlinear")
+    default = {id(s) for s in seen}
+    seen.clear()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        second = _sweep("nonlinear")
+        own = engine._wp_stream()
+        stream.synchronize()
+    assert {id(s) for s in seen} == {id(own)} and id(own) not in default and len(default) == 1
+    seen.clear()
+    third = _sweep("nonlinear")
+    assert {id(s) for s in seen} == default
+    _same_results(first, second)
+    _same_results(first, third)
+
+
+@pytest.mark.gpu
+def test_the_stream_of_a_solve_ends_with_an_error(gpu_device):
+    """An error inside the block, or a nested block, leaves no stream for a later launch."""
+    from ventorum.gpu import engine
+
+    with pytest.raises(RuntimeError, match="stop"), engine.solve_stream():
+        with engine.solve_stream():
+            engine._solve_stream.stream = engine._wp_stream()
+        assert engine._solve_stream.stream is not None   # the outer block still runs
+        raise RuntimeError("stop")
+    assert engine._solve_stream.stream is None and engine._solve_stream.depth == 0
+
+
+@pytest.mark.gpu
+def test_the_groups_of_a_batch_split_by_symmetry_ground_and_mach(gpu_device):
+    """Cases with the same map, ground presence and Mach transformation form one group, in order."""
+    from ventorum.aero.system import GroundPlane
+    from ventorum.geometry.lattice import build_lattice
+    from ventorum.gpu.pipeline import _case_groups
+
+    lattice = build_lattice(vt.Aircraft(surfaces=[_wing()]), vt.SolverSettings(n_panels=6), collocation="vlm", n_chord=2)
+    plane = GroundPlane(np.array([0.0, 0.0, 1.0]), -2.0)
+    cases = [(vt.FlightCondition(alpha=0.1), None), (vt.FlightCondition(alpha=0.2, beta=0.1), None),
+             (vt.FlightCondition(alpha=0.1), plane), (vt.FlightCondition(alpha=0.3), None),
+             (vt.FlightCondition(alpha=0.1, mach=0.2), None), (vt.FlightCondition(alpha=0.2, mach=0.2), None),
+             (vt.FlightCondition(alpha=0.1, mach=0.2), None), (vt.FlightCondition(alpha=0.1, beta=0.1), None)]
+    groups = _case_groups(lattice, [c for c, _ in cases], [(g,) for _, g in cases], True)
+    assert [members for _, members in groups] == [[0, 3], [1, 7], [2], [4, 6], [5]]
+    assert [umap.symmetric for umap, _ in groups] == [True, False, True, True, True]
+    assert groups[0][0] is groups[2][0]   # one map per kind of case
+    assert not any(umap.symmetric for umap, _ in _case_groups(lattice, [c for c, _ in cases], [(g,) for _, g in cases],
+                                                              False))
+
+
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
     """The chord axes of the section relation belong to the lattice, so the next solve does not make them again."""
