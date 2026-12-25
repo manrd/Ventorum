@@ -1238,6 +1238,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Two rules lower the trust rating by one band: two converged solutions, and
+  reverse flow at a trailing edge with the pressure Kutta condition. Their
+  step now keeps the order of the scores. Before, each LOW score became 0,
+  while an UNRELIABLE score did not change, so a LOW result ended below an
+  UNRELIABLE one and got the wider uncertainty bands. The step is now that of
+  the body incidence rule: a score below MODERATE is multiplied by 0.40/0.65.
+  The ratings do not change; the scores and the uncertainty bands of LOW and
+  UNRELIABLE results with one of the two rules do.
 - The stall rule of a wing no longer acts on a body alone in the 3D panel
   method. The rule read 1.25 times the total lift coefficient as the load of
   a wing section. A body close to the ground with a small reference area

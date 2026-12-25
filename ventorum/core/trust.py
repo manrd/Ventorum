@@ -4207,30 +4207,27 @@ def _without_round_off(score: float) -> float:
 def _lower_rating_one_step(score, penalties, name):
     """Lower a score by one rating band and record the change in *penalties* [name].
 
-    Use the lower limit of the next band on the existing score scale [-].
-    Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
+    The step is that of :func:`_lower_band_keep_order`. The rules of two
+    solutions and of the pressure Kutta condition use it.
     """
-    level = _without_round_off(score)
-    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
-                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if level >= limit:
-            penalties[name] = score - lower
-            return lower
-    return score
+    lower = _lower_band_keep_order(score)
+    if lower < score:
+        penalties[name] = score - lower
+    return lower
 
 
 def _lower_band_keep_order(score: float) -> float:
     """Return a score [-] one rating band lower that keeps the order of the scores.
 
     A HIGH score goes to the lower limit of MODERATE and a MODERATE score to
-    the lower limit of LOW, as in :func:`_lower_rating_one_step`. A lower
-    score is multiplied by the ratio of the LOW and MODERATE limits: a LOW
-    score becomes UNRELIABLE, and an UNRELIABLE score stays UNRELIABLE. The
-    step is monotone: a higher score never gives a lower result. (The lower
-    limit of the next band would give 0 to every LOW score, below the
-    UNRELIABLE scores that the step keeps or lowers.) The body incidence
-    rule uses it, so its band step does not make the score rise with the
-    incidence.
+    the lower limit of LOW. A lower score is multiplied by the ratio of the
+    LOW and MODERATE limits: a LOW score becomes UNRELIABLE, and an
+    UNRELIABLE score stays UNRELIABLE. The step is monotone: a higher score
+    never gives a lower result. (The lower limit of the next band would give
+    0 to every LOW score, below the UNRELIABLE scores that the step lowers.)
+    All rules that take one band use it, so a worse state never gets the
+    better score: a larger body incidence, or an UNRELIABLE-level flag of
+    two solutions in place of a lower-level one.
     """
     level = _without_round_off(score)
     if level >= RATING_SCORE_HIGH:
@@ -4461,8 +4458,8 @@ def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CD
 def _pressure_kutta_note_score(score, penalties):
     """Lower the rating one band for reverse flow from a panel solve.
 
-    Use the lower limit of the next band on the existing score scale [-].
-    Keep an UNRELIABLE rating. Count the warning once per condition.
+    The step keeps the order of the scores [-] and keeps an UNRELIABLE
+    rating. Count the warning once per condition.
     """
     return _lower_rating_one_step(score, penalties, "pressure_kutta_reverse_flow")
 
@@ -5668,10 +5665,6 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
-    # lower-level flag on the same strips (see the composite score below).
-    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
-        value for key, value in penalties.items() if key != "polar_two_solution")))
     model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
@@ -5696,27 +5689,15 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
-    soft_score = score  # the score without the UNRELIABLE-level penalty
     if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
                             or float(two.get("hard_span", 0.0)) > 0.0
                             or float(two.get("hard_lift", 0.0)) > 0.0):
         # Any strip that reads a flagged interval lowers the rating one band. The
-        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
-        # the one-band drop keeps it, while a lower-level flag on the same strips
-        # drops to 0. Drop the score with and without that penalty and keep the
-        # smaller result, so that a worse flag never gives a higher score (and
-        # never narrower uncertainty bands). The reverse-flow drop below has the
-        # same effect, so it also runs on both scores. The field records the
-        # score change.
-        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
-        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
-        if lowered < score:
-            penalties["two_solution_rating"] = score - lowered
-        score = lowered
+        # step keeps the order of the scores, so the penalty of an UNRELIABLE-level
+        # flag never gives a higher score than a lower-level flag on the same strips.
+        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
-        soft_score = _pressure_kutta_note_score(soft_score, {})
-    score = min(score, soft_score)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
     inclined = []

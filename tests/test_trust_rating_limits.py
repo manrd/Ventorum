@@ -71,12 +71,61 @@ def test_a_score_below_a_limit_keeps_the_lower_rating(score, rating):
 def test_the_steps_of_one_band_use_the_same_limit(score):
     """A score of 0.40 with round-off is LOW, so one band lower is UNRELIABLE with the score of an exact 0.40."""
     factors = {}
-    assert tr._lower_rating_one_step(score, factors, "step") == tr._lower_rating_one_step(0.40, {}, "step") == 0.0
-    assert factors["step"] == score
-    assert tr._rating_from_score(tr._lower_band_keep_order(score)) == "UNRELIABLE"
+    lower = tr._lower_rating_one_step(score, factors, "step")
+    assert lower == pytest.approx(tr._lower_rating_one_step(0.40, {}, "step"), abs=1e-15)
+    assert lower == tr._lower_band_keep_order(score) == pytest.approx(0.40 * 0.40 / 0.65, abs=1e-15)
+    assert factors["step"] == score - lower
+    assert tr._rating_from_score(lower) == "UNRELIABLE"
     # The same for the limits of the other bands.
     assert tr._lower_rating_one_step(0.85 - 1e-16 - 1e-16, {}, "step") == 0.65
     assert tr._lower_band_keep_order(0.65 - 1.2e-16) == 0.40
+
+
+def _reverse_flow_pair(cl, h_over_c):
+    """Return the trust of a 3D panel wing without and with a strip of reverse flow (pressure Kutta condition)."""
+    case = dict(AR=8.0, CL=cl, CDi=0.01, n_panels=80, n_chord=80, solver_type="panel3d", h_over_c=h_over_c)
+    return tr.evaluate_aerodynamic_trust(**case), tr.evaluate_aerodynamic_trust(**case, reverse_flow_strips=(79,))
+
+
+def _flagged_polar_pair(cl, h_over_c):
+    """Return the trust of a viscous coupling without and with a strip that reads a two-solution flag."""
+    ratio = cl / 1.5
+    polar = dict(n_strips=80, n_tabulated=80, n_out_of_table=0, max_excess_deg=0.0, n_past_stall=int(ratio > 1.0),
+                 stall_ratio=ratio, peak_cl=cl, cl_max_at_peak=1.5, all_with_stall=True)
+    case = dict(AR=8.0, CL=cl, CDi=0.01, n_panels=80, n_chord=80, solver_type="viscous_panel3d", h_over_c=h_over_c)
+    flag = {"flagged_reads": 4, "hard_span": 0.0, "hard_lift": 0.0, "note": "A strip reads a flagged angle."}
+    return (tr.evaluate_aerodynamic_trust(**case, polar=polar),
+            tr.evaluate_aerodynamic_trust(**case, polar={**polar, "two_solution": flag}))
+
+
+def _hysteresis_pair(cl, h_over_c):
+    """Return the trust of a lifting line without and with a second converged solution near the first one."""
+    clear = tr.evaluate_aerodynamic_trust(AR=40.0, CL=cl, CDi=0.01, n_panels=80, solver_type="nonlinear", h_over_c=h_over_c)
+    near = {"spread": {"CL": 1e-4}, "limits": {"CL": 0.01}, "unreliable": False, "rating": "MODERATE"}
+    return clear, tr._apply_two_solution_trust(clear, near, cl, 0.01, None)
+
+
+@pytest.mark.parametrize("pair", [_reverse_flow_pair, _flagged_polar_pair, _hysteresis_pair])
+def test_a_rule_of_one_band_keeps_the_order_of_the_scores(pair):
+    """The rules of two solutions and of reverse flow never give a better result the lower score.
+
+    The stall rule and the ground rule give the scores before the step.
+    Regression: every LOW score became 0, but an UNRELIABLE score did not
+    change. A LOW result thus ended below an UNRELIABLE one, with wider
+    uncertainty bands.
+    """
+    order = tr.TRUST_RATING_ORDER
+    pairs = [pair(cl, h) for h in (None, 0.2, 0.05) for cl in (0.5, *(1.21 + 0.03 * i for i in range(28)))]
+    pairs.sort(key=lambda two: two[0].score)
+    assert {clear.rating for clear, _ in pairs} >= {"UNRELIABLE", "LOW", "MODERATE"}
+    scores = [flagged.score for _, flagged in pairs]
+    assert all(low <= high + 1e-15 for low, high in zip(scores, scores[1:]))
+    for clear, flagged in pairs:
+        assert flagged.rating == order[max(0, order.index(clear.rating) - 1)]
+        name = next(iter(set(flagged.factors) - set(clear.factors)), None)
+        change = clear.score - flagged.score
+        assert change == pytest.approx(0.0 if name is None else flagged.factors[name], abs=1e-15)
+        assert clear.score == 0.0 or change > 0.0
 
 
 def test_a_later_penalty_gives_the_rating_of_the_manual():

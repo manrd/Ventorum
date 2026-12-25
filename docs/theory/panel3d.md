@@ -683,11 +683,9 @@ bodies; a body with a blunt end is solved alone only):
   normal force from its separated cross flow that the potential-flow solve
   does not give (Allen and Perkins 1951). The result gets a warning from
   the first incidence limit; from the second the rating is one band lower,
-  and from the third it is also at most LOW. For the band step a HIGH or
-  MODERATE score goes to the lower limit of the next band; a lower score is
-  multiplied by 0.40/0.65 (the LOW limit over the MODERATE limit), so a LOW
-  score becomes UNRELIABLE and the band step does not make the score rise
-  with the incidence.
+  and from the third it is also at most LOW. The
+  [band step](trust_score.md#band-step) keeps the order of the scores, so it
+  does not make the score rise with the incidence.
   The factor `body_incidence` records the change.
 
 Every result with bodies adds the potential-flow
