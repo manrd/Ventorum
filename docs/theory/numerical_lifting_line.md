@@ -331,8 +331,11 @@ $2\,\Gamma_k/(c\,|\mathbf W_k|)$ on the local speed, at the local angle of equat
 $\alpha_{L0}$ of the linear system. The points are those of the linear fit of the polar. For
 a thin section they lie on the line of free air, at each height $h_p$. The strip keeps all
 its ground images, so the images of the wing give the 2D ground effect. The rule does not
-need a section above the ground, so it is also correct on a steep strip. The code is
-`ventorum.aero.section_speed.line_without_image`.
+need a section above the ground, so it is also correct on a steep strip. It extends the rule
+of Cayon et al. (2023) for free air: the two-dimensional velocity that the section data hold
+must act once. The method of images gives the velocity (J. Katz and A. Plotkin, *Low-Speed
+Aerodynamics*, 2nd ed., 2001). The calculation at each point of the polar is our own. The code
+is `ventorum.aero.section_speed.line_without_image`.
 
 **The height of the image.** Both solvers take the image at the height of the polar $h_p$, not
 at the height of the strip. A very long, unswept wing at the height $H$ [chord] shows the

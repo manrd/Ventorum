@@ -247,6 +247,11 @@ def line_without_image(alpha, lift, height, offset, xp):
     speed in proportion to the lift. A line through the polar thus holds the
     image of a mean angle, and not that of the strip.
 
+    This extends the rule of O. Cayon, M. Gaunaa and R. Schmehl (Energies 16,
+    3061, 2023, eq. 3) for free air: the two-dimensional velocity that the
+    section data hold must act once. The calculation at each point of the
+    polar is our own.
+
     Parameters
     ----------
     alpha, lift : (..., m) arrays
