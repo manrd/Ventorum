@@ -64,6 +64,12 @@ def _estimated_lift(result) -> float:
     return estimated
 
 
+def _names_the_unchecked_values(result) -> bool:
+    """Return True when a warning of the result says that the rule does not check the drag, the side force and the moments."""
+    return any("An end value hides a stall past the end of the table. The drag, the side force and the moments can be far wrong, "
+               "also when the lift is right." in warning for warning in result.totals.trust.warnings)
+
+
 def _largest_turn(result) -> float:
     """Return the largest absolute correction [deg] of the strips outside their table."""
     return float(np.degrees(np.max(np.abs(result.details["delta"][result.details["outside_table_strips"]]))))
@@ -92,7 +98,8 @@ def test_a_wrong_lift_is_rated_unreliable(monkeypatch, case, error):
     assert note in trust.warnings and not _notes(former) and not _notes(complete)
     assert note.startswith(f"{held.sum()} of {held.size} strips hold the end value of a polar table that does not contain "
                            f"their angle (largest correction {_largest_turn(result):.1f} deg).")
-    assert "The lift and the drag of this result are not usable. Extend the polar table" in note
+    assert "It does not see a stall past the end of the table." in note
+    assert "The lift, the drag, the side force and the moments of this result are not usable. Extend the polar table" in note
     assert _estimated_lift(result) == pytest.approx(complete.totals.CL, rel=3e-3)
     # The rule reads the final state: the solution and the loads keep every bit.
     assert result.residual_history == former.residual_history
@@ -258,6 +265,9 @@ def test_a_tail_counts_with_its_part_of_the_lift(start_deg, wrong):
     assert short.spanwise[1].local_lift.sum() > 1.35 * complete.spanwise[1].local_lift.sum()
     assert (short.totals.CL > 1.05 * complete.totals.CL) is wrong
     assert bool(_notes(short)) is wrong
+    # The pitching moment has a much larger error than the lift.
+    assert abs(short.totals.Cm) > 1.2 * abs(complete.totals.Cm)
+    assert _names_the_unchecked_values(short) and not _names_the_unchecked_values(complete)
     if wrong:
         assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=3e-3)
 
@@ -275,6 +285,7 @@ def test_the_side_force_of_a_fin_is_not_lift():
     assert short.spanwise[1].local_lift.sum() > 1.9 * complete.spanwise[1].local_lift.sum()
     assert short.totals.CL == pytest.approx(complete.totals.CL, rel=3e-3)
     assert not _notes(short)
+    assert abs(short.totals.CY) > 1.9 * abs(complete.totals.CY) and _names_the_unchecked_values(short)
 
 
 @pytest.mark.parametrize(("shape", "semi_span", "alpha_deg", "mesh", "polar", "right"), [
@@ -307,7 +318,16 @@ def test_an_estimate_past_a_stall_gives_no_lift(monkeypatch, shape, semi_span, a
     trust = result.totals.trust
     assert trust.rating == "UNRELIABLE" and trust.factors["short_polar_table"] == 0.35
     note, = _notes(result)
-    assert "changes CL" not in note and "so the lift with a longer table is not known. The lift and the drag " in note
+    assert "changes CL" not in note and "so the lift with a longer table is not known. The lift, the drag, " in note
+
+
+def test_only_held_strips_add_the_limits_to_the_coverage_note():
+    """A strip that reads an interval of dropped angles is inside its table."""
+    coverage = dict(held_span=0.0, held_lift=0.0, gap_span=0.25, gap_lift=0.3)
+    note = trust_rules.polar_coverage_note(coverage)
+    assert note.endswith("Reads in a gap cover 25.000% of span and 30.000% of absolute lift.")
+    held = trust_rules.polar_coverage_note({**coverage, "held_span": 0.1})
+    assert held.endswith("far wrong, also when the lift is right.") and "End values held on 10.000% of span" in held
 
 
 def _affine_state(slopes, ends):
@@ -494,3 +514,6 @@ def test_the_pages_give_the_limit_of_the_code():
         texts[name] = " ".join((DOCS / f"{name}.md").read_text(encoding="utf-8").split())
     for name, text in texts.items():
         assert f"above {limit} of the lift" in text and floor in text, name
+        # The limits of the rule.
+        assert "does not see a stall past the end of the table" in text, name
+        assert "the drag, the side force and the moments" in text, name

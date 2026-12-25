@@ -422,7 +422,10 @@ estimates the lift with a longer table. When the estimated error is above 5 %
 of the lift and above 0.015 in `CL`, the rating is UNRELIABLE, and a note
 gives the estimated lift coefficient (see the
 [lift error of a short table](../theory/viscous_alpha_correction.md#lift-error-of-a-short-table-in-the-3d-panel-model)).
-The error of the induced drag is larger, also below this limit. Extend the table
+This check has two limits. It checks the lift only: with strips outside their
+table, the drag, the side force and the moments can be far wrong, also when
+the lift is right. It does not see a stall past the end of the table: the
+lift can then be far too large. Extend the table
 until it contains the angles of all strips. The lift goes to zero at a tip,
 so the table must contain the zero-lift angle of the section. (The angles
 `result.details["alpha_eff"]` of the held strips do not show this range.)

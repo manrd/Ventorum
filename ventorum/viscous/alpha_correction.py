@@ -3277,12 +3277,12 @@ def _short_table_note(found: dict) -> str:
                     "table is not known. ")
         if found["CL"] is not None:
             estimate = ("An estimate that continues the lift curve past the end of the table changes CL from "
-                        f"{found['CL'][0]:.3f} to {found['CL'][1]:.3f}. ")
+                        f"{found['CL'][0]:.3f} to {found['CL'][1]:.3f}. It does not see a stall past the end of the table. ")
         return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain "
                 f"their angle (largest correction {np.degrees(found['largest']):.1f} deg). {estimate}"
-                "The lift and the drag of this result are not usable. Extend the polar table, so that it contains the "
-                "angles of all strips. The lift goes to zero at a tip, so the table of a wing must contain the zero-lift "
-                "angle.")
+                "The lift, the drag, the side force and the moments of this result are not usable. Extend the polar table, "
+                "so that it contains the angles of all strips. The lift goes to zero at a tip, so the table of a wing must "
+                "contain the zero-lift angle.")
     return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
             f"angle and need a correction of 90 deg or more (largest {np.degrees(found['largest']):.1f} deg). Their local "
             "loads are not physical. The induced drag and the total drag of this result are not usable, and its lift is "
@@ -4484,7 +4484,8 @@ def solve_viscous(
         model, strips outside a table can give a wrong lift with a smaller
         correction. When the estimated error is above 5 % of the lift and
         above 0.015 in CL, the result has the same rating, and the note
-        gives the estimated lift.
+        gives the estimated lift. The drag, the side force and the moments
+        have no such check.
         With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.

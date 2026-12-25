@@ -516,15 +516,21 @@ short table and with the complete table of the same section:
 :end-before: <!-- v1-panel-short-table:end -->
 :::
 
-The error of the induced drag is larger than the error of the lift, and the rule
-does not check it. Do not use the drag of a result with strips outside their
-table, also when its lift error is below the limit.
+The rule has these limits:
 
-The rule applies to a state that converged and has no strip past the stall of
-its polar. Past a stall the estimate has no meaning. The stall rule or the rule
-for a solve that did not converge then gives the rating UNRELIABLE. The vortex
-lattice and the lifting line do not make this estimate. Their lift can also be
-wrong when strips on a large part of the span are outside the table.
+- It checks the lift only. The error of the induced drag is larger than the error of
+  the lift. The moments and the side force can be far wrong with the right lift, for
+  example on a wing with a roll rate, or when only a tail or a fin has a short table.
+  Do not use the drag, the side force and the moments of a result with strips
+  outside their table, also when its lift error is below the limit.
+- It does not see a stall past the end of the table, because the estimate continues
+  the lift curve. When the lift of the section falls soon after the last point of the
+  table, the lift of the wing can be far too large without the rating of this rule.
+- It applies to a state that converged and has no strip past the stall of its
+  polar. Past a stall the estimate has no meaning. The stall rule or the rule for a
+  solve that did not converge then gives the rating UNRELIABLE.
+- The vortex lattice and the lifting line do not make this estimate. Their lift can
+  also be wrong when strips on a large part of the span are outside the table.
 
 ## Two-variable decambering
 

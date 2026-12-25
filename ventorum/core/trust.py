@@ -1330,11 +1330,15 @@ def control_chord_note(n_chord: int) -> str:
 
 def polar_coverage_note(coverage: dict[str, float]) -> str:
     """Report the span and absolute lift fractions [-] of both types of missing data."""
-    return (
+    note = (
         f"Section polar coverage. End values held on {coverage['held_span']:.3%} of span "
         f"and {coverage['held_lift']:.3%} of absolute lift. Reads in a gap cover "
         f"{coverage['gap_span']:.3%} of span and {coverage['gap_lift']:.3%} of absolute lift."
     )
+    if coverage["held_span"] > 0.0:
+        note += (" An end value hides a stall past the end of the table. The drag, the side force and the moments can be "
+                 "far wrong, also when the lift is right.")
+    return note
 
 
 def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -> str:
