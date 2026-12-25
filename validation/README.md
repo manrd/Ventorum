@@ -61,10 +61,12 @@
   with sweep, sideslip, dihedral, twist and camber, the lift increment near the
   ground against the vortex lattice, the roll due to yaw of swept wings, and the
   change from the former relations. One check compares the lift of the two solvers
-  at a small angle. The checks of the nonlinear solver are the linear system of a
-  thin section, the derivatives, section polars of a ground height and the
-  convergence after the maximum lift. Arguments select checks. The exit code is 1
-  when a value is outside its limit.
+  at a small angle. Another check compares the stall warning, the section angle, the
+  profile drag and the lift of the linear solver and of its viscous coupling with
+  the nonlinear solver, in sideslip and near the ground. The checks of the nonlinear
+  solver are the linear system of a thin section, the derivatives, section polars of
+  a ground height and the convergence after the maximum lift. Arguments select checks.
+  The exit code is 1 when a value is outside its limit.
 
 * **Low-memory nonlinear lifting line**:
   `python validation/bench_nonlinear_low_memory.py` solves an attached case
