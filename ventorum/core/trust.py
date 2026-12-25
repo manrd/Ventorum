@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ventorum.aero.system import GroundPlane
-    from ventorum.geometry.lattice import VortexLattice
+    from ventorum.geometry.lattice import OpenSlit, VortexLattice
     from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
@@ -989,6 +989,7 @@ _ERROR_SCORE_POINTS = (
 _JOINT_SLIT_A = 1.9
 _JOINT_SLIT_B = 16.5
 _JOINT_SLIT_K = 1.55
+_JOINT_SLIT_OVER = 40.0
 
 
 def error_score(k_error: float) -> float:
@@ -1025,7 +1026,14 @@ def error_score(k_error: float) -> float:
     return float(min(1.0, max(0.0, s0 + (s1 - s0) * (x - x0) / (x1 - x0))))
 
 
-def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list | None = None) -> float:
+def slit_error(slit: OpenSlit) -> float:
+    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`joint_slit_error`)."""
+    square = slit.gap**2
+    error = _JOINT_SLIT_K * _JOINT_SLIT_A * square / (1.0 + _JOINT_SLIT_B * square)
+    return min(1.0, max(error, _JOINT_SLIT_OVER * square**2)) if slit.over else error
+
+
+def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list[OpenSlit] | None = None) -> float:
     """Return the predicted error ``k E`` of the loads with an open slit at a joint of two surfaces [-].
 
     A deflected control that ends at a joint opens a slit between the
@@ -1050,6 +1058,15 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     measure is that of :func:`predicted_error`:
     ``max(e_CL, e_CDi / 2, e_Cm)``.
 
+    The deflected edge can move along the span of the other surface, for
+    example a flap that goes down next to a winglet that points down. Its
+    trailing vortex then lies on this surface. It passes the control points
+    when the gap is about half of a strip width, and the velocity there is
+    almost singular. So the bound is at least ``C q^4`` in this case. With
+    this term the prediction covers 93 % of 252 cases of a flap up to one or
+    two winglets, against the same flap with its edge sealed just before the
+    joint.
+
     Parameters
     ----------
     lattice : VortexLattice
@@ -1057,7 +1074,7 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     gamma : numpy.ndarray or None
         Circulation of every panel [m^2/s], shape (n_panels,). None takes all
         surfaces as loaded.
-    slits : list of tuple or None
+    slits : list of OpenSlit or None
         The slits (:func:`ventorum.geometry.lattice.joint_slits`). None uses the
         slits of the deflections of *lattice*.
 
@@ -1069,7 +1086,7 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     owner = np.asarray(lattice.strip_surface)
     if slits is None:
         slits = lattice.geom_cache.get("flap_field", {}).get("slits", ())
-    slits = [slit for slit in slits if owner[slit[0]] != owner[slit[2]]]
+    slits = [slit for slit in slits if owner[slit.strip] != owner[slit.other]]
     if not slits:
         return 0.0
     strip = np.ones(owner.size)
@@ -1079,10 +1096,9 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     if not largest > 0.0:
         return 0.0
     error = 0.0
-    for s, _, other, _, gap in slits:
-        bound = _JOINT_SLIT_K * _JOINT_SLIT_A * gap**2 / (1.0 + _JOINT_SLIT_B * gap**2)
-        load = min(float(strip[owner == owner[k]].max()) for k in (s, other))
-        error = max(error, bound * min(1.0, 3.0 * load / largest))
+    for slit in slits:
+        load = min(float(strip[owner == owner[k]].max()) for k in (slit.strip, slit.other))
+        error = max(error, slit_error(slit) * min(1.0, 3.0 * load / largest))
     return error
 
 

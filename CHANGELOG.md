@@ -1343,9 +1343,11 @@ a minor version can change a public interface.
   induced drag too high, and more strips make it worse. The trust score now has the
   penalty `joint_slit` for it. It follows the error against the same wing as one
   surface, also for a joint that is slightly off, in the viscous coupling and for a
-  control that moves in a time history. Before, a result with 12 % too much induced
-  drag could have the rating HIGH. The theory manual gives the reason, a table and
-  two ways to close the edge.
+  control that moves in a time history. The penalty is larger when the deflected
+  edge moves along another surface, for example along a winglet: the induced drag
+  can be far off there, and even negative. Before, a result with 12 % too much
+  induced drag could have the rating HIGH. The theory manual gives the reason, a
+  table and two ways to close the edge.
 - The vortex lattice gives the right load for two surfaces with a joint that is
   slightly off, for example with joint coordinates of three decimals. The
   chordwise legs of the strips at a joint are one vortex, so the forces between
