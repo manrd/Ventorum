@@ -126,6 +126,7 @@ def test_out_of_memory_in_the_response_goes_to_the_cpu(monkeypatch, error, falls
     fake.prepare = lambda *args: types.SimpleNamespace(umap=args[6], solve=solve)
     monkeypatch.setitem(sys.modules, "ventorum.gpu.viscous_lattice", fake)
     monkeypatch.setattr(gpu, "_device", "auto")
+    real_use = gpu.use_gpu
     monkeypatch.setattr(gpu, "use_gpu", lambda *args, **kwargs: (True, "the test sends the case to the GPU"))
     if not falls_back:
         with pytest.raises(RuntimeError, match="another error"):
@@ -141,8 +142,10 @@ def test_out_of_memory_in_the_response_goes_to_the_cpu(monkeypatch, error, falls
     assert (dispatch["device"], dispatch["reason"]) == ("cpu", f"gpu: out of memory ({text}); solved on the cpu")
     note = memory.device_memory_note(dispatch["reason"])
     assert result.details["notes"].count(note) == result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(gpu, "use_gpu", real_use)
     monkeypatch.setattr(gpu, "_device", "cpu")
     cpu = solve_viscous(*_case("vlm"), model="vlm")
+    assert cpu.details["dispatch"]["reason"] == gpu._REASON_DEVICE_CPU
     assert result.totals.CL == cpu.totals.CL and "device" not in result.details
     np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
     assert result.details["factorization_count"] == cpu.details["factorization_count"]

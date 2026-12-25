@@ -4,8 +4,10 @@ Solver instances in threads failed in two ways. On Linux the first dense GPU
 solve of a process loads a library, and PyTorch refuses a second first call:
 "lazy wrapper should be called at most once" (PyTorch issue 90613). The LU
 factorisation of a batch of small systems can also give wrong pivots, without
-an error, when two threads call it together. ``ventorum.gpu.linalg`` holds one
-lock for these calls, and all modules of the package use it.
+an error, when two threads call it together. A solve of a large float64 batch
+can return before the GPU has read its data, and the next thread writes over
+them. ``ventorum.gpu.linalg`` holds one lock for these calls, waits for the GPU
+at a large batch, and all modules of the package use it.
 """
 
 from __future__ import annotations
@@ -100,7 +102,7 @@ def test_one_gpu_call_at_a_time_and_no_lock_for_the_cpu(monkeypatch):
 
     for name in ("solve_ex", "lu_factor", "lu_factor_ex", "lu_solve", "inv_ex", "det", "lstsq", "solve_triangular"):
         monkeypatch.setattr(torch.linalg, name, slow)
-    x = SimpleNamespace(is_cuda=True)
+    x = SimpleNamespace(is_cuda=True, shape=torch.Size((3, 6, 6)))
     calls = [lambda: linalg.solve(x, x), lambda: linalg.lu_factor(x), lambda: linalg.lu_factor_ex(x),
              lambda: linalg.lu_solve(x, x, x), lambda: linalg.inv_ex(x), lambda: linalg.det(x),
              lambda: linalg.lstsq(x, x), lambda: linalg.solve_triangular(x, x, upper=True)]
@@ -122,7 +124,8 @@ def test_no_module_calls_the_dense_functions_of_torch_itself():
         ("panel2d/vii.py", "_TORCH.linalg.solve("): 2,       # _host_solve: arrays of the host
         ("panel3d/solver.py", "torch.linalg.lu_factor("): 1,  # the LU of PyTorch on the CPU
     }
-    pattern = re.compile(r"(?<![`.\w])((?:torch|xp|_TORCH|self\.xp|be\.xp)\.linalg\.(?:" + "|".join(DENSE) + r")\()")
+    pattern = re.compile(r"(?<![`.\w])((?:torch|xp|_TORCH|self\.xp|be\.xp)\.linalg\.(?:" + "|".join(DENSE) + r")\("
+                         r"|torch\.inverse\(|\w+\.inverse\(\)|from torch import linalg|from torch\.linalg import)")
     found: dict = {}
     for path in sorted((ROOT / "ventorum").rglob("*.py")):
         name = path.relative_to(ROOT / "ventorum").as_posix()
@@ -152,6 +155,45 @@ def test_a_singular_gpu_system_keeps_its_error(cuda):
     with pytest.raises(torch.linalg.LinAlgError, match="singular"):
         linalg.solve(a, b)
     assert not linalg._lock.locked()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name, systems, unknowns, dtype", [
+    ("solve_ex", 9, 520, torch.float64),
+    ("lu_solve", 9, 520, torch.float64),
+    ("inv_ex", 9, 520, torch.float64),
+    ("solve_triangular", 9, 520, torch.float64),
+    ("lu_solve", 2, linalg._WAIT_ABOVE + 1, torch.float32),
+])
+def test_the_gpu_has_finished_a_large_batch_when_the_lock_is_free(cuda, name, systems, unknowns, dtype):
+    """The GPU has no work left after the call, so another thread cannot write over its data.
+
+    The products before the call keep the GPU busy: without the wait, the
+    call returns while they run. PyTorch 2.6.0 gave NaN or wrong solutions in
+    threads for the float64 cases.
+    """
+    device = torch.device("cuda:0")
+    x = torch.rand((2000, 2000), device=device)
+    a = torch.rand((systems, unknowns, unknowns), dtype=dtype, device=device)
+    a.diagonal(dim1=1, dim2=2).add_(200.0)
+    b = torch.rand((systems, unknowns, 1), dtype=dtype, device=device)
+    factors, pivots = torch.linalg.lu_factor(a)
+    call = {"solve_ex": lambda: linalg._call("solve_ex", a, b)[0], "lu_solve": lambda: linalg.lu_solve(factors, pivots, b),
+            "inv_ex": lambda: linalg.inv_ex(a)[0] @ b,
+            "solve_triangular": lambda: linalg.solve_triangular(factors, b, upper=True)}[name]
+    alone = call()
+    if name == "inv_ex":
+        call = lambda: linalg.inv_ex(a)[0]  # noqa: E731 - the product with b would run after the wait
+    torch.cuda.synchronize()
+    for _ in range(8):
+        torch.mm(x, x)
+    got = call()
+    assert torch.cuda.current_stream(device).query()
+    if name in ("solve_ex", "lu_solve", "inv_ex"):
+        solution = got @ b if name == "inv_ex" else got
+        assert torch.allclose(solution, alone, rtol=1e-4 if dtype == torch.float32 else 1e-11, atol=0.0)
+        residual = (a @ solution - b).abs().max()
+        assert float(residual) < (1e-3 if dtype == torch.float32 else 1e-11)
 
 
 def _wing(**options):

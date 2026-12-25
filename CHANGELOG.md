@@ -1273,7 +1273,10 @@ a minor version can change a public interface.
   runs. Before, a sweep of a small lattice (a few tens of unknowns), or another
   solve at the same time, could have a wrong lift without a warning: the
   batched LU factorisation of PyTorch gives wrong pivots now and then when
-  several threads call it together. On Linux, instances could also stop with
+  several threads call it together. A height sweep near the ground could
+  also give NaN or a very large lift: the GPU had not yet read the data of a
+  large float64 batch when the next thread changed them. On Linux, instances
+  could also stop with
   "lazy wrapper should be called at most once", because the first dense GPU
   solve of a process is not safe for threads in PyTorch. All dense GPU solves
   now go through `ventorum.gpu.linalg`, which lets one thread at a time call

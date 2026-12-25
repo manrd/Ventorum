@@ -3,8 +3,8 @@
 
 The functions take the arguments and give the results of the functions of
 ``torch.linalg`` with the same names. A call with a tensor on the GPU holds
-one lock of the process while the host queues the work. The dense GPU
-solvers of PyTorch need this for two reasons:
+one lock of the process. The dense GPU solvers of PyTorch need this for three
+reasons:
 
 * The Linux CUDA builds load the library of these solvers at the first call
   of a process. When several threads make this call at the same time, one
@@ -15,11 +15,23 @@ solvers of PyTorch need this for two reasons:
   and the solution is wrong. A larger solve that runs at the same time in
   another thread can get a wrong solution too. ``tests/test_gpu_linalg.py``
   has a PyTorch program that shows it.
+* A batched call keeps the addresses of its matrices in pinned host memory and
+  gives this memory back before the GPU has read it. The LU factorisation of a
+  batch waits for the GPU, but a solve of a large batch does not, and the next
+  call of another thread can write over the addresses. The solution is then
+  NaN or wrong, without an error. PyTorch 2.6.0 does this in float64 for more
+  than 8 systems with more than 512 unknowns. The lock of a large batch is
+  therefore free only when the GPU has finished the call.
 
 Solver instances in threads (:func:`ventorum.run_parallel_instances`) make
 such calls. All modules of the package use the functions below for each
 factorisation or solve of a tensor that can be on the GPU. A call with a CPU
 tensor takes no lock.
+
+The lock does not cover two cases. A backward pass of PyTorch makes its solves
+in the thread of autograd, without the functions below. Pinned memory that
+another thread of the user allocates (``pin_memory=True``) comes from the same
+pool, and it can spoil a batched call of this module.
 """
 
 from __future__ import annotations
@@ -30,6 +42,11 @@ import torch
 
 _lock = threading.Lock()
 
+#: Batches with more unknowns per system than this wait for the GPU before the lock is free. PyTorch 2.6.0 needs it
+#: above 512 unknowns (float64, more than 8 systems). The margin is for other versions: such a call takes much longer
+#: than the wait.
+_WAIT_ABOVE = 256
+
 
 def _call(name: str, matrix: torch.Tensor, *args, **kwargs):
     """Return ``torch.linalg.<name>(matrix, ...)``; the call holds the lock when *matrix* is on the GPU."""
@@ -37,15 +54,18 @@ def _call(name: str, matrix: torch.Tensor, *args, **kwargs):
     if not matrix.is_cuda:
         return function(matrix, *args, **kwargs)
     with _lock:
-        return function(matrix, *args, **kwargs)
+        result = function(matrix, *args, **kwargs)
+        if matrix.shape[-1] > _WAIT_ABOVE and matrix.shape[:-2].numel() > 1:
+            torch.cuda.current_stream(matrix.device).synchronize()
+        return result
 
 
 def solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     """Return X of ``A X = B`` (``torch.linalg.solve``).
 
     On the GPU the host waits for the result to test it for a singular
-    system. The wait is outside the lock, so the other threads can queue
-    their work.
+    system. For one system, or a batch of small systems, this wait is outside
+    the lock, so the other threads can queue their work.
     """
     if not A.is_cuda:
         return torch.linalg.solve(A, B)
