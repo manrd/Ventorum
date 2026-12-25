@@ -7,6 +7,7 @@ the circulation of these strips, so the loads can be wrong by any amount.
 
 import warnings
 from copy import copy
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -100,6 +101,34 @@ def test_width_follows_the_surface_of_the_strip():
     width = _wake_outflow_width(flat.te_left, flat.te_right, d, flat.normal)
     np.testing.assert_allclose(width, _wake_outflow_width(flat.te_left, flat.te_right, d), rtol=1e-13, atol=1e-16)
     assert (width < 0.0).any() and (width > 0.0).any()
+
+
+def test_the_manual_names_the_edges_with_an_inflow():
+    """The manual agrees with the widths of the wake on a swept-back edge and a winglet below the wing."""
+    manual = (Path(__file__).resolve().parents[1] / "docs/theory/vortex_lattice.md").read_text(encoding="utf-8")
+    text = " ".join(manual.split("### Strips with an inflow trailing edge", 1)[1].split("\n### ", 1)[0].split())
+    # Linear theory sets the circulation at an inflow edge to zero.
+    assert "the jump of the potential, and thus the circulation, is zero" in text
+    # A swept-back edge gets an inflow edge on its lee half, at the same sideslip as a swept-forward edge.
+    assert "on the lee half for a backward sweep" in text
+    settings = VLMSettings(n_panels=40, n_chord=2)
+    for sweep, windward in ((60.0, False), (-60.0, True)):
+        edge = _surface([0, 1], [1, 1], [0, np.tan(np.radians(sweep))], 1.0)
+        lat = build_lattice(vt.Aircraft(surfaces=[edge]), settings, n_chord=2)
+        # With positive sideslip the stream comes from the right.
+        half = (lat.qc_mid[:, 1] > 0.0) == windward
+        for beta, count in ((29.0, 0), (31.0, half.sum())):
+            d = freestream_direction(np.radians(4.0), np.radians(beta))
+            inflow = _wake_outflow_width(lat.te_left, lat.te_right, d, lat.normal) < 0.0
+            assert inflow.sum() == count and not inflow[~half].any()
+    # A rounded winglet below the wing has an inflow edge also without sideslip.
+    assert "below the wing at a positive angle of attack" in text
+    winglet = _round(0.6, name="Winglet", dihedral=-np.pi / 2, position=np.array([0.0, 2.0, 0.0]), is_symmetric=False)
+    lat = build_lattice(vt.Aircraft(surfaces=[_surface([0, 1], [1, 1], [0, 0], 2.0), winglet]), settings, n_chord=2)
+    for alpha in (10.0, -10.0):
+        d = freestream_direction(np.radians(alpha), 0.0)
+        inflow = _wake_outflow_width(lat.te_left, lat.te_right, d, lat.normal) < 0.0
+        assert inflow.any() == (alpha > 0.0) and np.all(lat.strip_surface[inflow] == 1)
 
 
 def test_fast_bound_never_hides_an_inflow_edge():

@@ -800,18 +800,21 @@ edge). With $w<0$ the stream enters the surface there (an inflow edge).
 In the linear theory of a lifting surface, the trailing edge is the
 part of the outline where the stream leaves the wing. K. Krienes (1940)
 sets the outflow condition on this part for an elliptic wing in yaw. The
-part turns with the stream. No wake leaves an inflow edge, and no
-condition fixes the circulation there. The lattice sheds a wake from
-each strip, also from an inflow strip. The wake then lies over the wing.
+part turns with the stream. No wake leaves an inflow edge. There the
+jump of the potential, and thus the circulation, is zero, as at a
+leading edge. The lattice does not apply this condition. It sheds a wake
+from each strip, also from an inflow strip. The wake then lies over the
+wing.
 
-The flow equations do not determine the circulation of such a strip.
-To see this, let $\delta$ [m^2/s] be a function of the position across
-the stream. Add $\delta$ to the jump of the potential on the wing, along
-each streamline from the inflow edge to the outflow edge. The wake of
-the inflow edge has the opposite orientation, because its width is
-negative. It adds $-\delta$ from the inflow edge to infinity. The wake of
-the outflow edge adds $+\delta$ from there to infinity. The sum is zero
-at every point. So $\delta$ changes the circulation but not the flow.
+With these wakes, the flow equations do not determine the circulation of
+such a strip. To see this, let $\delta$ [m^2/s] be a function of the
+position across the stream. Add $\delta$ to the jump of the potential on
+the wing, along each streamline from the inflow edge to the outflow edge.
+The wake of the inflow edge has the opposite orientation, because its
+width is negative. It adds $-\delta$ from the inflow edge to infinity.
+The wake of the outflow edge adds $+\delta$ from there to infinity. The
+sum is zero at every point. So $\delta$ changes the circulation but not
+the flow.
 
 The lattice can represent $\delta$ only approximately. Thus its matrix
 has a small eigenvalue in place of the zero. The value depends on the
@@ -820,10 +823,14 @@ passes through zero, the loads are not bounded. A finer mesh can have
 more such angles, so the loads do not converge.
 
 The effect starts at a small sideslip on each rounded tip, for every
-aspect ratio. A straight trailing edge that is swept forward by the
-angle $\Lambda$ becomes an inflow edge at $\tan\beta\tan\Lambda>1$.
-A wing with an unswept or swept-back trailing edge, a delta wing and a
-wing with winglets have no inflow edge at usual angles.
+aspect ratio. A straight trailing edge that is swept by the angle
+$\Lambda$ becomes an inflow edge on one half of the wing where
+$\tan\lvert\beta\rvert\tan\lvert\Lambda\rvert>\cos\alpha$: on the
+windward half for a forward sweep, and on the lee half for a backward
+sweep. An unswept straight trailing edge, as on a delta wing, has no
+inflow edge. A winglet with a rounded tip has an inflow edge near its end
+also without sideslip: below the wing at a positive angle of attack, and
+above the wing at a negative one.
 
 A flat circular wing shows the size of the errors. Sideslip only turns
 its loads, so the exact lift is known at each angle. The table is for an
