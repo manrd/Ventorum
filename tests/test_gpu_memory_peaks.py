@@ -377,13 +377,11 @@ def test_a_batch_that_just_passes_the_check_fits_in_the_device_memory(solver, n,
     works in chunks (four cases each at this size), and the arrays of a
     chunk live until those of the next chunk exist. Before the change the
     check counted one case, and such a batch ran out of memory. The PyTorch
-    kernels make large float64 copies, and the allocator cannot place all of
-    them in the free parts of its segments, so they get 64 MiB more (the
-    user guide states this limit of the check).
+    kernels copy the matrices of several cases to float64 in one block. The
+    allocator cannot always place this block in the free parts of its
+    segments: the kernels then take fewer cases per block.
     """
-    slack = 64 if kernels == "torch" else 8
-    data = _solve_at_the_limit(solver, kernels, "swept_ground", n, cases, slack=slack)
-    assert data == {"device": "gpu", "errors": []}
+    assert _solve_at_the_limit(solver, kernels, "swept_ground", n, cases) == {"device": "gpu", "errors": []}
 
 
 @pytest.mark.gpu

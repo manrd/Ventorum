@@ -1269,6 +1269,12 @@ a minor version can change a public interface.
   PyTorch. All dense GPU solves now go through `ventorum.gpu.linalg`, which
   lets one thread at a time call PyTorch. Runs without parallel GPU threads
   keep their bits.
+- A GPU batch with the PyTorch kernels no longer runs out of memory, and then
+  goes to the CPU, when the device memory check has just passed (seen on a GPU
+  with more memory than the one of the measurement). These kernels copy the
+  matrices of several cases to float64 in one block. A block that does not fit
+  in one free part of the memory now runs with half the number of cases.
+  Batches with enough memory keep their bits.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

@@ -632,12 +632,14 @@ a little above the term:
   them. The margin covers this for the larger systems. A small system, a batch,
   or a wing with many polar tables can pass the check and then run out of
   memory.
-- The PyTorch kernels make large float64 copies, which often need a new segment.
-  With these kernels a repeated solve can pass the check, run out of memory,
-  release the GPU data and then solve on the GPU. Each such solve builds its
-  device data again, so it is slower. With more free memory this does not
-  occur. The Warp kernels make no such copies, and this range of the free memory
-  is much smaller for them.
+- The PyTorch kernels copy the matrices of several cases to float64 in one block
+  (at most `ventorum.gpu.kernels_torch.BLOCK_BYTES`), which often needs a new
+  segment. When a block does not fit, the kernels halve its number of cases,
+  down to one case. The copy of one large case can still be too large:
+  a repeated solve can then pass the check, run out of memory, release the GPU
+  data and solve on the GPU. Each such solve builds its device data again, so it
+  is slower. With more free memory this does not occur. The Warp kernels make no
+  such copies, and this range of the free memory is much smaller for them.
 - The first GPU solve of a process also takes device memory outside the PyTorch
   allocator: the CUDA linear-algebra libraries put their code and their buffers
   there. The term does not count it. The last table below gives the measured
