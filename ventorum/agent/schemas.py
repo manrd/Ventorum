@@ -1568,10 +1568,9 @@ def parse_march_settings(spec: Any) -> SolverSettings:
     return s
 
 
-# The error-bar study has a separate panel_settings argument. It uses the default body mesh.
+# The error-bar study has a separate panel_settings argument. It uses the automatic spacing.
 PANEL_BAR_SETTINGS_PROPS = {
-    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items()
-       if key not in ("spacing", "panel_body_n_rings", "panel_body_n_circ")},
+    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items() if key != "spacing"},
     "panel_kutta": {"type": "string", "enum": ["morino"], "description": "The study uses the Morino Kutta condition."},
 }
 
@@ -2214,7 +2213,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        f"mesh against the budget {int(MAX_PANEL_CALL_WORK):.0e} operations, and each mesh "
                        f"against the limit {MAX_PANEL_PANELS} half-mesh panels. With method 'panel3d', "
                        "slender bodies in aircraft.bodies are accepted under the 3D panel release rule "
-                       "and their body panels are counted per mesh in the study.",
+                       "and their body panels are counted per mesh in the study. The study does not refine the "
+                       "body mesh, so the bars do not include its error.",
         "parameters": {
             "type": "object",
             "properties": {

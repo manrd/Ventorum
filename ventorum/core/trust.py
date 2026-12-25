@@ -282,21 +282,35 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: (:attr:`ventorum.bodies.SlenderBody.profile`). The predicted Munk moment
 #: error of a body mesh is the factor of its profile times the absolute error
 #: of the enclosed volume of the mesh against the exact body volume, which
-#: the 3D panel solver computes for each body mesh. The penalty of the factor
+#: the 3D panel solver computes for each body mesh. A linear body (straight
+#: lines between stations) has a second part for its corners
+#: (``_PANEL3D_BODY_CORNER_ERROR``). The penalty of the factor
 #: ``body_resolution`` is one minus :func:`error_score` of that predicted
 #: error (the largest over the bodies), so the rating follows the error bands
-#: of the trust score. validation/panel3d_body_mesh.py --volume-table measures
-#: the two errors on three spheroids (exact Lamb Munk moment) and on three
-#: linear bodies (a double cone, a cone-cylinder-cone hull and a pointed body
-#: with elliptic sections; Richardson value of the 40, 56 and 80 meshes) at
-#: counts from the refusal limits (4 rings, 16 circumferential panels) to
-#: 40 x 40. Each factor is the 90th percentile of the ratio of the Munk
-#: moment error to the volume error of its profile (the percentile of the
-#: factors k of the calibrated error model), rounded up to 0.05; the script
-#: checks these values. A linear body (straight lines between stations) has
-#: an exact axial shape, so its volume error does not change with the axial
-#: panel count, while its Munk moment error does: its factor is larger.
-_PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
+#: of the trust score. The factor of a spheroid is the 90th percentile of the
+#: ratio of the Munk moment error to the volume error of three spheroids (the
+#: percentile of the factors k of the calibrated error model), rounded up to
+#: 0.05: validation/panel3d_body_mesh.py --volume-table measures it (exact Lamb
+#: Munk moment, counts from the refusal limits of 4 rings and 16
+#: circumferential panels to 40 x 40).
+_PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 1.25, "spheroid": 1.25})
+
+#: Corner part of the graded body mesh rule: the predicted Munk moment error
+#: [-] for each unit of ``corner_sum`` of the mesh
+#: (:func:`ventorum.panel3d.body_mesh._body_corners`). The sum follows the
+#: turn of each convex corner, the section there and the axial length of the
+#: panel rings near it: a corner of 45 deg at the largest section of a slender
+#: body with rings of one diameter is one unit. A short body has a small Munk
+#: moment, so the same corner counts more there. The volume error of a linear
+#: body follows from the circumferential count only, so it cannot show the error
+#: at a corner or the error of few axial intervals.
+#: validation/panel3d_body_mesh.py --corner-table measures 23 round bodies with
+#: corners of 11 to 59 deg, at 4 to 34 axial intervals, against an independent
+#: Munk moment. It derives this value and the volume factor of a linear body
+#: together: the pair with the largest number of meshes in the band of their
+#: error, minus two times the number of meshes in a better band. The same
+#: option checks the pair on other bodies.
+_PANEL3D_BODY_CORNER_ERROR = 0.08
 
 #: Levels [-] of the pressure force check of a 3D panel result with a body
 #: alone, by body profile (:attr:`ventorum.bodies.SlenderBody.profile`). A
@@ -318,20 +332,21 @@ _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25
 #:   that is the same at the nose and at the tail gives no force: the check
 #:   cannot see it.
 #: * A linear body (straight lines between stations) has corners at its
-#:   stations. The exact pressure is singular there, so a correct solution
-#:   has a corner force. It changes sign with the mesh and grows with the turn
-#:   at the corner. The level is the largest force of a mesh with a Munk moment
-#:   error below 5 %, rounded up to 0.1. So the penalty sees gross errors only,
-#:   and it does not act on ordinary hulls: the wrong solutions of three hulls in
-#:   the script are all below the level. The graded body mesh rule does not see
-#:   the angle of a corner. It rates many meshes with a corner of 45 deg or more
-#:   too high (the script counts them).
+#:   stations. The panels resolve the flow at a corner only slowly, so a
+#:   correct solution has a corner force. It changes sign with the mesh and
+#:   grows with the square of the corner. The value ``linear`` is the level at a
+#:   largest convex corner of ``_PANEL3D_BODY_FORCE_CORNER_DEG``, and
+#:   ``concave`` that at a largest concave corner of this size (the start of a
+#:   flare, the end of a rear step). Both grow with the square of the corner,
+#:   and the larger one counts. Each value is the largest force of a mesh with a
+#:   Munk moment error below 5 %, scaled to this corner and rounded up to 0.1.
 #:
-#: Several bodies get the level of a linear body when one of them is linear. With
-#: body rates the pressure force is physical (the momentum of the fluid turns
-#: with the body), so the check does not act. A body with a blunt end keeps
-#: its own rule (``body_blunt_end``).
-_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.40, "spheroid": 0.01})
+#: The levels of several linear bodies add, because their forces can add
+#: (:func:`_body_force_level`). With body rates the pressure force is physical
+#: (the momentum of the fluid turns with the body), so the check does not act. A
+#: body with a blunt end keeps its own rule (``body_blunt_end``).
+_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.30, "concave": 0.20, "spheroid": 0.01})
+_PANEL3D_BODY_FORCE_CORNER_DEG = 40.0
 
 #: Level [-] of the pressure force note of a linear body alone. The note has no
 #: penalty: a correct solution can have this force, but most measured meshes
@@ -2145,6 +2160,17 @@ def _percentile_name(percentile: float, quantity: str) -> str:
     return f"the {percentile:g}th percentile of the {quantity}"
 
 
+def _body_moment_error(info: Mapping[str, Any]) -> tuple[float, float]:
+    """Return the two parts of the predicted Munk moment error of a body mesh [-]: the volume part and the corner part.
+
+    *info* is an entry ``body_meshes`` of the mesh statistics with ``profile``,
+    ``volume_error`` [-] and ``corner_sum`` [-]. An unknown profile takes the
+    largest volume factor, and an entry without the sum has no corner part.
+    """
+    factor = _PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), max(_PANEL3D_BODY_VOLUME_FACTOR.values()))
+    return factor * abs(float(info["volume_error"])), _PANEL3D_BODY_CORNER_ERROR * float(info.get("corner_sum", 0.0))
+
+
 def panel3d_body_checks(
     mesh_stats: dict | None,
 ) -> tuple[dict[str, float], list[str], list[str]]:
@@ -2157,13 +2183,16 @@ def panel3d_body_checks(
       base intervals before the closure rings, the ``n_rings`` argument of
       :func:`ventorum.panel3d.body_mesh.mesh_body`), ``n_circ``
       (circumferential panels of a full ring) and ``n_panels`` (full body
-      mesh panels) [-], and from the 3D panel solver ``profile`` and
+      mesh panels) [-], and from the 3D panel solver ``profile``,
       ``volume_error`` (enclosed volume of the mesh over the exact body
-      volume, minus one) [-]. The graded rule: the predicted Munk moment
-      error of a body mesh is the factor of its profile in
-      ``_PANEL3D_BODY_VOLUME_FACTOR`` times the absolute volume error,
-      and the penalty factor ``body_resolution`` is one minus
-      :func:`error_score` of the largest predicted error. A predicted error
+      volume, minus one) [-], and ``corner_deg`` [deg] and ``corner_sum`` [-]
+      for the convex corners of a body with straight lines between its
+      stations (:func:`ventorum.panel3d.body_mesh._body_corners`). The graded
+      rule: the predicted Munk moment error of a body mesh is the factor of
+      its profile in ``_PANEL3D_BODY_VOLUME_FACTOR`` times the absolute volume
+      error, plus ``_PANEL3D_BODY_CORNER_ERROR`` times ``corner_sum``. The
+      penalty factor ``body_resolution`` is one minus :func:`error_score` of
+      the largest predicted error. A predicted error
       in the MODERATE band or above (2 % or more) also gives a warning and a
       recommendation. An entry without ``volume_error`` uses the count rule:
       a body mesh below the default counts of
@@ -2213,12 +2242,10 @@ def panel3d_body_checks(
         graded = [info for info in body_meshes if info.get("volume_error") is not None]
         counted = [info for info in body_meshes if info.get("volume_error") is None]
         if graded:
-            largest = max(_PANEL3D_BODY_VOLUME_FACTOR.values())
             predicted = []
             for info in graded:
-                factor = _PANEL3D_BODY_VOLUME_FACTOR.get(str(info.get("profile", "linear")), largest)
-                volume_error = float(info["volume_error"])
-                predicted.append((factor * abs(volume_error), factor, volume_error, info))
+                volume_part, corner_part = _body_moment_error(info)
+                predicted.append((volume_part + corner_part, corner_part, float(info["volume_error"]), info))
             worst = max(item[0] for item in predicted)
             penalties["body_resolution"] = 1.0 - error_score(worst)
             large = [item for item in predicted if item[0] >= ERROR_BAND_HIGH]
@@ -2226,15 +2253,25 @@ def panel3d_body_checks(
                 parts = "; ".join(
                     f"{str(info.get('name', 'Body'))!r} ({int(info.get('n_rings', BODY_N_RINGS))} x "
                     f"{int(info.get('n_circ', BODY_N_CIRC))}): volume error {100.0 * volume_error:+.2f} %, "
-                    f"predicted Munk moment error about {100.0 * error:.1f} % (band {error_band(error)})"
-                    for error, factor, volume_error, info in large
+                    + (f"largest corner {info['corner_deg']:.0f} deg, " if corner_part else "")
+                    + f"predicted Munk moment error about {100.0 * error:.1f} % (band {error_band(error)})"
+                    for error, corner_part, volume_error, info in large
                 )
                 warnings.append(
                     f"Body mesh error: {parts}. The predicted error is the volume factor of the body "
                     "profile times the error of the enclosed volume of the body mesh "
-                    "(validation/panel3d_body_mesh.py --volume-table)."
+                    "(validation/panel3d_body_mesh.py --volume-table)"
+                    + (", plus a part for the corners of a body with straight lines between its stations and the axial "
+                       "length of the panels there (--corner-table)." if any(item[1] for item in large) else ".")
                 )
                 recommendations.append(advice([info for _, _, _, info in large]))
+                steep = [repr(str(info.get("name", "Body"))) for error, corner_part, _, info in large if corner_part > 0.5 * error]
+                if steep:
+                    recommendations.append(
+                        f"The corners of body {', '.join(steep)} give the largest part of the predicted error. More axial "
+                        "intervals (panel_body_n_rings) make this part smaller, but only slowly. If the real body is round "
+                        "at a corner, give more stations with a smaller corner at each."
+                    )
         coarse = []
         for info in counted:
             n_rings = int(info.get("n_rings", BODY_N_RINGS))
@@ -2379,6 +2416,46 @@ def _body_force_scale(mesh_stats: dict) -> float:
     return float(s_ref) / max(areas)
 
 
+def _body_force_level(entries: Sequence[Mapping]) -> float:
+    """Return the level of the pressure force check of the bodies alone [-], on q times the largest section area.
+
+    A linear body has two levels: the values ``linear`` and ``concave`` of
+    ``_PANEL3D_BODY_FORCE_LEVELS`` times the square of its largest convex and
+    of its largest concave corner over ``_PANEL3D_BODY_FORCE_CORNER_DEG``, on
+    its own section area. The larger one counts. The rim of a blunt end is a
+    convex corner of 90 deg here: its force has the penalty of the blunt end
+    rule. The levels of several linear bodies add. The level is never below
+    that of a spheroid.
+
+    Parameters
+    ----------
+    entries : sequence of mapping
+        Entries ``body_meshes`` of the mesh statistics, with ``profile``,
+        ``corner_deg`` and ``concave_deg`` [deg], ``blunt_ends`` and
+        ``largest_section_area`` [m^2]. An entry without a profile counts as a
+        linear body, one without a convex corner has the reference corner, and
+        one without an area the largest area.
+
+    Returns
+    -------
+    float
+        The level [-].
+    """
+    areas = [float(info.get("largest_section_area", 0.0)) for info in entries]
+    largest = max(areas, default=0.0)
+    level = 0.0
+    for info, area in zip(entries, areas):
+        if info.get("profile") != "spheroid":
+            convex = 90.0 if info.get("blunt_ends") else float(info.get("corner_deg", _PANEL3D_BODY_FORCE_CORNER_DEG))
+            own = max(_PANEL3D_BODY_FORCE_LEVELS["linear"] * (convex / _PANEL3D_BODY_FORCE_CORNER_DEG) ** 2,
+                      _PANEL3D_BODY_FORCE_LEVELS["concave"]
+                      * (float(info.get("concave_deg", 0.0)) / _PANEL3D_BODY_FORCE_CORNER_DEG) ** 2)
+            level += own * (area / largest if area > 0.0 else 1.0)
+    if not entries:
+        level = _PANEL3D_BODY_FORCE_LEVELS["linear"]
+    return max(level, _PANEL3D_BODY_FORCE_LEVELS["spheroid"])
+
+
 def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> tuple[int, list[str], list[str]]:
     """Return the level of the pressure force of a body alone, with the warnings and the recommendations.
 
@@ -2400,8 +2477,8 @@ def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> t
         the recommendations.
     """
     smooth = bool(entries) and all(info.get("profile") == "spheroid" for info in entries)
-    limit = _PANEL3D_BODY_FORCE_LEVELS["spheroid" if smooth else "linear"]
-    if force <= (limit if smooth else _PANEL3D_BODY_FORCE_NOTE_LEVEL):
+    limit = _body_force_level(entries)
+    if force <= (limit if smooth else min(limit, _PANEL3D_BODY_FORCE_NOTE_LEVEL)):
         return 0, [], []
     size = ("the magnitude of the near-field pressure drag (above a ground plane that is not parallel to the stream, of the "
             f"pressure force along the plane) is {force:.4f} times q times the largest body section area")
@@ -2419,9 +2496,9 @@ def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> t
               "with the body mesh comes from a blunt end or a sharp edge."]
     if force > limit:
         return 2, [
-            f"Body pressure force check: {size}, above the level {limit:g} of a body with straight lines between its "
-            f"stations {source}. {law}. Each mesh of this script with a Munk moment error below 5 % had a smaller force, so "
-            "this is probably a wrong solution or a body mesh that is too coarse."
+            f"Body pressure force check: {size}, above the level {limit:.3g} that the corners at the stations of a body with "
+            f"straight lines can explain {source}. {law}. Each mesh of this script with a Munk moment error below 5 % had a "
+            "force below this level, so this is probably a wrong solution or a body mesh that is too coarse."
         ], advice
     return 0, [
         f"Body pressure force note: {size}, above {_PANEL3D_BODY_FORCE_NOTE_LEVEL:g} {source}. {law}. The corners at the "
@@ -2469,8 +2546,8 @@ def panel3d_mesh_checks(
       of the ``body_meshes`` entries; the coefficients are on ``S_ref``
       [m^2] of *mesh_stats*, and without these keys they are taken as on
       the largest section area), so the rating does not depend on the
-      reference area. A force above the level of the body ``profile``
-      (``_PANEL3D_BODY_FORCE_LEVELS``) gives the strong penalty. A linear
+      reference area. A force above the level of the bodies
+      (:func:`_body_force_level`) gives the strong penalty. A linear
       body with a smaller force above ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``
       gets a note without a penalty: its corners can give this force on a
       correct solution. For a wing on a body the drag comparison includes the
@@ -2641,6 +2718,15 @@ def panel3d_mesh_checks(
         # The drag check above reads the same spurious end force: count it once.
         body_penalties["body_blunt_end"] = max(
             0.0, body_penalties["body_blunt_end"] - penalties.get("mesh_resolution", 0.0))
+    drag_penalty = 0.0 if body_only else penalties.get("mesh_resolution", 0.0)
+    cornered = [info for info in (mesh_stats or {}).get("body_meshes") or []
+                if info.get("volume_error") is not None and info.get("corner_sum")]
+    if drag_penalty > 0.0 and cornered:
+        # With a wing, the force at a corner of a body is also in the drag comparison above. Count the corner once:
+        # keep only the part of its penalty above the penalty of the drag comparison.
+        smooth_stats = dict(mesh_stats, body_meshes=[dict(info, corner_sum=0.0) for info in mesh_stats["body_meshes"]])
+        smooth = panel3d_body_checks(smooth_stats)[0]["body_resolution"]
+        body_penalties["body_resolution"] = max(smooth, body_penalties["body_resolution"] - drag_penalty)
     penalties.update(body_penalties)
     warnings.extend(body_warnings)
     recommendations.extend(body_recommendations)

@@ -936,6 +936,43 @@ def _fit_body_counts(ac: Aircraft) -> tuple[int, int, str] | None:
     )
 
 
+def _panel_body_counts(ac: Aircraft, settings: dict[str, Any], where: str) -> tuple[dict[str, int], str | None]:
+    """Return the body mesh counts of a 3D panel call and the note on smaller automatic counts.
+
+    Parameters
+    ----------
+    ac : Aircraft
+        Case geometry.
+    settings : dict
+        Panel settings of the caller. The counts of the caller are never
+        changed. When the caller gives none and a default body mesh is above
+        the panel cap, the counts are those of :func:`_fit_body_counts`.
+    where : str
+        Name of the settings argument for the error messages.
+
+    Returns
+    -------
+    tuple of (dict, str or None)
+        ``panel_body_n_rings`` and ``panel_body_n_circ`` [-] for the solver
+        settings and the note. Without a body the two counts have no effect:
+        the dict then has only the counts of the caller.
+    """
+    counts: dict[str, int] = {}
+    for key in ("panel_body_n_rings", "panel_body_n_circ"):
+        if key in settings:
+            value, prop = settings[key], PANEL_SETTINGS_PROPS[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) != int(value):
+                raise InputError(f"'{where}.{key}' must be a whole number, got {value!r}.")
+            counts[key] = integer(int(value), f"{where}.{key}", minimum=prop["minimum"], maximum=prop["maximum"])
+    if not ac.bodies:
+        return counts, None
+    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
+    fit = None if counts else _fit_body_counts(ac)
+    rings, circ, note = (BODY_N_RINGS, BODY_N_CIRC, None) if fit is None else fit
+    return {"panel_body_n_rings": rings, "panel_body_n_circ": circ, **counts}, note
+
+
 def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float,
                   body_counts: tuple[int, int] | None = None) -> tuple[int, int]:
     """Return the half-mesh and the solved panel counts of a 3D panel mesh, without solving.
@@ -1209,20 +1246,7 @@ def panel_analysis(
     else:
         ns = 80
 
-    body_counts, mesh_note = {}, None
-    for key in ("panel_body_n_rings", "panel_body_n_circ"):
-        if key in sett_dict:
-            prop = PANEL_SETTINGS_PROPS[key]
-            body_counts[key] = integer(_whole(f"settings.{key}", sett_dict[key]), f"settings.{key}",
-                                       minimum=prop["minimum"], maximum=prop["maximum"])
-    if ac.bodies:
-        from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
-
-        fit = None if body_counts else _fit_body_counts(ac)
-        used = (BODY_N_RINGS, BODY_N_CIRC) if fit is None else fit[:2]
-        mesh_note = None if fit is None else fit[2]
-        body_counts = {"panel_body_n_rings": used[0], "panel_body_n_circ": used[1], **body_counts}
-
+    body_counts, mesh_note = _panel_body_counts(ac, sett_dict, "settings")
     total_half_panels, solved_panels = _panel_counts(
         ac, ns, nc, float(c.get("beta_deg", 0.0)),
         (body_counts["panel_body_n_rings"], body_counts["panel_body_n_circ"]) if ac.bodies else None)
@@ -3446,8 +3470,8 @@ def error_bars(
     panel_settings : dict or None
         Settings of the 3D panel solver (``n_chord``, ``n_panels``,
         ``panel_kutta``, ``panel_backend``, ``panel_ground_solver``,
-        ``panel_cache``), as in the panel analysis tool. Only with
-        ``method="panel3d"``.
+        ``panel_cache``, ``panel_body_n_rings``, ``panel_body_n_circ``), as in
+        the panel analysis tool. Only with ``method="panel3d"``.
     """
     meth = string(method, "method", ("lattice", "panel3d")) if method is not None else "lattice"
     if meth == "panel3d":
@@ -3569,6 +3593,11 @@ PANEL_BAR_NOTE = (
     "(the coarsest level of the study). The model-form error is not implemented. "
     "It is not an error against experiment."
 )
+#: Second note of the panel bars, for an aircraft with bodies.
+PANEL_BAR_BODY_NOTE = (
+    "The bars do not include the error of the body mesh: the study refines the lifting surfaces only and keeps the two "
+    "counts of the body mesh. The trust factor body_resolution rates the body mesh."
+)
 
 
 def _panel_error_bars(
@@ -3652,6 +3681,8 @@ def _panel_error_bars(
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "panel_settings.panel_ground_solver",
                            ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "panel_settings.panel_cache") if "panel_cache" in sett_dict else True
+    # The study refines the lifting surfaces. The two counts of the body mesh are the same in each solve.
+    body_counts, mesh_note = _panel_body_counts(ac, sett_dict, "panel_settings")
 
     # Mesh limit per mesh and work budget of the whole study, before any solve.
     spans = level_counts(ns, PANEL_BAR_RATIO, PANEL_BAR_LEVELS)
@@ -3662,8 +3693,9 @@ def _panel_error_bars(
     solved_counts: list[int] = []
     half_counts: list[int] = []
     for n_span, n_chord in meshes:
-        half, solved = _panel_counts(_level_aircraft(ac, n_span, max(ns, 1)), n_span, n_chord,
-                                     float(c.get("beta_deg", 0.0)))
+        half, solved = _panel_counts(
+            _level_aircraft(ac, n_span, max(ns, 1)), n_span, n_chord, float(c.get("beta_deg", 0.0)),
+            (body_counts["panel_body_n_rings"], body_counts["panel_body_n_circ"]) if ac.bodies else None)
         _check_panel_mesh(half)
         half_counts.append(int(half))
         solved_counts.append(int(solved))
@@ -3682,6 +3714,7 @@ def _panel_error_bars(
         panel_backend=backend,
         panel_ground_solver=ground_solver,
         panel_cache=cache,
+        **body_counts,
     )
     fc = make_flight_condition(c)
     report = panel_mesh_convergence(ac, fc, solver_sett, levels=PANEL_BAR_LEVELS, ratio=PANEL_BAR_RATIO,
@@ -3745,7 +3778,9 @@ def _panel_error_bars(
 
     from ventorum.gpu.memory import is_memory_note
 
-    notes = [PANEL_BAR_NOTE] + list(report.notes[:1]) + [note for note in report.notes[1:] if is_memory_note(note)]
+    notes = [PANEL_BAR_NOTE, *([PANEL_BAR_BODY_NOTE] if ac.bodies else []), *([] if mesh_note is None else [mesh_note]),
+             *report.notes[:1]]
+    notes += [note for note in report.notes[1:] if is_memory_note(note)]
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     if airfoil_note is not None:
         notes.append(airfoil_note)
@@ -3766,7 +3801,8 @@ def _panel_error_bars(
         f"chord levels {chords[0]}/{chords[1]}/{chords[2]}):\n"
         + "\n".join(lines)
         + "\nOnly the mesh (chordwise and spanwise discretisation) part is included; the model-form error "
-        f"is not implemented. {device_summary_text(device, precision)}"
+        f"is not implemented. {'The error of the body mesh is not included. ' if ac.bodies else ''}"
+        f"{device_summary_text(device, precision)}"
     )
     out: dict[str, Any] = {
         "status": "success",
@@ -3790,6 +3826,8 @@ def _panel_error_bars(
             "panel_backend": solver_sett.panel_backend,
             "panel_ground_solver": solver_sett.panel_ground_solver,
             "panel_cache": solver_sett.panel_cache,
+            **(body_counts if ac.bodies else {}),
+            **({} if mesh_note is None else {"mesh_note": mesh_note}),
         },
         "mesh_convergence": {
             "method": "directional",

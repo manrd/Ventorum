@@ -324,6 +324,26 @@ def test_half_mesh_matches_full_mesh():
     assert np.max(np.abs(np.asarray(half.cp) - np.asarray(full.cp)[index])) <= 1e-8
 
 
+@pytest.mark.parametrize("half", [True, False])
+@pytest.mark.parametrize("nose, length, diameter", [
+    (1.05, 1.0, 0.25), (5.9, 21.7, 2.0), (1.1, 6.0, 1.0), (1.3, 3.0, 1.0), (0.2, 12.0, 1.0), (0.3, 0.1, 0.02)])
+def test_a_spheroid_has_the_same_mesh_at_each_nose_station(nose, length, diameter, half):
+    """The two tips are points at each station [m] of the nose.
+
+    Regression: the computed radius at a tip was about 1e-8 times the
+    diameter by round-off, so a tip was a blunt end with a flat disk.
+    """
+    def body(start: float) -> SlenderBody:
+        return SlenderBody(x=[start, start + 0.5 * length, start + length], width=[0.0, diameter, 0.0],
+                           height=[0.0, diameter, 0.0], profile="spheroid")
+
+    centred = mesh_body(body(-0.5 * length), half=half)
+    mesh = mesh_body(body(nose), half=half)
+    np.testing.assert_array_equal(mesh.panels, centred.panels)
+    np.testing.assert_allclose(mesh.nodes - [nose + 0.5 * length, 0.0, 0.0], centred.nodes, atol=1e-9 * length)
+    assert "base" in mesh.kind and check_mesh(mesh)["volume"] == pytest.approx(check_mesh(centred)["volume"], rel=1e-9)
+
+
 def test_body_mesh_bad_input():
     """Check the refusals of the builder."""
     body = _spheroid()

@@ -251,13 +251,15 @@ a minor version can change a public interface.
 
 ### Added
 
-- The agent tool `ventorum_panel_analysis` takes the body mesh counts
-  `panel_body_n_rings` and `panel_body_n_circ` in `settings`. Before, the
-  solver refused a slender body or a body with many stations above its cap of
-  2000 panels for one body, and the message named two settings that the tool
-  did not take. When a call gives no body counts, the tool now solves such a
-  body with smaller counts that fit, and a note gives them. The solver itself
-  still refuses the body.
+- The agent tools `ventorum_panel_analysis` (in `settings`) and
+  `ventorum_error_bars` (in `panel_settings`) take the body mesh counts
+  `panel_body_n_rings` and `panel_body_n_circ`. Before, the solver refused a
+  slender body or a body with many stations above its cap of 2000 panels for
+  one body, and the message named two settings that the tools did not take.
+  When a call gives no body counts, the tools now solve such a body with
+  smaller counts that fit, and a note gives them. The solver itself still
+  refuses the body. The error bars have a note that they do not include the
+  error of the body mesh.
 - `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
   `PolarTable.at` and the live 2D solver source set it, and copies, blends,
   control deflections and the JSON files keep it. None is free air. A section
@@ -712,6 +714,18 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The rating of a body mesh in the 3D panel method follows the corners of a
+  body with straight lines between its stations. The predicted error of the
+  Munk moment is 1.25 times the volume error of the mesh plus 0.08 times a sum
+  over the convex corners. A corner counts with the square of its turn, with
+  its section, and with the axial length of the panels near it, and more on a
+  short body. Before, the predicted error was 3.3 times the volume error, and
+  the rule did not see the corners. On the default mesh, a body with a steep
+  corner goes from MODERATE to LOW, and a body with small corners only goes
+  from MODERATE to HIGH. With few axial intervals, a rating can go up or down.
+  The rule acts on a body alone and on a wing with bodies. The manual gives the
+  counts of right and wrong ratings from 4 axial intervals on (Ventorum-3DP,
+  body mesh).
 - The pressure force check of a body alone in the 3D panel method has one
   level for each body profile, on q times the largest section area. Before, all
   bodies had a warning level of 0.07 and a strong level of 0.21.
@@ -719,16 +733,14 @@ a minor version can change a public interface.
     nose and at the tail, so a correct solution has such a force only on a
     coarse mesh in a very small gap to the ground or to another body. Before,
     a wrong solution of a spheroid could have the rating HIGH.
-  - A body with straight lines between its stations gets the penalty 0.40 above
-    0.4, and a note without a penalty above 0.07. Its corners give a force also
-    on a correct solution. Before, a body with a steep nose could be LOW or
-    UNRELIABLE on one mesh and MODERATE on the next one.
-  - The ratings of bodies with steep corners go up, for example from LOW to
-    MODERATE. This is a known gap: the ratings of many bodies with a corner of
-    45 deg or more are now too high for the error of their moment. The graded
-    body mesh rule does not see the angle of a corner. The manual gives the
-    counts (Ventorum-3DP, Pressure force of a body alone). Compare the moment
-    of such a body with that of a finer body mesh.
+  - A body with straight lines between its stations has a corner at each
+    station. A corner gives a force also on a correct solution. The level of
+    the penalty 0.40 grows with the square of the largest corner. At 40 deg it
+    is 0.3 for a convex corner and 0.2 for a concave one (the start of a flare,
+    the end of a rear step), and the larger level counts. Below the level, a
+    force above 0.07 gives a note without a penalty.
+    Before, a body with a steep nose could be LOW or UNRELIABLE on one mesh and
+    MODERATE on the next one.
   - With body rates, and above a ground plane that is not parallel to the
     stream, a body has a real drag. The check no longer reads it as an error.
 - The nonlinear lifting line takes the section lift at the local speed and the
@@ -1332,6 +1344,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The two tips of a spheroid are pointed ends at each station of the nose in
+  the 3D panel method. Before, round-off in the radius at a tip could make a
+  blunt end, for example with the stations 1.05, 1.55 and 2.05 m. The solver
+  then refused the body at the default mesh, and it refused each wing with
+  the body. With a smaller mesh the result had the warning of a blunt end and
+  was at most LOW. A spheroid with its nose at x = 0 does not change.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

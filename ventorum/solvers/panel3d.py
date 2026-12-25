@@ -137,7 +137,7 @@ from ventorum.panel3d.images import (
     check_ground_clearance,
     ground_plane_parameters,
 )
-from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _pointed_ends, mesh_body
+from ventorum.panel3d.body_mesh import _base_rings_from_mesh, _body_corners, _pointed_ends, mesh_body
 from ventorum.panel3d.junction import (
     JUNCTION_RING_GROWTH,
     _build_wing_body,
@@ -224,7 +224,8 @@ _NODE_METADATA = ("node_station",)
 #: replaces one (for example a test that counts calls) never gets mesh data
 #: built with the original. Add each new helper of :func:`_build_geometry`.
 _GEOMETRY_HELPERS = (
-    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_pointed_ends", "_check_mesh",
+    "_build_geometry", "mesh_lifting_surface", "mesh_body", "_base_rings_from_mesh", "_body_corners",
+    "_pointed_ends", "_check_mesh",
     "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
@@ -1482,6 +1483,9 @@ def _body_mesh_entry(body, body_n_rings: int | None, body_n_circ: int | None, us
         "axis": [float(value) for value in body_axes[:, 0]],
         # Largest section area [m^2]: the force scale of the pressure force check.
         "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
+        # Corners at the stations: the body mesh rule and the pressure force check read them.
+        **_body_corners(body, BODY_N_RINGS if body_n_rings is None else int(body_n_rings),
+                        BODY_N_CIRC if body_n_circ is None else int(body_n_circ)),
     }
     if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
         try:

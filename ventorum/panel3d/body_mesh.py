@@ -76,6 +76,7 @@ import math
 
 import numpy as np
 
+from ventorum.bodies.aerodynamics import lamb_factor
 from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.errors import InputError
 from ventorum.panel3d.mesh import PanelMesh
@@ -260,12 +261,108 @@ def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
     return np.asarray(keep, dtype=float)
 
 
+#: Least fineness [-] in the scale of the corner sum (:func:`_body_corners`). A
+#: sphere has no Munk moment, so the relative error of a body near a sphere has
+#: no limit. This value keeps the sum finite.
+_CORNER_SUM_MIN_FINENESS = 1.2
+
+
+def _corner_turns(body: SlenderBody) -> tuple[np.ndarray, np.ndarray]:
+    """Return the corners at each inner station of a body with straight lines between its stations [rad].
+
+    A corner is the turn of a generator from one segment to the next one, the
+    largest at the side, at the top and at the bottom of the body. The rim of
+    a blunt end is not at an inner station.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    tuple of (numpy.ndarray, numpy.ndarray)
+        The largest convex corner (a turn toward the axis) and the largest
+        concave corner (a turn away from it) at each inner station [rad].
+    """
+    zero, a, b = np.zeros(len(body.x)), 0.5 * body.width, 0.5 * body.height
+    centre = zero if body.centerline_z is None else body.centerline_z
+    convex, concave = np.zeros(len(body.x) - 2), np.zeros(len(body.x) - 2)
+    # Local y and z [m] of each generator, and the y and z parts of its outward direction.
+    for y, z, outward in ((a, centre, (1.0, 0.0)), (zero, centre + b, (0.0, 1.0)), (zero, centre - b, (0.0, -1.0))):
+        direction = np.column_stack([np.diff(body.x), np.diff(y), np.diff(z)])
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        before, after = direction[:-1], direction[1:]
+        turn = np.arctan2(np.linalg.norm(np.cross(before, after), axis=1), np.sum(before * after, axis=1))
+        inward = (after - before)[:, 1:] @ np.array(outward) < 0.0
+        convex = np.maximum(convex, np.where(inward, turn, 0.0))
+        concave = np.maximum(concave, np.where(inward, 0.0, turn))
+    return convex, concave
+
+
+def _body_corners(body: SlenderBody, n_rings: int, n_circ: int) -> dict[str, float]:
+    """Return what the trust rules of a body mesh read of the corners of a body with straight lines.
+
+    At a convex corner with the turn d [rad] the exact speed grows like
+    s^(-d / (pi + d)) with the distance s to the corner. The error of the
+    load on a panel ring near the corner thus goes like d^2 l^q with
+    q = (pi - d) / (pi + d) and the axial length l of the ring. Each convex
+    corner adds (d / 45 deg)^2 (A / A_max) (l / D)^q to a sum, with
+    the area A [m^2] and the equivalent diameter D [m] of the section at the
+    corner. The ring is the longest one that is not farther from the corner
+    than its own length, so a short ring at the corner does not hide a long
+    one behind it. At a concave corner (the start of a flare, the end of a
+    rear step) the exact speed is zero, and the error of the load is small.
+
+    The sum is for a relative error of the Munk moment. This moment goes like
+    the apparent-mass difference k2 - k1 [-], which is small for a short body.
+    ``corner_sum`` is thus the sum over k2 - k1 of a spheroid with the
+    fineness of the body (H. Lamb, Hydrodynamics, 1932, article 114). The
+    fineness is the length over the equivalent diameter of the largest
+    section, and at least :data:`_CORNER_SUM_MIN_FINENESS`.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+    n_rings : int
+        Base intervals of the axial station distribution of the mesh [-].
+    n_circ : int
+        Circumferential panels of a full ring [-].
+
+    Returns
+    -------
+    dict
+        ``corner_deg`` and ``concave_deg``: the largest convex and the largest
+        concave corner [deg]. ``corner_sum``: the sum over the convex corners
+        over k2 - k1 [-]. All are zero for a spheroid.
+    """
+    if body.profile == "spheroid" or len(body.x) < 3:
+        return {"corner_deg": 0.0, "concave_deg": 0.0, "corner_sum": 0.0}
+    convex, concave = _corner_turns(body)
+    rings = _ring_stations(body, n_rings, n_circ, "cosine")[0]
+    rings = np.unique(np.concatenate([[body.x[0]], rings, [body.x[-1]]]))
+    start, end, corner = rings[:-1], rings[1:], body.x[1:-1, None]
+    gap = np.maximum(np.maximum(start - corner, corner - end), 0.0)
+    # The splits of the tip zones make equal distances, so the comparison needs a margin for round-off.
+    length = np.max(np.where(gap <= (end - start) * (1.0 + 1e-9), end - start, 0.0), axis=1)
+    area, largest = body.width[1:-1] * body.height[1:-1], np.max(body.width * body.height)
+    order = (np.pi - convex) / (np.pi + convex)
+    parts = (convex / np.radians(45.0)) ** 2 * area / largest * (length / np.sqrt(area)) ** order
+    couple = lamb_factor(max(body.length / math.sqrt(largest), _CORNER_SUM_MIN_FINENESS))
+    return {"corner_deg": float(np.degrees(np.max(convex))), "concave_deg": float(np.degrees(np.max(concave))),
+            "corner_sum": float(np.sum(parts)) / couple}
+
+
 def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
     """Return True for each end (nose, tail) whose end section is a point.
 
     An end with zero width and height is pointed: the mesh closes it with
     closure rings and a tiny disk. An end with a positive width and height
     is blunt: the mesh closes it with a flat base disk at the end station.
+    The test reads the given dimensions of the end stations. The computed
+    radius at a tip of a spheroid has round-off (about 1e-8 times the
+    diameter), so it is not always zero.
 
     Parameters
     ----------
@@ -283,13 +380,11 @@ def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
     InputError
         If an end section has one zero semi-axis (it collapses to a line).
     """
-    x0, x1 = float(body.x[0]), float(body.x[-1])
-    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
     pointed = []
-    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
-        if a == 0.0 and b == 0.0:
+    for width, height in ((body.width[0], body.height[0]), (body.width[-1], body.height[-1])):
+        if width == 0.0 and height == 0.0:
             pointed.append(True)
-        elif a == 0.0 or b == 0.0:
+        elif width == 0.0 or height == 0.0:
             raise InputError(
                 f"Body {body.name!r}: the section at the end has one zero semi-axis "
                 "(it collapses to a line), so the ring is degenerate. Use a positive "

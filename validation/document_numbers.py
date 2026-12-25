@@ -617,11 +617,15 @@ def _body_trust_rules() -> str:
         f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
         "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
         f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
-        "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
+        f"the body mesh. A linear body (straight lines between its stations) has in addition {trust._PANEL3D_BODY_CORNER_ERROR:g} "
+        "times the sum over its convex corners "
+        "(validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a "
         "body alone measures the pressure drag on q times the largest body section area: it gives the "
-        f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid and above "
-        f"{force['linear']:g} for a linear body, and a linear body gets a note without a penalty above "
-        f"{trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
+        f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid. The level of a "
+        f"linear body is {force['linear']:g} times the square of its largest convex corner over "
+        f"{trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg, or {force['concave']:g} times the square of its largest concave corner "
+        f"over {trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg when this is larger, and at least that of a spheroid. A linear body gets a note without a "
+        f"penalty above {trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
         f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
         f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
         f"and the note that the ground suction force of the default body mesh was {ground_lo} to "
@@ -634,22 +638,65 @@ def _body_trust_rules() -> str:
     )
 
 
-def _body_force_levels() -> str:
-    """Return what the pressure force check of a body alone sees and misses, from the measured forces [-]."""
+def _body_corner_model(corners: list[dict]) -> str:
+    """Return how the rating of linear bodies follows the error of the moment [-], on two sets of bodies.
+
+    *corners* are the rows of the corner table. The other bodies are not in
+    it. The second table gives the error and the rating of one hull with four
+    nose cones at four axial counts.
+    """
+    from validation import panel3d_body_mesh as measurement
+
+    other = measurement.measure_corner_table(measurement.CHECK_COUNTS, measurement._check_bodies())
+    lines = ["| Round linear bodies | Axial intervals | Meshes | Band of the error | One band too high | "
+             "More than one band too high | Too low |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    for label, group in (("of the derivation", corners), ("other bodies", other)):
+        bodies = len({row["body"] for row in group})
+        for rows in measurement.split_by_intervals(group):
+            rings = [row["n_rings"] for row in rows]
+            counts = measurement.count_ratings(rows)
+            lines.append(f"| {bodies} {label} | {min(rings)} to {max(rings)} | {len(rows)} | {counts['right']} | "
+                         f"{counts['high']} | {counts['higher']} | {counts['low']} |")
+    intervals, noses, around, length = (4, 8, 16, 28), (0.3, 0.6, 1.0, 3.0), measurement.BODY_N_CIRC, 6.0
+    lines += ["", f"The error of the moment and the rating of a cylinder of {length:g} D with a nose cone and a tail cone of "
+              f"2.5 D, with {around} panels around the body:", "",
+              "| Nose cone (largest corner) | " + " | ".join(f"{n} intervals" for n in intervals) + " |",
+              "| --- |" + " --- |" * len(intervals)]
+    for nose in noses:
+        rows = {row["n_rings"]: row for row in corners
+                if row["body"] == f"cylinder of {length:g} D, nose cone {nose:g} D" and row["n_circ"] == around}
+        cells = [f"{100.0 * rows[n]['error']:+.1f} %, {rows[n]['rating']}" for n in intervals]
+        lines.append(f"| {nose:g} D ({rows[intervals[0]]['corner_deg']:.0f} deg) | {' | '.join(cells)} |")
+    return "\n".join(lines)
+
+
+def _body_force_levels(corners: list[dict]) -> str:
+    """Return what the pressure force check of a body alone sees and misses, from the measured forces [-].
+
+    *corners* are the rows of the corner table of ``validation/panel3d_body_mesh.py``.
+    """
     from validation import panel3d_body_mesh as measurement
     from ventorum.core import trust
 
-    corners = measurement.measure_corner_table()
     counts = measurement.count_force_levels(corners)
-    turns = [row["turn_deg"] for row in corners]
+    turns = [row["corner_deg"] for row in corners]
     limit = f"{100.0 * measurement.ERROR_BAND_MODERATE:g} %"
     steep = f"{measurement.STEEP_CORNER_DEG:g} deg"
     ratings = [f"| {label} | {group['meshes']} | {group['wrong']} | {group['missed']} |" for label, group in zip(
         (f"below {steep}", f"{steep} or more"), measurement.count_corner_ratings(corners).values())]
+    concave = measurement.measure_corner_table(measurement.CONCAVE_COUNTS, measurement._concave_bodies())
+    concave_counts = measurement.count_force_levels(concave)
+    concave_turns = [row["concave_deg"] for row in concave]
     hulls = measurement.measure_wrong_hulls()
-    hull_errors = [100.0 * abs(row["error"]) for row in hulls]
-    hull_forces = [abs(row["force"]) for row in hulls]
-    hull_turns = [row["turn_deg"] for row in hulls]
+
+    def hull_line(rows: list[dict], corner: str, kind: str) -> str:
+        """Return what the level sees of the wrong solutions *rows* of hulls with corners of one *kind*."""
+        errors, turns = [100.0 * abs(row["error"]) for row in rows], [row[corner] for row in rows]
+        seen = sum(abs(row["force"]) > trust._body_force_level([row]) for row in rows)
+        return (f"{len({row['body'] for row in rows})} hulls with {kind} corners of up to {min(turns):.0f} to {max(turns):.0f} "
+                f"deg: {seen} of {len(rows)} solutions are above the level. Their moment error is {min(errors):.0f} to "
+                f"{max(errors):.0f} %.")
+
     ground = max(abs(row["force"]) for row in measurement.measure_smooth_ground())
     small = measurement.measure_small_gaps()
     default = (measurement.BODY_N_RINGS, measurement.BODY_N_CIRC)
@@ -674,12 +721,13 @@ def _body_force_levels() -> str:
         f"below {limit}, so it is too high for the meshes of the last column:\n\n"
         f"| Largest corner | Meshes | Error of {limit} or more | Of these, rated MODERATE or HIGH |\n"
         "| --- | ---: | ---: | ---: |\n" + "\n".join(ratings) + "\n\n"
-        f"Wrong solutions of ordinary hulls: wrong sources on one half of {len({row['body'] for row in hulls})} hulls with "
-        f"corners of up to {min(hull_turns):.0f} to {max(hull_turns):.0f} deg ({len(hulls)} solutions). The error of the Munk "
-        f"moment was {min(hull_errors):.0f} to {max(hull_errors):.0f} %, and the largest force was {max(hull_forces):.2f}. "
-        f"{sum(force > trust._PANEL3D_BODY_FORCE_NOTE_LEVEL for force in hull_forces)} solutions are above the note level and "
-        f"{sum(force > trust._PANEL3D_BODY_FORCE_LEVELS['linear'] for force in hull_forces)} above the level of the "
+        f"Concave corners: {len(concave)} meshes of {len({row['body'] for row in concave})} round bodies with a flare or a rear "
+        f"step, with concave corners of {min(concave_turns):.0f} to {max(concave_turns):.0f} deg. The error is below {limit} on "
+        f"{concave_counts['right']} meshes, and {concave_counts['right_above_level']} of them are above the level of the "
         "penalty.\n\n"
+        "Wrong solutions, with wrong sources on one half of a hull:\n\n"
+        f"* {hull_line([row for row in hulls if row['concave_deg'] < 1.0], 'corner_deg', 'convex')}\n"
+        f"* {hull_line([row for row in hulls if row['concave_deg'] >= 1.0], 'concave_deg', 'concave')}\n\n"
         f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. In gaps of "
         f"{' and '.join(f'{gap:g}' for gap in measurement.SMALL_GAPS)} diameters to the ground or to a second spheroid it was "
         f"{fine:.4f} on the default mesh and {coarse:.4f} on meshes of {coarse_counts[0]} x {coarse_counts[1]} and coarser. "
@@ -1049,6 +1097,10 @@ def _lifting_line_irodov() -> str:
 
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
+    from validation.panel3d_body_mesh import measure_corner_table
+
+    # Two sections read this table.
+    corners = measure_corner_table()
     return {
         **_flight_examples(),
         "tip-lift": _tip_lift(),
@@ -1061,7 +1113,8 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
-        "body-force-levels": _body_force_levels(),
+        "body-corner-model": _body_corner_model(corners),
+        "body-force-levels": _body_force_levels(corners),
         "body-length-factor": _body_length_factor(),
         "body-section-factor": _body_section_factor(),
         "body-open-end": _body_open_end(),

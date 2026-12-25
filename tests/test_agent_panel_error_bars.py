@@ -76,6 +76,8 @@ def test_panel_error_bars_are_finite_for_a_small_wing(panel_bars):
     # Only the mesh part: the output says that the model-form error is not given.
     assert any("model-form error is not implemented" in n for n in out["notes"])
     assert "model-form error" in out["executive_summary"]
+    # The note on the body mesh is for an aircraft with bodies only.
+    assert not any("body mesh" in text for text in [*out["notes"], out["executive_summary"]])
     for key in ("trust", "device", "precision", "condition_used", "settings_used", "axes"):
         assert key in out
     assert out["settings_used"]["solver"] == "panel3d"
@@ -186,7 +188,7 @@ def test_error_bars_schema_has_the_panel_arguments():
     panel = props["panel_settings"]
     assert panel["additionalProperties"] is False
     assert set(panel["properties"]) == {"n_chord", "n_panels", "panel_kutta", "panel_backend",
-                                        "panel_ground_solver", "panel_cache"}
+                                        "panel_ground_solver", "panel_cache", "panel_body_n_rings", "panel_body_n_circ"}
     assert mcp["ventorum_error_bars"]["inputSchema"]["additionalProperties"] is False
 
 
