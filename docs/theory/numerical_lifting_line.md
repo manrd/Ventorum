@@ -360,7 +360,9 @@ velocity comes from the circulation. The lift of the force is lower, because the
 lowers the speed at the bound vortex. The solver calculates this loss in the force of the
 strip. The linear solver therefore uses the circulation lift of a ground polar. Without
 circulation lift, the image is not known. The polar then keeps its image and the line of its
-`Cl`, the 2D ground effect counts twice, and the solver gives a note.
+`Cl`, the 2D ground effect counts twice, and the solver gives a note. When the circulation
+lift does not rise with the angle of attack, for example with the wrong sign, its line has no
+positive slope. The strips of this polar then carry no lift, and the solver gives a note.
 
 **What stays at the height of the polar.** The effects of the thickness and the viscosity stay
 those of $h_p$. The effect of the shape of the mean line stays there too, because one vortex

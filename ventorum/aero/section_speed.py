@@ -214,6 +214,12 @@ def polar_ground_heights(airfoils):
     return np.array([np.nan if height is None else float(height) for height in heights])
 
 
+#: Smallest lift slope [1/rad] of the line of a ground polar without its image, in the linear lifting line. A
+#: circulation lift that does not rise with the angle of attack gives no positive slope. Its strips then carry no lift,
+#: and the solver gives a note.
+_GROUND_LINE_SLOPE_FLOOR = 1.0e-6
+
+
 def ground_polar_points(airfoil):
     """Return the points of the linear fit of a ground polar, or None.
 

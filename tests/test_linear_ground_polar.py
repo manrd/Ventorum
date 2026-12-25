@@ -521,15 +521,23 @@ def test_polar_without_circulation_lift_keeps_the_double_count_and_its_note():
     assert note.count("16 of 32 strips") == 2 and "a second time" in note and "not the height of the strip" in note
 
 
-def test_polar_with_a_circulation_lift_of_the_wrong_sign():
-    """A circulation lift that falls with the angle gives no lift slope. The solver takes a slope of about zero."""
+@pytest.mark.parametrize("rule", RULES)
+def test_polar_with_a_circulation_lift_of_the_wrong_sign(rule):
+    """A circulation lift that falls with the angle gives no lift slope. The solver takes about zero and says so."""
     alpha = np.radians(np.arange(-10.0, 11.0))
     lift = 2.0 * math.pi * np.sin(alpha)
     polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha, Cl_circulation_data=-lift,
                                 h_over_c=1.5)
-    result = vt.analyze(_wing(polar, polar), _condition(), _settings())
+    with pytest.warns(RuntimeWarning, match="circulation lift does not rise with the angle of attack"):
+        result = vt.analyze(_wing(polar, polar), _condition(), _settings(rule))
     assert abs(result.totals.CL) < 1e-4
     assert np.max(np.abs(result.details["gamma"])) < 1e-3
+    note, = _notes(result)
+    assert note.startswith("16 of 16 strips") and "Check the sign" in note and note in result.totals.trust.warnings
+    assert not _notes(vt.analyze(_wing(polar, polar), _condition(None), _settings(rule)))
+    # Only the strips of the polar with the wrong sign.
+    note, = _notes(vt.analyze(_wing(polar, _polar(1.5)), _condition(), _settings(rule)))
+    assert 0 < int(note.split()[0]) < 16
 
 
 def test_polar_without_lift():

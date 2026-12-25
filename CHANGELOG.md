@@ -282,9 +282,10 @@ a minor version can change a public interface.
     effect that names the number of such strips and the alternatives: free-air
     section polars, or the viscous coupling with a polar table that has a height
     axis. The linear lifting line gives a warning only for a polar without
-    circulation lift, and for a polar of a height h_p on a strip at a height h with
-    |1/h_p^2 - 1/h^2| above a limit (0.15, or 0.06 with the section point at the
-    quarter chord; heights in chords).
+    circulation lift, for a circulation lift that does not rise with the angle of
+    attack (its strips carry no lift), and for a polar of a height h_p on a strip
+    at a height h with |1/h_p^2 - 1/h^2| above a limit (0.15, or 0.06 with the
+    section point at the quarter chord; heights in chords).
 - The key `trust_rating` in each `irodov` dictionary: the results of
   `height_derivatives` and `derivative_matrix`, and the agent tools
   `ventorum_ground_effect`, `ventorum_stability_derivatives` and

@@ -34,6 +34,7 @@ import numpy as np
 
 from ventorum.aero.loads import group_strips_by_airfoil, stretched_wake_direction
 from ventorum.aero.section_speed import (
+    _GROUND_LINE_SLOPE_FLOOR,
     ground_polar_points,
     image_velocity,
     line_without_image,
@@ -591,7 +592,7 @@ def _llt_ground_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str
                 a0[own], alpha_L0[own] = line_without_image(*points, airfoil.h_over_c, value, np)
                 changed = True
         if changed:
-            a0 = np.maximum(a0, 1e-6)
+            a0 = np.maximum(a0, _GROUND_LINE_SLOPE_FLOOR)
             data = {**data, "a0": a0, "alpha_L0": alpha_L0,
                     "zero_lift": zero_lift_direction(data["normal"], data["axis"], alpha_L0)}
             for arr in data.values():

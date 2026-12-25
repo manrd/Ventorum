@@ -25,7 +25,13 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG, ground_polar_points, polar_ground_heights
+from ventorum.aero.section_speed import (
+    _GROUND_LINE_SLOPE_FLOOR,
+    STEEP_STRIP_LIMIT_DEG,
+    ground_polar_points,
+    line_without_image,
+    polar_ground_heights,
+)
 from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -203,17 +209,37 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
 _POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER = 0.15, 0.06
 
 
+def _polars_without_slope(lattice: VortexLattice) -> np.ndarray:
+    """Return True for each strip whose ground polar gives the linear lifting line no positive lift slope.
+
+    This is a polar whose circulation lift does not rise with the angle of
+    attack, for example with the wrong sign. The line of the polar without its
+    image then gets the slope floor, so the strip carries no lift
+    (:func:`ventorum.solvers.core._llt_ground_strip_data`).
+    """
+    out, found = np.zeros(lattice.n_strips, dtype=bool), {}
+    for i, (airfoil, weissinger) in enumerate(zip(lattice.airfoils, _llt_weissinger_mask(lattice), strict=True)):
+        key = id(airfoil), bool(weissinger)
+        if key not in found:
+            points = ground_polar_points(airfoil)
+            found[key] = points is not None and line_without_image(
+                *points, airfoil.h_over_c, 0.5 * key[1], np)[0] < _GROUND_LINE_SLOPE_FLOOR
+        out[i] = found[key]
+    return out
+
+
 def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.ndarray,
-                     single: np.ndarray) -> str | None:
+                     single: np.ndarray, flat: np.ndarray) -> str | None:
     """Return the note of the linear lifting line about section polars of a ground height, or None.
 
     The solver takes the image of the section out of such a polar, so it
     counts the 2D ground effect once
-    (:func:`ventorum.aero.section_speed.line_without_image`). Two cases need a
-    note: a polar without circulation lift, which keeps its image, and a polar
-    of another height than its strip. With the section point at the quarter
-    chord, the upwash of the ground effect stays that of the height of the
-    polar, and the note says so.
+    (:func:`ventorum.aero.section_speed.line_without_image`). Three cases need
+    a note: a polar whose circulation lift does not rise with the angle of
+    attack, a polar without circulation lift, which keeps its image, and a
+    polar of another height than its strip. With the section point at the
+    quarter chord, the upwash of the ground effect stays that of the height of
+    the polar, and the note says so.
 
     Parameters
     ----------
@@ -226,8 +252,16 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
         (:func:`ventorum.aero.section_speed.polar_ground_heights`).
     single : numpy.ndarray
         True for the strips whose polar has lost its image.
+    flat : numpy.ndarray
+        True for the strips whose line has no positive lift slope
+        (:func:`_polars_without_slope`).
     """
     notes = []
+    if np.any(flat):
+        notes.append(
+            f"{np.count_nonzero(flat)} of {heights.size} strips have a section polar of a ground height whose "
+            "circulation lift does not rise with the angle of attack. The solver gives these strips a lift slope of "
+            "about zero, so they carry no lift. Check the sign of Cl_circulation_data of the polar.")
     twice = np.isfinite(heights) & ~single
     if np.any(twice):
         notes.append(
@@ -1155,6 +1189,8 @@ class LatticeSolver(BaseSolver):
         sweep note, or None), ``polar_heights`` (the ground heights of the
         section polars, or None), ``polar_single`` (True for each strip whose
         ground polar loses its image in the linear lifting line, or None),
+        ``polar_flat`` (the result of :func:`_polars_without_slope` for the
+        lifting lines, or None),
         ``convergence`` (the warnings, then the notes
         of :func:`lattice_convergence_notes`), ``quiet`` (the trust notes
         that are not run-time warnings: the convergence notes, the body-rate
@@ -1182,6 +1218,8 @@ class LatticeSolver(BaseSolver):
             "polar_heights": heights,
             "polar_single": None if heights is None else np.array(
                 [ground_polar_points(airfoil) is not None for airfoil in lattice.airfoils]),
+            "polar_flat": (None if heights is None or self.collocation != "llt"
+                           else _polars_without_slope(lattice)),
             "convergence": tuple(conv_warnings + conv_notes),
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
@@ -1257,7 +1295,7 @@ class LatticeSolver(BaseSolver):
         if cst["sweep_note"] is not None:
             notes.append(cst["sweep_note"])
         if ground is not None and cst["polar_heights"] is not None:
-            note = (_line_polar_note(lattice, ground, cst["polar_heights"], cst["polar_single"])
+            note = (_line_polar_note(lattice, ground, cst["polar_heights"], cst["polar_single"], cst["polar_flat"])
                     if self.name == "linear" else _ground_polar_note(self.name, cst["polar_heights"]))
             if note is not None:
                 notes.append(note)
