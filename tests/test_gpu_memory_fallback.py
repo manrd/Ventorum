@@ -1842,6 +1842,31 @@ class _Parts:
         return results, reason, [str(w.message) for w in _memory_warnings(caught)]
 
 
+def test_a_sweep_makes_the_data_of_its_memory_check_once(monkeypatch):
+    """The unknown map and the unknown count depend on the symmetry of a case only: one of each per kind, not per case."""
+    from ventorum.gpu import pipeline
+    from ventorum.solvers import lattice_base
+    from ventorum.solvers.factory import make_solver
+
+    maps, counts = [], []
+    make_map, count = pipeline._case_unknown_map, lattice_base._unknown_count
+    monkeypatch.setattr(pipeline, "_case_unknown_map", lambda *args: maps.append(1) or make_map(*args))
+    monkeypatch.setattr(lattice_base, "_unknown_count", lambda *args: counts.append(1) or count(*args))
+    run = _Parts(monkeypatch, lambda k: 12)
+    run.solve(cases=12)
+    assert run.calls == [(12, None, True)] and len(maps) == 1
+
+    aircraft = vt.Aircraft(surfaces=[_wing()])
+    aircraft.compute_reference_values()
+    settings, ref_point = vt.SolverSettings(solver_type="linear", n_panels=6), aircraft.moment_reference()
+    conditions = [vt.FlightCondition(alpha=0.01 * i, beta=0.1 * (i > 8)) for i in range(12)]
+    lattice = make_solver("linear").build(aircraft, settings, conditions[0], None, ref_point)
+    for cases, unknowns, kinds in ((conditions[:9], 6, 1), (conditions, 12, 2)):
+        counts.clear()
+        assert lattice_base._batch_unknown_count(lattice, cases, [None] * len(cases), settings, ref_point) == unknowns
+        assert len(counts) == kinds
+
+
 def test_batch_that_fits_is_not_divided(monkeypatch):
     run = _Parts(monkeypatch, lambda k: 8)
     results, reason, texts = run.solve()
