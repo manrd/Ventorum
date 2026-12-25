@@ -959,6 +959,46 @@ def test_agent_panel_tool_uses_one_pair_of_counts_for_all_bodies():
     assert 2 * out["settings_used"]["solved_panels"] == sum(row["n_panels"] for row in out["component_loads"])
 
 
+def test_a_spheroid_has_the_same_result_at_each_nose_station():
+    """The station of the nose [m] only moves the body: the loads, the rating and the notes stay the same.
+
+    Regression: round-off in the radius at the tail made a blunt end. The
+    solver then refused the default mesh (2016 panels), refused a wing
+    with the body, and the agent tool gave a smaller mesh and LOW.
+    """
+    nose, length, diameter = 1.05, 1.0, 0.25
+    results = []
+    for start in (0.0, nose):
+        body = _body(x=[start, start + 0.5 * length, start + length], width=[0.0, diameter, 0.0], height=[0.0, diameter, 0.0])
+        ac = _aircraft([], [body], S_ref=math.pi / 4.0 * diameter**2, b_ref=diameter, c_ref=length,
+                       ref_point=np.array([start + 0.5 * length, 0.0, 0.0]))
+        results.append(vt.analyze(ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d")))
+    first, moved = results
+    assert moved.details["mesh_stats"]["body_meshes"][0]["blunt_ends"] == []
+    assert moved.totals.Cm == pytest.approx(first.totals.Cm, rel=1e-6)
+    assert moved.totals.trust.rating == first.totals.trust.rating == "HIGH"
+    assert moved.totals.trust.score == pytest.approx(first.totals.trust.score, abs=1e-9)
+    # The agent tool keeps the default mesh.
+    spec = _agent_body("Pod", [nose, nose + 0.5 * length, nose + length], [0.0, diameter, 0.0], profile="spheroid")
+    out = _agent_panel([spec])
+    assert out["status"] == "success", out
+    assert not _mesh_notes(out) and out["settings_used"]["panel_body_n_rings"] == 32
+    assert out["trust"]["rating"] == "HIGH"
+
+
+@pytest.mark.parametrize("height", [2.0, 0.0], ids=["clear of the wing", "through the wing"])
+def test_a_wing_with_a_spheroid_has_the_same_result_at_each_nose_station(height):
+    """Regression: with the nose at 0.1 m the solver refused the wing and the body for a blunt end."""
+    metrics = []
+    for start in (0.0, 0.1):
+        spec = _agent_body("Pod", [start, start + 2.5, start + 5.0], [0.0, 0.6, 0.0], profile="spheroid")
+        out = _agent_panel([dict(spec, position_m=[-2.0 - start, 0.0, height])],
+                           surfaces=[dict(_CLEAR_WING_SPEC, position_m=[0.0, 0.0, 0.0])])
+        assert out["status"] == "success", out
+        metrics.append([out["metrics"][key] for key in ("CL", "Cm", "CD_pressure")] + [out["trust"]["score"]])
+    assert metrics[1] == pytest.approx(metrics[0], abs=1e-5)
+
+
 def test_agent_panel_tool_solves_a_wing_on_a_slender_body():
     """A wing on a body whose default mesh is above the cap: the count around the body is a multiple of 4."""
     wing = dict(_CLEAR_WING_SPEC, position_m=[2.5, 0.0, 0.0])

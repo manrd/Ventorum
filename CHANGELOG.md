@@ -1264,6 +1264,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The two tips of a spheroid are pointed ends at each station of the nose in
+  the 3D panel method. Before, round-off in the radius at a tip could make a
+  blunt end, for example with the stations 1.05, 1.55 and 2.05 m. The solver
+  then refused the body at the default mesh, and it refused each wing with
+  the body. With a smaller mesh the result had the warning of a blunt end and
+  was at most LOW. A spheroid with its nose at x = 0 does not change.
 - Two rules lower the trust rating by one band: two converged solutions, and
   reverse flow at a trailing edge with the pressure Kutta condition. Their
   step now keeps the order of the scores. Before, each LOW score became 0,

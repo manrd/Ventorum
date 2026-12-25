@@ -266,6 +266,9 @@ def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
     An end with zero width and height is pointed: the mesh closes it with
     closure rings and a tiny disk. An end with a positive width and height
     is blunt: the mesh closes it with a flat base disk at the end station.
+    The test reads the given dimensions of the end stations. The computed
+    radius at a tip of a spheroid has round-off (about 1e-8 times the
+    diameter), so it is not always zero.
 
     Parameters
     ----------
@@ -283,13 +286,11 @@ def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
     InputError
         If an end section has one zero semi-axis (it collapses to a line).
     """
-    x0, x1 = float(body.x[0]), float(body.x[-1])
-    a_end, b_end, _ = _section_axes(body, np.array([x0, x1]))
     pointed = []
-    for a, b in ((a_end[0], b_end[0]), (a_end[1], b_end[1])):
-        if a == 0.0 and b == 0.0:
+    for width, height in ((body.width[0], body.height[0]), (body.width[-1], body.height[-1])):
+        if width == 0.0 and height == 0.0:
             pointed.append(True)
-        elif a == 0.0 or b == 0.0:
+        elif width == 0.0 or height == 0.0:
             raise InputError(
                 f"Body {body.name!r}: the section at the end has one zero semi-axis "
                 "(it collapses to a line), so the ring is degenerate. Use a positive "
