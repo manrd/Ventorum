@@ -801,6 +801,144 @@ def test_agent_panel_analysis_with_clear_body():
     assert "3d panel" in body_desc
 
 
+def _agent_body(name: str, x: list[float], diameter: list[float], profile: str = "linear", z: float = 0.0) -> dict:
+    """Return the agent input of a round body with its stations [m] and diameters [m]."""
+    return {"name": name, "position_m": [0.0, 0.0, z], "x_m": x, "width_m": diameter, "height_m": diameter,
+            "profile": profile}
+
+
+def _agent_panel(bodies: list[dict], settings: dict | None = None, surfaces: list[dict] | None = None, **changes) -> dict:
+    """Return the output of the agent panel tool for *bodies* at 4 deg on a small wing mesh."""
+    from ventorum.agent.tools import panel_analysis
+
+    out = panel_analysis(aircraft={"surfaces": surfaces or [], "bodies": bodies}, settings=settings, n_chord=4, n_span=4,
+                         flight_condition={"alpha_deg": 4.0, "V_inf_m_s": _V_INF, **changes})
+    json.loads(json.dumps(out, allow_nan=False))
+    return out
+
+
+#: Agent input of a spheroid of fineness 20: its default mesh has more than 2000 panels.
+_SLENDER_BODY_SPEC = _agent_body("F20", [0.0, 4.0, 8.0], [0.0, 0.4, 0.0], profile="spheroid")
+
+
+def _mesh_notes(out: dict) -> list[str]:
+    """Return the notes of the agent panel tool about a smaller body mesh."""
+    return [note for note in out["notes"] if note.startswith("Smaller body mesh")]
+
+
+@pytest.mark.parametrize("beta_deg", [0.0, 3.0])
+def test_agent_panel_tool_takes_the_body_mesh_counts(beta_deg):
+    """The two body counts of the agent panel tool give the result of the same solver settings."""
+    counts = {"panel_body_n_rings": 20, "panel_body_n_circ": 24}
+    out = _agent_panel([_CLEAR_BODY_SPEC], counts, beta_deg=beta_deg)
+    assert out["status"] == "success", out
+    used = out["settings_used"]
+    assert {key: used[key] for key in counts} == counts
+    ac = _aircraft([], [_body()], **_body_references())
+    result = vt.analyze(ac, condition=_condition(beta=math.radians(beta_deg)), settings=_settings(**counts))
+    assert used["solved_panels"] == result.details["mesh"].panels.shape[0]
+    assert out["component_loads"][0]["n_panels"] == used["solved_panels"] * (1 if beta_deg else 2)
+    assert out["metrics"]["Cm"] == pytest.approx(result.totals.Cm, abs=1e-6)
+    # Without the counts the tool uses the default mesh and gives its counts.
+    default = _agent_panel([_CLEAR_BODY_SPEC], beta_deg=beta_deg)
+    assert (default["settings_used"]["panel_body_n_rings"], default["settings_used"]["panel_body_n_circ"]) == (32, 32)
+    assert default["settings_used"]["solved_panels"] == (1280 if beta_deg else 640)
+    for case in (out, default):
+        assert not _mesh_notes(case) and "mesh_note" not in case["settings_used"]
+    # One count alone: the other one keeps its default.
+    single = _agent_panel([_CLEAR_BODY_SPEC], {"panel_body_n_circ": 24}, beta_deg=beta_deg)["settings_used"]
+    assert (single["panel_body_n_rings"], single["panel_body_n_circ"]) == (32, 24)
+
+
+def test_agent_panel_tool_solves_a_slender_body_with_counts_that_fit():
+    """A body whose default mesh is above the panel cap: the tool uses smaller counts and a note gives them.
+
+    Regression: the solver refused the body and named two settings that the tool did not take.
+    """
+    stations = [k / 16.0 for k in range(49)]
+    many = _agent_body("Many", stations, [x * (3.0 - x) / 2.25 for x in stations])
+    fine = {"panel_body_n_rings": 32, "panel_body_n_circ": 32}
+    for spec, name in ((_SLENDER_BODY_SPEC, "F20"), (many, "Many")):
+        out = _agent_panel([spec])
+        assert out["status"] == "success", out
+        used = out["settings_used"]
+        rings, circ = used["panel_body_n_rings"], used["panel_body_n_circ"]
+        assert 4 <= rings < 32 and 16 <= circ < 32 and circ % 2 == 0
+        assert 2 * used["solved_panels"] <= PANEL3D_BODY_PANEL_CAP
+        note, = _mesh_notes(out)
+        assert note == used["mesh_note"]
+        assert f"panel_body_n_rings={rings} and panel_body_n_circ={circ}" in note and repr(name) in note
+        # The same counts as an input give the same result, without the note.
+        again = _agent_panel([spec], {"panel_body_n_rings": rings, "panel_body_n_circ": circ})
+        assert again["metrics"]["Cm"] == out["metrics"]["Cm"]
+        assert not _mesh_notes(again)
+        # Counts of the caller are never changed: the solver refuses them and names counts that fit.
+        refused = _agent_panel([spec], fine)
+        assert refused["status"] == "error" and refused["error"]["type"] == "invalid_input"
+        assert f"panel_body_n_rings={rings} and panel_body_n_circ={circ}" in refused["error"]["message"]
+
+
+def test_agent_panel_tool_uses_one_pair_of_counts_for_all_bodies():
+    """Two bodies in one call: the counts fit the body with the most panels."""
+    alone = _agent_panel([_SLENDER_BODY_SPEC])["settings_used"]
+    out = _agent_panel([dict(_CLEAR_BODY_SPEC, position_m=[0.0, 0.0, 3.0]), _SLENDER_BODY_SPEC])
+    assert out["status"] == "success", out
+    keys = ("panel_body_n_rings", "panel_body_n_circ")
+    assert [out["settings_used"][key] for key in keys] == [alone[key] for key in keys]
+    note, = _mesh_notes(out)
+    assert "'F20'" in note and "'Fuselage'" not in note
+    assert 2 * out["settings_used"]["solved_panels"] == sum(row["n_panels"] for row in out["component_loads"])
+
+
+def test_agent_panel_tool_solves_a_wing_on_a_slender_body():
+    """A wing on a body whose default mesh is above the cap: the count around the body is a multiple of 4."""
+    wing = dict(_CLEAR_WING_SPEC, position_m=[2.5, 0.0, 0.0])
+    out = _agent_panel([_SLENDER_BODY_SPEC], surfaces=[wing])
+    assert out["status"] == "success", out
+    used = out["settings_used"]
+    assert used["panel_body_n_circ"] % 4 == 0 and used["panel_body_n_circ"] < 32
+    assert len(_mesh_notes(out)) == 1
+    assert 2 * used["solved_panels"] == sum(row["n_panels"] for row in out["component_loads"])
+
+
+def test_agent_panel_tool_refuses_a_body_without_counts_that_fit():
+    """A body with too many stations has no mesh below the cap: the refusal says to use fewer stations."""
+    from ventorum.agent.tools import panel_analysis
+
+    # The agent input takes at most 50 stations. An aircraft object can have more.
+    x = 0.02 * np.arange(151)
+    diameter = x * (3.0 - x) / 2.25
+    diameter[-1] = 0.0
+    table = SlenderBody(name="Table", x=x, width=diameter, height=diameter)
+    out = panel_analysis(aircraft=_aircraft([], [table]), flight_condition={"alpha_deg": 4.0}, n_chord=4, n_span=4)
+    assert out["status"] == "error" and out["error"]["type"] == "invalid_input"
+    assert "use fewer body stations" in out["error"]["message"]
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("panel_body_n_rings", 3), ("panel_body_n_rings", 201), ("panel_body_n_rings", 20.5), ("panel_body_n_rings", True),
+    ("panel_body_n_circ", 14), ("panel_body_n_circ", 201), ("panel_body_n_circ", "24"), ("panel_body_n_circ", 17),
+])
+def test_agent_panel_tool_refuses_wrong_body_counts(key, value):
+    """A count outside the range of the schema, or an odd count around a half body, is refused by its name."""
+    out = _agent_panel([_CLEAR_BODY_SPEC], {key: value})
+    assert out["status"] == "error" and out["error"]["type"] == "invalid_input", out
+    assert key in out["error"]["message"]
+
+
+def test_the_body_counts_are_in_the_schema_of_the_panel_tool_only():
+    """The panel tool shows the limits of the two counts. The error bars use the default body mesh."""
+    from ventorum.agent import get_tool_schemas
+    from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
+
+    schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
+    panel = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["settings"]["properties"]
+    assert panel["panel_body_n_rings"]["minimum"] == BODY_MIN_N_RINGS
+    assert panel["panel_body_n_circ"]["minimum"] == BODY_MIN_N_CIRC
+    bars = schemas["ventorum_error_bars"]["parameters"]["properties"]["panel_settings"]["properties"]
+    assert not [key for key in bars if key.startswith("panel_body")]
+
+
 # --------------------------------------------------------------------------
 # Item 7: ground effect of a body and of a body with a clear wing
 # --------------------------------------------------------------------------

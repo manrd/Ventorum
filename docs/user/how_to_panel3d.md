@@ -260,7 +260,9 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   and is refused above the hard cap of 10000 solved panels with `InputError`.
   A body mesh above 2000 panels is refused with `InputError`; the message
   names `panel_body_n_rings` and `panel_body_n_circ` and gives an example
-  count that fits.
+  count that fits. The agent tool `ventorum_panel_analysis` takes both
+  counts. When a call gives none and the default mesh is above the cap, the
+  tool uses counts that fit and says so in a note.
 * The trust factor `body_resolution` grades each body mesh: the predicted
   Munk moment error is the volume factor of the body profile times the
   error of the enclosed volume of the mesh, and the penalty follows the
