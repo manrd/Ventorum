@@ -384,17 +384,17 @@ def open_pairs(lattice: Any, legs: LegLines) -> np.ndarray:
     """Return the edge pairs whose leg lines do not coincide (rows of :func:`joint_edge_pairs`).
 
     *legs* are the leg lines of *lattice* [m], or the ones after a motion of
-    its controls.
+    its controls. A lattice without a joint has no pairs, and the function
+    stores nothing in its cache.
     """
     from ventorum.aero.loads import leg_force_rules
 
+    if lattice.strip_joint.max(initial=-1) < 0:
+        return np.empty((0, 4), dtype=np.int64)
     key = ("joint_legs", "edges")
     pairs = lattice.geom_cache.get(key)
     if pairs is None:
-        pairs = np.empty((0, 4), dtype=np.int64)
-        if lattice.strip_joint.max(initial=-1) >= 0:
-            pairs = joint_edge_pairs(lattice, leg_force_rules(lattice)[1])
-        lattice.geom_cache[key] = pairs
+        pairs = lattice.geom_cache[key] = joint_edge_pairs(lattice, leg_force_rules(lattice)[1])
     keep = np.zeros(len(pairs), dtype=bool)
     for k, pair in enumerate(pairs):
         points, others, _ = force_and_edge_points(np, legs, pair)
@@ -420,6 +420,9 @@ def joint_legs(lattice: Any, to_solver_axes: Any = None) -> HorseshoeJointLegs |
     HorseshoeJointLegs or None
         The data for :meth:`HorseshoeJointLegs.velocity`.
     """
+    if lattice.strip_joint.max(initial=-1) < 0:
+        # A lattice without a joint keeps its cache and its stored arrays unchanged.
+        return None
     cache = lattice.geom_cache
     pairs = cache.get(("joint_legs", "pairs"))
     if pairs is None:

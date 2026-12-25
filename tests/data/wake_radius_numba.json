@@ -1547,26 +1547,6 @@
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
     },
     {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
       "shape": [
         32,
@@ -3772,26 +3752,6 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
@@ -6012,26 +5972,6 @@
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
     },
     {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
       "shape": [
         32,
@@ -8248,26 +8188,6 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
@@ -10734,26 +10654,6 @@
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
     },
     {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
       "shape": [
         32,
@@ -13216,26 +13116,6 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
@@ -15713,26 +15593,6 @@
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
     },
     {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
       "shape": [
         32,
@@ -18206,26 +18066,6 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "bcc9bcfc670935c6018dc26a74956a373b655f8930dd55ab074d816d7d233780"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'edges')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "path": ".base.details.lattice.geom_cache.('joint_legs', 'pairs')",
-      "shape": [
-        0,
-        4
-      ],
-      "dtype": "<i8",
-      "nonfinite": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     {
       "path": ".base.details.lattice.geom_cache.('loads_geom', True).0.0",
