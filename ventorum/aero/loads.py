@@ -76,6 +76,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import leave_out_joint_legs
 from ventorum.aero.section_speed import section_axis, section_speed_ratio
 from ventorum.aero.system import (
     GroundPlane,
@@ -535,9 +536,8 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
         # Match the source order in trefftz_induced_drag_batch, right ends first.
         if lattice.collocation == "vlm":
             node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
-            ends = np.tile(width, 2)
-            if lattice.strip_joint is not None:
-                ends = np.where(lattice.strip_joint[:, ::-1].T.ravel() >= 0, np.tile(lattice.core_width, 2), ends)
+            core = lattice.core_width
+            ends = np.where(lattice.strip_joint[:, ::-1].T.ravel() >= 0, np.tile(core, 2), np.tile(width, 2))
             shortest = np.full(node.max() + 1, np.inf)
             np.minimum.at(shortest, node, ends)
             rc_vort = CORE_RADIUS_FRACTION * shortest[node]
@@ -1724,7 +1724,9 @@ def _near_field_velocity(
     get the mirror image of their mirror panel. *cache* is the kernel cache of
     the call: None uses ``lattice.kernel_cache``. In ground effect the fixed
     part of the real sources is cached there (see
-    :func:`ventorum.aero.vortex.induced_velocity`).
+    :func:`ventorum.aero.vortex.induced_velocity`). With *leg_forces* the
+    legs at the joints of two surfaces act on each other as one vortex
+    (:mod:`ventorum.aero.joint_legs`).
     """
     n_p = lattice.n_panels
     if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -1771,6 +1773,8 @@ def _near_field_velocity(
         points_s = [to_s(pk) for pk in points]
         P_s, tgt, repeat = _load_points(lattice, eval_panels, points_s)
         v_eval_s = induced_velocity(P_s, src_s, gamma_panel, tgt, repeat=repeat)
+        if leg_forces:
+            leave_out_joint_legs(lattice, v_eval_s, eval_panels, gamma_panel, w_fs, to_s)
         v_phys_fs = v_eval_s.copy()
         v_phys_fs[:, 0] /= beta
         v_phys_geo = v_phys_fs @ R
@@ -1794,6 +1798,8 @@ def _near_field_velocity(
     v_eval = induced_velocity(P, src, gamma_panel, tgt, cache=cache,
                               cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat,
                               split=ground is not None)
+    if leg_forces:
+        leave_out_joint_legs(lattice, v_eval, eval_panels, gamma_panel, wake_dir)
     _write_near_field(lattice, v_eval, eval_panels, fold, swap, out)
 
 
@@ -1905,4 +1911,6 @@ def _near_field_velocity_batch(
                                      cache=local if grounds[k] is not None else None)
             else:
                 eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
+                if leg_forces:
+                    leave_out_joint_legs(lattice, v_eval[j], eval_panels, G[k], WD[k])
                 _write_near_field(lattice, v_eval[j], eval_panels, fold, swap, [vk[k] for vk in v_all])

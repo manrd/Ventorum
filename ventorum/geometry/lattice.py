@@ -606,11 +606,13 @@ class VortexLattice:
     area : numpy.ndarray
         Strip area [m^2].
     strip_joint : numpy.ndarray or None
-        Joint at the left and the right edge of each strip, shape
-        (n_strips, 2) int, or None without joined surfaces. The edges with
-        the same non-negative number are at one joint, and their strips have
-        one vortex core (see :attr:`core_width`). The value is -1 at all
-        other edges.
+        Joint of two or more surfaces at the left and the right edge of each
+        strip, shape (n_strips, 2) int. The edges with the same non-negative
+        number are at one joint. The value is -1 at all other edges. The
+        strips at a joint have one vortex core (:attr:`core_width`), and
+        their legs there act on each other as one vortex
+        (:mod:`ventorum.aero.joint_legs`). None finds the joints of
+        *surfaces*.
 
     Panels are ordered strip by strip; inside a strip from leading edge to
     trailing edge. Strips are ordered surface by surface; on a symmetric
@@ -695,7 +697,7 @@ class VortexLattice:
     strip_joint: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        """Keep Trefftz and device data local and restore joined legs after rigid motion.
+        """Keep Trefftz, joint and device data local and restore joined legs after rigid motion.
 
         ``dataclasses.replace`` can pass the old cache with new trailing
         edges. Each device lattice holds both the geometry and its wake.
@@ -703,7 +705,7 @@ class VortexLattice:
         """
         from ventorum.gpu.memory import GPU_KEYS
 
-        local = ("trefftz_core_data", *GPU_KEYS)
+        local = ("trefftz_core_data", "joint_legs", *GPU_KEYS)
         self.geom_cache = _GeomCache({
             key: value for key, value in self.geom_cache.items()
             if not (isinstance(key, tuple) and key and key[0] in local)
@@ -714,6 +716,8 @@ class VortexLattice:
                 isinstance(sf, SurfaceSlice) and sf.edge_joined is not None
                 and (sf.edge_joined[0] or sf.edge_joined[-1]) for sf in self.surfaces):
             _restore_joint_legs(self)
+        if self.strip_joint is None:
+            self.strip_joint = _find_strip_joints(self.surfaces, self.width.shape[0])
 
     @property
     def n_panels(self) -> int:
@@ -728,7 +732,10 @@ class VortexLattice:
     @property
     def core_width(self) -> np.ndarray:
         """Strip width that sets the vortex core of each strip [m]: at a joint, the width of the narrowest strip."""
-        return self.width if self.strip_joint is None else _core_widths(self.width, self.strip_joint)
+        if self.strip_joint is None:
+            # A lattice stored by a version without this array.
+            self.strip_joint = _find_strip_joints(self.surfaces, self.width.shape[0])
+        return _core_widths(self.width, self.strip_joint)
 
     @property
     def rc(self) -> np.ndarray:
@@ -805,10 +812,11 @@ JOINT_WIDTH_RATIO_MAX = 4.0
 #: [-]. Equal strips keep the core of their own width. With this difference
 #: the rest of the two legs at the joint (see :func:`_core_widths`) is at most
 #: about 0.02 (rc / d)^2 of the circulation at the distance d [m] from the
-#: legs, with rc [m] the core radius. The limit is larger than the steps of
-#: finite differences, so the loads stay smooth when a small motion of the
-#: mesh makes equal strips unequal. It is a code setting with no published
-#: source.
+#: legs, with rc [m] the core radius. The forces of the legs on each other do
+#: not depend on their cores (:mod:`ventorum.aero.joint_legs`). The limit is
+#: larger than the steps of finite differences, so the loads stay smooth when
+#: a small motion of the mesh makes equal strips unequal. It is a code
+#: setting with no published source.
 JOINT_WIDTH_RTOL = 0.01
 
 
@@ -1082,16 +1090,22 @@ def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[lis
     return ends, partners, pairs
 
 
-def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> np.ndarray | None:
-    """Return the joint number at each strip edge, or None without a joint (see ``VortexLattice.strip_joint``).
+def _find_strip_joints(surfaces: list, n_strips: int) -> np.ndarray:
+    """Return the joint number at each strip edge of the *surfaces* of a lattice (see ``VortexLattice.strip_joint``)."""
+    if len(surfaces) < 2 or not all(isinstance(sf, SurfaceSlice) for sf in surfaces):
+        return np.full((n_strips, 2), -1, dtype=np.int64)
+    return _strip_joints(surfaces, _mark_joins(surfaces, mark=False)[2], n_strips)
+
+
+def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> np.ndarray:
+    """Return the joint number at each strip edge, -1 without a joint (see ``VortexLattice.strip_joint``).
 
     *pairs* are the joined edges of :func:`_mark_joins`. The join tolerance
     is about one strip width. So it can also accept the strip edges next to
     the joint, on a swept surface and on surfaces with a small angle between
     them. A pair counts only when it is closer than the pairs of the next
     edges of the same two surfaces (the first one of pairs with one gap). An
-    interior edge has a strip on both sides. A strip between two joints gives
-    them one number, because a strip has one core.
+    interior edge has a strip on both sides.
     """
     gaps = []
     for a, b in pairs:
@@ -1106,27 +1120,38 @@ def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> n
         if min(near, key=gaps.__getitem__) != number:
             continue
         # The edge is on the right of the strip before it and on the left of the strip after it.
-        at = [(surfaces[i].strips.start + e - side, side) for i, e in (a, b) for side in (0, 1)
-              if 0 <= e - side < surfaces[i].strips.stop - surfaces[i].strips.start]
-        known = joint[[strip for strip, _ in at]]
-        joint[np.isin(joint, known[known >= 0])] = number
-        joint[tuple(np.transpose(at))] = number
-    return joint if np.any(joint >= 0) else None
+        at = tuple(np.transpose([
+            (surfaces[i].strips.start + e - side, side) for i, e in (a, b) for side in (0, 1)
+            if 0 <= e - side < surfaces[i].strips.stop - surfaces[i].strips.start]))
+        joint[np.isin(joint, joint[at][joint[at] >= 0])] = number
+        joint[at] = number
+    return joint
 
 
-def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the strips at a joint, the least width at the joint of each one [m] and a flag of the narrowest strips.
+def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the strips at a joint, the group and the least width of each one [m] and a flag of the narrowest strips.
 
-    *joint* is the ``strip_joint`` array of a lattice. The narrowest strips of
-    a joint have the least width to :data:`JOINT_WIDTH_RTOL`.
+    *joint* is the ``strip_joint`` array of a lattice. The strips of one
+    joint are one group. A strip has one core, so a strip between two joints
+    connects their groups. The narrowest strips of a group have its least
+    width to :data:`JOINT_WIDTH_RTOL`.
     """
-    number = joint.max(axis=1)
-    strips = np.flatnonzero(number >= 0)
-    number = number[strips]
-    least = np.full(int(joint.max()) + 1, np.inf)
-    np.minimum.at(least, number, width[strips])
-    least = least[number]
-    return strips, least, width[strips] <= least * (1.0 + JOINT_WIDTH_RTOL)
+    strips = np.flatnonzero(joint.max(axis=1) >= 0)
+    ends = joint[strips]
+    group = np.where(ends < 0, ends.max(axis=1)[:, None], ends)
+    # A number of a group is its smallest joint number: pass it on through the strips with two joints.
+    label = np.arange(int(joint.max(initial=-1)) + 1)
+    while True:
+        new = label.copy()
+        np.minimum.at(new, group.ravel(), np.repeat(label[group].min(axis=1), 2))
+        if np.array_equal(new, label):
+            break
+        label = new
+    group = label[group[:, 0]]
+    least = np.full(label.size, np.inf)
+    np.minimum.at(least, group, width[strips])
+    least = least[group]
+    return strips, group, least, width[strips] <= least * (1.0 + JOINT_WIDTH_RTOL)
 
 
 def _core_widths(width: np.ndarray, joint: np.ndarray) -> np.ndarray:
@@ -1143,7 +1168,9 @@ def _core_widths(width: np.ndarray, joint: np.ndarray) -> np.ndarray:
     Ventorum rule. The narrowest strips keep their own width (see
     :data:`JOINT_WIDTH_RTOL`).
     """
-    strips, least, narrow = _joint_strips(width, joint)
+    if joint.max(initial=-1) < 0:
+        return width
+    strips, _, least, narrow = _joint_strips(width, joint)
     if narrow.all():
         return width
     out = width.copy()
@@ -4344,6 +4371,7 @@ def _build_lattice(
 
     if hinge_off is None and common_off is not None:
         hinge_off = common_off
+    joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
     a_kink = b_kink = None
     leg_next = None
     chain_strips = np.flatnonzero(curved) if n_chord > 1 else np.zeros(0, dtype=np.int64)
@@ -4404,6 +4432,7 @@ def _build_lattice(
                               for _, lines, _ in mean_surfaces for line in lines),
         camber_frames=camber_frames,
         control_edge_step=control_edge_steps(strip_ctrl_sig_all, [sf.strips for sf in surfaces]),
+        strip_joint=_strip_joints(surfaces, joined_pairs, n_strips),
     )
     if camber_frames is not None:
         lattice.geom_cache["camber_frames"] = camber_frames
@@ -4427,8 +4456,6 @@ def _build_lattice(
         # Bound points and control points before the flap turn (the linear
         # 2D section model of the viscous coupling uses them).
         lattice.geom_cache["flap_points_clean"] = (undeflected[0], undeflected[1], undeflected[4])
-    joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
-    lattice.strip_joint = _strip_joints(surfaces, joined_pairs, n_strips)
     check_overlaps(lattice)
     note = _joint_width_note(surfaces, width, joined_pairs)
     if note is not None:

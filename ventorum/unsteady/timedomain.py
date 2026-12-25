@@ -158,6 +158,7 @@ from ventorum.unsteady.rings import (
     _ring_system,
     _seal_core_paths,
     build_ring_lattice,
+    ring_joint_legs,
 )
 from ventorum.utils.vec import cross3
 
@@ -3388,6 +3389,8 @@ class _TimeDomainStepper:
         self.b_kink_b = b_kink_b
         self.leg_normal_b = leg_normal_b
         self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b, te_l_phys_b, te_r_phys_b)
+        self._rc_given = rc
+        self._update_joint_legs()
 
         self.P_load_u_b = P_load_u_b
         self.arm_b = arm_b
@@ -3456,6 +3459,13 @@ class _TimeDomainStepper:
             self._init_with_gpu_fallback()
         else:
             self._init_cpu_matrices()
+
+    def _update_joint_legs(self) -> None:
+        """Find the rule of the legs at the joints of two surfaces for the body geometry of this step."""
+        self._joint_legs = ring_joint_legs(self.lattice, self.rings, (
+            self.a_b, self.b_b, self.cp_b, self.normal_bc_b, self.corners_b, self.te_left_b, self.te_right_b,
+            self.te_l_phys_b, self.te_r_phys_b, self.side_nodes_b, self.a_kink_b, self.b_kink_b,
+        ), rc=self._rc_given)
 
     def _init_cpu_matrices(self) -> None:
         """Assemble CPU bound influence matrix, caches and wake buffers."""
@@ -3648,6 +3658,11 @@ class _TimeDomainStepper:
         st["rc_load_u_ring"] = _to_gpu_rc(self.rc_load_u_ring)
         st["rc_load_u_wake"] = _to_gpu_rc(self.rc_load_u_wake)
         st["p_te_b"] = engine._f64(self.p_te_b)
+        st["joint_legs"] = None
+        if self._joint_legs is not None:
+            rows, panels, tensor = self._joint_legs.matrix()
+            st["joint_legs"] = (torch.as_tensor(self.n_panels + rows, device=dev),
+                                torch.as_tensor(panels, device=dev), engine._f64(tensor))
 
         # All load vectors use the same rotation. Split the buffers once
         # so a moving step needs only one matrix product.
@@ -4724,6 +4739,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self._update_joint_legs()
                 self.rc_load_u_wake = self._wake_core_cache.reuse(old_rc_load_u_wake, self.rc_load_u_wake)
                 _update_bound_influence_blocks(
                     self.A_bb_real,
@@ -5001,6 +5017,8 @@ class _TimeDomainStepper:
         if seal is not None:
             seal.add(v_ind_u, P_load_u, self.rc_load_u_ring, gamma=gamma_n, ground=ground, backend=backend)
         v_ind_load = v_ind_u[self.load_inv_idx]
+        if self._joint_legs is not None:
+            v_ind_load[self.n_panels:] -= _rotate_vecs(self._joint_legs.velocity(gamma_n), R, pitch_only)
 
         v_surf_load = v_trans[None, :] + cross3(omega_g[None, :], arm_all)
         if v_fl_load is not None:
@@ -5271,6 +5289,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self._update_joint_legs()
                 self._upload_body_geometry_gpu()
                 _update_bound_influence_blocks_gpu(
                     st["A_bb_real"],
@@ -5555,6 +5574,10 @@ class _TimeDomainStepper:
         if seal is not None:
             seal.add(v_ind_u_g, P_load_u_g, self.rc_load_u_ring, gamma=gamma_n_g, ground=ground, precision=prec)
         v_ind_load_g = v_ind_u_g[st["load_inv_idx"]]
+        if st["joint_legs"] is not None:
+            rows_g, panels_g, tensor_g = st["joint_legs"]
+            left_out_g = torch.einsum("rjx,j->rx", tensor_g, gamma_n_g[panels_g])
+            v_ind_load_g.index_add_(0, rows_g, _rotate_vecs_gpu(left_out_g, R_g), alpha=-1.0)
 
         v_surf_load_g = v_trans_g[None, :] + torch.linalg.cross(
             omega_g_g[None, :].expand_as(arm_all_g), arm_all_g, dim=-1,

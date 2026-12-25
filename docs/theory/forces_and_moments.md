@@ -113,6 +113,49 @@ Aft of a flap hinge the surface is the deflected surface, and the impermeability
 
 Open point: on a cambered mean-line wing in sideslip the near-field side force differs from the Trefftz value, also without leg forces. The leg rule does not explain this difference, and it is not resolved.
 
+### Legs at a joint of two surfaces
+
+The strips of two surfaces that share an edge have their legs on one line. Together these legs are one vortex with the circulation $\Gamma^A - \Gamma^B$. The force between two parts of one vortex is internal. For two straight vortices at the distance $d$ [m] the Biot-Savart law gives equal and opposite forces, so their sum is zero.
+
+The lattice does not always keep this balance. It takes the force of each leg segment at one point. Let $\Gamma^A_i$ and $\Gamma^B_j$ [m$^2$/s] be the circulations of the chordwise rows on the two sides, and $l_i$ [m] the length of the leg of the row $i$. The leg of the row $j$ induces the velocity $\Gamma_j k_j$ beside itself, with
+
+```{math}
+k_j = \frac{1}{2\pi}\,\frac{d}{d^2 + r_j^2}
+```
+
+and the core radius $r_j$ [m]. It induces almost no velocity ahead of its bound point. Let $h_{ij}$ be 1 when the force point of the row $i$ is aft of the bound point of the row $j$, and 0 otherwise. The sum of the internal forces is then
+
+```{math}
+F = \rho \sum_{i,j} h_{ij}\, l_i \left(\Gamma^A_i \Gamma^B_j k^B_j - \Gamma^B_i \Gamma^A_j k^A_j\right) .
+```
+
+It is zero when the two edges coincide ($d = 0$). With an offset it is zero only when the two sides have the same cores, the same force points and the same chordwise distribution of the circulation. The velocity is large: at $d = r$ it is $\Gamma/(4\pi r)$, many times the flight speed on a usual mesh. An offset normal to the surface turns this velocity along the span, and the force on each leg is then a lift. So each of the two strips has a large false lift, also with equal cores. The total lift is wrong when one of the three conditions fails: strips of different width, a tapered wing (the panel length sets the core), two different sections, or a flap that ends at the joint (the legs have a hinge node on one side only).
+
+The rule (`ventorum.aero.joint_legs`) leaves out the internal part of the velocity. A strip of another surface at the joint acts on a leg at the joint with its velocity at the corresponding point of its own edge:
+
+```{math}
+\mathbf W(\mathbf x_r) = \mathbf V_\infty + \mathbf v(\mathbf x_r)
+- \sum_j \Gamma_j \left[\mathbf u_j(\mathbf x_r) - \mathbf u_j(\mathbf x'_r)\right] .
+```
+
+Here $\mathbf x_r$ is the force point of a leg segment. $\mathbf x'_r$ is the point on the leg line of the other strip at the same fraction of the length of the line. $\mathbf u_j$ [1/m] is the velocity for unit circulation of the vortices of the row $j$ of the other strip that touch the joint: its leg there, its wake leg there and its bound vortex. The rule has these properties:
+
+- A leg induces no velocity on its own line. So the rule removes the singular part of the velocity, and it keeps the regular part, for example of a leg with a bend.
+- With equal rows on both sides, the two legs get the same velocity. The sum of their forces is $\rho(\Gamma^A - \Gamma^B)\,\mathbf W\times\mathbf l$, the force on one vortex.
+- When the two edges coincide, the two points are the same, and the rule changes nothing. A joint with an offset below the round-off of the coordinates, a fold (its legs carry no force) and a single surface keep every bit.
+- It needs no equal cores and no equal leg nodes.
+
+The rule is a Ventorum rule. We found no published statement of it. It applies to the steady loads on the CPU and on the GPU, to the viscous coupling on the lattice, to the march in time and to the harmonic solver. The unsteady solvers use the straight wake leg with the circulation of the last ring for the wake part of the rule. The gradients differentiate the rule. A lifting line has no leg forces.
+
+The table compares a joint that is slightly off with the exact joint. The wing has a span of 8 m, a root chord of 1 m, strips of 0.1 m and 8 chordwise panels. The last two columns show the loads without the rule. The script `validation/document_numbers.py` writes the table.
+
+:::{include} ../_measured.inc
+:start-after: <!-- joint-offsets:start -->
+:end-before: <!-- joint-offsets:end -->
+:::
+
+The rule concerns the force only. The circulation also sees the offset. A gap along the span is a slit in the vortex sheet, and it costs lift. The loss depends on the gap divided by the strip width, so it becomes larger on a finer mesh. Give the two surfaces the same coordinates at the joint: calculate them with full precision, and do not round them.
+
 ## Trefftz-plane induced drag
 
 Far downstream the wake is a sheet of trailing vortices in a plane normal to the wake direction $\hat{\mathbf d}$ (the Trefftz plane; E. Trefftz 1921). In the code each strip sends two trailing vortices from its trailing-edge nodes, with $+\Gamma_s$ at the right node and $-\Gamma_s$ at the left node, where $\Gamma_s$ is the sum of the circulations of the chordwise panels of strip $s$. The nodes are projected onto the plane. Each projected vortex induces the two-dimensional velocity

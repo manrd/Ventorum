@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 
 import numpy as np
 
@@ -181,7 +182,7 @@ def chunk_rows(m: int, n: int) -> int:
     return max(1, min(int(m), int(chunk_budget() // per_row)))
 
 
-def joint_core_layout(width: np.ndarray, joint: np.ndarray | None, surface: np.ndarray) -> tuple | None:
+def joint_core_layout(width: np.ndarray, joint: np.ndarray, surface: np.ndarray) -> tuple | None:
     """Return the strips at the joints of a lattice for :func:`core_widths`, or None without a joint.
 
     The arguments are ``width`` [m], ``strip_joint`` and ``strip_surface`` of
@@ -196,10 +197,10 @@ def joint_core_layout(width: np.ndarray, joint: np.ndarray | None, surface: np.n
     """
     from ventorum.geometry.lattice import _joint_strips
 
-    if joint is None:
+    if joint.max(initial=-1) < 0:
         return None
-    strips, least, narrow = _joint_strips(width, joint)
-    number = np.unique(joint[strips].max(axis=1), return_inverse=True)[1]
+    strips, group, least, narrow = _joint_strips(width, joint)
+    number = np.unique(group, return_inverse=True)[1]
     weight = np.zeros(strips.size)
     for k in range(int(number.max()) + 1):
         rows = np.flatnonzero((number == k) & (width[strips] <= least * (1.0 + 1e-9)))
@@ -1069,7 +1070,7 @@ class TorchReference:
         # Topology ids of the sources for the on-segment masks: the panel of
         # each bound segment and the lattice edge of each leg. Images get -2:
         # no target lies on an image segment by construction.
-        edges = b["strip_edges"]
+        edges = b["edge_lines"]
         pid = torch.arange(n_p, dtype=torch.int64, device=self.device)
         ea = edges[panel_strip, 0]
         eb = edges[panel_strip, 1]
@@ -1362,6 +1363,13 @@ class TorchReference:
                     v_leg = self._induced(leg_mid, s_a, s_b, s_ate, s_bte, s_wd, rc2_src,
                                           s_group, g_leg_src, leg_tgt_group, leg_tgt_rc,
                                           edge=ledge)
+            if len(b["joint_pairs"]):
+                nodes = ((a_te, b_te),) * 2 if kink_geom is None else ((a_k, b_k), (a_e, b_e))
+                left_out = self._joint_legs(
+                    ((a, bv), *nodes), (a_te, b_te), rc2_src[:n_p], g_panel, w_fs_pg if mach_active else wd_e,
+                    [e for _, _, e in seg_sets], None if chain_geom is None else nxt_p, n_chord,
+                    _to_s if mach_active else None)
+                v_leg = v_leg - (_v_back(left_out) if mach_active else left_out)
             leg_strips = np.tile(b["body_panels"], n_sets) if washed else None
             U_leg = _onset(leg_mid, leg_strips) if rated or washed else (V * d).expand_as(v_leg)
             V_leg = U_leg + v_leg
@@ -1477,6 +1485,61 @@ class TorchReference:
                    "strip_force": f_strip, "section_cl": cl_strip, "section_cl_plane": cl_plane}
         _ = alpha_geom, alpha_eff, w_n
         return outputs, A, rhs
+
+    def _joint_legs(self, lines: tuple, aft: tuple, rc2: torch.Tensor, gamma: torch.Tensor, wake: torch.Tensor,
+                    ids: list, chain: torch.Tensor | None, n_chord: int,
+                    to_s: Callable | None) -> torch.Tensor:
+        """Return the velocity that the legs at the joints of two surfaces leave out [m/s], shape (n_legs, 3).
+
+        This is the rule of :mod:`ventorum.aero.joint_legs`. The kernels of
+        the induced velocity mask a leg segment on the edge line that holds
+        the target (the line ids *ids*, one tensor per segment set). Both
+        edges of a joint have one id, so the masked terms are already out.
+        This function leaves them out too.
+
+        Parameters
+        ----------
+        lines : tuple
+            Start points, nodes and ends of the own leg segments [m], left
+            and right.
+        aft : tuple
+            Trailing-edge points of every panel [m], left and right.
+        rc2 : torch.Tensor
+            Squared core radius of every panel [m^2].
+        gamma : torch.Tensor
+            Circulation of every horseshoe [m^2/s].
+        wake : torch.Tensor
+            Unit direction of the wake legs of every panel, shape (n_panels, 3).
+        ids : list of torch.Tensor
+            Line id of the segments of every panel, one per segment set.
+        chain : torch.Tensor or None
+            True where a leg continues on the next panel.
+        n_chord : int
+            Chordwise panels per strip.
+        to_s : callable or None
+            Map of the points to the stretched axes, or None.
+        """
+        from ventorum.aero.joint_legs import LegLines, force_and_edge_points, horseshoe_tensor, wake_tensor
+
+        if to_s is not None:
+            lines = tuple(tuple(to_s(x) for x in pair) for pair in lines)
+            aft = tuple(to_s(x) for x in aft)
+        legs = LegLines(*lines, None if chain is None else chain.cpu().numpy(), n_chord, len(ids) // 2)
+        line = torch.cat(ids).cpu().numpy()
+        out = torch.zeros((line.size, 3), dtype=self.dtype, device=self.device)
+        for pair in self.b["joint_pairs"]:
+            strip, side, other, other_side = (int(k) for k in pair)
+            points, others, holder = force_and_edge_points(torch, legs, pair)
+            x = torch.cat((points, others))
+            rows, sources = legs.rows(strip, side), legs.rows(other, other_side)
+            keep = line[np.concatenate([rows, holder])][:, None] != line[sources][None, :]
+            keep = torch.as_tensor(keep.reshape(-1, legs.sets, n_chord), dtype=self.dtype, device=self.device)
+            v = horseshoe_tensor(torch, seg_vel, legs, aft, rc2, other, other_side, x, keep)
+            panels = legs.panels(other)
+            v = v + wake_tensor(ray_vel, legs, aft, rc2, other, other_side, x, wake[panels])
+            v = ((v[:rows.size] - v[rows.size:]) * gamma[panels][None, :, None]).sum(1)
+            out = out.index_add(0, torch.as_tensor(rows, device=self.device), v)
+        return out
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                                         torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:

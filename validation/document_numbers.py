@@ -259,6 +259,63 @@ def _joint_ratios() -> str:
     return "\n".join(rows)
 
 
+def _joined_wing(offset: float = 0.0, gap: float = 0.0, tip: float = 1.0,
+                 sections: tuple[str | None, str | None] = (None, None)) -> vt.SolverResult:
+    """Return the lattice result of a wing with a semi-span of 4 m in three parts that meet at 2 m.
+
+    The outer parts are moved by *offset* normal to the wing and by *gap*
+    along the span [m]. *tip* is the tip chord [m] for a root chord of 1 m,
+    and *sections* gives the mean lines of the inner and the outer parts.
+    Each part has 20 even strips on each side and 8 chordwise panels.
+    """
+    middle = 0.5 * (1.0 + tip)
+    parts = [vt.LiftingSurface(name=name, semi_span=2.0, n_panels=20, spacing="uniform", **options, sections=[
+        vt.WingSection(0.0, root, x_le=0.0, shape=shape), vt.WingSection(1.0, end, x_le=0.0, shape=shape)])
+        for name, root, end, shape, options in (
+            ("inner", 1.0, middle, sections[0], {}),
+            ("outer", middle, tip, sections[1], {"position": np.array([0.0, 2.0 + gap, offset]), "is_symmetric": False}))]
+    aircraft = vt.Aircraft(surfaces=[*parts, parts[1].mirrored()], S_ref=8.0, b_ref=8.0, c_ref=1.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0)),
+                          vt.SolverSettings(solver_type="vlm", n_panels=20, n_chord=8))
+
+
+def _joint_offsets() -> str:
+    """Compare the loads of a wing with a joint that is slightly off with those of the exact joint."""
+    from unittest import mock
+
+    from ventorum.aero import loads
+
+    def values(**options) -> tuple[float, float, np.ndarray]:
+        result = _joined_wing(**options)
+        mesh = result.details["lattice"]
+        force = result.details["gamma"] @ np.cross([1.0, 0.0, 0.0], mesh.b - mesh.a)[:, 2]
+        ends = [mesh.surfaces[0].strips.stop - 1, mesh.surfaces[1].strips.start]
+        return result.totals.CL, force, result.details["loads"].strip_force[ends, 2]
+
+    def percent(ratio: float) -> str:
+        text = f"{100.0 * (ratio - 1.0):+.2f} %"
+        return "0.00 %" if text[1:] == "0.00 %" else text
+
+    rows = ["| wing | joint | lift of the circulation | $C_L$ | $C_L$ without the rule | strips at the joint without the rule |",
+            "| --- | --- | --- | --- | --- | --- |"]
+    for text, options in (("rectangular", {}), ("taper ratio 0.5", {"tip": 0.5}),
+                          ("sections NACA 4412 and 0012", {"sections": ("4412", "0012")})):
+        lift, circulation, strips = values(**options)
+        places = [("0.1 mm normal", {"offset": 1e-4}), ("1 mm normal", {"offset": 1e-3})]
+        if not options:
+            places += [("gap of 1 mm", {"gap": 1e-3}), ("gap of 10 mm", {"gap": 1e-2})]
+        for place, moved in places:
+            got = values(**options, **moved)
+            with mock.patch.object(loads, "leave_out_joint_legs", lambda *args: None):
+                old = values(**options, **moved)
+            largest = np.max(np.abs(old[2] / strips))
+            rows.append(f"| {text} | {place} | {percent(got[1] / circulation)} | {percent(got[0] / lift)} | "
+                        f"{percent(old[0] / lift)} | {largest:.0f} times their lift |")
+    return "\n".join(rows)
+
+
 def _yaw_wing() -> vt.Aircraft:
     """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
@@ -1045,6 +1102,7 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "joint-widths": _joint_widths(),
         "joint-ratios": _joint_ratios(),
+        "joint-offsets": _joint_offsets(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

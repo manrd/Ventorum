@@ -1920,6 +1920,61 @@ def load_points(dl: DeviceLattice, lattice, fold: bool) -> dict:
     return data
 
 
+def _leave_out_joint_legs(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tensor, out: torch.Tensor,
+                          lp: dict) -> None:
+    """Apply the rule of the legs at the joints of two surfaces to the load velocities *out* [m/s], in place.
+
+    The rule and its data are those of :mod:`ventorum.aero.joint_legs`. The
+    part of the bound vortices and of the legs is a constant tensor per
+    lattice. The part of the wake legs uses the wake direction of each case.
+    *out* has the points of :func:`load_points`, shape (K, m, 3), in the axes
+    of the solver, and *G* the circulations [m^2/s], shape (K, n_panels).
+    """
+    key = ("joint_legs", lp["folded"])
+    data = dl._cache.get(key)
+    if data is None:
+        from ventorum.aero.joint_legs import joint_legs
+
+        mt = dl.mach_transform
+        legs = joint_legs(lattice, None if mt is None else mt.to_s)
+        data = []
+        position = np.full(dl.n_panels, -1)
+        position[lp["eval"].cpu().numpy()] = np.arange(lp["n_e"])
+        for k in range(0 if legs is None else len(legs.pairs)):
+            sets, panels = np.divmod(legs.rows[k], dl.n_panels)
+            used = np.flatnonzero(position[panels] >= 0)
+            if not used.size:
+                continue   # the mirror image of an evaluated edge
+            half = legs.rows[k].size
+            source = legs.panels[k]
+            side = int(legs.pairs[k, 3])
+            data.append({
+                "rows": _tensor((1 + sets[used]) * lp["n_e"] + position[panels[used]]),
+                "panels": source,
+                "fixed": _f64(legs.tensors[k][used]),
+                "points": _f64(legs.points[k][np.concatenate([used, half + used])]),
+                "start": _f64(legs.aft[side][source]),
+                "rc2": _f64(np.asarray(legs.rc[source]) ** 2),
+                "sign": 1.0 if side else -1.0,
+            })
+        dl._cache[key] = data
+    if not data:
+        return
+    from ventorum.sensitivity.reference import ray_vel
+
+    n_c = lattice.n_chord
+    for pair in data:
+        m = pair["fixed"].shape[0]
+        for k0, k1 in _chunks(G.shape[0], 2 * m * n_c * 8 * 64):
+            n = k1 - k0
+            g = G[k0:k1, pair["panels"]]
+            v = torch.einsum("rjx,kj->krx", pair["fixed"], g)
+            wake = ray_vel(pair["points"], pair["start"].repeat(n, 1), cs.D[k0:k1].repeat_interleave(n_c, dim=0),
+                           pair["rc2"].repeat(n)).reshape(2 * m, n, n_c, 3)
+            v += pair["sign"] * torch.einsum("rkjx,kj->krx", wake[:m] - wake[m:], g)
+            out[k0:k1, pair["rows"]] -= v
+
+
 # Largest cached tensor of the fixed legs at the load points [bytes] (float64).
 FIXED_POINTS_BYTES = 768 * 1024 ** 2
 
@@ -1979,6 +2034,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     * the ground images (bound vortices and chordwise legs) per panel.
 
     Without the cache (too large), one kernel computes all parts per panel.
+    The legs at the joints of two surfaces act on each other as one vortex
+    (:func:`_leave_out_joint_legs`).
     """
     k = dl.k
     ki = influence_kernels(k, cs)
@@ -2016,6 +2073,7 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
                 o = out[k0:k1]
                 launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
                                                      view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+    _leave_out_joint_legs(dl, lattice, cs, G, out, lp)
     n_e, n_p = lp["n_e"], lattice.n_panels
     sets = []
     for j in range(len(lp["swap"])):

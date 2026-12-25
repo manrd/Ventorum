@@ -361,5 +361,5 @@ def transform_lattice(
         control_edge_step=(None if getattr(lattice, "control_edge_step", None) is None
                            else lattice.control_edge_step.copy()),
         fixed_control_points=lattice.fixed_control_points,
-        strip_joint=None if lattice.strip_joint is None else lattice.strip_joint.copy(),
+        strip_joint=lattice.strip_joint.copy(),
     )

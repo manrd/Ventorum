@@ -830,8 +830,9 @@ a minor version can change a public interface.
   strips of different width: an explicit spacing, very different strip counts,
   or a strip edge that moved to a section or to a control limit. A single
   surface, strips with widths equal to 1 % at a joint, and surfaces that do not
-  meet keep their results and their gradients bit for bit. The theory manual
-  gives the reason and a table.
+  meet keep their results bit for bit. A lattice that has no data of its joints
+  (`VortexLattice.strip_joint`) finds them. The theory manual gives the reason
+  and a table.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
@@ -1323,6 +1324,25 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex lattice gives the right load for two surfaces with a joint that is
+  slightly off, for example with joint coordinates of three decimals. The
+  chordwise legs of the strips at a joint are one vortex, so the forces between
+  them cancel. The code took these forces with different cores and at different
+  points. An offset of a fraction of a millimetre then gave a large false lift,
+  with the rating HIGH and without a note. Cases of the last release: a wing in
+  two parts with a dihedral of 2 deg and strips of 50 mm and 100 mm had a `CL` of
+  -0.26 in place of +0.32 (the wrong sign), and +0.91 with the strips the other
+  way round. With equal strips a tapered wing had up to 36 % too much lift. Two
+  parts with the sections NACA 4412 and 0012 and an offset of 0.2 mm lost up to
+  44 %. The two strips next to such a joint had up to 200 times their lift, also
+  when the total was right. The circulation, the Trefftz-plane drag and the
+  lifting lines did not have this error. The rule now also covers a flap that
+  ends at a joint, the viscous coupling, the march in time, the harmonic solver,
+  the GPU and the gradients. A joint without an offset, a fold and a single
+  surface keep their loads bit for bit. The derivatives of the loads with respect
+  to the nodes of a flat joint change, because the false force had a slope there.
+  A gap at a joint still costs lift: calculate the coordinates of a joint with
+  full precision.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

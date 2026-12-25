@@ -22,6 +22,7 @@ DOCS = ROOT / "docs"
     ("theory/panel3d", "span-convergence"),
     ("theory/vortex_lattice", "joint-widths"),
     ("theory/vortex_lattice", "joint-ratios"),
+    ("theory/forces_and_moments", "joint-offsets"),
     ("theory/ventorum_2d", "panel2d-reynolds"),
     ("user/how_to_panel3d", "body-gap-threshold"),
     ("theory/panel3d", "body-gap-threshold"),

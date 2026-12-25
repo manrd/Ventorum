@@ -38,6 +38,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import joint_edge_pairs
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401 (re-export)
 from ventorum.sensitivity.reference import TorchReference, joint_core_layout, require_torch
 from ventorum.core.datatypes import SolverSettings as _SolverSettings
@@ -1151,6 +1152,15 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
                                      lattice.width)
                          if collocation == "vlm" else None)
     out["joint_cores"] = joint_core_layout(lattice.width, lattice.strip_joint, lattice.strip_surface)
+    # The legs at a joint of two surfaces act on each other as one vortex
+    # (ventorum.aero.joint_legs). So the two edges have one line id: the
+    # kernels leave out a leg segment that holds the target.
+    out["joint_pairs"] = joint_edge_pairs(lattice, leg_scale)
+    line = np.arange(offset)
+    for strip, side, other, other_side in out["joint_pairs"]:
+        ids = line[strip_edges[[strip, other], [side, other_side]]]
+        line[np.isin(line, ids)] = ids.min()
+    out["edge_lines"] = line[strip_edges]
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -1266,6 +1276,8 @@ def build_reference(
                       and condition.h is None),
         "surfaces": surfaces,
         "strip_edges": _l(strip_edges),
+        "edge_lines": _l(layout["edge_lines"]),
+        "joint_pairs": layout["joint_pairs"],
         "xi": _t("xi", xi),
         "frac": _t("frac", frac),
         "panel_strip": _l(panel_strip),
@@ -1329,7 +1341,7 @@ def build_reference(
     build["rates"] = any(v != 0.0 for v in rates.values())
     names = list(layout["control_names"])
     build["control_names"] = names
-    sec_map, chord_map = _control_maps(aircraft, lattice, xi, names, device, dtype, strip_edges)
+    sec_map, chord_map = _control_maps(aircraft, lattice, xi, names, device, dtype, layout["edge_lines"])
     build["ctrl_section"] = sec_map
     build["ctrl_chord"] = chord_map
     camber_data = _camber_matrices(lattice, xi, chord_map, device, dtype)

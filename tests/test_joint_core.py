@@ -275,7 +275,7 @@ def test_the_wake_core_check_reads_the_core_of_the_joint():
     groups = lattice.strip_core_group
     squared = lattice.rc[::2] ** 2
     np.testing.assert_array_equal(trust._wake_core_selection(lattice, True, groups)[0], squared)
-    lattice.strip_joint = None
+    lattice.strip_joint = np.full_like(lattice.strip_joint, -1)
     own = trust._wake_core_selection(lattice, True, groups)[0]
     np.testing.assert_array_equal(own, _own_core(lattice)[::2] ** 2)
     assert own[3] > 40.0 * squared[3]
@@ -515,6 +515,17 @@ def test_the_gradients_share_the_least_width_of_two_surfaces(solver, float64_gra
         np.testing.assert_allclose(adjoint, differences, rtol=1e-6, atol=2e-8)
 
 
+@pytest.mark.parametrize("solver", ["vlm", "linear"])
+def test_the_gradients_share_the_least_width_by_surface(solver, float64_gradients):
+    """The two strips at the root of a symmetric tail change together. They count once, against the strip of the fin."""
+    fins = [_surface(name, 1.5, symmetric=False, dihedral=sign * HALF_PI, n_panels=count, spacing="uniform")
+            for name, sign, count in (("fin", 1.0, 8), ("wide fin", -1.0, 5))]
+    aircraft = _aircraft(_surface("tail", 1.5, n_panels=8, spacing="uniform"), *fins)
+    for name, direction in (("tail", (0.0, 1.0, 0.0)), ("fin", (0.0, 0.0, 1.0))):
+        adjoint, differences = _joint_nodes(aircraft, solver, {name: (1, direction)})
+        np.testing.assert_allclose(adjoint, differences, rtol=1e-6, atol=1e-9)
+
+
 def test_strips_with_nearly_one_width_keep_their_core():
     """Below a difference of 1 % each strip has its own core. Above it all have the core of the narrowest one."""
     for left, right, core in ((100, 100, (0.03, 0.03)), (200, 201, (0.015, 3.0 / 201)), (50, 51, (3.0 / 51, 3.0 / 51))):
@@ -602,4 +613,5 @@ def test_a_copy_with_other_widths_gets_its_own_core():
     lattice = _build(_cut_wing(4, 40))
     wider = replace(lattice, width=lattice.width * np.where(np.arange(lattice.n_strips) == 4, 2.0, 1.0))
     np.testing.assert_allclose(wider.core_width[[3, 4]], 2.0 * lattice.width[4])
-    np.testing.assert_array_equal(replace(lattice, strip_joint=None).rc, _own_core(lattice))
+    no_joint = replace(lattice, strip_joint=np.full_like(lattice.strip_joint, -1))
+    np.testing.assert_array_equal(no_joint.rc, _own_core(lattice))

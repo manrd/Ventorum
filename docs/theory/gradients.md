@@ -481,6 +481,13 @@ about the line of the edge node, so they keep a common line; two flap strips wit
 same hinge fraction share it. A node that never turns (the outer end of a control join)
 keeps the edge line. These line ids are the masks of the aft segments.
 
+The two edges at a flat joint of two surfaces have one line id. Their legs act on each
+other as one vortex ([Legs at a joint of two
+surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)), so the mask is a part
+of the rule for the loads. It also removes the pair when the joint is slightly off. The
+reference copy adds the other terms of the rule: the wake legs, the bound vortices and the
+leg segments that the masks do not cover.
+
 Over the segment (the foot of the perpendicular on the segment), the segment kernel uses
 the projection `r0 . (t1 - t2)` where `r1 . r2 <= 0`, and the equal value `|r1 x r2|^2
 (n1 + n2) / (n1 n2 (n1 n2 + r1 . r2))` elsewhere (Katz and Plotkin 2001, the two forms of
@@ -582,8 +589,11 @@ corners add the end-point derivatives of the filaments that share them. The pair
 `rc_src^2`; `g_rc2` goes to the source core and, for the pairs of different groups, to
 the target core. A wide strip at a joint of two surfaces has the core of the narrowest
 strip there ([Vortex core at a joint](vortex_lattice.md#vortex-core-at-a-joint)), so its
-core derivative goes to that strip. When several surfaces have the narrowest strip, they
-share the derivative equally, as a central difference does.
+core derivative goes to that strip. When two surfaces have the narrowest strip, each one
+gets one half, as a central difference gives. The two strips at the root of a symmetric
+surface move together and count as one surface. The smallest width has a kink there. With
+three or more such surfaces and a wider strip, the equal shares are not the value of a
+central difference.
 The pairs that the mesh topology puts on a segment (see above) have zero
 velocity and zero derivatives on both paths.
 

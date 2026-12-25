@@ -48,12 +48,14 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import JointLegs, LegLines, open_pairs
 from ventorum.aero.section_slope import check_ground, lattice_rows
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
     make_unknown_map,
 )
+from ventorum.aero.vortex import chain_ends, ray_velocity, segment_velocity
 from ventorum.aero.vortex_ring import (
     _ring_velocity_sum,
     ring_normal_influence,
@@ -661,6 +663,86 @@ def ground_image_rings(
         side_nodes=None if rings.side_nodes is None else ground.reflect_points(rings.side_nodes),
         side_counts=None if rings.side_counts is None else rings.side_counts.copy(),
     )
+
+
+def ring_joint_legs(
+    lattice: VortexLattice,
+    rings: RingLattice,
+    geometry: tuple | None = None,
+    *,
+    wake_dir: np.ndarray | None = None,
+    rc: np.ndarray | float | None = None,
+) -> JointLegs | None:
+    """Return the rule of the legs at the joints of two surfaces for ring circulations.
+
+    The rule is the one of :mod:`ventorum.aero.joint_legs`. The vortices of
+    a strip that touch its edge are the front and rear segments of its
+    rings, their side segments at the edge, and the wake leg at the edge.
+    The wake leg is the straight leg of the steady wake with the
+    circulation of the last ring. This is an approximation in an unsteady
+    flow: the rule uses only the change of its velocity between two points
+    at the distance of the offset of the joint.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of *rings*.
+    rings : RingLattice
+        The rings.
+    geometry : tuple or None
+        Body-axes arrays [m] after a motion of the controls, as
+        ``_deform_body_geometry`` returns them. None uses the arrays of
+        *lattice* and *rings*.
+    wake_dir : numpy.ndarray or None
+        Unit direction of the wake legs, shape (3,) or (n_strips, 3). None
+        uses ``rings.wake_dir``.
+    rc : numpy.ndarray, float or None
+        Core radius of the rings [m] in place of ``rings.rc``.
+
+    Returns
+    -------
+    JointLegs or None
+        The velocity to leave out for circulations of the rings [m^2/s], or
+        None when the leg lines at all joints coincide.
+    """
+    if lattice.strip_joint.max(initial=-1) < 0:
+        return None
+    if geometry is None:
+        geometry = (lattice.a, lattice.b, None, None, rings.corners, rings.te_left, rings.te_right,
+                    lattice.te_left, lattice.te_right, rings.side_nodes, lattice.a_kink, lattice.b_kink)
+    a, b, _, _, corners, tail_left, tail_right, te_left, te_right, side_nodes, a_kink, b_kink = geometry[:12]
+    end = (te_left[rings.panel_strip], te_right[rings.panel_strip])
+    node = end
+    if a_kink is not None:
+        node = (a_kink, b_kink)
+        if lattice.leg_next is not None:
+            end = chain_ends(a, b, *end, lattice.leg_next)
+    legs = LegLines((a, b), node, end, lattice.leg_next, rings.n_chord, 1 if a_kink is None else 2)
+    pairs = open_pairs(lattice, legs)
+    if not len(pairs):
+        return None
+    core = np.broadcast_to(np.asarray(rings.rc if rc is None else rc, dtype=np.float64), (rings.n_panels,))
+    wake = np.broadcast_to(rings.wake_dir if wake_dir is None else wake_dir, (rings.n_strips, 3))
+
+    def tensor(strip: int, side: int, points: np.ndarray) -> np.ndarray:
+        p = legs.panels(strip)
+        ring, rc_p = corners[p], core[p]
+        v = segment_velocity(points, ring[:, 0], ring[:, 1], rc_p)
+        # The rear segment of the last ring and the front of the wake cancel in the steady wake.
+        if rings.n_chord > 1:
+            v[:, :-1] += segment_velocity(points, ring[:-1, 2], ring[:-1, 3], rc_p[:-1])
+        first, last = (1, 2) if side else (3, 0)
+        line = [ring[:, first], ring[:, last]]
+        if side_nodes is not None:
+            line[1:1] = list(side_nodes[p, 1 - side].swapaxes(0, 1))
+        for start, stop in zip(line, line[1:]):
+            v += segment_velocity(points, start, stop, rc_p)
+        tail = (tail_left, tail_right)[side][strip]
+        leg = ray_velocity(points, tail[None], wake[strip][None], rc_p[-1:])[:, 0]
+        v[:, -1] += leg if side else -leg
+        return v
+
+    return JointLegs(pairs, legs, 2 * legs.sets * rings.n_panels, tensor)
 
 
 def _rings_to_horseshoe_gamma(gamma_rings: np.ndarray, n_chord: int) -> np.ndarray:
