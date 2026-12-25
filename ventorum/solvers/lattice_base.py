@@ -280,7 +280,7 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
     strip_height = ground.height(lattice.qc_mid) / (lattice.chord * across)   # [chord]
     weissinger = _llt_weissinger_mask(lattice)
     limit = np.where(weissinger, _POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER)
-    other = single & (np.abs(heights ** -2 - strip_height ** -2) > limit)
+    other = single & ~flat & (np.abs(heights ** -2 - strip_height ** -2) > limit)   # A flat strip has no lift.
     if np.any(other):
         count = np.count_nonzero(other)
         # At the quarter chord, the image of the bound vortex of a strip gives only a loss of speed, and no upwash.

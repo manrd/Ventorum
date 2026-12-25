@@ -534,6 +534,8 @@ def test_polar_with_a_circulation_lift_of_the_wrong_sign(rule):
     assert np.max(np.abs(result.details["gamma"])) < 1e-3
     note, = _notes(result)
     assert note.startswith("16 of 16 strips") and "Check the sign" in note and note in result.totals.trust.warnings
+    # A strip without lift has no ground effect to count, so it is not in the note about the height.
+    assert "not the height of the strip" not in note
     assert not _notes(vt.analyze(_wing(polar, polar), _condition(None), _settings(rule)))
     # Only the strips of the polar with the wrong sign.
     note, = _notes(vt.analyze(_wing(polar, _polar(1.5)), _condition(), _settings(rule)))
