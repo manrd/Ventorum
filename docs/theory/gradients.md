@@ -577,9 +577,10 @@ for every source of the chain. The derivatives of the
 corners add the end-point derivatives of the filaments that share them. The pair core is
 `rc2 = rc_src^2 + rc_tg^2` for a target and a source of different core groups, else
 `rc_src^2`; `g_rc2` goes to the source core and, for the pairs of different groups, to
-the target core. A strip at a joint of two surfaces has the core of the narrowest strip
-there ([Vortex core at a joint](vortex_lattice.md#vortex-core-at-a-joint)), so its core
-derivative goes to that strip. At equal strips the surfaces share it equally.
+the target core. A wide strip at a joint of two surfaces has the core of the narrowest
+strip there ([Vortex core at a joint](vortex_lattice.md#vortex-core-at-a-joint)), so its
+core derivative goes to that strip. When several surfaces have the narrowest strip, they
+share the derivative equally, as a central difference does.
 The pairs that the mesh topology puts on a segment (see above) have zero
 velocity and zero derivatives on both paths.
 

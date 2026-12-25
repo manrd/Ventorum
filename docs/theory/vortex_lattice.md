@@ -76,9 +76,9 @@ This is the first-order error of the width step. Most of it is there at a ratio 
 
 A strip has one core for its bound vortex and its two legs. So the other leg of a wide strip at a joint also gets the small core, and the next strip keeps its own core. The nearest control points are half of a wide strip away from this edge. There the false vortex has only about the fraction $4f_c^2$ of the circulation, as between any two strips of different width in one surface. So a fin without load can change the loads of the tail on it a little when the strips of the fin are narrower.
 
-The Trefftz plane must use the same core as the near field. On a straight lifting line with the wake in its plane, a leg with the circulation $\Gamma$ and the core $r$ induces the velocity $\Gamma d/(4\pi(d^2+r^2))$ [m/s] at the bound vortex and two times this value in the Trefftz plane. So the drag of the near field and the drag of the Trefftz plane agree, vortex by vortex, when the cores are the same. With different cores the false vortex acts in only one of the two. The numerical lifting line thus uses the core of each strip also in the Trefftz plane. The vortex lattice uses [one core for each wake node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so the two legs at a joint also cancel there. With a small gap between the two edges there are two nodes. They have the core of the joint too.
+The Trefftz plane must use the same core as the near field. On a straight lifting line with the wake in its plane, a leg with the circulation $\Gamma$ and the core $r$ induces the velocity $\Gamma d/(4\pi(d^2+r^2))$ [m/s] at the bound vortex and two times this value in the Trefftz plane. So the drag of the near field and the drag of the Trefftz plane agree, vortex by vortex, when the cores are the same. With different cores the false vortex acts in only one of the two. The numerical lifting line thus uses the core of each strip also in the Trefftz plane. The vortex lattice uses [one core for each wake node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so the two legs at a joint also cancel there. With a small gap between the two edges there are two nodes, and both have the core of the joint.
 
-The gradients differentiate the smallest width. At equal strips the derivative of the smallest width has a jump. There the surfaces share the derivative equally, as a central difference does.
+Strips whose widths differ by less than 1 % (`ventorum.geometry.lattice.JOINT_WIDTH_RTOL`) keep the core of their own width. The smallest of two equal widths has a kink when one of them changes. With this limit the loads and the gradients stay smooth when a small motion of the mesh, for example the deflection of a flexible wing, makes equal strips unequal. The false vortex is then at most 2 % of the one that the cores of two neighbour strips can leave in one surface, and the step of the loads at the limit is far below the error of the mesh. The limit is a Ventorum setting with no published source. The gradients differentiate the smallest width at all other joints.
 
 ### Trailing-edge nodes
 
@@ -94,8 +94,8 @@ The vortex positions stay on their respective edges. Wakes that only
 cross in projection keep separate nodes.
 
 Each end uses the [core of its node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane).
-The shortest adjacent strip sets this core, with the
-[width of the joint](#vortex-core-at-a-joint) for a strip at a joint.
+The shortest adjacent strip sets this core. When a small gap leaves two
+nodes at a joint, both have the [core of the joint](#vortex-core-at-a-joint).
 The two signed terms then
 give the circulation jump of J. Katz and A. Plotkin (2001, chapters 8
 and 12). A ground image keeps the radius of its source and reverses

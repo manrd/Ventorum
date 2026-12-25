@@ -606,10 +606,11 @@ class VortexLattice:
     area : numpy.ndarray
         Strip area [m^2].
     strip_joint : numpy.ndarray or None
-        Joint of each strip, shape (n_strips,) int, or None without joined
-        surfaces. The strips with the same non-negative number have an edge
-        at one joint, and they have one vortex core (see
-        :attr:`core_width`). The value is -1 on all other strips.
+        Joint at the left and the right edge of each strip, shape
+        (n_strips, 2) int, or None without joined surfaces. The edges with
+        the same non-negative number are at one joint, and their strips have
+        one vortex core (see :attr:`core_width`). The value is -1 at all
+        other edges.
 
     Panels are ordered strip by strip; inside a strip from leading edge to
     trailing edge. Strips are ordered surface by surface; on a symmetric
@@ -690,7 +691,7 @@ class VortexLattice:
     control_edge_step: np.ndarray | None = None
     # Apply the section lift slope in the system matrix on a fixed mesh.
     fixed_control_points: bool = False
-    # Joint of each strip (see ``strip_joint`` in the class notes).
+    # Joint at each strip edge (see ``strip_joint`` in the class notes).
     strip_joint: np.ndarray | None = None
 
     def __post_init__(self) -> None:
@@ -800,11 +801,14 @@ NEAR_MISS_MAX_GAP_CHORDS = 2.0      # largest gap that is a near miss, in local 
 #: Primer) recommend smooth changes of the strip width.
 JOINT_WIDTH_RATIO_MAX = 4.0
 
-#: Largest relative difference of two strip widths at a joint that is
-#: round-off [-]. The automatic spacing gives equal widths to about 1e-12.
-#: Equal strips keep the core of their own width. It is a code setting with
-#: no published source.
-JOINT_WIDTH_RTOL = 1e-9
+#: Largest relative difference of the strip widths at a joint for equal strips
+#: [-]. Equal strips keep the core of their own width. With this difference
+#: the false vortex at the joint (see :func:`_core_widths`) is only 2 % of the
+#: one that the cores of two neighbour strips can leave in one surface. The
+#: limit is larger than the steps of finite differences, so the loads stay
+#: smooth when a small motion of the mesh makes equal strips unequal. It is a
+#: code setting with no published source.
+JOINT_WIDTH_RTOL = 0.01
 
 
 def _edge_strip_widths(surf: SurfaceSlice) -> np.ndarray:
@@ -1078,15 +1082,15 @@ def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[lis
 
 
 def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> np.ndarray | None:
-    """Return the joint number of each strip, or None without a joint (see ``VortexLattice.strip_joint``).
+    """Return the joint number at each strip edge, or None without a joint (see ``VortexLattice.strip_joint``).
 
     *pairs* are the joined edges of :func:`_mark_joins`. The join tolerance
     is about one strip width. So it can also accept the strip edges next to
     the joint, on a swept surface and on surfaces with a small angle between
     them. A pair counts only when it is closer than the pairs of the next
     edges of the same two surfaces (the first one of pairs with one gap). An
-    interior edge has a strip on both sides. A strip at two joints connects
-    them to one joint, because a strip has one core.
+    interior edge has a strip on both sides. A strip between two joints gives
+    them one number, because a strip has one core.
     """
     gaps = []
     for a, b in pairs:
@@ -1094,28 +1098,30 @@ def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> n
         # The leading-edge node of one edge can lie at the trailing edge of the other.
         gap = min(max(np.linalg.norm(le - p), np.linalg.norm(te - q)) for p, q in ((le_b, te_b), (te_b, le_b)))
         gaps.append(round(float(gap / np.linalg.norm(te - le)), 9))
-    joint = np.full(n_strips, -1, dtype=np.int64)
+    joint = np.full((n_strips, 2), -1, dtype=np.int64)
     for number, (a, b) in enumerate(pairs):
         near = [k for k, (p, q) in enumerate(pairs) if p[0] == a[0] and q[0] == b[0]
                 and abs(p[1] - a[1]) <= 1 and abs(q[1] - b[1]) <= 1]
         if min(near, key=gaps.__getitem__) != number:
             continue
-        strips = np.concatenate([np.arange(surfaces[i].strips.start, surfaces[i].strips.stop)[max(e - 1, 0):e + 1]
-                                 for i, e in (a, b)])
-        joint[np.isin(joint, joint[strips][joint[strips] >= 0])] = number
-        joint[strips] = number
+        # The edge is on the right of the strip before it and on the left of the strip after it.
+        at = [(surfaces[i].strips.start + e - side, side) for i, e in (a, b) for side in (0, 1)
+              if 0 <= e - side < surfaces[i].strips.stop - surfaces[i].strips.start]
+        known = joint[[strip for strip, _ in at]]
+        joint[np.isin(joint, known[known >= 0])] = number
+        joint[tuple(np.transpose(at))] = number
     return joint if np.any(joint >= 0) else None
 
 
 def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the strips at a joint, the least width at the joint of each one [m] and a flag of the narrowest strips.
 
-    *joint* is the ``strip_joint`` array of a lattice. A strip is one of the
-    narrowest strips of its joint when its width is the least one to
-    :data:`JOINT_WIDTH_RTOL`.
+    *joint* is the ``strip_joint`` array of a lattice. The narrowest strips of
+    a joint have the least width to :data:`JOINT_WIDTH_RTOL`.
     """
-    strips = np.flatnonzero(joint >= 0)
-    number = joint[strips]
+    number = joint.max(axis=1)
+    strips = np.flatnonzero(number >= 0)
+    number = number[strips]
     least = np.full(int(joint.max()) + 1, np.inf)
     np.minimum.at(least, number, width[strips])
     least = least[number]
@@ -1133,7 +1139,8 @@ def _core_widths(width: np.ndarray, joint: np.ndarray) -> np.ndarray:
     Two legs with different cores leave a rest that is proportional to the
     full circulation. So all strips at a joint (*joint*, see
     :func:`_strip_joints`) have the core of the narrowest strip. This is a
-    Ventorum rule. The narrowest strips keep the bits of their own width.
+    Ventorum rule. The narrowest strips keep their own width (see
+    :data:`JOINT_WIDTH_RTOL`).
     """
     strips, least, narrow = _joint_strips(width, joint)
     if narrow.all():

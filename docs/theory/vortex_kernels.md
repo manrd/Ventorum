@@ -88,8 +88,7 @@ r_j=f_c\min_{s\text{ at }j} w_s .
 $$
 
 Here $\mathbf p_j$ [m] is the projected node, $w_s$ [m] is the physical
-strip width, or the [width of the joint](vortex_lattice.md#vortex-core-at-a-joint)
-for a strip at a joint, and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
+strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
 [m$^2$/s] give zero velocity [m/s]. Different radii would leave two
 different denominators, even for equal circulation.
 
@@ -103,7 +102,9 @@ of the other strip. Points in different core groups stay separate.
 The load calculation uses the minimum width at each node. At a free
 tip the only adjacent strip sets the radius. Ground images use the
 same radii as the physical wake. For a target in another core group
-the same target term enters both denominators. The numerical lifting
+the same target term enters both denominators. When a small gap leaves two
+nodes at a joint of two surfaces, both have the core of the narrowest strip at
+the [joint](vortex_lattice.md#vortex-core-at-a-joint). The numerical lifting
 line uses the near-field core of each strip at both ends of the strip.
 The near-field horseshoes retain the panel core given above.
 

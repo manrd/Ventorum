@@ -1276,8 +1276,9 @@ def build_reference(
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
         "wake_nodes": None if layout["wake_nodes"] is None else _l(layout["wake_nodes"]),
-        "joint_cores": (None if layout["joint_cores"] is None else
-                        (*map(_l, layout["joint_cores"][:2]), _t("jcw", layout["joint_cores"][2]))),
+        "joint_cores": (None if layout["joint_cores"] is None else tuple(
+            torch.as_tensor(x, dtype=dtype if x.dtype.kind == "f" else None, device=device)
+            for x in layout["joint_cores"])),
         "tgt_group_unknown": _l(layout["tg_u_group"]),
         "tgt_group_panels": _l(layout["tg_p_group"]),
         "cp_frac_panel": _t("cpf", cp_frac_panel),

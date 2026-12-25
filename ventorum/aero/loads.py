@@ -497,8 +497,9 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     The lifting line uses the core of each strip in the near field at both
     ends of the strip. Then the wash is two times the downwash of the
     trailing legs at the bound vortex of a straight lifting line, and the
-    two drags agree. In both models the strips at a joint have one core
-    (:attr:`~ventorum.geometry.lattice.VortexLattice.core_width`). Ground
+    two drags agree. In both models the ends at a joint have one core
+    (:attr:`~ventorum.geometry.lattice.VortexLattice.core_width`), also
+    when a small gap gives the VLM two wake nodes there. Ground
     images repeat the source cores. The cross-surface core at each
     target follows the near-field rule of :func:`panel_targets`.
 
@@ -529,16 +530,19 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     base_prep = lattice.geom_cache.get(base_key)
     if base_prep is None:
         group = _core_group_of(lattice)
-        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * lattice.width)
-        width = lattice.core_width
+        width = lattice.width
+        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
         # Match the source order in trefftz_induced_drag_batch, right ends first.
         if lattice.collocation == "vlm":
-            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, lattice.width)
+            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
+            ends = np.tile(width, 2)
+            if lattice.strip_joint is not None:
+                ends = np.where(lattice.strip_joint[:, ::-1].T.ravel() >= 0, np.tile(lattice.core_width, 2), ends)
             shortest = np.full(node.max() + 1, np.inf)
-            np.minimum.at(shortest, node, np.tile(width, 2))
+            np.minimum.at(shortest, node, ends)
             rc_vort = CORE_RADIUS_FRACTION * shortest[node]
         else:
-            rc_vort = np.tile(CORE_RADIUS_FRACTION * width, 2)
+            rc_vort = np.tile(CORE_RADIUS_FRACTION * lattice.core_width, 2)
         if with_images:
             rc_vort = np.tile(rc_vort, 2)
         g_src = np.tile(group, 4 if with_images else 2)

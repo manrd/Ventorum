@@ -186,9 +186,11 @@ def joint_core_layout(width: np.ndarray, joint: np.ndarray | None, surface: np.n
 
     The arguments are ``width`` [m], ``strip_joint`` and ``strip_surface`` of
     the lattice. The result holds the strip numbers, the joint of each strip
-    (from 0) and the weight [-] of its width in the core width of the joint.
-    Only the narrowest strips have a weight. The surfaces with such strips
-    share it equally, and so do the strips of one surface. This is the
+    (from 0), a flag of the strips that keep their own width, the weight [-]
+    of each strip in the least width of the joint, and a flag of the strip
+    ends at a joint (all right ends, then all left ends). The weight is on
+    the strips with the least width to round-off. The surfaces with such
+    strips share it equally, and so do the strips of one surface. This is the
     central difference of the minimum when one surface moves, because the two
     strips at the root of a symmetric surface always change together.
     """
@@ -196,33 +198,32 @@ def joint_core_layout(width: np.ndarray, joint: np.ndarray | None, surface: np.n
 
     if joint is None:
         return None
-    strips, _, narrow = _joint_strips(width, joint)
-    number = np.unique(joint[strips], return_inverse=True)[1]
+    strips, least, narrow = _joint_strips(width, joint)
+    number = np.unique(joint[strips].max(axis=1), return_inverse=True)[1]
     weight = np.zeros(strips.size)
     for k in range(int(number.max()) + 1):
-        rows = np.flatnonzero((number == k) & narrow)
+        rows = np.flatnonzero((number == k) & (width[strips] <= least * (1.0 + 1e-9)))
         _, part, count = np.unique(surface[strips[rows]], return_inverse=True, return_counts=True)
         weight[rows] = 1.0 / (count.size * count[part])
-    return strips, number, weight
+    return strips, number, narrow, weight, joint[:, ::-1].T.ravel() >= 0
 
 
 def core_widths(width: torch.Tensor, joint: tuple | None) -> torch.Tensor:
     """Return the strip widths that set the vortex cores [m] (differentiable).
 
-    The strips at one joint have the width of the narrowest strip there, as
-    in :func:`ventorum.geometry.lattice._core_widths`. *joint* holds the
-    tensors of :func:`joint_core_layout`: the narrowest strips stay the ones
-    of the production lattice. At a tie they share the derivative, and each
-    one keeps its own value, bit for bit.
+    The narrowest strips at a joint keep their width, and the wider ones have
+    the least width there, as in
+    :func:`ventorum.geometry.lattice._core_widths`. *joint* holds the tensors
+    of :func:`joint_core_layout`: the narrowest strips stay the ones of the
+    production lattice.
     """
     if joint is None:
         return width
-    strips, number, weight = joint
+    strips, number, narrow, weight, _ = joint
     own = width[strips]
     least = torch.zeros(int(number.max()) + 1, dtype=width.dtype, device=width.device)
     least = least.index_add(0, number, weight * own)[number]
-    roundoff = torch.where(weight > 0.0, own - least, torch.zeros_like(own)).detach()
-    return width.index_copy(0, strips, least + roundoff)
+    return width.index_copy(0, strips, torch.where(narrow, own, least))
 
 
 def rod_rot(v: torch.Tensor, axis: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
@@ -2016,6 +2017,9 @@ class TorchReference:
         end_width = torch.cat((core_width, core_width))
         node = self.b["wake_nodes"]
         if node is not None:
+            joint = self.b["joint_cores"]
+            if joint is not None:
+                end_width = torch.where(joint[-1], end_width, torch.cat((width, width)))
             # A symmetric pair of widths [m] can differ by round-off.
             # Split the derivative at such a tie as in a central difference.
             initial = torch.full_like(end_width, torch.inf)

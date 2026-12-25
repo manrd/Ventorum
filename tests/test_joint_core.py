@@ -18,7 +18,7 @@ The checks:
   gap at the joint,
 * all CPU and GPU kernels, the ground images, the batches, the march in time
   and the harmonic solver use it,
-* the node gradients follow it, also at equal strips.
+* the node gradients follow it, and they stay smooth at equal strips.
 """
 
 from __future__ import annotations
@@ -107,6 +107,23 @@ def _own_core(lattice):
     return L.CORE_RADIUS_FRACTION * np.minimum(lattice.width[lattice.panel_strip], lattice.panel_length)
 
 
+def _own_wake_cores(lattice):
+    """Return the core radii of the Trefftz plane from the strip widths alone [m], right ends first.
+
+    The lattice has one core per wake node, from the narrowest strip there.
+    """
+    ends = np.tile(lattice.width, 2)
+    if lattice.collocation == "vlm":
+        node = L._wake_nodes(lattice.te_right, lattice.te_left, lattice.strip_core_group, lattice.strip_surface, lattice.width)
+        ends = np.array([ends[node == k].min() for k in node])
+    return L.CORE_RADIUS_FRACTION * ends
+
+
+def _at_a_joint(lattice):
+    """Return the strips with an edge at a joint."""
+    return np.flatnonzero(lattice.strip_joint.max(axis=1) >= 0)
+
+
 # ---------------------------------------------------------------------------
 # The rule
 # ---------------------------------------------------------------------------
@@ -140,7 +157,9 @@ def test_the_two_legs_at_a_joint_cancel(ratio, collocation):
 
 def test_the_strips_at_a_joint_have_the_core_of_the_narrowest_one():
     lattice = _build(_cut_wing(4, 40), n_chord=3)
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [3, 4])
+    np.testing.assert_array_equal(_at_a_joint(lattice), [3, 4])
+    # The joint is at the right edge of strip 3 and at the left edge of strip 4.
+    np.testing.assert_array_equal(np.argwhere(lattice.strip_joint >= 0), [[3, 1], [4, 0]])
     assert lattice.width[3] == pytest.approx(10 * lattice.width[4])
     np.testing.assert_array_equal(lattice.core_width[[3, 4]], lattice.width[4])
     rest = np.setdiff1d(np.arange(lattice.n_strips), [3])
@@ -155,7 +174,7 @@ def test_only_the_closest_edges_of_a_swept_joint_share_a_core(collocation):
     lattice = _build(_cut_wing(20, 40, sweep=30.0), collocation=collocation)
     pairs = L._mark_joins(lattice.surfaces, mark=False)[2]
     assert len(pairs) > 1
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [19, 20])
+    np.testing.assert_array_equal(_at_a_joint(lattice), [19, 20])
 
 
 @pytest.mark.parametrize("angles", [(175.0, 165.0, -165.0), (0.0, 10.0)])
@@ -164,7 +183,7 @@ def test_the_strips_of_two_surfaces_with_a_small_angle_keep_their_core(angles):
     lattice = _build(_aircraft(*(_surface(f"fin {k}", 0.8, symmetric=False, dihedral=math.radians(angle), spacing="cosine")
                                  for k, angle in enumerate(angles))), 8)
     assert len(L._mark_joins(lattice.surfaces, mark=False)[2]) > len(angles)
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), 8 * np.arange(len(angles)))
+    np.testing.assert_array_equal(_at_a_joint(lattice), 8 * np.arange(len(angles)))
     np.testing.assert_array_equal(lattice.rc, _own_core(lattice))
 
 
@@ -173,7 +192,7 @@ def test_two_surfaces_with_a_constant_gap_have_one_joint():
     lattice = _build(_aircraft(_surface("low", 3.0, spacing="cosine", symmetric=False),
                                _surface("high", 3.0, (0.0, 0.0, 0.004), False, spacing="cosine")), 10)
     assert len(L._mark_joins(lattice.surfaces, mark=False)[2]) >= 11
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [0, 10])
+    np.testing.assert_array_equal(_at_a_joint(lattice), [0, 10])
     np.testing.assert_array_equal(lattice.rc, _own_core(lattice))
 
 
@@ -183,7 +202,7 @@ def test_a_t_tail_joint_has_three_strips(sweep):
     lattice = _build(_t_tail(sweep=sweep), 10)
     fin, tail = lattice.surfaces
     expected = [fin.strips.stop - 1, tail.strips.start + 9, tail.strips.start + 10]
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), expected)
+    np.testing.assert_array_equal(_at_a_joint(lattice), expected)
     np.testing.assert_array_equal(lattice.core_width[expected], np.min(lattice.width[expected]))
 
 
@@ -195,7 +214,7 @@ def test_a_joint_on_an_interior_edge(sweep):
     half = _surface("tail", 1.0, (math.tan(slope), 0.0, 1.0), False, sweep_le=slope, n_panels=20, spacing="uniform")
     lattice = _build(_aircraft(fin, *_pair(half)))
     left = lattice.surfaces[2].strips
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [4, 5, 10, left.stop - 1])
+    np.testing.assert_array_equal(_at_a_joint(lattice), [4, 5, 10, left.stop - 1])
     np.testing.assert_allclose(lattice.width[[4, 5, 10, left.stop - 1]], [0.2, 0.2, 0.05, 0.05], rtol=1e-12)
     np.testing.assert_allclose(lattice.core_width[[4, 5, 10, left.stop - 1]], 0.05, rtol=1e-12)
 
@@ -205,12 +224,13 @@ def test_two_joints_are_separate_and_a_common_strip_connects_them():
     outer = _surface("outer", 1.0, (0.0, 2.0, 0.0), False, n_panels=20, spacing="uniform")
     inner = _surface("inner", 1.0, symmetric=False, n_panels=10, spacing="uniform")
     lattice = _build(_aircraft(inner, middle, outer))
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [9, 10, 12, 13])
-    assert lattice.strip_joint[9] == lattice.strip_joint[10] != lattice.strip_joint[12] == lattice.strip_joint[13]
+    np.testing.assert_array_equal(_at_a_joint(lattice), [9, 10, 12, 13])
+    number = lattice.strip_joint.max(axis=1)
+    assert number[9] == number[10] != number[12] == number[13]
     np.testing.assert_allclose(lattice.core_width[[9, 10, 12, 13]], [0.1, 0.1, 0.05, 0.05], rtol=1e-12)
     middle.n_panels = 1
     lattice = _build(_aircraft(inner, middle, outer))
-    np.testing.assert_array_equal(np.flatnonzero(lattice.strip_joint >= 0), [9, 10, 11])
+    np.testing.assert_array_equal(_at_a_joint(lattice), [9, 10, 11])
     np.testing.assert_allclose(lattice.core_width[[9, 10, 11]], 0.05, rtol=1e-12)
 
 
@@ -236,9 +256,8 @@ def test_equal_strips_and_surfaces_without_a_joint_keep_their_core_bit_for_bit(n
         lattice = _build(aircraft, n_panels, collocation)
         assert lattice.core_width is lattice.width, name
         np.testing.assert_array_equal(lattice.rc, _own_core(lattice))
-        if collocation == "llt":
-            prepared = loads._trefftz_core_data(lattice, False)[0]
-            np.testing.assert_array_equal(prepared, np.tile(L.CORE_RADIUS_FRACTION * lattice.width, 2) ** 2)
+        prepared = loads._trefftz_core_data(lattice, False)[0]
+        np.testing.assert_array_equal(prepared, _own_wake_cores(lattice) ** 2)
 
 
 def test_a_moved_lattice_keeps_the_core():
@@ -324,6 +343,18 @@ def test_the_near_field_and_the_trefftz_plane_use_one_core(gap, solver):
     totals = _solve(_cut_wing(8, 240, gap=gap * 3.0 / 240), solver).totals
     even = _solve(_cut_wing(8, 8), solver).totals
     assert totals.CDi_nearfield / totals.CDi == pytest.approx(even.CDi_nearfield / even.CDi, rel=1e-3)
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.1])
+def test_the_wake_nodes_of_the_lattice_change_only_at_a_joint_with_a_gap(gap):
+    """The strips at a joint without a gap share a wake node, which already has the core of the narrowest one."""
+    lattice = _build(_cut_wing(4, 40, gap=gap * 3.0 / 40))
+    prepared = np.sqrt(loads._trefftz_core_data(lattice, False)[0])
+    expected = _own_wake_cores(lattice)
+    if gap:
+        assert expected[3] == pytest.approx(10.0 * expected[lattice.n_strips + 4])
+        expected[3] = expected[lattice.n_strips + 4]
+    np.testing.assert_allclose(prepared, expected, rtol=1e-15)
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
@@ -452,7 +483,7 @@ def _joint_nodes(aircraft, solver, moves):
 @pytest.mark.parametrize("spacing", ["half-cosine", "uniform"])
 @pytest.mark.parametrize("direction", [(0.0, 1.0, 0.0), (0.0, 0.0, 1.0)])
 def test_the_node_gradients_follow_the_core(direction, spacing, solver, float64_gradients):
-    """Move the joint, and open it. With even strips the two widths are equal, so the least width has a kink."""
+    """Move the joint, and open it. With even strips the two widths are equal at the start."""
     aircraft = _three_parts(spacing)
     for moves in ({"inner": (-1, direction), "outer": (0, direction), "outer (mirror)": (0, direction)},
                   {"outer": (0, direction)}):
@@ -461,18 +492,53 @@ def test_the_node_gradients_follow_the_core(direction, spacing, solver, float64_
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
-def test_the_gradients_of_a_t_tail_share_the_least_width(solver, float64_gradients):
-    """Three equal strips meet. The two strips of the tail move together and count as one surface."""
+@pytest.mark.parametrize("fin, tail", [(5, 8), (8, 5), (5, 5)])
+def test_the_gradients_of_a_t_tail_follow_the_narrowest_strip(fin, tail, solver, float64_gradients):
+    """Three strips meet. The narrowest ones are the two strips of the tail, the strip of the fin, or all of them."""
     aircraft = _t_tail("uniform")
-    aircraft.surfaces[0].semi_span = aircraft.surfaces[1].semi_span = 1.5
-    for name, edge in (("fin", -2), ("tail", 1)):
-        adjoint, differences = _joint_nodes(aircraft, solver, {name: (edge, (0.0, 0.0, 1.0) if name == "fin" else (0.0, 1.0, 0.0))})
+    for surface, count in zip(aircraft.surfaces, (fin, tail)):
+        surface.semi_span, surface.n_panels = 1.5, count
+    for name, edge, direction in (("fin", -2, (0.0, 0.0, 1.0)), ("tail", 1, (0.0, 1.0, 0.0))):
+        adjoint, differences = _joint_nodes(aircraft, solver, {name: (edge, direction)})
+        np.testing.assert_allclose(adjoint, differences, rtol=1e-7, atol=2e-9)
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear"])
+def test_the_gradients_share_the_least_width_of_two_surfaces(solver, float64_gradients):
+    """Two winglets with equal strips set the core of the wide wing strip. The least width has a kink there."""
+    wing = _surface("wing", 3.0, symmetric=False, n_panels=5, spacing="uniform")
+    winglets = [_surface(name, 1.0, (0.0, 3.0, 0.0), False, dihedral=math.radians(angle), n_panels=8, spacing="uniform")
+                for name, angle in (("up", 60.0), ("down", -60.0))]
+    for direction in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
+        adjoint, differences = _joint_nodes(_aircraft(wing, *winglets), solver, {"up": (1, direction)})
         np.testing.assert_allclose(adjoint, differences, rtol=1e-6, atol=2e-8)
+
+
+def test_strips_with_nearly_one_width_keep_their_core():
+    """Below a difference of 1 % each strip has its own core. Above it all have the core of the narrowest one."""
+    for left, right, core in ((100, 100, (0.03, 0.03)), (200, 201, (0.015, 3.0 / 201)), (50, 51, (3.0 / 51, 3.0 / 51))):
+        lattice = _build(_cut_wing(left, right))
+        np.testing.assert_allclose(lattice.core_width[[left - 1, left]], core, rtol=1e-12)
+        assert (lattice.core_width is lattice.width) is (left != 50)
 
 
 # ---------------------------------------------------------------------------
 # The GPU
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_the_limit_of_equal_strips_changes_the_loads_very_little(solver, monkeypatch):
+    """The widths of the narrow strips at the joint differ by 0.9 %. One core or two cores there give about the same loads."""
+    aircraft, results = _three_parts("cosine", 1.507), []
+    for limit in (L.JOINT_WIDTH_RTOL, 1e-9):
+        monkeypatch.setattr(L, "JOINT_WIDTH_RTOL", limit)
+        result = _solve(aircraft, solver, 24)
+        results.append(result.totals)
+        lattice = result.details["lattice"]
+        assert (lattice.core_width is lattice.width) is (limit > 1e-3)
+    assert results[0].CL == pytest.approx(results[1].CL, rel=1e-5)
+    assert results[0].CDi == pytest.approx(results[1].CDi, rel=1e-5)
+
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", ["warp", "torch", "tenuon"])

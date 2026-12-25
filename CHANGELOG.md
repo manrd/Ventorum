@@ -803,10 +803,9 @@ a minor version can change a public interface.
   loads now falls with the strip width. The results change for joints with
   strips of different width: an explicit spacing, very different strip counts,
   or a strip edge that moved to a section or to a control limit. A single
-  surface, equal strips at a joint and surfaces that do not meet keep their
-  results bit for bit. With equal strips only the derivatives with respect to
-  the geometry of the joint change a little. The theory manual gives the reason
-  and a table.
+  surface, strips with widths equal to 1 % at a joint, and surfaces that do not
+  meet keep their results and their gradients bit for bit. The theory manual
+  gives the reason and a table.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
