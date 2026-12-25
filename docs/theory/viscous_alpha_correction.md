@@ -493,12 +493,15 @@ past a stall. $s_j$ is then the slope of the line from this point to the zero-li
 angle of the section. A strip past the falling end of its table does not count. A
 fin counts with the vertical part of its force only. When
 
-$$\left|\Delta C_L\right|>0.05\left|C_L+\Delta C_L\right|,$$
+$$\left|\Delta C_L\right|>\max\left(0.05\left|C_L+\Delta C_L\right|,\;0.015\right),$$
 
 the estimated error is above 5 % of the lift. The trust rating is then UNRELIABLE
 (the factor `short_polar_table` of the [trust score](trust_score.md#rules)). A
 note gives $C_L$ and $C_L+\Delta C_L$ and says to extend the table. The result
-keeps `converged`, and its loads do not change. The value of 5 % is a code setting.
+keeps `converged`, and its loads do not change. The value 0.015 is the smallest
+uncertainty band of $C_L$ in the trust score, so it applies near zero lift. There, a
+part of the lift is not a useful limit: the lift of a wing with a roll rate at zero
+incidence is only round-off. The values 5 % and 0.015 are code settings.
 
 The linear step has no meaning as a lift coefficient when the lift falls from a
 table end that a strip holds, or when a strip is past a stall: past a peak of its

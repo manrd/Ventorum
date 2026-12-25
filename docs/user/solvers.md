@@ -419,8 +419,8 @@ the vortex lattice and the lifting line, the lift changes little when the
 held part of the span is small. In the 3D panel model the lift can change
 much more, also when the corrections stay below 90 deg. This model thus
 estimates the lift with a longer table. When the estimated error is above 5 %
-of the lift, the rating is UNRELIABLE, and a note gives the estimated lift
-coefficient (see the
+of the lift and above 0.015 in `CL`, the rating is UNRELIABLE, and a note
+gives the estimated lift coefficient (see the
 [lift error of a short table](../theory/viscous_alpha_correction.md#lift-error-of-a-short-table-in-the-3d-panel-model)).
 The error of the induced drag is larger, also below this limit. Extend the table
 until it contains the angles of all strips. The lift goes to zero at a tip,

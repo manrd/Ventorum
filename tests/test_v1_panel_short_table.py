@@ -137,12 +137,45 @@ def test_the_note_with_the_lift_replaces_the_note_of_the_correction_limit(monkey
     assert result.totals.trust.score == former.totals.trust.score and result.totals.trust.rating == "UNRELIABLE"
 
 
-def test_the_limit_belongs_to_the_estimated_lift(monkeypatch):
-    """The rating changes at the limit. The limit is a part of the lift with the longer table."""
-    _, estimate = _solve(LARGE_TURN)
+@pytest.mark.parametrize("limit", ["_HELD_LIFT_LIMIT", "_HELD_LIFT_FLOOR"])
+def test_the_rating_changes_at_the_larger_limit(monkeypatch, limit):
+    """One limit is a part of the lift with the longer table. The other one is a change of the lift coefficient."""
+    result, estimate = _solve(LARGE_TURN)
+    # The estimate is relative to the lift with the longer table.
+    value = estimate if limit == "_HELD_LIFT_LIMIT" else result.totals.CL * estimate / (1.0 + estimate)
+    monkeypatch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", 0.0)
+    monkeypatch.setattr(alpha_correction, "_HELD_LIFT_FLOOR", 0.0)
     for factor, rating in ((0.9999, "UNRELIABLE"), (1.0001, "LOW")):
-        monkeypatch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", factor * estimate)
+        monkeypatch.setattr(alpha_correction, limit, factor * value)
         assert _solve(LARGE_TURN)[0].totals.trust.rating == rating
+
+
+@pytest.mark.parametrize(("twist_deg", "alpha_deg", "p", "strips", "n_chord", "table"), [
+    (0.0, 0.0, 0.2, 6, 24, (-0.5, 0.5)), (-6.0, 2.6, 0.0, 10, 32, (-1.0, 22.0))], ids=["antisymmetric load", "washout"])
+def test_a_small_error_near_zero_lift_keeps_the_rating(monkeypatch, twist_deg, alpha_deg, p, strips, n_chord, table):
+    """The lift error is smaller than the smallest uncertainty band, so the result does not change.
+
+    Regression: the limit was a part of the lift only. The lift of a wing with a roll rate at zero incidence is
+    round-off, and so was its rating. The wing with washout had the rating UNRELIABLE for an error of 0.002 in CL.
+    """
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012", twist=eta * math.radians(twist_deg)) for eta in (0.0, 1.0)])
+
+    def solve(polar):
+        return _panel(wing, _condition(alpha_deg, p=p), dict(n_panels=strips, n_chord=n_chord, spacing="uniform"), polar)
+
+    result, complete = solve(study.section_polar(*table)), solve(COMPLETE)
+    former = _without_rule(monkeypatch, solve, study.section_polar(*table))
+    assert result.converged and result.details["outside_table_strips"].any()
+    error = abs(result.totals.CL - complete.totals.CL)
+    assert error < 0.003 and error >= 0.05 * abs(complete.totals.CL)
+    assert result.totals.trust == former.totals.trust and result.totals.trust.rating == "LOW"
+    assert result.details["notes"] == former.details["notes"] and not _notes(result)
+
+
+def test_the_limit_is_the_smallest_band():
+    """The uncertainty band of each rating contains an error that the rule accepts near zero lift."""
+    assert alpha_correction._HELD_LIFT_FLOOR == trust_rules.uncertainty_bands(0.0, 0.0, None, 1.0)[0]
 
 
 def test_the_estimate_shows_the_error_and_the_correction_does_not():
@@ -453,11 +486,11 @@ def test_the_study_runs_on_the_cpu_and_restores_the_device():
 
 def test_the_pages_give_the_limit_of_the_code():
     """The theory page includes the measured table. The include file and the trust page name the limit."""
-    limit = f"{100.0 * alpha_correction._HELD_LIFT_LIMIT:g} %"
+    limit, floor = f"{100.0 * alpha_correction._HELD_LIFT_LIMIT:g} %", f"{alpha_correction._HELD_LIFT_FLOOR:g}"
     page = (DOCS / "theory" / "trust_score.md").read_text(encoding="utf-8")
     row, = [line for line in page.splitlines() if line.startswith("| `short_polar_table` |")]
     texts = {"theory/trust_score": row}
     for name in ("theory/viscous_alpha_correction", "user/solvers"):
         texts[name] = " ".join((DOCS / f"{name}.md").read_text(encoding="utf-8").split())
     for name, text in texts.items():
-        assert f"above {limit} of the lift" in text, name
+        assert f"above {limit} of the lift" in text and floor in text, name

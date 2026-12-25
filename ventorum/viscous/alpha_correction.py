@@ -315,6 +315,12 @@ _SHORT_TABLE_INSIDE = 0.5
 #: error, and that the angle of the correction does not.
 _HELD_LIFT_LIMIT = 0.05
 
+#: Lift error [-] that the same rule accepts at any lift coefficient. It is the smallest
+#: uncertainty band of CL (:func:`ventorum.core.trust.uncertainty_bands`), so the band of
+#: each rating contains a smaller error. The lift of an antisymmetric load is zero, and
+#: round-off would decide its rating without this value.
+_HELD_LIFT_FLOOR = 0.015
+
 #: Angle [rad] from the zero-lift angle past which each section is stalled (30 deg), also when its polar
 #: table ends before the stall. The same rule then gives no estimate of the lift. A code setting.
 _STALLED_ANGLE = np.radians(30.0)
@@ -3217,7 +3223,8 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
     """Return the entry ``short_table`` of a converged state with a wrong lift, or None.
 
     The lift is wrong when strips hold an end value of their polar table and
-    :func:`_held_lift_change` is above ``_HELD_LIFT_LIMIT`` of the lift.
+    :func:`_held_lift_change` is above ``_HELD_LIFT_LIMIT`` of the lift and
+    above ``_HELD_LIFT_FLOOR``.
 
     Parameters
     ----------
@@ -3248,7 +3255,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
         return None
     change, known = _held_lift_change(state, polars, lift_area)
     after = CL + per_area * change
-    if abs(after - CL) <= _HELD_LIFT_LIMIT * abs(after):
+    if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
         return None
     if polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]:
         # Past a stall the estimate has no meaning. The stall rule of the trust score then gives UNRELIABLE.
@@ -4475,8 +4482,9 @@ def solve_viscous(
         with the rating UNRELIABLE. Its induced drag and its total drag
         are not usable. A note says to extend the table. In the 3D panel
         model, strips outside a table can give a wrong lift with a smaller
-        correction. When the estimated error is above 5 % of the lift, the
-        result has the same rating, and the note gives the estimated lift.
+        correction. When the estimated error is above 5 % of the lift and
+        above 0.015 in CL, the result has the same rating, and the note
+        gives the estimated lift.
         With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
