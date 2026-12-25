@@ -424,7 +424,8 @@ gives the estimated lift coefficient (see the
 [lift error of a short table](../theory/viscous_alpha_correction.md#lift-error-of-a-short-table)).
 This check has two limits. It checks the lift only: with strips outside their
 table, the drag, the side force and the moments can be far wrong, also when
-the lift is right. It does not see a stall past the end of the table: the
+the lift is right. `drag_rating` is thus UNRELIABLE for each such result. The
+check does not see a stall past the end of the table: the
 lift can then be far too large. A time history with section polars does not
 make this check. Extend the table
 until it contains the angles of all strips. The lift goes to zero at a tip,

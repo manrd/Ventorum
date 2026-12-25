@@ -89,7 +89,12 @@ the lower skin can be closer to the ground than the trailing edge.
   estimates. This rule leaves the overall rating for lift and moments
   unchanged. Other ground limits still apply.
 
-At the drag limit the heuristic CDi and L/D bands use a score of zero.
+In a viscous solve with section polars, `drag_rating` is also `UNRELIABLE`
+when a strip holds an end value of its polar table. The lift can be right
+while the induced drag has a large error. Extend the table until it
+contains the angles of all strips.
+
+At these drag limits the heuristic CDi and L/D bands use a score of zero.
 The CL band keeps the overall score.
 
 The height derivative of `Cm`, the height centre `x_h` and the Irodov margin

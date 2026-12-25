@@ -2218,7 +2218,8 @@ class TrustScore:
 
     The property ``drag_rating`` gives the rating of CDi, total drag, L/D
     and other quantities that depend on drag. It follows the overall rating
-    unless ground clearance limits it.
+    unless ground clearance limits it or strips of a viscous coupling hold an
+    end value of their polar table.
     """
 
     score: float = 1.0

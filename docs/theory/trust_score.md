@@ -359,6 +359,11 @@ At $\min(g_{\mathrm{TE}},g_{\mathrm{min}}) \le 0.10$ it sets
 derived from drag. Only the heuristic bands of CDi and L/D use a score
 of zero in this case. The overall score, rating, penalties and CL band
 keep their usual rules, including the ground proximity penalty.
+The viscous coupling by angle-of-attack correction has a second drag rule. When
+a strip holds an end value of its polar table, `drag_rating` is also
+`UNRELIABLE`, with the same bands. The held lift can change the induced drag
+much more than the lift (see the
+[lift error of a short table](viscous_alpha_correction.md#lift-error-of-a-short-table)).
 Otherwise `drag_rating` follows the overall rating and all three bands
 use the overall score.
 

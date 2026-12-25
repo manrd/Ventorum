@@ -530,7 +530,8 @@ The second table is for the vortex lattice and the lifting line:
 The rule has these limits:
 
 - It checks the lift only. The error of the induced drag is larger than the error of
-  the lift. The moments and the side force can be far wrong with the right lift, for
+  the lift, so the drag rating of each result with strips outside their table is
+  UNRELIABLE. The moments and the side force can be far wrong with the right lift, for
   example on a wing with a roll rate, or when only a tail or a fin has a short table.
   Do not use the drag, the side force and the moments of a result with strips
   outside their table, also when its lift error is below the limit.
