@@ -251,13 +251,14 @@ a minor version can change a public interface.
 
 ### Added
 
-- The agent tool `ventorum_panel_analysis` takes the body mesh counts
-  `panel_body_n_rings` and `panel_body_n_circ` in `settings`. Before, the
-  solver refused a slender body or a body with many stations above its cap of
-  2000 panels for one body, and the message named two settings that the tool
-  did not take. When a call gives no body counts, the tool now solves such a
-  body with smaller counts that fit, and a note gives them. The solver itself
-  still refuses the body.
+- The agent tools `ventorum_panel_analysis` (in `settings`) and
+  `ventorum_error_bars` (in `panel_settings`) take the body mesh counts
+  `panel_body_n_rings` and `panel_body_n_circ`. Before, the solver refused a
+  slender body or a body with many stations above its cap of 2000 panels for
+  one body, and the message named two settings that the tools did not take.
+  When a call gives no body counts, the tools now solve such a body with
+  smaller counts that fit, and a note gives them. The solver itself still
+  refuses the body.
 - `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
   `PolarTable.at` and the live 2D solver source set it, and copies, blends,
   control deflections and the JSON files keep it. None is free air. A section

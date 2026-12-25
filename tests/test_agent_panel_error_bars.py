@@ -186,7 +186,7 @@ def test_error_bars_schema_has_the_panel_arguments():
     panel = props["panel_settings"]
     assert panel["additionalProperties"] is False
     assert set(panel["properties"]) == {"n_chord", "n_panels", "panel_kutta", "panel_backend",
-                                        "panel_ground_solver", "panel_cache"}
+                                        "panel_ground_solver", "panel_cache", "panel_body_n_rings", "panel_body_n_circ"}
     assert mcp["ventorum_error_bars"]["inputSchema"]["additionalProperties"] is False
 
 

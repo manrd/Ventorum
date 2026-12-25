@@ -1170,17 +1170,74 @@ def test_agent_panel_tool_refuses_wrong_body_counts(key, value):
     assert key in out["error"]["message"]
 
 
-def test_the_body_counts_are_in_the_schema_of_the_panel_tool_only():
-    """The panel tool shows the limits of the two counts. The error bars use the default body mesh."""
+def test_the_body_counts_are_in_the_schemas_of_the_two_steady_panel_tools():
+    """The panel tool and the error bars show the limits of the two counts."""
     from ventorum.agent import get_tool_schemas
     from ventorum.panel3d.body_mesh import BODY_MIN_N_CIRC, BODY_MIN_N_RINGS
 
     schemas = {s["function"]["name"]: s["function"] for s in get_tool_schemas()}
-    panel = schemas["ventorum_panel_analysis"]["parameters"]["properties"]["settings"]["properties"]
-    assert panel["panel_body_n_rings"]["minimum"] == BODY_MIN_N_RINGS
-    assert panel["panel_body_n_circ"]["minimum"] == BODY_MIN_N_CIRC
-    bars = schemas["ventorum_error_bars"]["parameters"]["properties"]["panel_settings"]["properties"]
-    assert not [key for key in bars if key.startswith("panel_body")]
+    for tool, argument in (("ventorum_panel_analysis", "settings"), ("ventorum_error_bars", "panel_settings")):
+        panel = schemas[tool]["parameters"]["properties"][argument]["properties"]
+        assert panel["panel_body_n_rings"]["minimum"] == BODY_MIN_N_RINGS
+        assert panel["panel_body_n_circ"]["minimum"] == BODY_MIN_N_CIRC
+
+
+def _agent_bars(bodies: list[dict], panel_settings: dict | None = None, **changes) -> dict:
+    """Return the output of the agent error bars for a clear wing with *bodies* at 4 deg on a small wing mesh."""
+    from ventorum.agent.tools import error_bars
+
+    out = error_bars(aircraft={"surfaces": [_CLEAR_WING_SPEC], "bodies": bodies}, method="panel3d",
+                     panel_settings={"n_chord": 4, "n_panels": 4, **(panel_settings or {})},
+                     flight_condition={"alpha_deg": 4.0, "V_inf_m_s": _V_INF, **changes})
+    json.loads(json.dumps(out, allow_nan=False))
+    return out
+
+
+def test_agent_error_bars_take_the_body_mesh_counts():
+    """The error bars of the panel method use the two body counts of the caller in each solve.
+
+    The bar values are those of the panel tool at the same counts.
+    Regression: the tool refused the two settings.
+    """
+    counts = {"panel_body_n_rings": 12, "panel_body_n_circ": 16}
+    body = dict(_CLEAR_BODY_SPEC, position_m=[0.0, 0.0, -1.0])
+    out = _agent_bars([body], counts)
+    assert out["status"] == "success", out
+    used = out["settings_used"]
+    assert {key: used[key] for key in counts} == counts and "mesh_note" not in used
+    panel = _agent_panel([body], counts, surfaces=[_CLEAR_WING_SPEC])
+    assert panel["status"] == "success", panel
+    for name in ("CL", "Cm"):
+        assert out["error_bars"]["bars"][name]["value"] == pytest.approx(panel["metrics"][name], abs=1e-5)
+    # The wing has 4 x 4, 4 x 6, 4 x 9, 6 x 4 and 9 x 4 panels. The body panels are the same in each mesh.
+    default = _agent_bars([body])["settings_used"]
+    assert (default["panel_body_n_rings"], default["panel_body_n_circ"]) == (32, 32)
+    steps = np.array(default["solved_panels"]) - np.array(used["solved_panels"])
+    assert np.all(steps == steps[0]) and steps[0] > 0
+    assert used["solved_panels"][0] == panel["settings_used"]["solved_panels"]
+    # A count below the limit is refused with the name of the setting.
+    refused = _agent_bars([body], {"panel_body_n_circ": 12})
+    assert refused["status"] == "error" and "panel_settings.panel_body_n_circ" in refused["error"]["message"]
+
+
+def test_agent_error_bars_fit_the_mesh_of_a_slender_body():
+    """A body whose default mesh is above the cap gets the smaller counts and the note of the panel tool.
+
+    Regression: the tool refused the body, and the message named two
+    settings that the tool did not take.
+    """
+    wing_and_body = _agent_panel([dict(_SLENDER_BODY_SPEC, position_m=[0.0, 0.0, -1.0])], surfaces=[_CLEAR_WING_SPEC])
+    body = dict(_SLENDER_BODY_SPEC, position_m=[0.0, 0.0, -1.0])
+    out = _agent_bars([body])
+    assert out["status"] == "success", out
+    used, expected = out["settings_used"], wing_and_body["settings_used"]
+    for key in ("panel_body_n_rings", "panel_body_n_circ", "mesh_note"):
+        assert used[key] == expected[key]
+    assert _mesh_notes(out) == _mesh_notes(wing_and_body) == [used["mesh_note"]]
+    # Counts of the caller are never changed. The refusal names settings that the tool takes.
+    refused = _agent_bars([body], {"panel_body_n_rings": 32, "panel_body_n_circ": 32})
+    assert refused["status"] == "error"
+    assert "panel_body_n_rings" in refused["error"]["message"] and "2000" in refused["error"]["message"]
 
 
 # --------------------------------------------------------------------------
