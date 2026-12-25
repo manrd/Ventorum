@@ -456,27 +456,32 @@ one gives a note) and the backward error of its production state in the
 lattice system of the reference copy. The check also uses the response of the
 production solve to one equal correction of all strips. So it also shows a wrong
 matrix where the circulation is zero (a wing at zero lift, or a fin at zero
-sideslip). Above 1e-6 (float64 production solve)
-or 2e-5 (float32 GPU production solve) that backward error raises
+sideslip). Above 1e-9 (float64 production solve)
+or 1e-5 (float32 GPU production solve) that backward error raises
 `GradientScopeError`, and the notes give its value. The check tests the lattice
 system only: it does not show a wrong polar slope or another error in the
 section part of the adjoint, because each correction gives a solution of the
 lattice system. It also does not show a coupling with a large tolerance `tol`.
 `check_gradients` tests the whole gradient. A float32 state above the
 float32 round-off floor (1.9e-6) gets a note: repeat in float64
-(`ventorum.gpu.set_precision("float64")` or the CPU) for the strict check.
+(`ventorum.gpu.set_precision("float64")` or the CPU), where the production state
+has no float32 round-off.
 The V1 path does not run the circulation checks below.
 
 The reference copy also gives the output values. `forward_mismatch` reports the largest
 relative difference to the production result. Above 1e-10 (when the gradients and the
 production solve are both float64; else above 1e-4) the call raises `RuntimeError`: the gradient would not be the gradient of the reported
 result. The call also checks that the production circulation solves the equations of
-the reference copy (the componentwise backward error, limit 1e-6 in float64 and 3e-2 in
+the reference copy (the componentwise backward error, limit 1e-9 in float64 and 3e-2 in
 float32; see the theory manual). In float32 this check is coarse, so the call also
 checks the production circulation against a float64 assembly of the same system (only
-for the check; limit 1.9e-6 for a float32 production solve, 1e-6 for a float64 one). The
-notes of the result give both backward errors. A wrong term of a boundary condition then raises
-`RuntimeError` also when the outputs do not show it. `check_gradients` checks the gradients against Richardson-extrapolated central
+for the check; limit 1e-5 for a float32 production solve, 1e-9 for a float64 one). For
+the nonlinear lifting line the limits are at least 100 times the solver tolerance. The notes of the result give both backward errors. A float32 state above the
+round-off floor (1.9e-6) gets a note, as for the V1 gradients. A wrong term of a boundary
+condition then raises `RuntimeError` also when the outputs do not show it. This check does
+not show an error in the influence of a surface without load (a wing at zero lift). Very
+near the ground, a float32 gradient of the drag is less accurate than the other gradients:
+use float64 there. `check_gradients` checks the gradients against Richardson-extrapolated central
 differences of the production solve. The default tolerance follows the precision of the
 gradients: `rtol=1e-3` for float32 gradients (float32 is the default precision; 1e-3 is the
 float32 floor) and `rtol=1e-6` for float64 gradients. The result gives the tolerance in

@@ -8,7 +8,10 @@ It uses correct reference copies and defective copies. A defective copy has a
 defect that the script makes on purpose: the control-point shift
 ``a0 / (2 pi)`` on a lattice with fixed control points, or the section slope
 rows of the inviscid fixed-point solve. The script switches the refusal of the
-check off, so that it can also measure the defective copies.
+check off, so that it can also measure the defective copies. It always uses the
+scale of the check in ground effect: the magnitude of the wing part plus that of
+the image part of each matrix entry. ``validation/gradient_check_scale.py``
+measures random wings and defects of other types and sizes.
 
 The case groups are:
 
@@ -36,8 +39,7 @@ difference in this column.
 
 With all groups and configurations the script also checks the two limits of the
 code. It stops with an error when a limit does not separate the correct states
-from the defects. The ``coarse`` group is not a part of this test: the text of
-the manual gives the number of its states above the float32 limit.
+from the defects.
 
 The script prints its numbers and ``--write`` puts them into
 ``docs/_v1_backward_error.inc``. Do not type them into a document by hand. The
@@ -104,8 +106,8 @@ TWO_PI = 2.0 * np.pi
 #: Free-stream speed of all cases [m/s].
 V_INF = 40.0
 
-#: Groups with a correct reference copy that the float32 limit must accept.
-ACCEPTED = ("usual", "stall", "sweep", "close", "ground")
+#: Groups with a correct reference copy that both limits must accept.
+ACCEPTED = ("usual", "stall", "sweep", "close", "ground", "coarse")
 
 #: Groups with a defective reference copy that both limits must refuse.
 REFUSED = ("shift", "rows", "rows_2pi", "zero")
@@ -401,7 +403,8 @@ def recorded_errors() -> Iterator[list[tuple[float, float]]]:
     seen: list[tuple[float, float]] = []
 
     def record(*args: Any) -> tuple[float, float]:
-        seen.append(real(*args))
+        # The last argument is the level below which a call does not need the scale of the two parts.
+        seen.append(real(*args[:-1], -1.0))
         return 0.0, 0.0
 
     viscous._coupling_backward_errors = record
@@ -603,29 +606,17 @@ def limit_text(records: Sequence[Record]) -> str:
         When a limit does not separate the measured correct states from the
         measured defects. The text would not be true.
     """
-    single = [r for r in accepted(records) if r.config == "gpu-float32"]
-    double = [r for r in accepted(records) if r.config != "gpu-float32"]
-    limit = viscous._residual_limit("float32")
-    largest, smallest = _separated([r for r in single if r.group in ACCEPTED],
-                                   [r for r in single if r.group in REFUSED], limit)
-    coarse = [r for r in single if r.group == "coarse"]
-    above = sum(r.omega > limit for r in coarse)
-    text = (
-        f"* float32: the largest value of a correct state is {_number(largest.omega)} ({largest.label}), without the "
-        f"meshes of 2 or 4 chordwise rows at h/c 0.02. The smallest value of a defect is {_number(smallest.omega)} "
-        f"({smallest.label}). The limit of {_limit(limit)} is between them. With only 2 or 4 chordwise rows at h/c 0.02, "
-        f"the largest value of a correct state is {_number(max(r.omega for r in coarse))}, and {above} of "
-        f"{len(coarse)} states are above the limit.")
-    if above:
-        text += (" The call refuses these states. Use more chordwise rows at such a height, or repeat the call in "
-                 "float64.")
-    limit = viscous._residual_limit("float64")
-    largest, smallest = _separated([r for r in double if r.group not in REFUSED],
-                                   [r for r in double if r.group in REFUSED], limit)
-    return text + (
-        f"\n* float64: the largest value of a correct state is {_number(largest.omega)} ({largest.label}), and the "
-        f"smallest value of a defect is {_number(smallest.omega)} ({smallest.label}). The limit of {_limit(limit)} is "
-        "between them.")
+    lines = []
+    for precision in ("float32", "float64"):
+        rows = [r for r in accepted(records) if CONFIGS[r.config][1] == precision]
+        limit = viscous._residual_limit(precision)
+        largest, smallest = _separated([r for r in rows if r.group in ACCEPTED],
+                                       [r for r in rows if r.group in REFUSED], limit)
+        lines.append(
+            f"* {precision}: the largest value of a correct state is {_number(largest.omega)} ({largest.label}), and the "
+            f"smallest value of a defect is {_number(smallest.omega)} ({smallest.label}). The limit of {_limit(limit)} is "
+            "between them.")
+    return "\n".join(lines)
 
 
 def include_text(records: Sequence[Record], day: str) -> str:
