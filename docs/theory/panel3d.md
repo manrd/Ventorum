@@ -724,6 +724,7 @@ The check has these limits:
   changes the moment without a force, so the check cannot see it. For example,
   a wrong scale of all sources gives such an error.
 * At a steep corner the level is high, so the check sees gross errors only.
+  With a concave corner the check misses most wrong solutions.
 * The error of the mesh at a corner gives a force below the level. The check
   does not see this error. The graded body mesh rule (`body_resolution`) rates
   it from the corners and the axial length of the panels there, as the table
