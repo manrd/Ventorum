@@ -291,8 +291,8 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   lower, and then also at most LOW.
 * A body alone (no lifting surface) has no wing trust rules: the spanwise
   count warning, the calibrated wing error model, the chordwise lift bias,
-  the Morino Kutta note, the Trefftz lateral comparison and the sideslip
-  penalty do not apply (the body incidence rule counts beta, so an
+  the Morino Kutta note, the Trefftz lateral comparison, the section stall
+  rule and the sideslip penalty do not apply (the body incidence rule counts beta, so an
   axisymmetric body gets the same rating in sideslip as at the same angle
   of attack).
   The near-field pressure drag and far-field induced drag comparison stays

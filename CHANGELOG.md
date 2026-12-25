@@ -1238,6 +1238,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The stall rule of a wing no longer acts on a body alone in the 3D panel
+  method. The rule read 1.25 times the total lift coefficient as the load of
+  a wing section. A body close to the ground with a small reference area
+  could thus get a stall warning and a lower rating, and the rating changed
+  with the reference area.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

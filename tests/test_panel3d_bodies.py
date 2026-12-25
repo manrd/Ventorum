@@ -993,6 +993,39 @@ def test_body_alone_ground_effect_uses_largest_diameter():
     assert far.totals.trust.rating == "MODERATE"
 
 
+@pytest.mark.parametrize("area_ratio", [1.0, 0.25])
+def test_body_alone_near_the_ground_has_no_wing_stall_rule(area_ratio):
+    """The stall rule of a wing does not act on a body alone, so the reference area does not change its rating.
+
+    A spheroid of length 4 m and diameter 1 m, 0.02 m above the ground, has a
+    suction force. On a quarter of its section area the lift coefficient is
+    below -1. The stall rule read 1.25 times that value as a section load,
+    and the rating fell from LOW to UNRELIABLE.
+    """
+    area = math.pi / 4.0
+    body = _body(x=[-2.0, 0.0, 2.0])
+    ac = _aircraft([], [body], S_ref=area_ratio * area, b_ref=1.0, c_ref=4.0, ref_point=np.zeros(3))
+    result = vt.analyze(ac, condition=_condition(alpha=0.0, h=0.52), settings=_settings())
+    trust = result.totals.trust
+    assert result.totals.CL * area_ratio == pytest.approx(-0.292, abs=0.01)
+    assert trust.factors["stall_proximity"] == 0.0
+    assert not any("stall" in msg for msg in (*trust.warnings, *trust.recommendations))
+    assert trust.rating == "LOW"
+
+
+def test_the_stall_rule_reads_the_total_lift_of_a_wing_but_not_of_a_body_alone():
+    """A result without strip loads: 1.25 times the total lift is a section load for a wing only."""
+    from ventorum.core.trust import evaluate_aerodynamic_trust
+
+    case = dict(AR=8.0, CL=2.0, CDi=0.0, n_panels=40, n_chord=64, solver_type="panel3d")
+    wing = evaluate_aerodynamic_trust(**case)
+    assert wing.factors["stall_proximity"] == pytest.approx(0.85)
+    assert any("stall" in msg for msg in wing.warnings)
+    body = evaluate_aerodynamic_trust(**case, mesh_stats={"body_only": True})
+    assert body.factors["stall_proximity"] == 0.0
+    assert not any("stall" in msg for msg in body.warnings)
+
+
 def _incidence_warnings(trust) -> list[str]:
     """Return the body incidence warnings of a trust score."""
     return [msg for msg in trust.warnings if msg.startswith("Body at incidence")]

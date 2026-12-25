@@ -5361,7 +5361,8 @@ def _evaluate_aerodynamic_trust_case(
             if len(sw.alpha_eff) > 0:
                 # degrees(max |a|) equals max |degrees(a)|: the scaling is monotonic.
                 max_alpha_eff_deg = max(max_alpha_eff_deg, float(np.degrees(np.abs(sw.alpha_eff).max())))
-    if max_local_cl == 0.0 and abs(CL) > 0:
+    # The total lift of a body alone is not the load of a wing section.
+    if max_local_cl == 0.0 and abs(CL) > 0 and not body_only:
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
     stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
