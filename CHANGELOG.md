@@ -1288,10 +1288,10 @@ a minor version can change a public interface.
   chordwise row of panels, with or without camber: the normal of the strip holds
   the flap there, as it holds a zero-lift angle. A long flat wing with a flap of
   10 deg was then 1.9 % (h/c 1.2) to 5.9 % (h/c 0.3) below its ground polar (now
-  within 0.13 %). Free air, free-air polars, all other sections without camber
-  and the lifting line keep every digit.
-- The same coupling counts the loss of flap lift near the ground once, also in
-  unsteady runs. `CL` of a wing of aspect ratio 8 without camber at 4 deg was
+  within 0.13 %). Free air, free-air polars, sections without camber and without a
+  flap, and the lifting line keep every digit.
+- The same coupling counts the loss of flap lift near the ground once, also with
+  more chordwise rows and in unsteady runs. `CL` of a wing of aspect ratio 8 without camber at 4 deg was
   2.2 % too small with a flap of 5 deg at h/c 0.3, and 4.3 % with 10 deg. It now
   agrees with the lattice without polars within 0.4 % (5 and 10 deg, h/c 0.3 to
   1.2). The ground factor of the flap shift now belongs to the deflection. When
