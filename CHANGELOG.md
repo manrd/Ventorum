@@ -928,10 +928,11 @@ a minor version can change a public interface.
   have this rule.
 - The drag rating (`trust.drag_rating`) of a V1 result with a strip that holds an
   end value of its polar table is UNRELIABLE, and the bands of `CDi` and L/D use a
-  score of zero. The held lift can change the induced drag much more than the lift:
-  with a right lift, the error of `CDi` was up to 120 %. Before, the drag rating was
-  that of the lift. The rule also acts on a small error of the drag, because the
-  result does not contain this error. A table that contains the angles of all strips
+  score of zero. The held lift can change the induced drag much more than the lift: a
+  wing with 3.6 % too much lift has 27 % too much induced drag
+  (`validation/v1_panel_short_table.py`). Before, the drag rating was that of the
+  lift. The rule also acts when the error of the drag is small, because the result
+  does not show the size of this error. A table that contains the angles of all strips
   gives the drag its usual rating. The overall rating and the loads do not change.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
@@ -1473,11 +1474,11 @@ a minor version can change a public interface.
   a polar table that starts above the zero-lift angle and loses more lift past the
   stall than the first point has. The lowest lift of such a table is past the positive
   stall, but the flag read it as a negative stall. The false flag started a branch
-  search, and its extra solutions lowered the rating: a vortex lattice at 9 deg with a
-  table from 6 deg went from MODERATE to UNRELIABLE. The flag, the branch search and
-  the count of stalled strips of a time history now use a common rule. The main
-  solution does not change. The lift error of such a table has its own rule (see the
-  factor `short_polar_table` above).
+  search, and its extra solutions lowered the rating: a vortex lattice of aspect ratio
+  5 at 10 deg with a table from 4 deg went from MODERATE to UNRELIABLE. The flag, the
+  branch search and the count of stalled strips of a time history now use a common
+  rule. The main solution does not change. The lift error of such a table has its own
+  rule (see the factor `short_polar_table` above).
 - The bands `uncertainty_CDi` and `uncertainty_LD` of a time history with the
   drag rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also
   use the score of zero after a later penalty. This applies to the 3D panel method
