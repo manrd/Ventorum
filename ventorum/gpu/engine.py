@@ -1572,9 +1572,9 @@ def _project(Vt: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
 PROJECTION_KERNEL_ENTRIES = 2 ** 18
 
 # The orders of the three products of an entry that cuBLAS uses, as the
-# arguments *second* and *fused* of the kernel nl_project. The first two are
-# those of the projections on the GPUs seen so far, the others those of other
-# thin products.
+# arguments *second* and *fused* of the kernel nl_project. On the GPU of the
+# tests, the projections use one of the first two and other thin products use
+# the others. Another GPU can use an order that is not in the list.
 _PROJECTION_ORDERS = ((1, 1), (2, 1), (1, 3), (2, 3), (1, 0), (2, 0))
 _projection_orders: dict[tuple, tuple[int, int] | None] = {}
 
