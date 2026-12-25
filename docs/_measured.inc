@@ -342,6 +342,13 @@ The next table is for one polar at other heights. It gives the difference of the
 | 0.6 | -1.83 | -1.79 | -1.77 | -1.74 |
 | 1 | -0.35 | -0.34 | -0.33 | -0.33 |
 | 2 | -0.03 | -0.03 | -0.03 | -0.02 |
+
+A section with thickness changes more with the height than this ideal section. The next table is for the NACA 2412 section, with polars of the 2D panel method, on the same wing. It gives the difference of the CL of the linear solver from the CL with the polar of the height of the wing, in per cent.
+
+| Height of the polar | wing at h/c = 1.1 | wing at h/c = 1.5 | wing at h/c = 2 | wing at h/c = 3 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | -0.43 | -1.26 | -1.61 | -1.80 |
+| 2 | +1.19 | +0.35 | +0.00 | -0.20 |
 <!-- lifting-line-ground-polar:end -->
 
 <!-- lifting-line-irodov:start -->

@@ -368,9 +368,10 @@ per strip does not have it. The linear solver gives a note when the height $h_p$
 and the height $h$ [chord] of its strip have $|1/h_p^2 - 1/h^2|$ above a limit: 0.15 with the
 section point at the three-quarter chord and 0.06 at the quarter chord (code settings). The
 2D ground effect is about proportional to $1/h^2$, so this difference is about proportional
-to the error of the lift. One vortex is not accurate
-for a section below one chord. Give the lifting lines a polar that was made at one chord or
-higher.
+to the error of the lift. The limits are for thin sections. A section with thickness can
+change more below them: the last table of this part gives values for one thick section. One
+vortex is not accurate for a section below one chord. Give the lifting lines a polar that was
+made at one chord or higher.
 
 The check uses ideal polars of thin sections. The polar of a flat plate has no viscous
 effect and no thickness effect, so the lift increment must be that of the free-air polar.

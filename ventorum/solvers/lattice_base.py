@@ -198,7 +198,8 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
 #: The limits are code settings, one for each section point. At the limit, the lift of the thin sections of
 #: validation/nonlinear_line_speed.py changes by at most about 0.35 % of CL, and at twice the limit the lift of the
 #: section with a mean line changes by more than 0.3 % (tests/test_linear_ground_polar.py checks both). At the
-#: quarter chord the upwash stays that of h_p, so the limit is smaller.
+#: quarter chord the upwash stays that of h_p, so the limit is smaller. The limits are for thin sections: a section
+#: with thickness can change more below them (the manual gives values for the NACA 2412 section).
 _POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER = 0.15, 0.06
 
 

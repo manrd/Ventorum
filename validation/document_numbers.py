@@ -930,6 +930,7 @@ def _lifting_line_ground_polar() -> str:
         long_wings = {solver: [measurement.ground_polar_long_wing(name, solver=solver) for name in ("ground", "twice")]
                       for solver in measurement.SOLVERS}
         one_polar = measurement.one_polar_errors()
+        thick = measurement.thick_polar_errors()
     finally:
         vt.gpu.set_device(previous)
 
@@ -956,7 +957,11 @@ def _lifting_line_ground_polar() -> str:
         f"the free-air polar, the difference is {span(line, 'free', 'lattice')}.\n\n"
         "The next table is for one polar at other heights. It gives the difference of the CL of the linear solver from "
         "the CL with the free-air polar, in per cent, for the same wing. The section has a zero-lift angle of -4 deg.\n\n"
-        f"{measurement.one_polar_table(one_polar)}"
+        f"{measurement.one_polar_table(one_polar)}\n\n"
+        "A section with thickness changes more with the height than this ideal section. The next table is for the "
+        f"NACA {measurement.THICK_SECTION} section, with polars of the 2D panel method, on the same wing. It gives the "
+        "difference of the CL of the linear solver from the CL with the polar of the height of the wing, in per "
+        f"cent.\n\n{measurement.one_polar_table(thick)}"
     )
 
 

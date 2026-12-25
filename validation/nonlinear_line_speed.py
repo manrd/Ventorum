@@ -85,7 +85,9 @@ ground_polar
     the section, in per cent of the free-air CL. For the mean line of the NACA
     4402, it is compared with that of the vortex lattice on this mean line. The
     lift at mid-span of a very long wing is compared with the lift of the
-    section at that height. The last rows use one polar at other heights.
+    section at that height. The last rows use one polar at other heights. The
+    last of them is for a section with thickness, with polars of the 2D panel
+    method: its reference is the polar of the height of the wing.
 sweep_effect
     Rolling moment due to yaw per unit lift, ``d(Cl_psi)/d(CL)``, of
     untapered wings of aspect ratio 5.16. The value with 45 deg of sweep
@@ -154,6 +156,9 @@ PLATE, CAMBER, MEAN_LINE = "flat plate", "zero-lift angle -4 deg", "NACA 4402 me
 GROUND_POLAR_CAMBER_GAPS = (ground_script.GAP_RATIOS[0], 1.5, ground_script.GAP_RATIOS[-1])
 #: One polar at other heights: height of the polar and heights of the quarter chord of the wing [chord].
 ONE_POLAR_HEIGHTS, ONE_POLAR_WINGS = (0.4, 0.6, 1.0, 2.0), (1.1, 1.5, 2.0, 3.0)
+#: Section with thickness, with polars of the 2D panel method, for one polar at other heights, and the heights of
+#: that polar [chord].
+THICK_SECTION, THICK_POLAR_HEIGHTS = "2412", (1.0, 2.0)
 #: Interval of the effect of 45 deg of sweep on the roll due to yaw [1/deg].
 SWEEP_EFFECT, SWEEP_EFFECT_WIDTH = 0.0043, 0.0002
 #: Largest difference of CL between the two solvers at a small angle [%], and this angle of attack [deg].
@@ -791,6 +796,41 @@ def one_polar_errors(solver: str = "linear", section: str = CAMBER,
             for height in heights}
 
 
+@functools.lru_cache(maxsize=16)
+def panel_polar(height: float) -> vt.TabulatedAirfoil:
+    """Return the polar of :data:`THICK_SECTION` from the 2D panel method at *height* [chord]."""
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.solver import solve_inviscid
+
+    alpha_deg = np.arange(-9.75, 14.5, 1.0)  # The angles of the ideal polars with camber.
+    result = solve_inviscid(airfoil(THICK_SECTION), alpha_deg, height=height)
+    return vt.TabulatedAirfoil(name=f"NACA {THICK_SECTION}, h/c {height:g}", alpha=np.radians(alpha_deg),
+                               Cl_data=np.asarray(result.Cl), Cd_data=np.zeros_like(alpha_deg),
+                               Cm_data=np.asarray(result.Cm),
+                               Cl_circulation_data=np.asarray(result.Cl_circulation), h_over_c=height)
+
+
+def thick_polar_errors(solver: str = "linear",
+                       heights: tuple[float, ...] = THICK_POLAR_HEIGHTS) -> dict[float, list[float]]:
+    """Return the CL error [%] of a wing with one polar of a section with thickness, for each height of the polar.
+
+    The section is :data:`THICK_SECTION` with polars of the 2D panel method, the
+    heights of the polar are *heights* [chord] and those of the wing are
+    :data:`ONE_POLAR_WINGS`. The reference is the wing with the polar of the
+    height of the wing. The wing is that of :data:`GROUND_POLAR_TABLE`.
+    """
+    ar, alpha_deg = GROUND_POLAR_TABLE
+
+    def lift(polar_height: float, height: float) -> float:
+        aircraft = ground_script.make_aircraft(ar, 1.0, panel_polar(polar_height))
+        return _solve(aircraft, alpha_deg, h=height, solver=solver, n_panels=plate_script.MESH[0]).totals.CL
+
+    reference = {height: lift(height, height) for height in ONE_POLAR_WINGS}
+    return {polar_height: [100.0 * (lift(polar_height, height) / reference[height] - 1.0)
+                           for height in ONE_POLAR_WINGS]
+            for polar_height in heights}
+
+
 def one_polar_table(errors: dict[float, list[float]]) -> str:
     """Return the result of :func:`one_polar_errors` as a Markdown table."""
     lines = ["| Height of the polar | " + " | ".join(f"wing at h/c = {h:g}" for h in ONE_POLAR_WINGS) + " |",
@@ -822,6 +862,8 @@ def ground_polar() -> list[Row]:
             GROUND_POLAR_LONG_LIMIT)
         add(f"CL with one polar of one chord or higher at other heights, {CAMBER}, {solver} [%]",
             [value for height, row in one_polar_errors(solver).items() if height >= 1.0 for value in row], camber)
+    add(f"CL with one polar at other heights, NACA {THICK_SECTION} of the 2D panel method, linear [%]",
+        [value for row in thick_polar_errors().values() for value in row], None)
     return out
 
 
