@@ -21,6 +21,7 @@ The checks:
   strips,
 * the sweeps, the viscous coupling, the march in time, the harmonic solver,
   the GPU and the gradients use the rule,
+* also with a chord step, a moved flap and a wing in roll,
 * a lattice without a joint stores nothing for the rule.
 """
 
@@ -55,13 +56,14 @@ WINGS = {
 
 
 def _wing(offset=(0.0, 0.0, 0.0), *, strips=(8, 8), span=2.0, taper=1.0, sweep=0.0, dihedral=0.0, fold=0.0,
-          sections=(None, None), decimals=None, controls=()):
+          sections=(None, None), decimals=None, controls=(), step=1.0):
     """Return a wing in three parts: an inner part of 2 m on each side, and an outer part.
 
     The joint has an *offset* [m] along the chord, along the span and normal
     to the surface, or its coordinates are rounded to *decimals*. The
     angles are in degrees. *fold* is the additional dihedral of the outer
-    part.
+    part. *step* multiplies the chords of the outer part: a chord step at
+    the joint.
     """
     slope, angle = math.tan(math.radians(sweep)), math.radians(dihedral)
     along, normal = np.array([0.0, math.cos(angle), math.sin(angle)]), np.array([0.0, -math.sin(angle), math.cos(angle)])
@@ -77,7 +79,7 @@ def _wing(offset=(0.0, 0.0, 0.0), *, strips=(8, 8), span=2.0, taper=1.0, sweep=0
         return vt.LiftingSurface(name, semi_span=semi_span, sections=ends, n_panels=n_panels, spacing="uniform", **kw)
 
     inner = part("inner", 2.0, 1.0, middle, sections[0], strips[0], dihedral=angle, controls=list(controls))
-    outer = part("outer", span, middle, taper, sections[1], strips[1], dihedral=angle + math.radians(fold),
+    outer = part("outer", span, step * middle, step * taper, sections[1], strips[1], dihedral=angle + math.radians(fold),
                  is_symmetric=False, position=joint)
     return vt.Aircraft(surfaces=[inner, outer, outer.mirrored()], S_ref=8.0, b_ref=8.0, c_ref=1.0)
 
@@ -420,6 +422,104 @@ def test_the_unsteady_solvers_on_the_gpu():
         gpu.set_device(before[0])
         gpu.set_precision(before[1])
     np.testing.assert_allclose(results[1], results[0], rtol=1e-9, atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# A chord step, a moved flap and a wing in roll
+# ---------------------------------------------------------------------------
+
+def _joint_strip_lift_ratios(result):
+    """Return the near-field lift of every strip at a joint over the lift of its circulation [-]."""
+    lattice, condition = result.details["lattice"], result.condition
+    gamma = np.asarray(result.details["gamma"]).reshape(lattice.n_strips, -1)
+    bound = (lattice.b - lattice.a).reshape(lattice.n_strips, -1, 3)
+    circulation = condition.rho * condition.V_inf * np.sum(np.cross([1.0, 0.0, 0.0], bound)[..., 2] * gamma, axis=1)
+    normal = [-math.sin(condition.alpha), 0.0, math.cos(condition.alpha)]
+    joint = (lattice.strip_joint >= 0).any(axis=1)
+    return (np.asarray(result.details["loads"].strip_force) @ normal)[joint] / circulation[joint]
+
+
+def test_a_chord_step_with_two_sections():
+    """At a chord step the two leg lines differ in length, so the rule acts also without an offset.
+
+    It takes the point at the same fraction of the other line. With the point at the same distance from the
+    trailing edge, the strips of the part with the shorter chord had much less lift than their circulation gives.
+    The reference is the joint without the step.
+    """
+    sections = ("6412", "0012")
+    stepped = _solve(_wing((0.0, 0.0, 1e-3), step=0.92, sections=sections))
+    plain = _solve(_wing(sections=sections))
+    np.testing.assert_allclose(_joint_strip_lift_ratios(stepped), _joint_strip_lift_ratios(plain), atol=0.02)
+    assert stepped.totals.CL / _circulation_lift(stepped) == pytest.approx(
+        plain.totals.CL / _circulation_lift(plain), abs=3e-3)
+
+
+def _flap_derivatives(aircraft):
+    """Return the device, and CL and Cm per flap angle of the harmonic solver at k = 0 and 0.3 [1/rad]."""
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        got = vt.unsteady.dynamic_derivatives(aircraft, vt.FlightCondition(V_inf=30.0, alpha=0.07), settings,
+                                              k=(0.0, 0.3), controls=("flap",))
+    return got.device, np.array([got.derivatives["CL_delta_flap"], got.derivatives["Cm_delta_flap"]])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_the_flap_derivative_of_the_harmonic_solver_at_a_joint(device):
+    """The motion of a flap moves the legs of one side of the joint only.
+
+    So the harmonic solver needs the rule for the moved flap too. Without it the lift per flap angle was many
+    times the one of the same wing as one surface.
+    """
+    if device == "gpu" and not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    jointed = _wing(controls=[vt.ControlSurface("flap", 0.5, 1.0, hinge_x_c=0.75)])
+    wing = vt.LiftingSurface(
+        "wing", semi_span=4.0, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)], n_panels=16,
+        spacing="uniform", controls=[vt.ControlSurface("flap", 0.25, 0.5, hinge_x_c=0.75)])
+    before = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device(device)
+        gpu.set_precision("float64")
+        used, expected = _flap_derivatives(vt.Aircraft(surfaces=[wing], S_ref=8.0, b_ref=8.0, c_ref=1.0))
+        got = _flap_derivatives(jointed)[1]
+    finally:
+        gpu.set_device(before[0])
+        gpu.set_precision(before[1])
+    assert used == device
+    np.testing.assert_allclose(got, expected, rtol=1e-2)
+
+
+def _rolling_march(aircraft):
+    """Return the march in time of a roll to 30 deg."""
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    roll = {"roll": lambda t: math.radians(30.0) * min(1.0, t / 0.06)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return vt.unsteady.time_response(aircraft, vt.FlightCondition(V_inf=30.0, alpha=0.07), settings, n_steps=8,
+                                         dt=0.01, initial_wake="steady", motion=roll, store="loads")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_a_swept_wing_in_roll(device):
+    """The march turns the velocity of the legs with the wing, and the rule includes the rear segments of the rings.
+
+    Without the turn the strips at the joint had several times their load. Without the rear segments the lift was
+    some percent off.
+    """
+    if device == "gpu" and not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    before = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device(device)
+        gpu.set_precision("float64")
+        exact, moved = (_rolling_march(_wing((0.0, 0.0, z), sweep=30.0)) for z in (0.0, 5e-4))
+    finally:
+        gpu.set_device(before[0])
+        gpu.set_precision(before[1])
+    assert moved.device == device
+    np.testing.assert_allclose(moved.CL, exact.CL, rtol=5e-3)
+    np.testing.assert_allclose(moved.strip_cl, exact.strip_cl, atol=3e-2 * np.max(np.abs(exact.strip_cl)))
 
 
 # ---------------------------------------------------------------------------
