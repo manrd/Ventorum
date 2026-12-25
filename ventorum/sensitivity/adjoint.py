@@ -1912,19 +1912,20 @@ _MOMENT_VECTOR = ("Cl", "Cm", "Cn")
 _FORCE_SCALE_FLOOR = 2.0 * math.pi * math.radians(1.0)
 
 
-# Limits [-] of the componentwise backward error of the production state in the
-# system of the reference copy (see _residual_check). The error of a state is
-# compared with the terms of its row before they cancel: in ground effect, a
-# matrix entry has the influence of the lattice and of its ground image (see
-# _matrix_terms). validation/gradient_check_scale.py measures the values of
-# correct states and of defective reference copies, writes them into the theory
-# manual ("Limits of the backward-error checks") and stops with an error when a
-# limit does not separate them.
+# Limits [-] of the backward error of the production state in the system of the
+# reference copy (see _residual_check). The error of a state is compared with
+# the terms of its row before they cancel: in ground effect, a matrix entry has
+# the influence of the lattice and of its ground image (see _matrix_terms).
+# validation/gradient_check_scale.py measures the values of correct states and
+# of defective reference copies, writes them into the theory manual ("Limits of
+# the backward-error checks") and stops with an error when a limit does not
+# separate them.
 #
 # A float64 production state in a float64 system (inviscid and V1 gradients).
-# Correct states are at the float64 round-off, far below this limit. The limit
-# is so low because very near the ground a small error of the image part has a
-# large effect on the gradient.
+# Correct states are far below this limit. The limit is low because very near
+# the ground a small error of the image part has a large effect on the
+# gradient. A lower limit has no margin for the correct states with the largest
+# float64 round-off (very small panels far from the origin at a Mach number).
 _RESIDUAL_TOL_FLOAT64 = 1e-9
 # A float32 production state in a float64 system (inviscid and V1 gradients).
 _RESIDUAL_LIMIT_FLOAT32 = 1e-5
@@ -1937,16 +1938,15 @@ _RESIDUAL_TOL_FLOAT32 = 3e-2
 # Unit round-off of float32 (2^-24) [-].
 _U_FLOAT32 = 2.0 ** -24
 # Round-off floor [-] of a correct float32 production state in a float64
-# system: 32 rounding steps of one float32 matrix entry (see
-# _float64_check_limit). A state between this floor and the limit gets a note.
+# system: 32 rounding steps of the terms of one row (see _float64_check_limit).
+# A state between this floor and the limit gets a note.
 _FLOAT64_CHECK_ULPS = 32
 _RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
 # Advice in the refusal of a float32 production state (inviscid and V1 gradients).
 _FLOAT64_ADVICE = (
-    "A correct float32 state very near the ground is below the limit. A correct state of a lattice with a very "
-    "high sweep and many chordwise rows can be above it. Repeat the call in float64 "
-    f"(ventorum.gpu.set_precision('float64') or the CPU): its limit of {_RESIDUAL_TOL_FLOAT64:g} shows if the "
-    "reference copy is wrong.")
+    "The float32 round-off can also be above this limit, for example on a lattice with a very high sweep and many "
+    "chordwise rows. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the CPU): the production state "
+    "then has no float32 round-off.")
 # The nonlinear lifting line stops at its section Cl tolerance: its limit is
 # also at least this factor times the tolerance of the settings.
 _RESIDUAL_TOL_NONLINEAR_FACTOR = 100.0
@@ -2054,11 +2054,12 @@ def _matrix_terms(model: TorchReference, t: dict, A: Any, g: Any) -> Any:
     almost equal magnitudes and opposite signs, so ``|A_ij|`` can be much
     smaller than the terms. The rounding error of a computed
     sum has the bound ``gamma_m sum_k |t_k|`` (Higham 2002, lemma 3.1), not
-    a bound relative to the sum. So a correct float32 matrix has errors of
-    the size ``u (|wing part| + |image part|)``. This sum is the tolerance
-    matrix of the backward error (see :func:`_backward_error`). It is never
-    smaller than ``|A|``, so the backward error with it is never larger than
-    the backward error with ``|A|``.
+    a bound relative to the sum. So a row of a correct float32 matrix has an
+    error of the size ``u (|wing part| + |image part|) |g|``. This sum of the
+    two parts is the tolerance matrix of the backward error (see
+    :func:`_backward_error`). It is never smaller than ``|A|``, so the
+    backward error with it is never larger than the backward error with
+    ``|A|``.
 
     The wing part is the matrix of the same reference copy without the
     ground plane. The image part is the difference between *A* and the wing
@@ -2221,32 +2222,41 @@ def _float64_check_limit(prep: dict) -> float:
     """Return the limit of :func:`_residual_check_float64` [-].
 
     By the theorem of Oettli and Prager (1964; Higham 2002, theorem 7.3),
-    the componentwise backward error of a state is the smallest relative
-    perturbation of the terms of A and rhs for which the state solves the
-    system exactly. So the backward error of the production state is not
-    larger than the largest relative difference between the terms of the
-    production data and those of the float64 data, plus the residual of the
-    production solve:
+    the backward error of a state is the smallest relative perturbation of
+    the terms of A and rhs for which the state solves the system exactly. So
+    the backward error of the production state is not larger than the largest
+    relative difference between the terms of the production data and those of
+    the float64 data, plus the residual of the production solve:
 
     * A float64 production solve (CPU, or GPU in float64): the data are
-      float64, and the limit is ``_RESIDUAL_TOL_FLOAT64`` (1e-9). A correct
-      state is at the float64 round-off, far below the limit.
+      float64, and the limit is ``_RESIDUAL_TOL_FLOAT64`` (1e-9). The
+      residual of the solve is at the round-off of the largest row scale, so
+      the scale of a row has a floor (see :func:`_backward_error`). A
+      correct state is far below the limit.
     * A float32 production solve (GPU pipelines in float32): the solve
       refines the solution with float64 residuals until it solves the
       float32 matrix far below its round-off (see :mod:`ventorum.gpu.engine`),
       and the right-hand side is float64. The backward error is then the
-      relative error of one float32 matrix entry. One entry is the sum of the
-      induced velocities of the filaments of one horseshoe or strip (with
-      their mirror and ground images), each from the float64 point
-      differences rounded once to float32 and about 15 float32 operations
-      (cross product, squared norms, dot products, a division, a square
-      root). With the standard model of floating-point arithmetic the
+      float32 error of the matrix in one row, summed over the row with the
+      circulation as weight, relative to the scale of the row. A row is
+      the sum of the induced velocities of the filaments of all horseshoes
+      or strips (with their mirror and ground images), each from the float64
+      point differences rounded once to float32 and about 15 float32
+      operations (cross product, squared norms, dot products, a division, a
+      square root). With the standard model of floating-point arithmetic the
       relative error of k operations is at most about ``k u`` (Higham 2002,
       lemma 3.1), ``u = 2^-24``. With 16 roundings for one filament and 16
-      for the sum of the filaments and images, this gives the round-off
-      floor ``_RESIDUAL_FLOOR_FLOAT32`` = 32 u = 1.9e-6.
+      for the sums, this gives the round-off floor
+      ``_RESIDUAL_FLOOR_FLOAT32`` = 32 u = 1.9e-6.
 
-      One error is not in this floor. The vector from the end of a
+      This is a level for a row, not for one entry. The entry of a far
+      horseshoe is the small difference between the velocities of its two
+      legs, so its relative error can be much larger. In a row with load,
+      the entries of the near vortices set the scale, and the far
+      entries are small. In a row almost without load, the floor of the row
+      scale covers this error.
+
+      One error is not in this level. The vector from the end of a
       chordwise leg to a control point is the float32 difference of the
       vector from the start of the leg and the length of the leg. On a swept
       wing, the last control point of a strip can have the same x as the end
@@ -2410,10 +2420,10 @@ def _above_floor_note(omega: float, system: str) -> str:
         Name of the production system that the reference copy must equal.
     """
     return (f"The backward error {omega:.2e} of the float32 production state is above the float32 round-off "
-            f"floor {_RESIDUAL_FLOOR_FLOAT32:.2g}. The float32 round-off of a lattice with a very high sweep can "
-            f"reach this level, and so does a reference copy that differs from {system} by this relative amount. "
-            f"For the strict check (limit {_RESIDUAL_TOL_FLOAT64:g}), repeat in float64 "
-            "(ventorum.gpu.set_precision('float64') or the CPU).")
+            f"floor {_RESIDUAL_FLOOR_FLOAT32:.2g}. The float32 round-off of a lattice with a very high sweep, or of a "
+            "surface almost without load beside a loaded one, can reach this level, and so does a reference copy "
+            f"that differs from {system} by this relative amount. Repeat in float64 "
+            "(ventorum.gpu.set_precision('float64') or the CPU): the production state then has no float32 round-off.")
 
 
 def _bc_check_notes(prep: dict) -> list[str]:

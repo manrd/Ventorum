@@ -147,9 +147,9 @@ def _residual_limit(precision_primal: str) -> float:
       (``_RESIDUAL_LIMIT_FLOAT32``). This solve refines its solution with
       float64 residuals against its matrix of float32 entries
       (:mod:`ventorum.gpu.viscous_lattice`), so a correct state is at the
-      relative error of one float32 entry. Above the round-off floor of this
-      error (``_RESIDUAL_FLOOR_FLOAT32``, 32 u = 1.9e-6 with u = 2^-24) the
-      result has a note.
+      float32 error of the rows of this matrix. Above the round-off floor of
+      this error (``_RESIDUAL_FLOOR_FLOAT32``, 32 u = 1.9e-6 with u = 2^-24)
+      the result has a note.
 
     The float32 limit is between the largest backward error of a correct
     state and the smallest one of the section slope rows at a0 = 2 pi (a
@@ -158,8 +158,8 @@ def _residual_limit(precision_primal: str) -> float:
     ("Backward-error check of the V1 state") and stops with an error when a
     limit does not separate them. ``validation/gradient_check_scale.py``
     measures random wings and defects of different sizes. The error message
-    of a float32 state recommends to repeat the call in float64: its limit
-    is much smaller, so it shows if the reference copy is wrong.
+    of a float32 state recommends to repeat the call in float64, where the
+    production state has no float32 round-off.
 
     References
     ----------

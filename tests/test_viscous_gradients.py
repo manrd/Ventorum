@@ -1964,7 +1964,7 @@ def test_gpu_float32_state_very_near_the_ground_gets_no_note_and_no_refusal() ->
 
 @pytest.mark.gpu
 def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The refusal of a float32 state says that the float64 call decides.
+    """The refusal of a float32 state recommends float64 and does not say that the reference copy is wrong.
 
     The test lowers the limit to get the message for a correct state.
     """
@@ -1976,7 +1976,8 @@ def test_gpu_float32_refusal_recommends_float64(monkeypatch: pytest.MonkeyPatch)
     kwargs = {"outputs": ("CL",), "wrt": ("alpha",), "coupling": "v1", "polars": polar}
     with pytest.raises(GradientScopeError, match="Repeat the call in float64") as info:
         gpu_gradient("float32", wing, condition, settings, **kwargs)
-    assert "near the ground" in str(info.value)
+    assert "very high sweep" in str(info.value)
+    assert "reference copy is wrong" not in str(info.value)
     assert np.isfinite(gpu_gradient("float64", wing, condition, settings, **kwargs).jacobian["CL"]["alpha"])
 
 
