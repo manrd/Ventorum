@@ -501,7 +501,10 @@ class _StripCoupling:
             if dd is not None:
                 field = lattice.geom_cache["flap_field"]
                 moved = dict(field, strip_angle=field["strip_angle"] + dd[:, 2])
-                lattice = replace(lattice, normal_bc=march.normal_bc_b, geom_cache=dict(lattice.geom_cache, flap_field=moved))
+                # A lattice that is built without a deflection has no separate normals of the clean section.
+                clean = lattice.normal_bc if lattice.normal_bc_clean is None else lattice.normal_bc_clean
+                lattice = replace(lattice, normal_bc=march.normal_bc_b, normal_bc_clean=clean,
+                                  geom_cache=dict(lattice.geom_cache, flap_field=moved))
             data = resolve_strips(
                 self.resolver, lattice, march.condition, ground, velocity,
                 references=march.viscous_airfoils if march.step == 0 else None,
