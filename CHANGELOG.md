@@ -1383,6 +1383,16 @@ a minor version can change a public interface.
   also accepts lattices with a leading-edge sweep of about 80 deg, whose
   float32 round-off can be larger. A float32 state above 1.9e-6 gets a
   note that recommends to repeat the call in float64. No gradient changes.
+- The backward-error check of the adjoint gradients accepts a surface without
+  load beside a loaded one, for example a wing at zero lift with a small fin
+  in sideslip. In float32 on the GPU the check refused such correct states.
+  The equations of the wing then have a very small scale, and their round-off
+  is relative to the largest scale of the system. The scale of each equation
+  now has a floor of 1e-4 of the largest one. An error of the reference copy
+  in these small equations is visible only above this level.
+- The note on the boundary-condition check of the nonlinear lifting line gives
+  the limit that the check uses (at least 100 times the solver tolerance).
+  Before, it gave the limit of the linear solvers.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and

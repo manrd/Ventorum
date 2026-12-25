@@ -27,8 +27,8 @@ Measured on 2026-12-25:
 | Defect: section slope rows, section slope 2 pi per rad | float64, CPU | 10 | 5.0e-5 to 5.2e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
 | Defect: section slope rows, section slope 2 pi per rad | float64, GPU | 10 | 5.0e-5 to 5.2e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
 | Defect: section slope rows, section slope 2 pi per rad | float32, GPU | 10 | 5.0e-5 to 5.2e-4 | 4.6e-5 to 4.4e-4 | 1.5e-3 |
-| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, CPU | 6 | 0 to 1.6e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
-| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, GPU | 6 | 0 to 1.1e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
+| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, CPU | 6 | 0 to 1.4e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
+| The same defects on a wing at zero lift and on a fin at zero sideslip | float64, GPU | 6 | 0 to 1.0e-15 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
 | The same defects on a wing at zero lift and on a fin at zero sideslip | float32, GPU | 6 | 0 to 1.0e-7 | 1.6e-4 to 1.4e-1 | 3.0e-1 |
 <!-- v1-backward-error-table:end -->
 

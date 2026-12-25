@@ -370,14 +370,15 @@ converged corrections `delta` and the correction column `B`, it computes the
 componentwise backward error (Oettli and Prager 1964; Higham 2002, theorem 7.3)
 
 ```text
-omega = max_i |A g - rhs - B delta|_i / (E |g| + f)_i
+omega = max_i |A g - rhs - B delta|_i / (s_i + 1e-4 max_k s_k),    s = E |g| + f
 f_i   = max(|rhs + B delta|_i, sum_k |t_ik| + sum_j |B_ij| |delta_j|)
 ```
 
 with the magnitude of the onset terms `t_ik` of each row before they cancel (as in the
 backward-error check of the inviscid gradients below) and of the correction terms. In
 ground effect `E` is the magnitude of the wing part plus that of the image part of each
-matrix entry; in free air it is `|A|` (see "Limits of the backward-error checks" below).
+matrix entry; in free air it is `|A|`. The scale of a row has a floor relative to the
+largest scale (see "Limits of the backward-error checks" below for both).
 An error of column `j` of `A` has the factor `g_j` in this value. So the state does not
 show a wrong column whose circulation is zero (a wing at zero lift, or a fin at zero
 sideslip), but the gradient uses that column. The check therefore takes the same
@@ -386,7 +387,7 @@ This correction loads all strips. With the production response `Y` (the change o
 per unit correction of each strip, thus `A Y = B`) and a vector `e` of ones:
 
 ```text
-omega_e = max_i |A Y e - B e|_i / (E |Y e| + |B e|)_i
+omega_e = max_i |A Y e - B e|_i / (r_i + 1e-4 max_k r_k),    r = E |Y e| + |B e|
 ```
 
 The larger of the two values must be below the limit.
@@ -398,9 +399,9 @@ result. The limit follows the precision of the production solve:
 * A float64 solve (CPU or GPU) has the limit 1e-9. A correct state is at the float64
   round-off, far below this limit.
 * A float32 solve (GPU) has the limit 1e-5. This solve refines its solution with float64
-  residuals. So a correct state is at the relative error of one float32 matrix entry, with
+  residuals. So a correct state is at the float32 error of the rows of the matrix, with
   the round-off floor 32 `u` = 1.9e-6 (`u = 2^-24`). Above this floor the result has a note
-  that gives the value and recommends the strict check in float64.
+  that gives the value and recommends to repeat the call in float64.
 
 These are also the limits of the inviscid gradients ("Limits of the backward-error
 checks" below). The result notes always give the two values and the limit.
@@ -443,7 +444,7 @@ the defects of the table:
 "Limits of the backward-error checks" below has the results for random wings and for
 defects of other types and sizes.
 
-The check uses the componentwise form, because the bound of the float32 entries holds
+The check compares each row with its own terms, because the float32 round-off has a bound
 for each row. The norm-wise ratio `|R1| / |rhs + B delta|` has no such bound.
 
 ### Lifting-line node gradients
@@ -847,16 +848,17 @@ componentwise backward error (Oettli and Prager 1964) of the production circulat
 `G*` in the system of the reference copy:
 
 ```text
-omega = max_i |A G* - b|_i / (E |G*| + f)_i,    f_i = max(|b_i|, sum_k |t_ik|)
+omega = max_i |A G* - b|_i / (s_i + 1e-4 max_k s_k),    s = E |G*| + f,    f_i = max(|b_i|, sum_k |t_ik|)
 ```
 
 Here `b_i = sum_k t_ik` is the sum of the terms of row `i` (the onset terms, for example
 `-V (n_x d_x + n_y d_y + n_z d_z)` of the vortex lattice, and `V alpha_L0` of the lifting
 line), and `f` is the magnitude of these terms before they cancel. In free air `E` is
-`|A|`. In ground effect it is the magnitude of the terms of each entry (see "Limits of the
-backward-error checks" below). By the theorem of
-Oettli and Prager (Higham 2002, theorem 7.3), `omega` is the smallest `eps` for which
-`G*` solves a system with `|dA| <= eps E` and `|db| <= eps f`, for any non-negative
+`|A|`. In ground effect it is the magnitude of the terms of each entry. The scale `s_i` of
+a row has a floor of 1e-4 of the largest scale (see "Limits of the backward-error checks"
+below). By the theorem of
+Oettli and Prager (Higham 2002, theorem 7.3), the value without this floor is the smallest
+`eps` for which `G*` solves a system with `|dA| <= eps E` and `|db| <= eps f`, for any non-negative
 tolerance matrix `E` and vector `f` (Higham 2002, section 7.1). The rounding error of a computed sum
 of terms is bounded by `gamma_m sum_k |t_ik|` (Higham 2002, lemma 3.1), not by `|b_i|`,
 so the production solve and the reference copy can agree on `b_i` only to about
@@ -881,7 +883,9 @@ grows with the round-off far above the size of a real defect.
 An error of column `j` of `A` has the factor `G*_j` in `omega`. So the check does not show
 a wrong column whose circulation is zero (a wing at zero lift, or a fin at zero
 sideslip), but the gradient uses that column. `check_gradients` compares such a gradient
-with differences of the production solve.
+with differences of the production solve. The rows of a surface almost without load
+have a very small scale, and there the floor of the scale also makes the check less
+strict.
 
 In float32 the check above is coarse. The float32 data of `A` and `b` of the reference
 copy have the round-off of the coordinates. On the narrow strips of a lifting line with
@@ -908,9 +912,9 @@ float64 system.
 lattice (the wing part `A_w`) and the influence of its ground image (the image part
 `A_g`). Very near the ground the two parts have almost equal magnitudes and opposite
 signs. The rounding error of a computed sum has a bound relative to the magnitudes of its
-terms (Higham 2002, lemma 3.1), not relative to the sum. So a correct float32 matrix has
-errors of the size `u (|A_w| + |A_g|)`, which can be much larger than `u |A|`. The
-checks therefore take
+terms (Higham 2002, lemma 3.1), not relative to the sum. So a row of a correct float32
+matrix has an error of the size `u (|A_w| + |A_g|) |G*|`, which can be much larger than
+`u |A| |G*|`. The checks therefore take
 
 ```text
 E = |A_w| + |A_g|
@@ -923,6 +927,47 @@ upper limit of `omega`. When this value is not above the round-off floor (float3
 limit (float64), the call keeps it and does not assemble the parts. In free air there is
 one part only.
 
+**Floor of the row scale.** The production solve is an LU factorisation with partial
+pivoting. It is stable for the system, not for each row. The computed state solves
+`(A + dA) G* = b` with `|dA| <= 2 u |L| |U|` (without the factor of the dimension;
+Bornemann 2005, equation 5.1). The elimination adds pivot rows to the other rows with
+factors `|l_ik| <= 1`, so the round-off of a row with a large scale goes into the rows
+with a small scale. The residual of a row is then bounded by the largest scale:
+
+```text
+r_i = |A G* - b|_i <= c u max_k s_k
+```
+
+In the bound of the plain backward error (with the scale `s_i` of each row), this gives
+the factor `max_k s_k / min_k s_k` (Skeel 1979, theorem 4.4; Bornemann 2005, equations 6.1
+and 6.2). For a wing at zero lift beside a small fin with load, this factor can be 1e7 and
+more, because the wing has only the circulation that the fin induces. A correct float64
+state can then be above a strict limit of the plain value. The checks therefore take
+
+```text
+s_i + phi max_k s_k,    phi = 1e-4
+```
+
+as the scale of a row. This is the backward error for the tolerance matrix
+`E + phi (max_k s_k / sum_j |G*_j|)`, in which each entry can also have an equal absolute
+error. The `omega` of a correct state is at most the sum of the relative error of its data
+and `c u / phi`.
+
+A float32 solve also solves its float32 matrix to about the float64 round-off. It uses a
+float64 factorisation for a small system. For a large system it refines the solution of
+a float32 factorisation with float64 residuals, and each refinement makes the residual of
+a row smaller, also relative to its own scale (Bornemann 2005, section 7). So the solve
+itself needs no higher floor. But the float32 matrix needs one in a row with a small scale.
+The influence of a far vortex is the small difference between the velocities of its two
+legs, and the float32 error of each leg is not relative to this difference. The error of
+the row is small relative to the largest scale only.
+
+A larger `phi` makes the check less strict in the rows with a small scale: there an error
+of the reference copy is visible only above the limit times `phi max_k s_k`. With a `phi`
+ten times smaller, correct float32 states come close to the limit (the values are at the
+end of this section). The second value of the V1 check has no rows with a very small
+scale, because its correction loads all strips.
+
 **Limits.** By the theorem of Oettli and Prager, the `omega` of a correct state is not
 larger than the relative difference between the terms of the production data and those of
 the float64 data, plus the residual of the production solve. For the nonlinear lifting
@@ -932,40 +977,60 @@ there.
 * A float64 production solve has the limit 1e-9. A correct state is at the float64
   round-off. The limit is much lower than the tolerance of the gradients, because very
   near the ground a small error of the image part has a large effect: there the matrix is
-  the small difference of its two parts.
+  the small difference of its two parts. The largest float64 round-off comes from very
+  small panels far from the origin of the coordinates at a Mach number. The reference
+  copy and the production solve then stretch the coordinates, and the round-off of the
+  stretched coordinates is relative to the distance from the origin.
 * A float32 production solve (GPU pipelines) solves its float32 matrix to far below its
-  round-off (refinement with float64 residuals) with a float64 right-hand side. The error
-  of one float32 matrix entry has about 16 roundings for the induced velocity of one
-  filament (from float64 point differences) and 16 for the sum of the filaments and
-  images of one entry. With the bound `k u` for `k` operations (Higham 2002, lemma 3.1;
-  `u = 2^-24`) this gives a round-off floor of 32 `u` = 1.9e-6. One error can be larger.
-  The vector from the end of a chordwise leg to a control point is the float32 difference
-  of the vector from the start of the leg and the length of the leg. On a swept wing, the
-  last control point of a strip can have the same `x` as the end of a leg of this strip.
-  With `n_c` equal chordwise rows, its distance from this end is then
+  round-off with a float64 right-hand side. The error of a row of the matrix has about 16
+  roundings for the induced velocity of one filament (from float64 point differences) and
+  16 for the sums over the filaments, the images and the strips. With the bound `k u` for `k`
+  operations (Higham 2002, lemma 3.1; `u = 2^-24`) this gives a round-off floor of 32 `u` =
+  1.9e-6 for a row. A single entry can have a much larger relative error, but such an
+  entry belongs to a far vortex and is small in its row. One error can be larger than this
+  floor. The vector from the end of a chordwise leg to a control point is the float32
+  difference of the vector from the start of the leg and the length of the leg. On a swept
+  wing, the last control point of a strip can have the same `x` as the end of a leg of this
+  strip. With `n_c` equal chordwise rows, its distance from this end is then
   `c / (4 n_c tan(sweep))`. So the relative error of the vector grows with
   `n_c tan(sweep)`. The limit is therefore 1e-5, above the worst case of the first table
   below. A state between the floor and the limit gets a note. The note and the refusal
-  recommend to repeat the call in float64: the limit of the float64 solve is much smaller
-  and decides.
+  recommend to repeat the call in float64, where the state has no float32 round-off.
 
 `validation/gradient_check_scale.py` measures both checks. No correct state is above a
-limit:
+limit. The plain value in the table has the scale `|A| |G*| + f` of each row, without the
+two parts and without the floor:
 
 :::{include} ../_gradient_check_scale.inc
 :start-after: <!-- gradient-check-correct:start -->
 :end-before: <!-- gradient-check-correct:end -->
 :::
 
-For the defects, the script changes the reference copy on purpose. The error of the
-gradient is the largest difference from the gradient of the correct copy, relative to the
-largest derivative of each output. A copy without a relative change in the table has one
-size only. The change -1 of the vortex cores is a radius of zero:
+For the defects, the script changes the reference copy on purpose. Some defects have one
+size, for example a missing ground image. The others are a relative change of a part of the
+copy. For these the script finds the largest change that passes the check: `omega` is then
+just below the round-off floor (float32 without the note), or just below the limit. The
+error of the gradient is the largest difference from the gradient of the correct copy,
+relative to the largest derivative of each output (CL, CD and Cm):
 
 :::{include} ../_gradient_check_scale.inc
 :start-after: <!-- gradient-check-defects:start -->
 :end-before: <!-- gradient-check-defects:end -->
 :::
+
+The errors hold for these states:
+
+:::{include} ../_gradient_check_scale.inc
+:start-after: <!-- gradient-check-states:start -->
+:end-before: <!-- gradient-check-states:end -->
+:::
+
+They are not a bound for all states. The effect of a small defect on the gradient depends
+on the state. It is largest very near the ground and for CD, because there CD is the small
+difference between large parts. For the same reason a float32 gradient of CD very near the
+ground is less accurate than the other float32 gradients, also with a correct copy: use
+float64 there. An error in the columns of a surface without load is not in the table,
+because the first check does not show it (see above).
 
 The limits come from these values:
 
@@ -1171,3 +1236,7 @@ smaller finite-difference step.
   6, 1964, pp. 405-409.
 * N. J. Higham, "Accuracy and Stability of Numerical Algorithms", 2nd ed., SIAM, 2002,
   lemma 3.1 and theorem 7.3.
+* R. D. Skeel, "Scaling for numerical stability in Gaussian elimination", Journal of the
+  ACM 26(3), 1979, pp. 494-526.
+* F. Bornemann, "A model for understanding numerical stability", 2005,
+  [arXiv:math/0503100](https://arxiv.org/abs/math/0503100).

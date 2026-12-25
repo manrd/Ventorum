@@ -3,58 +3,71 @@
 <!-- gradient-check-correct:start -->
 Measured on 2026-12-25 for both checks, with a float32 production solve on the GPU and a float64 production solve on the CPU and on the GPU:
 
-| Correct states | States | float32: largest value with `\|A\|` | float32: largest `omega` | float64: largest value with `\|A\|` | float64: largest `omega` |
+| Correct states | States | float32: largest plain value | float32: largest `omega` | float64: largest plain value | float64: largest `omega` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Random wings, sweep -20 to 60 deg, free air and h/c 0.02 to 1 | 184 | 6.3e-6 | 4.0e-7 | 1.6e-14 | 3.5e-15 |
+| Random wings, sweep -20 to 60 deg, free air and h/c 0.02 to 1 | 184 | 6.3e-6 | 4.0e-7 | 1.6e-14 | 3.4e-15 |
 | Wings at h/c 0.01 to 0.03 | 40 | 7.7e-5 | 1.3e-7 | 1.7e-13 | 6.0e-16 |
 | Wing and tail, and two wings 10 mm and 1 mm apart | 7 | 3.4e-7 | 1.5e-7 | 2.6e-12 | 2.6e-12 |
+| Wing at zero lift beside a small fin with load, free air and h/c 0.3 | 108 | 6.0e-4 | 2.2e-6 | 9.4e-9 | 2.9e-12 |
 | Lifting lines with up to 500 strips, free air and h/c 1.5 | 10 | 1.9e-7 | 1.9e-7 | 1.8e-15 | 1.8e-15 |
+| Winglet with a tip chord of 5 or 20 mm, 25 or 100 m from the origin, Mach 0.3 | 16 | 4.4e-7 | 4.4e-7 | 1.4e-10 | 1.4e-10 |
 | Worst case of a high sweep: 60 to 80 deg, 8 to 32 chordwise rows | 87 | 8.3e-6 | 8.3e-6 | - | - |
 <!-- gradient-check-correct:end -->
 
 <!-- gradient-check-defects:start -->
-Measured on 2026-12-25 for both checks, on 13 states (8 of them in ground effect), with a float32 production solve on the GPU and a float64 production solve on the CPU:
+Measured on 2026-12-25 for both checks, on 22 states (15 of them in ground effect), with a float32 production solve on the GPU and a float64 production solve on the CPU:
 
-| Defect of the reference copy | Relative change | float32: copies that pass | Largest gradient error of these | float64: copies that pass | Largest gradient error of these |
-| --- | --- | ---: | ---: | ---: | ---: |
-| One large entry of the matrix | 1e-1 | 0 of 26 | - | 0 of 26 | - |
-| One large entry of the matrix | 1e-2 | 0 of 26 | - | 0 of 26 | - |
-| One large entry of the matrix | 1e-3 | 0 of 26 | - | 0 of 26 | - |
-| One large entry of the matrix | 1e-4 | 6 of 26 | 5.0e-6 | 0 of 26 | - |
-| One large entry of the matrix | 1e-5 | 26 of 26 | 3.3e-6 | 0 of 26 | - |
-| One median entry of the matrix | 1 | 6 of 26 | 4.4e-7 | 0 of 26 | - |
-| One median entry of the matrix | 1e-1 | 12 of 26 | 5.0e-6 | 0 of 26 | - |
-| One median entry of the matrix | 1e-2 | 16 of 26 | 9.1e-7 | 0 of 26 | - |
-| One median entry of the matrix | 1e-3 | 26 of 26 | 3.3e-6 | 4 of 26 | 9.8e-11 |
-| Sign of one large entry | - | 0 of 26 | - | 0 of 26 | - |
-| Sign of one median entry | - | 6 of 26 | 8.8e-7 | 0 of 26 | - |
-| Radius of the vortex cores | -1 | 0 of 26 | - | 0 of 26 | - |
-| Radius of the vortex cores | 1 | 0 of 26 | - | 0 of 26 | - |
-| Radius of the vortex cores | 1e-1 | 0 of 26 | - | 0 of 26 | - |
-| Radius of the vortex cores | 1e-2 | 18 of 26 | 9.5e-4 | 0 of 26 | - |
-| Radius of the vortex cores | 1e-3 | 24 of 26 | 9.4e-5 | 0 of 26 | - |
-| Radius of the vortex cores | 1e-4 | 26 of 26 | 9.4e-6 | 0 of 26 | - |
-| No ground image | - | 0 of 16 | - | 0 of 16 | - |
-| Wrong sign of the ground image | - | 0 of 16 | - | 0 of 16 | - |
-| Ground image of one panel missing | - | 0 of 16 | - | 0 of 16 | - |
-| Strength of the ground image | 1e-2 | 0 of 16 | - | 0 of 16 | - |
-| Strength of the ground image | 1e-3 | 2 of 16 | 4.8e-5 | 0 of 16 | - |
-| Strength of the ground image | 1e-4 | 10 of 16 | 5.0e-4 | 0 of 16 | - |
-| Strength of the ground image | 1e-5 | 16 of 16 | 1.2e-3 | 0 of 16 | - |
-| Strength of the ground image | 1e-6 | 16 of 16 | 1.1e-4 | 0 of 16 | - |
-| Strength of the ground image | 1e-7 | 16 of 16 | 1.4e-5 | 2 of 16 | 4.8e-9 |
-| Strength of the ground image | 1e-8 | 16 of 16 | 7.5e-7 | 10 of 16 | 5.0e-8 |
-| Strength of the ground image | 1e-9 | 16 of 16 | 7.5e-8 | 16 of 16 | 1.2e-7 |
-| Height | 1e-2 | 0 of 16 | - | 0 of 16 | - |
-| Height | 1e-3 | 0 of 16 | - | 0 of 16 | - |
-| Height | 1e-4 | 10 of 16 | 1.5e-4 | 0 of 16 | - |
-| Height | 1e-5 | 16 of 16 | 5.0e-4 | 0 of 16 | - |
-| Height | 1e-6 | 16 of 16 | 1.1e-4 | 0 of 16 | - |
-| Height | 1e-7 | 16 of 16 | 2.3e-5 | 0 of 16 | - |
-| Height | 1e-8 | 16 of 16 | 8.6e-8 | 10 of 16 | 1.5e-8 |
+| Defect of the reference copy | float32 without the note: largest change that passes | Largest gradient error | float32 with the note: largest change that passes | Largest gradient error | float64: largest change that passes | Largest gradient error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One large entry of the matrix | 3.4e-6 to 3.0e-3 | 2.7e-4 (Cm) | 1.7e-5 to 1.6e-2 | 1.4e-3 (Cm) | 1.8e-9 to 1.5e-6 | 1.4e-7 (Cm) |
+| One median entry of the matrix | 3.7e-4 to 1 | 6.8e-5 (CD) | 1.9e-3 to 1 | 9.5e-5 (CD) | 1.9e-7 to 2.4e-2 | 8.2e-8 (Cm) |
+| Sign of one large entry | none | - | none | - | none | - |
+| Sign of one median entry | 12 of 44 copies pass | 8.0e-5 (Cm) | 22 of 44 copies pass | 1.9e-4 (CD) | none | - |
+| Radius of the vortex cores | 1.3e-4 to 3.0e-1 | 7.3e-4 (CD) | 7.2e-4 to 1 | 3.0e-3 (CD) | 6.9e-8 to 1.9e-4 | 3.8e-7 (CD) |
+| Vortex cores with a radius of zero | none | - | 1 of 44 copies pass | 1.0e-3 (CD) | none | - |
+| Influence of the wing on itself | 7.7e-6 to 3.4e-3 | 3.4e-3 (CL) | 4.0e-5 to 1.7e-2 | 1.7e-2 (CL) | 4.1e-9 to 1.9e-6 | 1.9e-6 (Cm) |
+| No ground image | none | - | none | - | none | - |
+| Wrong sign of the ground image | none | - | none | - | none | - |
+| Ground image of one panel missing | none | - | none | - | none | - |
+| Strength of the ground image | 4.3e-6 to 1.9e-4 | 2.2e-2 (CD) | 2.4e-5 to 1.0e-3 | 1.2e-1 (CD) | 2.4e-9 to 1.1e-7 | 1.2e-5 (CD) |
+| Height | 2.6e-6 to 7.3e-4 | 9.1e-3 (CD) | 1.4e-5 to 3.8e-3 | 1.2e-2 (Cm) | 1.4e-9 to 3.9e-7 | 1.2e-6 (Cm) |
 <!-- gradient-check-defects:end -->
 
+<!-- gradient-check-states:start -->
+* rectangular wing, free air, 5 deg, 12 x 4 panels
+* swept wing, free air, 5 deg, sideslip 3 deg, 16 x 4 panels
+* sweep 60 deg, free air, 6 deg, 20 x 8 panels
+* wing and tail, free air, 5 deg, 12 x 2 panels
+* lifting line, free air, 5 deg, 20 strips
+* lifting line, h/c 1.5, 5 deg, 20 strips
+* swept wing, h/c 1, 4 deg, 16 x 4 panels
+* wing and tail, h/c 0.3, 2 deg, 12 x 4 panels
+* tapered wing, h/c 0.1, 2 deg, 16 x 6 panels
+* tapered wing, h/c 0.05, 1 deg, 16 x 8 panels
+* swept wing, h/c 0.03, 0.5 deg, sideslip 2 deg, 12 x 6 panels
+* tapered wing, h/c 0.02, 1 deg, 24 x 8 panels
+* tapered wing, h/c 0.02, 1 deg, 10 x 4 panels
+* rectangular wing of aspect ratio 2, h/c 0.05, 2.5 deg, 40 x 8 panels
+* rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 24 x 8 panels
+* rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 40 x 8 panels
+* rectangular wing of aspect ratio 2, h/c 0.02, 1 deg, 24 x 8 panels
+* rectangular wing of aspect ratio 7, h/c 0.01, 0.4 deg, 10 x 4 panels
+* rectangular wing of aspect ratio 12, h/c 0.005, 0.1 deg, 10 x 4 panels
+* wing at zero lift with a small fin, free air, 0 deg, sideslip 5 deg, 20 x 4 panels
+* wing at zero lift with a small fin, free air, 0 deg, sideslip 5 deg, 20 strips
+* wing at zero lift with a small fin, h/c 0.3, 0 deg, sideslip 5 deg, 20 x 4 panels
+<!-- gradient-check-states:end -->
+
 <!-- gradient-check-limits:start -->
-* float32: the limit is 1e-5. The largest `omega` in 652 checks of correct states is 8.3e-6 (sweep 80 deg, semi-span 0.886 chords, 20 x 32 panels): the limit is 1.2 times larger. Without the worst case of a high sweep it is 4.0e-7 (sweep -20 deg, taper ratio 0.4, h/c 0.1, 0.24 deg, sideslip 0 deg, 16 x 6 panels): the limit is 25 times larger. 398 of 730 defective copies are refused. The largest gradient error of a copy that passes is 1.2e-3 (strength of the ground image, 1e-5, tapered wing, h/c 0.02). The smallest `omega` of a copy with a gradient error above 1e-3 is 3.0e-6 (strength of the ground image, 1e-5, tapered wing, h/c 0.02). Number of such copies that pass: 1. Each of them gets the note, because its `omega` is above the round-off floor of 1.9e-6. Number of correct states above this floor, without the worst case of a high sweep: 0. With the scale `|A|` this number is 63.
-* float64: the limit is 1e-9. The largest `omega` in 1197 checks of correct states is 2.6e-12 (two wings 1 mm apart, 7 x 4 panels): the limit is 390 times larger. 688 of 730 defective copies are refused. The largest gradient error of a copy that passes is 1.2e-7 (strength of the ground image, 1e-9, tapered wing, h/c 0.02). The smallest `omega` of a copy with a gradient error above 1e-6 is 3.1e-9 (strength of the ground image, 1e-8, tapered wing, h/c 0.02).
+* float32: the limit is 1e-5.
+  * The largest `omega` in 900 checks of correct states is 8.3e-6 (sweep 80 deg, semi-span 0.886 chords, 20 x 32 panels). The limit is 1.2 times larger. Without the two worst cases of the round-off (the last two rows of the table) it is 2.2e-6 (wing 30 m, taper ratio 0.5, fin 1.2 m at 5 m, sideslip 5 deg, free air, 20 x 4 panels), and the limit is 4.5 times larger.
+  * Checks with a plain value above the limit, without the two worst cases: 177, of these 160 for a wing at zero lift. With `phi` = 1e-5 in place of 1e-4, the largest `omega` is 9.1e-6, and 0 checks are above the limit.
+  * Checks of correct states above the round-off floor of 1.9e-6, without the two worst cases: 7. Their results have the note.
+  * The largest gradient error of a copy that passes without the note is 2.2e-2 (CD, strength of the ground image, 8.5e-6, rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 40 x 8 panels). For CL and Cm it is 3.4e-3.
+  * The largest gradient error of a copy that passes is 1.2e-1 (CD, strength of the ground image, 4.4e-5, rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 40 x 8 panels). For CL and Cm it is 1.7e-2.
+  * The float32 gradient of the correct copy differs from the float64 gradient by up to 1.9e-2 (CD, rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 40 x 8 panels).
+* float64: the limit is 1e-9.
+  * The largest `omega` in 1817 checks of correct states is 1.4e-10 (winglet with a tip chord of 5 mm, 100 m from the origin, 12 x 10 panels, cosine rows). The limit is 7.2 times larger. Without the two worst cases of the round-off (the last two rows of the table) it is 2.9e-12 (wing 30 m, taper ratio 0.5, fin 0.5 m at 8 m, fin incidence 4 deg, free air, 20 x 4 panels), and the limit is 350 times larger.
+  * Checks with a plain value above the limit, without the two worst cases: 77, of these 77 for a wing at zero lift. With `phi` = 1e-5 in place of 1e-4, the largest `omega` is 2.8e-11, and 0 checks are above the limit.
+  * The largest gradient error of a copy that passes is 1.2e-5 (CD, strength of the ground image, 4.5e-9, rectangular wing of aspect ratio 7, h/c 0.02, 1 deg, 40 x 8 panels). For CL and Cm it is 1.9e-6.
 <!-- gradient-check-limits:end -->

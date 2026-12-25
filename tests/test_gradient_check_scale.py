@@ -590,6 +590,27 @@ def test_levels_of_the_nonlinear_line_follow_the_solver_tolerance(precision: str
     assert adjoint._float64_check_floor(prep) == pytest.approx(floor, rel=1e-12)
 
 
+@pytest.mark.parametrize("tolerance", [1e-12, 1e-13])
+def test_nonlinear_line_with_a_very_small_tolerance_passes_near_zero_lift(tolerance: float) -> None:
+    """Correct states of the nonlinear line near zero lift pass with a residual above 100 times the tolerance.
+
+    The solve stops at the tolerance of the section Cl. At a very small lift
+    this absolute tolerance is a larger relative residual. The limit is at
+    least 1e-9.
+    """
+    slender = LiftingSurface(name="Wing", semi_span=15.0, sections=[
+        WingSection(y_frac=y, chord=1.0, airfoil=LinearAirfoil(a0=5.5)) for y in (0.0, 1.0)])
+    settings = SolverSettings(solver_type="nonlinear", n_panels=20, tolerance=tolerance, max_iterations=100)
+    values = []
+    with device("cpu", "float64"):
+        for alpha in np.geomspace(2e-5, 2e-4, 12):
+            condition = FlightCondition(V_inf=40.0, alpha=float(alpha))
+            prep = adjoint._prepare_case(slender, condition, settings, "body", ("alpha",), ("CL",))
+            values.append(adjoint._residual_check_float64(prep))
+    assert max(values) > 100.0 * tolerance
+    assert max(values) <= 1e-9
+
+
 def test_inviscid_state_above_the_floor_gets_a_note() -> None:
     """A float32 state between the round-off floor and the limit passes, and the result has a note."""
     prep, parts = inviscid_case("h/c 0.02, 10 x 4")

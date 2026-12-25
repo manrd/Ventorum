@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +21,7 @@ from ventorum.sensitivity import adjoint, viscous
 
 ROOT = Path(__file__).resolve().parents[1]
 INCLUDE = ROOT / "docs" / "_gradient_check_scale.inc"
-KEYS = ("gradient-check-correct", "gradient-check-defects", "gradient-check-limits")
+KEYS = ("gradient-check-correct", "gradient-check-defects", "gradient-check-states", "gradient-check-limits")
 
 
 def _section() -> str:
@@ -47,115 +49,238 @@ def test_theory_page_has_no_measured_value_typed_by_hand() -> None:
 
 
 def test_committed_text_has_all_rows_and_the_limits_of_the_code() -> None:
-    """The include file has one row for each group of states and each defect, and the limits of the code."""
+    """The include file has one row for each group of states and each defect, all states, and the limits of the code."""
     text = INCLUDE.read_text(encoding="utf-8")
     assert {state.group for state in study.correct_states()} == set(study.GROUPS)
     for label in study.GROUPS.values():
         assert text.count(f"\n| {label} | ") == 1, label
-    for name, size, _ in study.defects(True):
-        assert text.count(f"| {name} | {'-' if size is None else study._size(size)} |") == 1, (name, size)
+    for defect in study.defect_names():
+        assert text.count(f"\n| {defect.name} | ") == 1, defect.name
+    for state in study.defect_states():
+        assert text.count(f"\n* {state.label}\n") == 1, state.label
     for precision in ("float32", "float64"):
-        assert f"* {precision}: the limit is {study._limit(study.limit(precision))}. " in text
+        assert f"\n* {precision}: the limit is {study._limit(study.limit(precision))}.\n" in text
 
 
-def _records(correct32: float = 3e-6, passed32: float = 3e-6, correct64: float = 3e-12, harmful64: float = 1e-8,
-             sweep32: float = 5e-6) -> tuple:
+def test_theory_page_says_that_the_errors_hold_for_the_listed_states() -> None:
+    """The page gives the list of the states and says that the errors are not a bound for other states."""
+    text = " ".join(_section().split())
+    assert "The errors hold for these states" in text
+    assert "not a bound for all states" in text
+
+
+def _records(correct32: float = 3e-6, plain32: float = 3e-5, silent32: float = 1e-2, noted32: float = 0.1,
+             correct64: float = 3e-12, plain64: float = 2e-9, passed64: float = 1e-5, omega64: float = 9e-10,
+             sweep32: float = 5e-6, offset64: float = 5e-11) -> tuple:
     """Return the records of correct states and of defective copies with the given values.
 
-    *passed32* and *harmful64* are the values of copies with a large error
-    of the gradient. The float32 copy passes the check with a note.
+    *silent32*, *noted32* and *passed64* are the errors of the gradient of
+    copies that pass without the note, with the note and in float64.
     """
-    def state(config: str, value: float, group: str = "ground") -> object:
-        label = "h/c 0.02" if group == "ground" else "sweep 80 deg"
-        return study.Record("inviscid", config, group, label, 10.0 * value, value)
+    def state(config: str, plain: float, value: float, group: str = "ground") -> object:
+        label = {"ground": "h/c 0.02", "sweep": "sweep 80 deg", "unloaded": "wing 20 m, fin 0.4 m",
+                 "offset": "winglet 100 m"}[group]
+        return study.Record("inviscid", config, group, label, plain, value, 4.0 * value)
 
-    def copy(config: str, value: float, error: float) -> object:
-        return study.Record("V1", config, "defects", "h/c 0.02", 10.0 * value, value, "Height", 1e-4, error)
+    def copy(config: str, value: float, error: float, level: str | None = None, defect: str | None = "Height",
+             size: float | None = 1e-4) -> object:
+        errors = {"CL": 0.1 * error, "CD": error, "Cm": 0.2 * error}
+        return study.Record("V1", config, "defects", "h/c 0.02", 10.0 * value, value, value, defect, size, level, errors)
 
-    correct = [state("gpu-float32", correct32), state("gpu-float32", 1e-7), state("cpu-float64", correct64),
-               state("gpu-float32", sweep32, "sweep")]
-    copies = [copy("gpu-float32", 1e-4, 1.0), copy("gpu-float32", passed32, 2e-3), copy("gpu-float32", 1e-7, 1e-5),
-              copy("cpu-float64", harmful64, 1e-5), copy("cpu-float64", 1e-10, 1e-8)]
+    correct = [state("gpu-float32", plain32, correct32), state("gpu-float32", 1e-7, 1e-7),
+               state("cpu-float64", plain64, correct64, "unloaded"), state("cpu-float64", 1e-15, 1e-16),
+               state("gpu-float32", sweep32, sweep32, "sweep"), state("cpu-float64", offset64, offset64, "offset")]
+    copies = [
+        copy("cpu-float64", 1e-16, 0.0, defect=None, size=None), copy("gpu-float32", 1e-7, 4e-3, defect=None, size=None),
+        copy("cpu-float64", omega64, passed64, "limit", size=2e-10), copy("gpu-float32", 1.8e-6, silent32, "note", size=2e-6),
+        copy("gpu-float32", 9e-6, noted32, "limit", size=1.5e-5),
+        copy("cpu-float64", 0.3, 5.0, defect="No ground image", size=None),
+        copy("gpu-float32", 0.3, 5.0, defect="No ground image", size=None),
+    ]
     return correct, copies
 
 
-def test_limit_text_gives_the_margins_and_the_copies_that_pass() -> None:
-    """The text has the largest correct value, its margin, the copies that pass and the states above the floor."""
-    lines = study.limit_text(*_records()).splitlines()
-    assert "the limit is 1e-5. The largest `omega` in 3 checks of correct states is 5.0e-6 (sweep 80 deg)" in lines[0]
-    assert "the limit is 2 times larger. Without the worst case of a high sweep it is 3.0e-6 (h/c 0.02)" in lines[0]
-    assert "the limit is 3.3 times larger. 1 of 3 defective copies are refused." in lines[0]
-    assert "The largest gradient error of a copy that passes is 2.0e-3 (height, 1e-4, h/c 0.02)." in lines[0]
-    assert "Number of such copies that pass: 1. Each of them gets the note" in lines[0]
-    assert "states above this floor, without the worst case of a high sweep: 1. With the scale `|A|` this" in lines[0]
-    assert "the limit is 1e-9. The largest `omega` in 1 checks of correct states is 3.0e-12" in lines[1]
-    assert "with a gradient error above 1e-6 is 1.0e-8 (height, 1e-4, h/c 0.02)." in lines[1]
+def test_limit_text_gives_the_margins_and_the_errors_of_the_copies_that_pass() -> None:
+    """The text has the largest correct value, its margin, the states above the levels and the largest errors."""
+    without = "Without the two worst cases of the round-off (the last two rows of the table) it is"
+    assert study.limit_text(*_records()).splitlines() == [
+        "* float32: the limit is 1e-5.",
+        "  * The largest `omega` in 3 checks of correct states is 5.0e-6 (sweep 80 deg). The limit is 2 times larger. "
+        f"{without} 3.0e-6 (h/c 0.02), and the limit is 3.3 times larger.",
+        "  * Checks with a plain value above the limit, without the two worst cases: 1, of these 0 for a wing at zero lift. "
+        "With `phi` = 1e-5 in place of 1e-4, the largest `omega` is 1.2e-5, and 1 checks are above the limit.",
+        "  * Checks of correct states above the round-off floor of 1.9e-6, without the two worst cases: 1. Their results have "
+        "the note.",
+        "  * The largest gradient error of a copy that passes without the note is 1.0e-2 (CD, height, 2.0e-6, h/c 0.02). For "
+        "CL and Cm it is 2.0e-3.",
+        "  * The largest gradient error of a copy that passes is 1.0e-1 (CD, height, 1.5e-5, h/c 0.02). For CL and Cm it is "
+        "2.0e-2.",
+        "  * The float32 gradient of the correct copy differs from the float64 gradient by up to 4.0e-3 (CD, h/c 0.02).",
+        "* float64: the limit is 1e-9.",
+        "  * The largest `omega` in 3 checks of correct states is 5.0e-11 (winglet 100 m). The limit is 20 times larger. "
+        f"{without} 3.0e-12 (wing 20 m, fin 0.4 m), and the limit is 330 times larger.",
+        "  * Checks with a plain value above the limit, without the two worst cases: 1, of these 1 for a wing at zero lift. "
+        "With `phi` = 1e-5 in place of 1e-4, the largest `omega` is 1.2e-11, and 0 checks are above the limit.",
+        "  * The largest gradient error of a copy that passes is 1.0e-5 (CD, height, 2.0e-10, h/c 0.02). For CL and Cm it is "
+        "2.0e-6.",
+    ]
 
 
-@pytest.mark.parametrize("values", [
-    {"correct32": 1.1e-5},     # a correct float32 state is refused
-    {"sweep32": 1.1e-5},       # a correct float32 state with a high sweep is refused
-    {"correct64": 1.1e-9},     # a correct float64 state is refused
-    {"harmful64": 9e-10},      # a copy with a wrong gradient passes in float64
-    {"passed32": 1.8e-6},      # a copy with a wrong gradient passes in float32 without a note
-    {"correct32": float("nan")},
-    {"harmful64": float("inf"), "correct64": float("nan")},
+@pytest.mark.parametrize("values, message", [
+    ({"correct32": 1.1e-5}, "float32 limit 1e-05 refuses a correct state"),
+    ({"sweep32": 1.1e-5}, "float32 limit 1e-05 refuses a correct state"),
+    ({"correct64": 1.1e-9}, "float64 limit 1e-09 refuses a correct state"),
+    ({"offset64": 1.1e-9}, "float64 limit 1e-09 refuses a correct state"),
+    ({"passed64": 3e-5}, "A float64 copy that passes the level of the limit has a gradient error above 2e-05"),
+    ({"silent32": 0.04}, "A float32 copy that passes the level of the note has a gradient error above 0.03"),
+    ({"noted32": 0.2}, "A float32 copy that passes the level of the limit has a gradient error above 0.15"),
+    ({"noted32": float("nan")}, "gradient error above 0.15"),
+    ({"omega64": 2e-9}, "No float64 copy is below the level of the limit|gradient error above"),
+    ({"correct32": float("nan")}, "not a finite number"),
+    ({"correct64": float("inf")}, "not a finite number"),
 ])
-def test_limit_text_stops_when_a_limit_does_not_separate_the_measured_values(values: dict) -> None:
-    """The text on the limits is written only when it is true."""
-    with pytest.raises(RuntimeError, match="does not separate|not a finite number"):
+def test_limit_text_stops_when_a_limit_does_not_agree_with_the_measured_values(values: dict, message: str) -> None:
+    """The text on the limits is written only when it is true, for the float32 and the float64 limit."""
+    with pytest.raises(RuntimeError, match=message):
         study.limit_text(*_records(**values))
 
 
+@pytest.mark.parametrize("name, value", [("_RESIDUAL_LIMIT_FLOAT32", 1.0), ("_RESIDUAL_FLOOR_FLOAT32", 1e-4),
+                                         ("_RESIDUAL_TOL_FLOAT64", 1.0)])
+def test_script_stops_when_a_level_of_the_check_is_too_high(name: str, value: float,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """A check that refuses nothing does not give a text: the copies without a ground image then pass."""
+    records = _records()
+    study.check_limits(*records)
+    for module in (adjoint, viscous):
+        monkeypatch.setattr(module, name, value)
+    with pytest.raises(RuntimeError, match="has a gradient error above"):
+        study.check_limits(*records)
+
+
 def test_states_have_usual_angles_and_heights() -> None:
-    """All angles of the cases are converted to rad: at most 85 deg of sweep, 7 deg of incidence and 3 deg of twist."""
+    """All angles of the cases are converted to rad: at most 85 deg of sweep, 7 deg of incidence and 4 deg of twist."""
     margin = 1.0 + 1e-12
     states = [*study.correct_states(), *study.defect_states()]
-    assert len(states) > 300
+    assert len(states) > 400
     for state in states:
         for surface in getattr(state.geometry, "surfaces", [state.geometry]):
             assert abs(surface.sweep_le) <= np.radians(85.0) * margin, state.label
-            assert abs(surface.dihedral) <= np.radians(6.0) * margin, state.label
-            assert max(abs(s.twist) for s in surface.sections) <= np.radians(3.0) * margin, state.label
+            dihedral = {"Fin": 90.0, "Winglet": 60.0}.get(surface.name, 0.0)
+            assert abs(surface.dihedral - np.radians(dihedral)) <= np.radians(6.0) * margin, state.label
+            assert max(abs(s.twist) for s in surface.sections) <= np.radians(4.0) * margin, state.label
         assert abs(state.condition.alpha) <= np.radians(7.0) * margin, state.label
         assert abs(state.condition.beta) <= np.radians(8.0) * margin, state.label
-        assert state.condition.h is None or 0.01 <= state.condition.h <= 1.5, state.label
+        assert state.condition.h is None or 0.005 <= state.condition.h <= 1.5, state.label
     labels = [state.label for state in study.random_states()]
     assert labels == [state.label for state in study.random_states()]
+    for group in (study.unloaded_states(), study.offset_states(), study.defect_states()):
+        assert len({state.label for state in group}) == len(group)
+
+
+def test_defects_follow_the_state() -> None:
+    """Free air has no defect of the ground image, and one surface has no defect of its influence on itself."""
+    def names(geometry: object, h: float | None) -> set[str]:
+        return {d.name for d in study.defects(study.State("defects", "", geometry, study.flight(1.0, h), study.lattice(4, 1)))}
+
+    every = {defect.name for defect in study.defect_names()}
+    ground = {"No ground image", "Wrong sign of the ground image", "Ground image of one panel missing",
+              "Strength of the ground image", "Height"}
+    own = {"Influence of the wing on itself"}
+    assert names(study.wing_and_tail(), 0.3) == every
+    assert names(study.wing_and_tail(), None) == every - ground
+    assert names(study.surface(), 0.3) == every - own
+    assert names(study.surface(), None) == every - ground - own
+
+
+class _LinearCase:
+    """A case whose backward error is *slope* times the relative change of the defect, with a round-off of 1e-7."""
+
+    def __init__(self, slope: float) -> None:
+        self.slope, self.size, self.steps = slope, 0.0, 0
+
+    def measure(self) -> tuple[tuple[float, float, float], dict]:
+        self.steps += 1
+        omega = max(1e-7, self.slope * self.size)
+        return (omega, omega, omega), {"size": self.size}
+
+    def defect(self) -> object:
+        @contextlib.contextmanager
+        def change(size: float) -> Iterator[None]:
+            self.size = size
+            yield
+        return study.Defect("Test", change, 1e-4)
+
+
+@pytest.mark.parametrize("slope", [1e-6, 1e-3, 0.1, 1.0, 1e3, 1e6])
+@pytest.mark.parametrize("bound", [1.5e-7, 2.5e-7, 1.9e-6, 1e-5])
+def test_search_finds_the_largest_change_that_passes(slope: float, bound: float) -> None:
+    """The copy of the search is just below the level, or the change is 1. The search has at most 12 steps."""
+    case = _LinearCase(slope)
+    size, values, jacobian = study.largest_change(case, case.defect(), bound, 1e-4, 1e-7)
+    assert jacobian["size"] == size
+    assert values[1] <= bound
+    exact = min(1.0, bound / slope)
+    assert 0.6 * exact <= size <= exact
+    assert case.steps <= 12
+
+
+def test_search_stops_when_the_correct_copy_is_above_the_level() -> None:
+    """No change passes a level below the round-off of the correct copy."""
+    case = _LinearCase(1.0)
+    with pytest.raises(RuntimeError, match="no change passes the level 1e-08"):
+        study.largest_change(case, case.defect(), 1e-8, 1e-4, 1e-7)
 
 
 @pytest.mark.parametrize("check", ["inviscid", "V1"])
-def test_measurement_sees_the_defects_and_restores_the_code(check: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """On one state near the ground each large defect is above the limit; the script restores what it replaces."""
+@pytest.mark.parametrize("name", ["tapered wing, h/c 0.05", "wing at zero lift with a small fin"])
+def test_measurement_sees_the_defects_and_restores_the_code(name: str, check: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large defects are above the limit, the others are just below it, and the script restores what it replaces."""
     reference = adjoint.TorchReference
     before = (reference.forward, reference._normal_matrix, adjoint._forward_check, viscous._coupling_backward_errors,
-              viscous._forward_difference, gpu.get_device(), gpu._precision)
-    state = study.State("defects", "tapered wing, h/c 0.05", study.surface(semi_span=3.5, tip=0.7),
-                        study.flight(1.0, 0.05), study.lattice(8, 4))
+              viscous._forward_difference, adjoint._ROW_SCALE_FLOOR, gpu.get_device(), gpu._precision)
+    state = {
+        "tapered wing, h/c 0.05": study.State("defects", "tapered wing", study.surface(semi_span=3.5, tip=0.7),
+                                              study.flight(1.0, 0.05), study.lattice(8, 4)),
+        "wing at zero lift with a small fin": study.State("unloaded", "wing and fin", study.wing_and_fin(10.0, 0.5, 0.4, 10.0),
+                                                          study.flight(0.0, None, 5.0), study.lattice(10, 2)),
+    }[name]
     monkeypatch.setattr(study, "defect_states", lambda: [state])
     records = study.measure_defects((check,), ("cpu-float64",))
     after = (reference.forward, reference._normal_matrix, adjoint._forward_check, viscous._coupling_backward_errors,
-             viscous._forward_difference, gpu.get_device(), gpu._precision)
+             viscous._forward_difference, adjoint._ROW_SCALE_FLOOR, gpu.get_device(), gpu._precision)
     assert after == before
-    assert len(records) == len(study.defects(True))
+    assert [r.defect for r in records] == [None, *(d.name for d in study.defects(state))]
     limit = study.limit("float64")
-    for record in records:
-        assert record.omega <= record.entry_scale * (1.0 + 1e-12), record
-        assert record.omega > limit or record.error <= study.HARMFUL["float64"], record
-        if record.size is None or abs(record.size) >= 1e-2:
-            assert record.omega > 100.0 * limit, record
+    assert records[0].error == 0.0
+    assert records[0].omega <= 0.1 * limit
+    for record in records[1:]:
+        assert record.omega <= record.plain * (1.0 + 1e-12), record
+        if record.level is None:
+            assert record.omega > limit, record
+        else:
+            assert 0.6 * limit <= record.omega <= limit, record
+            assert record.error <= study.LARGEST_ERROR["float64", "limit"], record
 
 
 def test_correct_states_on_the_cpu_are_far_below_the_float64_limit() -> None:
-    """Correct states very near the ground and close surfaces are at the float64 round-off."""
+    """Correct states very near the ground, close surfaces and a wing at zero lift with a fin are far below the limit.
+
+    The worst case of the float64 round-off is a very small winglet tip far
+    from the origin at a Mach number. It is nearer to the limit.
+    """
+    worst = [state for state in study.offset_states() if "5 mm, 100 m" in state.label and "cosine" in state.label]
+    assert len(worst) == 2
     records = []
     with study.production("cpu-float64"):
-        for state in (*study.ground_states()[::7], *study.surface_states()):
+        for state in (*study.ground_states()[::13], *study.surface_states(), *study.unloaded_states()[::12], *worst):
             for check in study.CHECKS:
                 values = study.make_case(check, state, "cpu-float64").values()
                 records.append(study.Record(check, "cpu-float64", state.group, state.label, *values))
     for record in records:
-        assert record.omega <= 1e-2 * study.limit("float64"), record
+        assert record.omega <= (0.3 if record.group == "offset" else 0.05) * study.limit("float64"), record
+    # The plain backward error of the wing at zero lift is not at the round-off.
+    assert max(record.plain for record in records if record.group == "unloaded") > 1e-13
 
 
 def test_write_needs_all_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
