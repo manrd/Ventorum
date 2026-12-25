@@ -286,16 +286,34 @@ def test_the_loads_are_continuous_at_zero_deflection():
     assert lift[1] == pytest.approx(0.5 * (lift[0] + lift[2]), rel=1e-9)
 
 
-def test_a_joint_of_three_surfaces_has_no_join():
-    """A wing with two winglets at its tip, up and down. The slit and its penalty stay."""
-    wing = vt.LiftingSurface("wing", semi_span=3.0, controls=[_control("flap", 10.0, 0.5, 1.0)])
+def _with_two_winglets(deflection):
+    """Return a wing with a flap up to its tip at 3 m and two winglets there, up and down."""
+    wing = vt.LiftingSurface("wing", semi_span=3.0, controls=[_control("flap", deflection, 0.5, 1.0)])
     winglets = [vt.LiftingSurface(name, semi_span=0.8, is_symmetric=False, position=np.array([0.0, 3.0, 0.0]), dihedral=angle * RAD)
                 for name, angle in (("up", 75.0), ("down", -75.0))]
-    result = _solve(vt.Aircraft(surfaces=[wing, *winglets, *(w.mirrored() for w in winglets)]))
+    return vt.Aircraft(surfaces=[wing, *winglets, *(w.mirrored() for w in winglets)])
+
+
+def test_a_joint_of_three_surfaces_has_no_join():
+    """The slit and its penalty stay."""
+    result = _solve(_with_two_winglets(10.0))
     assert result.totals.trust.factors["joint_slit"] > 0.3
     assert any("open slit" in text for text in result.totals.trust.warnings)
     assert any(text.startswith("Open slit at a joint of surfaces") for text in result.totals.trust.warnings)
     assert any(text.startswith("End the control 0.05 chord before the joint") for text in result.totals.trust.recommendations)
+
+
+def test_a_moving_flap_at_a_joint_of_three_surfaces():
+    """A time history has the penalty of its largest deflection, and it is never below that of the steady solve."""
+    condition, moves = vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), {"flap": lambda t: 10.0 * RAD * min(1.0, 50.0 * t)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        moved, still = (vt.unsteady.time_response(_with_two_winglets(0.0), condition, _panels(12), n_steps=3, controls=controls)
+                        for controls in (moves, None))
+    held = _solve(_with_two_winglets(10.0), settings=_panels(12)).totals.trust.factors["joint_slit"]
+    assert held > 0.3 and moved.trust.factors["joint_slit"] >= held - 1e-9
+    assert any("largest deflection of the history" in note for note in moved.trust_notes)
+    assert "joint_slit" not in still.trust.factors and not any("Open slit" in note for note in still.trust_notes)
 
 
 def _tip_at_a_fold(cant, deflection):
