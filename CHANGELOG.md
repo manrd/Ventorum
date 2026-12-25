@@ -1462,6 +1462,15 @@ a minor version can change a public interface.
   same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
   No other sum of the fixed penalties changes its rating, and the scores do not
   change.
+- The V1 viscous coupling no longer flags a strip as stalled when its angle is below
+  a polar table that starts above the zero-lift angle and loses more lift past the
+  stall than the first point has. The lowest lift of such a table is past the positive
+  stall, but the flag read it as a negative stall. The false flag started a branch
+  search, and its extra solutions lowered the rating: a vortex lattice at 9 deg with a
+  table from 6 deg went from MODERATE to UNRELIABLE. The flag, the branch search and
+  the count of stalled strips of a time history now use a common rule. The main
+  solution does not change. The lift error of such a table has its own rule (see the
+  factor `short_polar_table` above).
 - The bands `uncertainty_CDi` and `uncertainty_LD` of a time history with the
   drag rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also
   use the score of zero after a later penalty. This applies to the 3D panel method

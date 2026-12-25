@@ -18,6 +18,7 @@ from ventorum.geometry.controls import flap_effectiveness, flap_moment_derivativ
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.viscous.alpha_correction import (
     _polar_lift_table,
+    _stall_points,
     _strip_control,
     _StripPolars,
     _thin_airfoil_zero_lift,
@@ -48,8 +49,8 @@ def _pack(polars, components):
         knots, cl = _polar_lift_table(p, use_circ[i])
         m = len(knots) - 1
         lo[i], hi[i] = knots[0], knots[-1]
-        has_min[i] = 0 < np.argmin(cl) < m
-        has_max[i] = 0 < np.argmax(cl) < m
+        top, low = _stall_points(cl)
+        has_min[i], has_max[i] = low is not None, top is not None
         starts[i, :m] = knots[:-1]
         curves = p._pchip()
         coeff[i, :m, :, 0] = curves["Clc" if use_circ[i] else "Cl"].c.T

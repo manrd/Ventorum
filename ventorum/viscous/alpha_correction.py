@@ -2207,6 +2207,22 @@ def _polar_lift_table(polar: Any, circulation: bool = False) -> tuple[np.ndarray
     return alpha, cl
 
 
+def _stall_points(cl: np.ndarray) -> tuple[int | None, int | None]:
+    """Return the points of the positive and of the negative stall of a lift table, or None for a side without a stall.
+
+    A stall is the largest or the smallest lift *cl* [-] at an interior point.
+    The negative stall is below the positive one in angle. A table that does
+    not contain both can have them in the other order: the lift past the
+    positive stall can be smaller than at the first point of a table that
+    starts above its zero-lift angle. Then only the point whose lift has the
+    sign of its stall counts.
+    """
+    top, low, last = int(np.argmax(cl)), int(np.argmin(cl)), len(cl) - 1
+    ordered = low < top
+    return (top if 0 < top < last and (ordered or cl[top] > 0.0) else None,
+            low if 0 < low < last and (ordered or cl[low] < 0.0) else None)
+
+
 def _alpha_cl_extremum(polar: Any, circulation: bool = False, *, negative: bool = False) -> float | None:
     """Return the stall angle [rad] of a tabulated polar, or None.
 
@@ -2254,9 +2270,9 @@ def _strip_stall_state(
     """Return the post-stall and the outside-table masks of the strips.
 
     A strip with a section slope ``m <= 0`` is post-stall, except when its
-    angle is outside the table of its polar and the table has no interior
-    Cl maximum (or minimum) that the angle passed. There the zero slope
-    comes from the end values of the table, not from a stall.
+    angle is outside the table of its polar and did not pass a stall of the
+    table (:func:`_stall_points`). There the zero slope comes from the end
+    values of the table, not from a stall.
 
     Parameters
     ----------
@@ -2290,10 +2306,8 @@ def _strip_stall_state(
         if alpha[0] <= a <= alpha[-1]:
             continue
         outside[j] = True
-        k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
-        past_max = 0 < k_max < alpha.size - 1 and a > alpha[k_max]
-        past_min = 0 < k_min < alpha.size - 1 and a < alpha[k_min]
-        past_stall[j] = bool(past_max or past_min)
+        top, low = _stall_points(cl)
+        past_stall[j] = bool((top is not None and a > alpha[top]) or (low is not None and a < alpha[low]))
     post_stall = stalled & (~outside | past_stall)
     return post_stall, outside
 
