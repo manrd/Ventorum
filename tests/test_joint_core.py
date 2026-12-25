@@ -36,6 +36,7 @@ from ventorum.aero import loads, vortex
 from ventorum.aero.system import build_sources, make_unknown_map
 from ventorum.core import trust
 from ventorum.geometry import lattice as L
+from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import build_lattice
 from ventorum.geometry.transform import transform_lattice
 from ventorum.solvers.factory import make_solver
@@ -532,6 +533,7 @@ def test_the_limit_of_equal_strips_changes_the_loads_very_little(solver, monkeyp
     aircraft, results = _three_parts("cosine", 1.507), []
     for limit in (L.JOINT_WIDTH_RTOL, 1e-9):
         monkeypatch.setattr(L, "JOINT_WIDTH_RTOL", limit)
+        lattice_cache.clear()  # a cached lattice keeps the cores of its Trefftz plane
         result = _solve(aircraft, solver, 24)
         results.append(result.totals)
         lattice = result.details["lattice"]
@@ -543,7 +545,8 @@ def test_the_limit_of_equal_strips_changes_the_loads_very_little(solver, monkeyp
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", ["warp", "torch", "tenuon"])
 @pytest.mark.parametrize("solver", SOLVERS)
-def test_the_gpu_kernels_use_the_core(solver, backend):
+@pytest.mark.parametrize("aircraft", [_winglets(), _three_parts("half-cosine", 1.137)], ids=["winglets", "wing in parts"])
+def test_the_gpu_kernels_use_the_core(aircraft, solver, backend):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     before = gpu.get_device(), gpu._precision, gpu._kernels
@@ -554,11 +557,11 @@ def test_the_gpu_kernels_use_the_core(solver, backend):
             pytest.skip(str(reason))
         for condition in ({}, {"h": 1.5, "beta": 0.05}):
             gpu.set_device("cpu")
-            reference = _solve(_winglets(), solver, 10, **condition).totals
+            reference = _solve(aircraft, solver, 10, **condition).totals
             gpu.set_device("gpu")
-            for precision, tolerance in (("float64", 1e-10), ("float32", 2e-4)):
+            for precision, tolerance in (("float64", 1e-10), ("float32", 2e-5)):
                 gpu.set_precision(precision)
-                got = _solve(_winglets(), solver, 10, **condition)
+                got = _solve(aircraft, solver, 10, **condition)
                 assert got.details["device"] == "gpu"
                 for name in TOTALS:
                     scale = abs(reference.CL) if name not in ("CDi", "CDi_nearfield") else 0.0
