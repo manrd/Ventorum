@@ -1865,6 +1865,17 @@ def test_out_of_memory_halves_the_cases_of_a_batch(monkeypatch):
     assert {r[2] for r in results} == {f"{reason}; solved in 4 parts for the free device memory"}
 
 
+def test_a_part_gets_a_second_try_after_a_release(monkeypatch):
+    """One out-of-memory error after a solved part releases the GPU data; the same cases then run again."""
+    run = _Parts(monkeypatch, lambda k: 0 if k in (1, 2, 5, 8) else 1)
+    results, reason, texts = run.solve(cases=2)
+    assert [c[0] for c in run.calls] == [2, 2, 1, 1]
+    run = _Parts(monkeypatch, lambda k: 0 if k == 5 else 2)
+    results, reason, texts = run.solve()
+    assert [c[0] for c in run.calls] == [8, 8, 4, 2, 2, 2, 2, 2] and run.releases == 4 and texts == []
+    assert {r[2] for r in results} == {f"{reason}; solved in 4 parts for the free device memory"}
+
+
 def test_batch_without_the_memory_of_one_case_goes_to_the_cpu(monkeypatch):
     """One case alone without memory ends the GPU path with one warning, also after a solved part."""
     from ventorum.gpu import pipeline
@@ -1876,7 +1887,7 @@ def test_batch_without_the_memory_of_one_case_goes_to_the_cpu(monkeypatch):
     run = _Parts(monkeypatch, lambda k: 4 if k == 3 else 0)
     results, reason, texts = run.solve()
     assert results is None and reason == pipeline.REASON_OUT_OF_MEMORY and len(texts) == 1
-    assert [c[0] for c in run.calls] == [8, 8, 4, 4, 2, 1]
+    assert [c[0] for c in run.calls] == [8, 8, 4, 4, 4, 2, 1]
     run = _Parts(monkeypatch, lambda k: 0, short=True, part=lambda n, solver, *, cases, **kwargs: 1)
     results, reason, texts = run.solve()
     assert results is None and "The test system of 1 cases" in reason and len(texts) == 1

@@ -626,9 +626,10 @@ has as many cases as fit in a fixed fraction of the free device memory
 part costs little time, and the rest of the memory is for the points below. The
 results of a part go to the host before the next part starts. In a nonlinear
 sweep out of ground effect, the first case of a part starts from the last case
-of the part before it. When the GPU still runs out of memory, the parts get
-half the number of cases. The dispatch reason of the results gives the number of
-parts. The results agree with those of the whole batch to round-off. Past
+of the part before it. When the GPU runs out of memory in a part, the path
+releases the cached GPU data and tries this part once more. After a second
+error, the parts get half the number of cases. The dispatch reason of the
+results gives the number of parts. The results agree with those of the whole batch to round-off. Past
 maximum lift, a sweep can have several roots, and round-off can change the root
 that it finds (see [GPU guide](how_to_gpu.md)). Only a batch that does not fit is
 divided, so a batch with enough memory keeps its bits.

@@ -274,11 +274,12 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     (:func:`ventorum.utils.validation.gpu_part_cases`), one case at least,
     and the results of a part go to the host before the next part starts. In
     a sweep with continuation, the first case of a part starts from the last
-    case of the part before it. An out-of-memory error in a part halves the
-    number of cases. A group that fits as a whole is never divided, so its
-    results do not depend on this rule.
+    case of the part before it. The first problem in a part also gives a
+    release and a second try, and the next one halves the number of cases. A
+    group that fits as a whole is never divided, so its results do not depend
+    on this rule.
 
-    A memory problem of one case alone is the last one. It gives one
+    The second memory problem of one case alone is the last one. It gives one
     RuntimeWarning, and the function returns None
     with the reason: the caller solves the cases on the CPU, gives the
     reason in the dispatch record of each result
@@ -339,7 +340,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     gave_up = False
     for umap, group in groups:
         todo, parts, previous = group, 0, None
-        tries = n_errors = 0       # memory problems of this group before it is divided, and out-of-memory errors
+        problems = n_errors = 0    # memory problems since the last solved part, and the out-of-memory errors of these
         largest = None             # largest number of cases of a part, or None for the whole group
         while todo:
             size = len(todo)
@@ -368,6 +369,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 solved.append((idx, sub, gpu_bodies.consume_tenuon_line_run(), linalg_tenuon.consume_solve_run()))
                 todo = todo[size:]
                 parts += 1
+                problems = n_errors = 0
                 if continuation and sub[1] is not None and sub[1][-1].converged:
                     previous = sub[0]["gamma"][-1]
                 else:
@@ -378,8 +380,8 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 continue
             # Outside the except block: the traceback (and the tensors of its
             # frames) is free before the GPU data are released.
-            tries += 1
-            again = largest is None and tries == 1 and (short is None or memory.release_can_help(short))
+            problems += 1
+            again = problems == 1 and (short is None or memory.release_can_help(short))
             if not again:
                 if size == 1:
                     gave_up = True
