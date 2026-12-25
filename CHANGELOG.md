@@ -759,6 +759,18 @@ a minor version can change a public interface.
     keeps its increment. With section polars of the ground height, the section of
     a strip in the coupling has the velocity of the image along the chord too, so
     the coupling still counts the 2D ground effect once.
+  - `alpha_eff` belongs to the new relation: `alpha_eff - alpha_L0 = 2 G / (a0 c |U_s|)`,
+    with the onset `U_s` (without the induced velocity) in the section plane.
+    Before, it used the speed of the whole onset. The coupling reads the polar at
+    this angle, and its correction turns `U_s`. `alpha_i` uses the chord axis of the
+    relation. The two speeds differ when the onset has a part along the bound
+    vortex: in sideslip, with a yaw rate, on strips with dihedral, and on swept
+    strips with incidence or twist. In these cases `alpha_eff`, `alpha_i`, the
+    profile drag, the section moment, the hinge moment of a control in section mode
+    and the stall warning change. In sideslip up to 20 deg, the stall warning now
+    comes at the angle of attack of the nonlinear lifting line, within 0.25 deg, and
+    the profile drag is within 0.5 % of it (check `section_angle` of the script).
+    The strip `Cl` stays on the speed of the whole onset.
   - Past the maximum lift, the coupling can find another solution than before.
 - The Newton solve of the nonlinear lifting line needs less host memory on the
   default path. The estimate is 6 dense matrices (48 bytes per unknown squared,

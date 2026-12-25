@@ -14,7 +14,8 @@ correction is the derivative of the coupled system
     R1 = A g - rhs - B delta = 0      (the lattice solve)
     R2 = cl_inv(g) - cl_v(alpha_v) + cl_offset = 0
 
-with the section angle ``alpha_v = alpha0 + cl_inv / a_sec + delta``. The
+with the section angle ``alpha_v = alpha0 + cl_inv / a_sec + delta``. On the
+lifting line ``cl_inv`` is on the onset speed in the section plane. The
 adjoint of ``R1`` reuses the transposed lattice solve of the existing
 lattice adjoint (one right-hand side); the adjoint of ``R2`` is a small
 dense solve. The lattice part of the derivative is exact (the PyTorch
@@ -691,7 +692,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     t["viscous_alpha"] = torch.as_tensor(
         np.ascontiguousarray(np.asarray(state["alpha_v"], dtype=float)), dtype=dtype, device=dev)
     first, _, _ = model.forward(t, g_var)
-    cl_inv = first["section_cl"][strips_t]
+    cl_inv = first["section_cl_plane"][strips_t]
     alpha_v = alpha0_t + cl_inv / a_sec_t + delta_1
     if two_variable:
         shift_t = torch.as_tensor(np.ascontiguousarray(mode2_shift), dtype=dtype, device=dev)
@@ -1039,8 +1040,7 @@ class _SectionDifference:
         from ventorum.viscous.alpha_correction import (
             _llt_section_slopes,
             _rhs_derivative,
-            _section_onset_derivative,
-            _strip_span_axes,
+            _strip_onset_derivative,
             _thin_airfoil_zero_lift,
             _vlm_section_lines,
         )
@@ -1065,21 +1065,16 @@ class _SectionDifference:
         if "B" in need:
             from ventorum.aero.system import has_rates, rotation_velocity
 
+            speed = float(cond.V_inf)
+            direction = freestream_direction(cond.alpha, cond.beta)
             if key[0] == "reference" and has_rates(cond):
                 # Body rates: the production correction column uses the local
                 # onset with the rotation about the moment reference point.
-                direction = freestream_direction(cond.alpha, cond.beta)
-                onset = float(cond.V_inf) * direction[None, :] + rotation_velocity(
-                    cond, lattice.qc_mid[strips], rp)
+                onset = speed * direction[None, :] + rotation_velocity(cond, lattice.qc_mid[strips], rp)
                 speed = np.linalg.norm(onset, axis=1)
-                u_strip = _section_onset_derivative(
-                    onset / speed[:, None], _strip_span_axes(lattice, strips))
-                B = _rhs_derivative(lattice, model, self.state["umap"], speed, u_strip, strips)
-            else:
-                direction = freestream_direction(cond.alpha, cond.beta)
-                u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
-                B = _rhs_derivative(lattice, model, self.state["umap"], float(cond.V_inf), u_strip,
-                                    strips)
+                direction = onset / speed[:, None]
+            u_strip = _strip_onset_derivative(lattice, model, direction, strips)
+            B = _rhs_derivative(lattice, model, self.state["umap"], speed, u_strip, strips)
             if self.two_variable:
                 B = np.hstack((B, self.shape[:, None] * B))
             prod_col, model_col, n_model = self.unknown_map

@@ -39,6 +39,7 @@ from ventorum.aero.section_speed import (
     section_axis,
     section_flow,
     section_residual,
+    section_speed_ratio,
     zero_lift_direction,
 )
 
@@ -589,8 +590,10 @@ class TorchReference:
         -------
         outputs : dict
             Torch scalars for each scalar output, plus ``strip_force``
-            (n_strips, 3) and ``section_cl`` (n_strips,). Empty when
-            *system_only* is True.
+            (n_strips, 3), ``section_cl`` (n_strips,) and
+            ``section_cl_plane`` (n_strips,): the section lift coefficient on
+            the onset speed in the section plane for a lifting line, equal to
+            ``section_cl`` for the lattice. Empty when *system_only* is True.
         A : torch.Tensor
             System matrix, shape (n, n). For the nonlinear lifting line it
             is the Newton Jacobian dR/dG at *g_unknown* (no graph).
@@ -1336,6 +1339,13 @@ class TorchReference:
             cl_strip = 2.0 * strip_gamma / (speed_qc * chord)
         else:
             cl_strip = 2.0 * strip_gamma / (V * chord)
+        cl_plane = cl_strip
+        if b["collocation"] == "llt":
+            # The angle of a lifting line uses the onset speed in the section
+            # plane (production: loads.compute_loads_batch and the residual of
+            # the viscous coupling). The output section_cl does not.
+            onset = u_qc if rated or washed else d
+            cl_plane = cl_strip / section_speed_ratio(onset, cdir, dl, torch)
         nd = (normal * d).sum(-1)
         cd_ = (cdir * d).sum(-1)
         alpha_geom = torch.atan2(nd, cd_)
@@ -1351,7 +1361,7 @@ class TorchReference:
             # production (loads.compute_loads_batch).
             alpha_eff = aL0 + cl_strip / (torch.clamp_min(a0, 1e-9) * inv_beta)
         else:
-            alpha_eff = aL0 + cl_strip / torch.clamp_min(a0, 1e-9)
+            alpha_eff = aL0 + cl_plane / torch.clamp_min(a0, 1e-9)
         # Prandtl-Glauert: the Cm0 of a linear airfoil scales by 1 / beta
         # (production: loads.compute_loads_batch). Tabulated strips take
         # their table moment (cm0 * lin is zero on them).
@@ -1416,7 +1426,7 @@ class TorchReference:
         coef = self._axes_moments(Cl_b, Cm_b, Cn_b, alpha, beta, b_ref, c_ref, b["axes"])
         outputs = {"CL": CL, "CY": CY, "CDi": CDi, "CDp": CDp, "CD": CD,
                    "Cl": coef[0], "Cm": coef[1], "Cn": coef[2],
-                   "strip_force": f_strip, "section_cl": cl_strip}
+                   "strip_force": f_strip, "section_cl": cl_strip, "section_cl_plane": cl_plane}
         _ = alpha_geom, alpha_eff, w_n
         return outputs, A, rhs
 

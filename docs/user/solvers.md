@@ -128,10 +128,14 @@ Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
 or `solve_viscous(..., model="llt")` for viscous coupling. Check the
 quarter chord. Taper can give it sweep even with a straight leading edge.
 
-Both solvers use the local speed and angle in the plane of each section, also in
-sideslip and near the ground. For a linear section, they have the same lift at small
-angles (see
+Both solvers take the lift of a strip at the local speed and angle in its section
+plane, also in sideslip and near the ground. For a linear section, they have the same
+lift at small angles (see
 [Checks of the section relation](../theory/numerical_lifting_line.md#checks-of-the-section-relation)).
+The linear solver finds the section angle from this lift. The profile drag, the section
+moment and the stall warning use this angle, also in sideslip. Near the ground the angle
+is a little too small. Use `nonlinear` there for the onset of stall (see
+[Section angle](../theory/numerical_lifting_line.md#section-angle)).
 A lifting line has forces on the bound vortex only. For the lateral derivatives of a
 flat wing, use `vlm`.
 

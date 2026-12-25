@@ -264,6 +264,22 @@ The table gives the difference of the circulation from the exact value, at the m
 The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
 
+<!-- lifting-line-section-angle:start -->
+| Zero-lift angle [deg] | Sweep [deg] | Sideslip [deg] | Height [chord] | First stall warning [deg]: nonlinear / linear / coupling | Section angle, linear / coupling [deg] | Profile drag, linear / coupling [%] |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| -3 | 0 | 0 | free air | 8.75 / 9.00 / 9.00 | -0.01 / -0.01 | -0.10 / -0.13 |
+| -3 | 0 | 20 | free air | 9.00 / 9.00 / 9.00 | -0.01 / -0.01 | -0.10 / -0.13 |
+| -3 | 30 | 0 | free air | 10.75 / 10.75 / 10.75 | -0.02 / -0.02 | -0.13 / -0.15 |
+| -3 | 30 | 5 | free air | 10.00 / 10.25 / 10.25 | -0.02 / -0.02 | -0.14 / -0.15 |
+| -3 | 30 | 10 | free air | 9.50 / 9.50 / 9.50 | -0.02 / -0.02 | -0.15 / -0.16 |
+| -3 | 30 | 15 | free air | 9.00 / 9.00 / 9.00 | -0.03 / -0.03 | -0.17 / -0.18 |
+| -3 | 30 | 20 | free air | 8.25 / 8.25 / 8.25 | -0.03 / -0.03 | -0.20 / -0.21 |
+| -3 | 0 | 0 | 1.5 | 7.75 / 8.00 / 8.00 | -0.13 / -0.09 | -1.14 / -0.79 |
+| -3 | 0 | 0 | 3 | 8.50 / 8.50 / 8.50 | -0.04 / -0.03 | -0.44 / -0.34 |
+
+The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle and the difference of the profile drag from the nonlinear solver, 8 deg above the zero-lift angle. In all 20 cases in free air (with and without camber), the largest differences of the stall warning, the section angle, the profile drag and CL are 0.25 deg, 0.06 deg, 0.40 % and 0.16 %. In the 4 cases near the ground, they are 0.25 deg, 0.14 deg, 1.28 % and 0.35 %.
+<!-- lifting-line-section-angle:end -->
+
 <!-- lifting-line-ground-polar:start -->
 | h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |
 | ---: | ---: | ---: | ---: |

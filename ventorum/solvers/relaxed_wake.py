@@ -14,6 +14,7 @@ import numpy as np
 
 from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
+from ventorum.aero.section_speed import section_speed_ratio
 from ventorum.core.datatypes import IntegratedResult, SolverResult
 from ventorum.solvers import core
 from ventorum.utils.parallel import solve_threads
@@ -306,7 +307,10 @@ class _Iteration:
         sg = g.reshape(lat.n_strips, lat.n_chord).sum(1)
         # Retain the same section moments and profile drag as the rigid solve.
         if alpha is None:
-            alpha = lat.alpha_L0 + 2 * sg / (self.flow.V_inf * lat.chord * np.maximum(lat.a0, 1e-9))
+            slope = lat.a0
+            if self.method == "linear":
+                slope = slope * section_speed_ratio(self.e, lat.chord_dir, lat.dl, np)
+            alpha = lat.alpha_L0 + 2 * sg / (self.flow.V_inf * lat.chord * np.maximum(slope, 1e-9))
         cd = np.array([af.Cd(a) for af, a in zip(lat.airfoils, alpha)])
         cm = np.array([af.Cm(a) for af, a in zip(lat.airfoils, alpha)])
         if lat.geometric_camber is not None:

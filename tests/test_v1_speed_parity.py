@@ -427,9 +427,9 @@ def _workloads() -> dict:
                                      {"decambering": "two_variable"}),
         "vlm_polar_dict": (_flapped_aircraft(), _conditions([5.0, 9.0]), flapped,
                            {"wing": _stalling_table(), "fin": _linear_table()}, {}),
-        # At 14 deg no restart converges, and the last bits of the processor decide the small
-        # asymmetry of the last state (the fin load). At 15 deg the state is the same on every one.
-        "llt_flapped_fin_stall": (_flapped_aircraft(), _conditions([6.0, 11.0, 15.0]),
+        # Attached flow, two converged roots, and no converged root. At these angles the state is the
+        # same on every processor. At 11 deg the last bits decide if the solver finds the second root.
+        "llt_flapped_fin_stall": (_flapped_aircraft(), _conditions([6.0, 11.5, 15.0]),
                                   dt.SolverSettings(solver_type="linear", n_panels=14, n_chord=4),
                                   _stalling_table(), {"model": "llt"}),
     }

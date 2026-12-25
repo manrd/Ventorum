@@ -429,9 +429,9 @@ def test_ground_clear_tail_section_hinge_uses_result_plane(method, rate):
         assert item.H - H_direct == pytest.approx(image_delta, rel=1e-12, abs=1e-14)
     if method == "linear" and rate == 0.12:
         right = next(item for item in items if item.side == "right")
-        assert right.H == pytest.approx(-1.63804911793, rel=0.0, abs=1e-9)
+        assert right.H == pytest.approx(-1.63822609499, rel=0.0, abs=1e-9)
         H_direct, _ = _section_hinge_from_q_loc(result, right)
-        assert H_direct == pytest.approx(-1.63806703012, rel=0.0, abs=1e-9)
+        assert H_direct == pytest.approx(-1.63824400912, rel=0.0, abs=1e-9)
 
 
 @pytest.mark.parametrize("rate", [0.0, 0.12])

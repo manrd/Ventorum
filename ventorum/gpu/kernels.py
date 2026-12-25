@@ -1244,9 +1244,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
 
     @wp.func(module=module)
     def geometric_angle(U: wp.vec3d, nv: wp.vec3d, av: wp.vec3d, dlv: wp.vec3d, has_ae: int):
-        # Section angle of the onset U. With has_ae 2 (the angles of the
-        # nonlinear lifting line) the chord axis is that of its section
-        # relation (section_axis of ventorum.aero.section_speed).
+        # Section angle of the onset U. With has_ae 2 (the angles of a
+        # lifting line) the chord axis is that of its section relation
+        # (section_axis of ventorum.aero.section_speed).
         ax = av
         if has_ae == 2:
             along = wp.dot(dlv, av)

@@ -17,8 +17,8 @@ small angles::
     2 G / (a0 c) = W . (n - alpha_L0 a_s)
 
 The checks ``long_wings``, ``ground``, ``ground_camber``, ``sweep_effect`` and
-``former`` have one row for each solver. ``two_solvers`` compares the two. The
-other checks are for the nonlinear solver.
+``former`` have one row for each solver. ``two_solvers`` and ``section_angle``
+compare the two. The other checks are for the nonlinear solver.
 
 The script prints one table with the measured value and the limit of each
 check. Arguments select checks by the name in ``CHECKS``. The status is
@@ -44,6 +44,20 @@ two_solvers
     Largest difference of CL between the two solvers at 2 deg, for a linear
     section, on the wings of the check ``former``, with and without camber and
     sideslip. The two relations have the same form at small angles.
+section_angle
+    The section angle that the linear solver and its viscous coupling report
+    is ``alpha_L0 + 2 G / (a0 c |U_s|)`` with the onset ``U_s`` in the section
+    plane. The stall warning and the profile drag read it. The nonlinear
+    solver with the same polar gives the reference: the first angle of attack
+    with a stall warning, in steps of 0.25 deg, and the section angle, the
+    profile drag and the lift of attached flow. The wings have aspect ratio
+    8, no sweep and 30 deg of sweep, sideslip from 0 to 20 deg, and polars
+    with and without camber. For the attached flow, the wing of the coupling
+    has the section of a thin plate, so the correction supplies the camber of
+    the polar. For the stall warning it has the linear part of the polar: from
+    a start far from the solution, the coupling can find a root with one
+    stalled strip near the maximum lift. Near the ground the difference has no
+    limit: the angle does not have the speed of the images.
 linear_section
     With ``Cl = a0 sin(alpha - alpha_L0)`` the relation is linear in the
     circulation. The solution of the solver is compared with the solution
@@ -104,6 +118,7 @@ from ventorum.aero import section_speed
 from ventorum.aero.system import freestream_direction
 from ventorum.solvers import core
 from ventorum.solvers.factory import make_solver
+from ventorum.viscous.alpha_correction import solve_viscous
 
 #: Free-stream speed [m/s].
 V_INF = 30.0
@@ -127,6 +142,15 @@ GROUND_POLAR_TABLE = (8.0, 4.0)
 SWEEP_EFFECT, SWEEP_EFFECT_WIDTH = 0.0043, 0.0002
 #: Largest difference of CL between the two solvers at a small angle [%], and this angle of attack [deg].
 TWO_SOLVERS_LIMIT, TWO_SOLVERS_ALPHA_DEG = 0.1, 2.0
+#: Sweep and sideslip angles [deg] of the wings of :func:`section_angle`, and zero-lift angles of their polars [deg].
+ANGLE_SWEEPS, ANGLE_SIDESLIPS, ANGLE_CAMBERS = (0.0, 30.0), (0.0, 5.0, 10.0, 15.0, 20.0), (0.0, -3.0)
+#: Heights of the quarter chord [chord] of the wings without sweep and sideslip of :func:`section_angle`.
+ANGLE_HEIGHTS = (1.5, 3.0)
+#: Largest difference of the first angle of attack with a stall warning [deg].
+STALL_ANGLE_LIMIT = 0.25
+#: Angle above the zero-lift angle [deg] of the attached flow, and limits there of the largest difference of the
+#: section angle [deg], of the profile drag [%] and of CL [%].
+ATTACHED_ALPHA_DEG, ATTACHED_LIMITS = 8.0, {"angle": 0.1, "drag": 0.5, "lift": 0.2}
 #: Largest change of CL [%] from the former relation: (angle of attack [deg], without camber, with camber).
 FORMER_LIMITS = ((4.0, 0.25, 0.6), (10.0, 0.7, 1.7))
 #: Cases without convergence of the former relation in the cases of :func:`convergence`.
@@ -187,6 +211,16 @@ def stall_section() -> vt.TabulatedAirfoil:
     attached = 2.0 * math.pi * 0.95 * np.sin(np.radians(alpha + 2.0))
     weight = 1.0 / (1.0 + np.exp((np.abs(alpha) - 15.5) / 1.6))
     return _polar("stall", alpha, weight * attached + (1.0 - weight) * 1.1 * np.sin(np.radians(2.0 * alpha)), 0.01)
+
+
+def peak_section(alpha_L0_deg: float = 0.0) -> vt.TabulatedAirfoil:
+    """Return a section with a linear lift up to 10 deg above the zero-lift angle, a lift loss after it and a drag."""
+    alpha = np.linspace(-10.0, 25.0, 141)
+    angle = np.radians(alpha - alpha_L0_deg)
+    excess = np.maximum(angle - math.radians(10.0), 0.0)
+    lift = 6.0 * angle
+    return vt.TabulatedAirfoil(name="peak", alpha=np.radians(alpha), Cl_data=lift - 7.5 * excess,
+                               Cd_data=0.006 + 0.008 * lift**2 + 0.4 * excess, Cm_data=np.zeros_like(alpha))
 
 
 def zero_lift_angle_deg(camber: float, position: float) -> float:
@@ -349,6 +383,117 @@ def two_solvers() -> list[Row]:
                         f"alpha_L0 {camber + 0.0:.2f} deg, {len(differences)} cases ({name}) [%]",
                         f"{differences[name]:+.3f}", f"{TWO_SOLVERS_LIMIT:g}",
                         abs(differences[name]) <= TWO_SOLVERS_LIMIT))
+    return rows
+
+
+# --------------------------------------------------------------------------------------- section angle
+def section_solve(model: str, sweep_deg: float, alpha_deg: float, beta_deg: float, polar: vt.TabulatedAirfoil,
+                  h: float | None = None, n_panels: int = 20, plate: bool = False) -> vt.SolverResult:
+    """Solve a wing of aspect ratio 8 with the section *polar*.
+
+    *model* is ``"nonlinear"``, ``"linear"`` or ``"coupling"``: the viscous
+    coupling of the linear solver with the polar. The section of its wing is
+    the linear part of the polar, or with *plate* a thin plate.
+    """
+    if model != "coupling":
+        return _solve(straight_wing(8.0, sweep_deg, airfoil=polar), alpha_deg, beta_deg, h, solver=model,
+                      n_panels=n_panels)
+    section = None if plate else vt.LinearAirfoil(a0=float(polar.a0), alpha_L0=float(polar.alpha_L0))
+    condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg), beta=math.radians(beta_deg), h=h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return solve_viscous(straight_wing(8.0, sweep_deg, airfoil=section), condition,
+                             vt.SolverSettings(solver_type="linear", n_panels=n_panels), polar, model="llt", tol=1.0e-9)
+
+
+def past_stall(result: vt.SolverResult) -> bool:
+    """Return True when the trust score reports strips past the stall of their polar."""
+    return any("past the stall" in text for text in result.totals.trust.warnings)
+
+
+def first_stall_angle(model: str, sweep_deg: float, beta_deg: float, polar: vt.TabulatedAirfoil,
+                      h: float | None = None) -> float:
+    """Return the first angle of attack [deg] with a stall warning, in steps of 0.25 deg from 4 to 20 deg."""
+    low, high = 16, 80
+    while low < high:
+        middle = (low + high) // 2
+        if past_stall(section_solve(model, sweep_deg, 0.25 * middle, beta_deg, polar, h)):
+            high = middle
+        else:
+            low = middle + 1
+    return 0.25 * low
+
+
+def attached_differences(model: str, sweep_deg: float, beta_deg: float, polar: vt.TabulatedAirfoil,
+                         h: float | None = None) -> dict[str, float]:
+    """Return the differences from the nonlinear solver at :data:`ATTACHED_ALPHA_DEG` above the zero-lift angle.
+
+    The keys are ``angle`` (the largest difference of the section angle
+    [deg]), ``drag`` (CDp [%]) and ``lift`` (CL [%]).
+    """
+    alpha = ATTACHED_ALPHA_DEG + math.degrees(float(polar.alpha_L0))
+    results = [section_solve(name, sweep_deg, alpha, beta_deg, polar, h, plate=True) for name in (model, "nonlinear")]
+    angles = [np.degrees(np.concatenate([surface.alpha_eff for surface in result.spanwise])) for result in results]
+    totals, reference = (result.totals for result in results)
+    return {"angle": float(max(angles[0] - angles[1], key=abs)), "drag": 100.0 * (totals.CDp / reference.CDp - 1.0),
+            "lift": 100.0 * (totals.CL / reference.CL - 1.0)}
+
+
+def section_angle_rows() -> list[dict]:
+    """Return the first stall angles [deg] and the differences of attached flow of the cases of :func:`section_angle`."""
+    cases = [*((sweep, beta, None) for sweep, beta in itertools.product(ANGLE_SWEEPS, ANGLE_SIDESLIPS)),
+             *((0.0, 0.0, height) for height in ANGLE_HEIGHTS)]
+    rows = []
+    for camber, (sweep, beta, height) in itertools.product(ANGLE_CAMBERS, cases):
+        polar = peak_section(camber)
+        rows.append({"alpha_L0": camber, "sweep": sweep, "beta": beta, "h": height,
+                     "stall": {model: first_stall_angle(model, sweep, beta, polar, height)
+                               for model in ("nonlinear", "linear", "coupling")},
+                     **{model: attached_differences(model, sweep, beta, polar, height)
+                        for model in ("linear", "coupling")}})
+    return rows
+
+
+def largest_angle_differences(rows: list[dict], model: str) -> dict[str, float]:
+    """Return the largest difference of *model* from the nonlinear solver in rows of :func:`section_angle_rows`.
+
+    The keys are ``stall`` (first stall warning [deg]) and those of
+    :func:`attached_differences`.
+    """
+    return {"stall": max((row["stall"][model] - row["stall"]["nonlinear"] for row in rows), key=abs),
+            **{key: max((row[model][key] for row in rows), key=abs) for key in ATTACHED_LIMITS}}
+
+
+def section_angle_table(rows: list[dict]) -> str:
+    """Return rows of :func:`section_angle_rows` as a Markdown table."""
+    lines = ["| Zero-lift angle [deg] | Sweep [deg] | Sideslip [deg] | Height [chord] | First stall warning [deg]: "
+             "nonlinear / linear / coupling | Section angle, linear / coupling [deg] | "
+             "Profile drag, linear / coupling [%] |", "|" + " ---: |" * 7]
+    lines += [f"| {row['alpha_L0']:g} | {row['sweep']:g} | {row['beta']:g} | "
+              + ("free air" if row["h"] is None else f"{row['h']:g}") + " | "
+              + " / ".join(f"{row['stall'][model]:.2f}" for model in ("nonlinear", "linear", "coupling")) + " | "
+              + " / ".join(f"{row[model]['angle']:+.2f}" for model in ("linear", "coupling")) + " | "
+              + " / ".join(f"{row[model]['drag']:+.2f}" for model in ("linear", "coupling")) + " |" for row in rows]
+    return "\n".join(lines)
+
+
+def section_angle() -> list[Row]:
+    """Compare the stall warning and the section angle of the linear solver and its coupling with the nonlinear one."""
+    measured = section_angle_rows()
+    print(section_angle_table(measured))
+    print()
+    names = {"stall": "first stall warning [deg]", "angle": "section angle [deg]", "drag": "profile drag [%]",
+             "lift": "CL [%]"}
+    limits = {"stall": STALL_ANGLE_LIMIT, **ATTACHED_LIMITS}
+    rows = []
+    for model, solver in (("linear", "Linear solver"), ("coupling", "Viscous coupling of the linear solver")):
+        for place in ("free air", "near the ground"):
+            part = [row for row in measured if (row["h"] is None) == (place == "free air")]
+            for key, value in largest_angle_differences(part, model).items():
+                limit = limits[key] if place == "free air" else None
+                rows.append(Row(
+                    f"{solver} minus nonlinear solver, {place}, {len(part)} cases: {names[key]}", f"{value:+.2f}",
+                    "none" if limit is None else f"{limit:g}", None if limit is None else abs(value) <= limit))
     return rows
 
 
@@ -727,7 +872,8 @@ def convergence() -> list[Row]:
 
 #: Checks of the script, in the order of the report.
 CHECKS = {
-    "long_wings": long_wings, "two_solvers": two_solvers, "linear_section": linear_section, "derivatives": derivatives,
+    "long_wings": long_wings, "two_solvers": two_solvers, "section_angle": section_angle,
+    "linear_section": linear_section, "derivatives": derivatives,
     "ground": ground, "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect,
     "former": former, "convergence": convergence,
 }

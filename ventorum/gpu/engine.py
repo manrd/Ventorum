@@ -52,7 +52,7 @@ import weakref
 import numpy as np
 import torch
 
-from ventorum.aero.section_speed import image_velocity, polar_ground_heights
+from ventorum.aero.section_speed import image_velocity, polar_ground_heights, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
@@ -2146,7 +2146,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None, polar_token: tuple | None = None, section_axis: bool = False) -> dict:
+          body_flow=None, polar_token: tuple | None = None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -2167,7 +2167,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     WD : (K, 3) tensor
         Wake direction of each case.
     alpha_eff : (K, n_strips) tensor or None
-        Effective section angle from the solver [rad], or None.
+        Effective section angle from the solver [rad]. None gives the angle
+        of the strip lift. On a lifting line it uses the onset speed in the
+        section plane (:func:`ventorum.aero.section_speed.section_speed_ratio`).
     use_leg : bool
         Forces on the chordwise legs (vortex lattice).
     extra : dict of (K, ...) tensors, optional
@@ -2191,9 +2193,6 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         The result of :func:`check_polars` of this solve. When it is for
         ``lattice.airfoils`` (the same list object), the airfoils are not
         read again. Without it, or for another list, they are read here.
-    section_axis : bool
-        True when *alpha_eff* comes from the nonlinear lifting line (see
-        ``_section_axis`` of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Returns
     -------
@@ -2314,8 +2313,21 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             j = torch.as_tensor(np.flatnonzero(pos == t), device=dev)
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
+    line = lattice.collocation == "llt"
+    if line and alpha_eff is None:
+        # The angle of the linear lifting line, as in the CPU loads.
+        U_qc, speed = V[:, None, None] * Dfs[:, None, :], V[:, None]
+        if omega is not None:
+            U_qc = U_qc - torch.linalg.cross(omega[:, None, :], (lt["qc_mid"] - _f64(rp))[None])
+            if washed:
+                U_qc = U_qc + qc_wash
+            speed = torch.linalg.vector_norm(U_qc, dim=-1)
+        slope = lt["a0"] * section_speed_ratio(U_qc, lt["chord_dir"], lt["dl"], torch)
+        alpha_eff = lt["alpha_L0"] + 2.0 * strip_gamma / (speed * lt["chord"]) / (slope.clamp_min(1e-9) / pg_beta)
     ae = alpha_eff.contiguous() if alpha_eff is not None else w_n
-    has_ae = 0 if alpha_eff is None else (2 if section_axis else 1)
+    # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
+    # of a lattice and of a lifting line (another chord axis of alpha_i).
+    has_ae = 0 if alpha_eff is None else (2 if line else 1)
     span = torch.empty((K, 8, n_s), dtype=_F64, device=dev)
     sforce = torch.empty((K, n_s, 3), dtype=_F64, device=dev)
     part = torch.empty((K, n_s, 12), dtype=_F64, device=dev)

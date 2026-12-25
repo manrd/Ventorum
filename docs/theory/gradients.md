@@ -214,7 +214,9 @@ the production interpolant. A point on a table point takes the interval to its r
 one-sided derivative; both sides agree to round-off); a note names the strips there.
 Outside the table the derivative is zero; a note names those strips. The linear solvers
 take the profile drag and the section moment of a tabulated strip from the table at the
-effective angle `alpha_L0 + Cl / a0`. The nonlinear lifting line takes the section
+effective angle `alpha_L0 + Cl / a0`. In this angle the linear lifting line has `Cl` on
+the onset speed in the section plane
+([Section angle](numerical_lifting_line.md#section-angle)). The nonlinear lifting line takes the section
 lift from the table at the section angle of the solve. When the polar gives
 `Cl_circulation_data`, the residual uses the cubic for circulation lift and the
 Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
@@ -231,7 +233,9 @@ cl_inv = S A^-1 (rhs + B delta) scale,   alpha_v = alpha0 + cl_inv / a_sec + del
 
 with `S` the strip sums, `B` the right-hand-side change per unit correction, `scale`
 the strip factor `2 / (V c)`, `Cl_v` the section polar and `a_sec`, `alpha0`,
-`cl_offset` the section relation of the coupling. Write `J = dr/ddelta` for the
+`cl_offset` the section relation of the coupling. On the lifting line, `V` in this
+factor is the onset speed in the section plane of the strip
+([Section angle](numerical_lifting_line.md#section-angle)). Write `J = dr/ddelta` for the
 Jacobian of the coupling Newton step, `J2 = dR2/ddelta = -diag(m)` for its section
 part (the polar slope `m`) and `r_g = dr/dg`. At the converged `delta*` the
 implicit-function theorem gives
