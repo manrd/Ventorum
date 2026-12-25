@@ -990,6 +990,9 @@ _JOINT_SLIT_A = 1.9
 _JOINT_SLIT_B = 16.5
 _JOINT_SLIT_K = 1.55
 _JOINT_SLIT_OVER = 40.0
+#: The same at an inner edge of a surface: an edge that moves over the other surface, and any other edge.
+_INNER_SLIT_OVER = 2.5
+_INNER_SLIT = 0.8
 
 
 def error_score(k_error: float) -> float:
@@ -1027,7 +1030,12 @@ def error_score(k_error: float) -> float:
 
 
 def _slit_error(slit: _OpenSlit) -> float:
-    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`_joint_slit_error`)."""
+    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`_joint_slit_error`).
+
+    At an inner edge it is the error per unit of the ratio of the loads.
+    """
+    if slit.inner:
+        return (_INNER_SLIT_OVER if slit.over else _INNER_SLIT) * slit.gap
     square = slit.gap**2
     error = _JOINT_SLIT_K * _JOINT_SLIT_A * square / (1.0 + _JOINT_SLIT_B * square)
     return min(1.0, max(error, _JOINT_SLIT_OVER * square**2)) if slit.over else error
@@ -1046,9 +1054,7 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
     A slit at a surface without a load has no pair of vortices. So the error
     falls linearly to zero when the largest strip circulation of the less
     loaded surface is below one third of the largest one of the lattice (a
-    setting). A joint at an inner edge of a surface, for example a fin below
-    a tail, is not included. The error there is larger, and the fit does not
-    hold.
+    setting).
 
     ``A``, ``B`` and the factor k (the 90th percentile of the true error over
     E) are a fit to 219 lattices with a flat joint against the same wing as
@@ -1066,6 +1072,20 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
     this term the prediction covers 93 % of 252 cases of a flap up to one or
     two winglets, against the same flap with its edge sealed just before the
     joint.
+
+    At an inner edge, for example of a tail above a fin, there are strips on
+    both sides of the vortex pair. Its velocity on the two strips has one
+    sign, so it does not cancel, and it goes with the first power of the gap:
+    ``Gamma d / w^2`` for the trailing circulation Gamma of the edge, the gap d
+    and the width w of the strip. The error of the force of this strip over
+    the load of the lattice is then ``k E = C (d / w) Gamma c / sum(|Gamma_s| w_s)``
+    with the chord c and the sum over all strips. C has one value for an edge
+    that moves over the other surface and one for any other edge. They are a
+    fit to 330 tails with a rudder or an elevator of 0.2 to 20 deg against a
+    vortex-ring lattice on the same strips whose mesh lines follow the
+    deflected edges (87 % of the cases are covered, one has a rating that is
+    one band too good). The error measure uses the resultant of the lift and
+    the side force there.
 
     Parameters
     ----------
@@ -1089,16 +1109,25 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
     slits = [slit for slit in slits if owner[slit.strip] != owner[slit.other]]
     if not slits:
         return 0.0
-    strip = np.ones(owner.size)
-    if gamma is not None:
-        strip = np.abs(np.asarray(gamma, dtype=float).reshape(-1, lattice.n_chord).sum(axis=1))
+    signed = np.ones(owner.size) if gamma is None else np.asarray(gamma, dtype=float).reshape(-1, lattice.n_chord).sum(axis=1)
+    strip = np.abs(signed)
     largest = float(strip.max())
     if not largest > 0.0:
         return 0.0
+
+    def trailing(number: int) -> float:
+        # Largest trailing circulation that one surface has at this joint.
+        at, side = np.nonzero(lattice.strip_joint == number)
+        parts = signed[at] * np.where(side == 1, 1.0, -1.0)
+        return 1.0 if gamma is None else max(abs(float(parts[owner[at] == k].sum())) for k in np.unique(owner[at]))
+
     error = 0.0
     for slit in slits:
-        load = min(float(strip[owner == owner[k]].max()) for k in (slit.strip, slit.other))
-        error = max(error, _slit_error(slit) * min(1.0, 3.0 * load / largest))
+        if slit.inner:
+            share = trailing(int(lattice.strip_joint[slit.strip, slit.side])) * float(lattice.chord[slit.other]) / float(strip @ lattice.width)
+        else:
+            share = min(1.0, 3.0 * min(float(strip[owner == owner[k]].max()) for k in (slit.strip, slit.other)) / largest)
+        error = max(error, min(1.0, _slit_error(slit) * share))
     return error
 
 

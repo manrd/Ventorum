@@ -1354,6 +1354,12 @@ a minor version can change a public interface.
   the circulation. In a join they now use the same leg nodes. So `CL` changes by up
   to 2 %, to the lift of the circulation, and `CDi` stays. One control that goes on
   across a joint keeps its results.
+- A deflected rudder of a T-tail, and a deflected elevator on a fin in sideslip,
+  gave false loads in the vortex lattice with the rating HIGH. The deflected edge
+  leaves the edge of the other surface, and its trailing vortex lies next to the
+  control points there. A rudder of 1 deg in a sideslip of 5 deg gave a `CL` of
+  +0.045 in place of -0.005. The trust score now has the penalty `joint_slit` for
+  such an edge too. It follows the error against an independent vortex-ring lattice.
 - At a joint of three or more surfaces the slit of a deflected control stays. The
   trust score now has the penalty `joint_slit` for it, also in the viscous
   coupling and for a control that moves in a time history. The penalty follows the

@@ -144,7 +144,23 @@ In a time history with a moving control, the largest gap of the history counts. 
 
 To close the edge at such a joint, end the control 0.05 chord before the joint. The join then reaches zero deflection at the joint, and the loads converge. The control is then a little shorter.
 
-A joint at an inner edge of a surface, for example the tip of a fin below a tail, does not get this penalty. The trailing vortex of a deflected rudder moves over the tail there. The error is larger, and the fit does not hold.
+### Control at an inner edge of another surface
+
+A joint can also be at an inner edge of a surface. An example is a T-tail: the tip of the fin is at the root edge of the tailplane, with strips of the tailplane on both sides. The trailing edge of a deflected rudder leaves this edge, and the tip vortex of the fin lies on the strips of the tailplane. The vortex pair with the gap $g$ gives the velocity
+
+$$
+\frac{\Gamma}{2\pi}\left(\frac{1}{w/2 - g} - \frac{1}{w/2}\right) \approx \frac{2\,\Gamma g}{\pi w^2}
+$$
+
+at the control point in the middle of the next strip with the width $w$ [m]. The strip on the other side gets a velocity with the same sign. So the error does not cancel, and it goes with the first power of the gap. The tailplane has a false lift, and the induced drag can be negative. When the vortex passes a control point, the loads are almost singular. An elevator that leaves the tip of the fin has the same effect on the fin in sideslip.
+
+The predicted error is the false force of this strip over the load of the lattice:
+
+$$
+k E = C\,\frac{g}{w}\,\frac{\Gamma c}{\sum_s |\Gamma_s|\, w_s},
+$$
+
+with the trailing circulation $\Gamma$ of the edge, the chord $c$ [m] and the sum over all strips $s$. The constant $C$ has one value for an edge that moves over the other surface and a smaller one for any other edge. Both are a fit to tails with a rudder or an elevator against an independent vortex-ring lattice (`ventorum.core.trust._joint_slit_error`).
 
 The wake starts at the deflected trailing edge and follows the selected wake direction. The same geometric model applies in free air and in ground effect. The ground images, clearance check and Trefftz plane use the deflected points. The strip reference chord, area, normal and airfoil data keep their reference values. Hinge moments of cambered sections use the mean-line hinge even at zero deflection; these replace the former chord-line hinge moments. Rigid lattice transforms carry the hinge endpoints and the leg-force rules with the other geometry.
 

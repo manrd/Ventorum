@@ -4683,10 +4683,15 @@ class _OpenSlit(NamedTuple):
         The second strip and its edge. At a joint it is on another surface.
     gap : float
         Gap of the trailing edges that the deflection opens, over the
-        smaller strip width [-].
+        smaller strip width [-], or over the width of *other* at an inner
+        edge.
     over : bool
         True when one of the two edges moves along the span of the other
-        strip. Its trailing vortex then lies on the other surface.
+        strip. Its trailing vortex then lies on the other surface. At an
+        inner edge this is the edge of *strip*.
+    inner : bool
+        True at a joint with an inner edge of a surface, for example a fin
+        below a tail.
     """
 
     strip: int
@@ -4695,6 +4700,7 @@ class _OpenSlit(NamedTuple):
     other_side: int
     gap: float
     over: bool = False
+    inner: bool = False
 
 
 #: Smallest cosine [-] of the angle between the motion of a trailing edge and
@@ -4708,16 +4714,16 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.nda
     """Return the gaps that a deflection opens at the joints of two surfaces.
 
     The parameters are those of :func:`_open_slits`. The result has all pairs
-    of edges at a joint, also without a gap. A joint at an inner edge of a
-    surface, for example a fin below a tail, is not in the result.
+    of edges at a joint, also without a gap. At an inner edge of a surface,
+    for example a fin below a tail, it has each pair in both directions.
     """
     edges = np.argwhere(strip_joint >= 0)
     number = strip_joint[edges[:, 0], edges[:, 1]]
     surface = strip_surface[edges[:, 0]]
     at_one_joint = number[:, None] == number
-    inner = np.triu(at_one_joint & (surface[:, None] == surface), 1)
-    end = ~np.isin(number, number[np.any(inner, axis=1)])
-    met = np.triu(at_one_joint & (surface[:, None] != surface)) & end[:, None]
+    inner = np.isin(number, number[np.any(np.triu(at_one_joint & (surface[:, None] == surface), 1), axis=1)])
+    met = at_one_joint & (surface[:, None] != surface)
+    met = np.where(inner[:, None], met, np.triu(met))
 
     def along(motion: np.ndarray, strip: int, side: int) -> bool:
         # The wake goes downstream, so compare the directions in the y-z plane.
@@ -4728,8 +4734,11 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.nda
     for i, k in zip(*np.nonzero(met)):
         (s, side), (q, jq) = edges[i].tolist(), edges[k].tolist()
         motion = turned[s, side] - turned[q, jq]
-        out.append(_OpenSlit(s, side, q, jq, float(np.linalg.norm(motion) / min(width[s], width[q])),
-                            along(motion, q, jq) or along(-motion, s, side)))
+        gap = float(np.linalg.norm(motion))
+        if inner[i]:
+            out.append(_OpenSlit(s, side, q, jq, gap / float(width[q]), along(motion, q, jq), True))
+        else:
+            out.append(_OpenSlit(s, side, q, jq, gap / float(min(width[s], width[q])), along(motion, q, jq) or along(-motion, s, side)))
     return out
 
 
@@ -4747,8 +4756,7 @@ def _joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarr
     Returns
     -------
     list of _OpenSlit
-        All pairs of edges at the joints, also without a gap. A joint at an
-        inner edge of a surface is not in the result.
+        All pairs of edges at the joints, also without a gap.
     """
     if lattice.strip_joint.max(initial=-1) < 0:
         return []
@@ -4769,8 +4777,6 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
     different hinge lines or by different angles. When a side of such an
     edge has a deflection, the deflected surfaces do not meet there. Two
     surfaces at an angle can also turn by one angle about different lines.
-    A joint at an inner edge of a surface, for example a fin below a tail, is
-    not in the result.
 
     Parameters
     ----------
@@ -4871,7 +4877,7 @@ def _slit_notes(
         found.setdefault((where, first, second, joint), []).append(y)
     for (where, first, second, joint), ys in found.items():
         place = "surface joint" if joint else "strip edge"
-        at = ", ".join(f"{y:.4g}" for y in sorted(ys))
+        at = ", ".join(dict.fromkeys(f"{y:.4g}" for y in sorted(ys)))
         msg = (f"[{where}] the deflected {place} between {first} and {second} at y = {at} m is an open "
                "slit: the two sides turn about different hinge lines or by different angles, so the "
                "deflected surfaces do not meet there. The flap increment does not converge with the "
