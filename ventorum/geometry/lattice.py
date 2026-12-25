@@ -1200,9 +1200,10 @@ def _joint_width_note(surfaces: list[SurfaceSlice], width: np.ndarray, pairs: li
     return (
         f"Strip widths at a joint: at the common edge of surfaces '{narrow}' and '{wide}' the strips are "
         f"{w0:.3g} m and {w1:.3g} m wide, a factor of {worst:.3g} (limit {JOINT_WIDTH_RATIO_MAX:g}). The step "
-        "of the width makes the error of the lift and the drag first order in the strip width, so more panels "
-        "are necessary for the same accuracy. Set spacing and n_panels of these surfaces so that the strips "
-        "at the joint have about the same width."
+        "of the width makes the error of the loads first order in the strip width, so more panels are "
+        "necessary for the same accuracy. The side force, the roll and the yaw have larger errors than the "
+        "lift and the drag. Set spacing and n_panels of these surfaces so that the strips at the joint have "
+        "about the same width."
     )
 
 

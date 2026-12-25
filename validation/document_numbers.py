@@ -316,6 +316,27 @@ def _joint_offsets() -> str:
     return "\n".join(rows)
 
 
+def _fold_loads() -> str:
+    """Compare the near-field and the far-field side force of a wing with vertical winglets [-]."""
+    rows = ["| strips on each part | 1 chordwise panel | 4 chordwise panels | 16 chordwise panels |",
+            "| --- | --- | --- | --- |"]
+    for count in (8, 16, 32):
+        parts = [vt.LiftingSurface(name=name, semi_span=span, spacing="cosine", **options, sections=[
+            vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]) for name, span, options in (
+                ("wing", 3.0, {}),
+                ("winglet", 1.0, {"position": np.array([0.0, 3.0, 0.0]), "is_symmetric": False, "dihedral": 0.5 * math.pi}))]
+        aircraft = vt.Aircraft(surfaces=[*parts, parts[1].mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+        cells = []
+        for n_chord in (1, 4, 16):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                totals = vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(5.0), beta=math.radians(5.0)),
+                                    vt.SolverSettings(solver_type="vlm", n_panels=count, n_chord=n_chord)).totals
+            cells.append(f"{totals.CY / totals.CY_farfield:.3f}")
+        rows.append(f"| {count} | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
 def _yaw_wing() -> vt.Aircraft:
     """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
@@ -1103,6 +1124,7 @@ def measurements() -> dict[str, str]:
         "joint-widths": _joint_widths(),
         "joint-ratios": _joint_ratios(),
         "joint-offsets": _joint_offsets(),
+        "fold-loads": _fold_loads(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

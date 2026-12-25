@@ -156,6 +156,29 @@ The table compares a joint that is slightly off with the exact joint. The wing h
 
 The rule concerns the force only. The circulation also sees the offset. A gap along the span is a slit in the vortex sheet, and it costs lift. The loss depends on the gap divided by the strip width, so it becomes larger on a finer mesh. Give the two surfaces the same coordinates at the joint: calculate them with full precision, and do not round them.
 
+### Loads at a fold
+
+At a fold the bound vortex has a corner. The part on the other side of the fold induces a velocity on the bound vortex near the corner. For a fold angle $\theta$ (zero for a flat joint) and the distance $s$ [m] from the corner it is
+
+```{math}
+v = \frac{\Gamma \tan(\theta/2)}{4\pi s} .
+```
+
+The force on the strips next to the fold thus grows with the logarithm of the smallest strip width $w$ [m]. For chordwise rows with the circulations $\Gamma_i$ the change of the normal force on each side of the fold is
+
+```{math}
+\Delta N = \frac{\rho \tan(\theta/2)}{4\pi} \sum_i \Gamma_i^2 \, \ln\frac{w_1}{w_2}
+```
+
+between two meshes with the widths $w_1$ and $w_2$. This is a limit of bound vortices without a chordwise extent. The near-field lift, side force and lateral moments do not converge when only the strips become narrower: each halving of the width adds the same step. With $n$ chordwise panels the sum of the squares falls about with $1/n$. So more chordwise panels make the step smaller, and narrower strips at the fold do not help. The leg force does not cause this, because the legs at a fold carry no force. The induced drag of the Trefftz plane and `CY_farfield` converge.
+
+The table gives the near-field side force divided by the far-field value for a wing with vertical winglets in a sideslip of 5 deg. The spacing is `cosine` on all parts.
+
+:::{include} ../_measured.inc
+:start-after: <!-- fold-loads:start -->
+:end-before: <!-- fold-loads:end -->
+:::
+
 ## Trefftz-plane induced drag
 
 Far downstream the wake is a sheet of trailing vortices in a plane normal to the wake direction $\hat{\mathbf d}$ (the Trefftz plane; E. Trefftz 1921). In the code each strip sends two trailing vortices from its trailing-edge nodes, with $+\Gamma_s$ at the right node and $-\Gamma_s$ at the left node, where $\Gamma_s$ is the sum of the circulations of the chordwise panels of strip $s$. The nodes are projected onto the plane. Each projected vortex induces the two-dimensional velocity

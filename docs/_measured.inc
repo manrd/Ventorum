@@ -68,6 +68,14 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | sections NACA 4412 and 0012 | 1 mm normal | +0.07 % | +0.07 % | -4.43 % | 112 times their lift |
 <!-- joint-offsets:end -->
 
+<!-- fold-loads:start -->
+| strips on each part | 1 chordwise panel | 4 chordwise panels | 16 chordwise panels |
+| --- | --- | --- | --- |
+| 8 | 1.107 | 1.022 | 0.994 |
+| 16 | 1.143 | 1.040 | 1.005 |
+| 32 | 1.177 | 1.055 | 1.013 |
+<!-- fold-loads:end -->
+
 <!-- panel2d-reynolds:start -->
 | Chord Re | Section | Converged | Cl | Cd | Cm |
 | ---: | --- | --- | ---: | ---: | ---: |

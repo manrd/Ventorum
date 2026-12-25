@@ -833,6 +833,14 @@ a minor version can change a public interface.
   meet keep their results bit for bit. A lattice that has no data of its joints
   (`VortexLattice.strip_joint`) finds them. The theory manual gives the reason
   and a table.
+- The notes on folds are right. The near-field lift and lateral loads at a fold
+  (a winglet, a fin on a tip) change by about the same step at each halving of the
+  strip width, because the bound vortex has a corner there. More chordwise panels
+  make the step smaller, and narrower strips do not help. The old note named the
+  force on the chordwise legs, which is zero at a fold. The note of the lifting
+  line no longer says that the induced drag does not converge at a winglet: it
+  converges to one value for all spacings. The mesh warning about the strip widths
+  at a joint names the side force, the roll and the yaw.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the

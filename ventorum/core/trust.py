@@ -3157,9 +3157,11 @@ def lattice_convergence_notes(
     rating.
 
     * Vortex lattice, a joined junction with a fold above
-      ``WINGLET_KINK_NOTE_DEG`` (a winglet): the junction legs make the
-      near-field CL not monotone with the spanwise panel count and the
-      sideslip rolling moment drift.
+      ``WINGLET_KINK_NOTE_DEG`` (a winglet): the corner of the bound vortex
+      makes the near-field lift and lateral loads change by about the same
+      step at each halving of the strip width. More chordwise panels make
+      the step smaller (docs/theory/forces_and_moments.md, "Loads at a
+      fold").
     * Both solvers, a root fold above ``DIHEDRAL_BREAK_NOTE_DEG`` (a flat
       wing with root dihedral): the near-field CL drifts by a constant step
       per doubling of the spanwise panels.
@@ -3198,10 +3200,10 @@ def lattice_convergence_notes(
     if not lifting_line and folds["junction"] > WINGLET_KINK_NOTE_DEG:
         notes.append(
             f"Joined surfaces with a fold of {folds['junction']:.0f} deg (a winglet or a fin on a tip): the "
-            "near-field lateral loads converge slowly with the spanwise panel count. In a measured case (a wing "
-            "with 90 deg winglets and narrow strips at the junction) CL was not monotone with the panel count "
-            "and the sideslip rolling moment Cl drifted; without the force on the chordwise legs at the junction "
-            "the loads converged. Compare two spanwise panel counts before you use the lateral values."
+            "near-field lift and lateral loads do not converge with more strips. The bound vortex has a corner "
+            "at the fold, so each halving of the strip width adds about the same step. More chordwise panels "
+            "make the step smaller; narrower strips at the fold do not help. The Trefftz-plane CDi and "
+            "CY_farfield converge: compare CY with CY_farfield before you use the lateral values."
         )
     if folds["root"] > DIHEDRAL_BREAK_NOTE_DEG:
         notes.append(
@@ -3216,8 +3218,9 @@ def lattice_convergence_notes(
         if kink > WINGLET_KINK_NOTE_DEG:
             warns.append(
                 f"Lifting line at a winglet kink (fold of {kink:.0f} deg): the lifting line is not verified "
-                "at a kink of the lifting line. In a measured case the induced drag depended on the "
-                "spanwise spacing and did not converge. For a winglet use the VLM solver."
+                "at a kink of the lifting line. The Trefftz-plane CDi converges, but the near-field lift and "
+                "lateral loads change by about the same step at each halving of the strip width. For a "
+                "winglet use the VLM solver with several chordwise panels."
             )
         ratio = lattice_tip_chord_ratio(lattice, main_surface)
         if ratio is not None and ratio > FINITE_TIP_CHORD_RATIO:
