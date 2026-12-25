@@ -88,27 +88,36 @@ The graded body mesh rule gives these default spheroid meshes the penalty 0.096 
 <!-- body-mesh-penalty:end -->
 
 <!-- body-trust-rules:start -->
-The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 1.75, spheroid 1.25) times the error of the enclosed volume of the body mesh. A linear body (straight lines between its stations) has in addition 0.05 times the cube of its largest convex corner over 45 deg (validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the penalty 0.40 above 0.01 for a spheroid. The level of a linear body is 0.3 times the square of its largest convex corner over 40 deg, or 0.2 times the square of its largest concave corner over 40 deg when this is larger, and at least that of a spheroid. A linear body gets a note without a penalty above 0.07 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
+The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 1.25, spheroid 1.25) times the error of the enclosed volume of the body mesh. A linear body (straight lines between its stations) has in addition 0.08 times the sum over its convex corners (validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the penalty 0.40 above 0.01 for a spheroid. The level of a linear body is 0.3 times the square of its largest convex corner over 40 deg, or 0.2 times the square of its largest concave corner over 40 deg when this is larger, and at least that of a spheroid. A linear body gets a note without a penalty above 0.07 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
 <!-- body-trust-rules:end -->
 
 <!-- body-corner-model:start -->
-| Round linear bodies | Meshes | Band of the error | One band too high | More than one band too high | Too low |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 23 of the derivation | 211 | 162 | 6 | 0 | 43 |
-| 40 other bodies | 143 | 105 | 2 | 0 | 36 |
+| Round linear bodies | Axial intervals | Meshes | Band of the error | One band too high | More than one band too high | Too low |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 23 of the derivation | 16 to 34 | 188 | 156 | 1 | 0 | 31 |
+| 23 of the derivation | 4 to 12 | 184 | 133 | 12 | 0 | 39 |
+| 40 other bodies | 16 to 32 | 143 | 114 | 5 | 0 | 24 |
+| 40 other bodies | 4 to 12 | 200 | 157 | 16 | 0 | 27 |
 
-On the default mesh (32 x 32) of a round linear body, the rule alone gives HIGH up to a largest corner of 25 deg, MODERATE up to 41 deg and LOW up to 63 deg.
+The error of the moment and the rating of a cylinder of 6 D with a nose cone and a tail cone of 2.5 D, with 32 panels around the body:
+
+| Nose cone (largest corner) | 4 intervals | 8 intervals | 16 intervals | 28 intervals |
+| --- | --- | --- | --- | --- |
+| 0.3 D (59 deg) | -18.2 %, UNRELIABLE | -11.4 %, UNRELIABLE | -10.0 %, LOW | -2.0 %, LOW |
+| 0.6 D (40 deg) | -12.8 %, LOW | -8.9 %, LOW | -5.4 %, LOW | -4.0 %, MODERATE |
+| 1 D (27 deg) | -11.7 %, UNRELIABLE | -5.8 %, MODERATE | -3.2 %, MODERATE | -2.0 %, MODERATE |
+| 3 D (11 deg) | -1.5 %, HIGH | -1.4 %, HIGH | -1.6 %, HIGH | -1.0 %, HIGH |
 <!-- body-corner-model:end -->
 
 <!-- body-force-levels:start -->
-Linear bodies: 211 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 133 meshes. Of these, 31 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 78 meshes. Of these, 61 are above the note level, and 78 are below the level of the penalty.
+Linear bodies: 372 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 187 meshes. Of these, 36 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 185 meshes. Of these, 140 are above the note level, and 183 are below the level of the penalty.
 
 The ratings of the same meshes against the error of the moment. A rating of MODERATE or HIGH says that the error is below 5 %, so it is too high for the meshes of the last column:
 
 | Largest corner | Meshes | Error of 5 % or more | Of these, rated MODERATE or HIGH |
 | --- | ---: | ---: | ---: |
-| below 45 deg | 141 | 24 | 3 |
-| 45 deg or more | 70 | 54 | 0 |
+| below 45 deg | 253 | 82 | 7 |
+| 45 deg or more | 119 | 103 | 0 |
 
 Concave corners: 96 meshes of 24 round bodies with a flare or a rear step, with concave corners of 24 to 60 deg. The error is below 5 % on 89 meshes, and 0 of them are above the level of the penalty.
 

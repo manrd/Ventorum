@@ -563,38 +563,57 @@ the error is negative. The predicted Munk moment error of the mesh is
 
 $$
 e = k\,\left|\frac{\Delta\mathcal V}{\mathcal V}\right|
-+ c\left(\frac{\delta}{45^\circ}\right)^3,
++ \frac{c}{k_2-k_1}\sum_i\left(\frac{\delta_i}{\pi/4}\right)^2\frac{A_i}{A_{\max}}
+\left(\frac{l_i}{d_i}\right)^{\frac{\pi-\delta_i}{\pi+\delta_i}},
 $$
 
 with the volume factor $k$ [-] of the body profile and the volume error
-$\Delta\mathcal V/\mathcal V$ [-]. The second part acts on a linear body only
-(straight lines between the stations): $\delta$ [deg] is its largest convex
-corner, the turn of a generator toward the axis at a station. The penalty is
-one minus the trust score of the predicted error, so the rating follows the
-error bands of the [trust score](trust_score.md). A predicted error of 2 % or
-more also gives the warning `Body mesh error` and the body mesh advice.
+$\Delta\mathcal V/\mathcal V$ [-]. The sum acts on a linear body only (straight
+lines between the stations). It has one term for each convex corner: the
+turn $\delta_i$ [rad] of a generator toward the axis at a station, the area
+$A_i$ [m$^2$] and the equivalent diameter $d_i$ [m] of the section there, the
+largest section area $A_{\max}$ [m$^2$], and the axial length $l_i$ [m] of the
+panel rings near the corner. The apparent-mass difference $k_2-k_1$ [-] is
+that of a spheroid with the fineness of the body, and at least with the
+fineness 1.2 (H. Lamb, Hydrodynamics, article 114). The penalty is one minus
+the trust score of the predicted error, so the rating follows the error bands
+of the [trust score](trust_score.md). A predicted error of 2 % or more also
+gives the warning `Body mesh error` and the body mesh advice.
 
 * Spheroid. The volume error tracks the Munk moment error closely.
   `validation/panel3d_body_mesh.py --volume-table` measures the two errors of
   three spheroids (exact Lamb value) from the minimum counts to 40 x 40. The
   factor is the 90th percentile of the ratio of the two errors, the percentile
   of the factors of the calibrated error model, rounded up to 0.05.
-* Linear body. The mesh has the exact axial shape at any axial count, so the
-  volume error sees only the circumferential count. The moment has a second
-  error: at a convex corner the exact speed is infinite (see
-  [Pressure force of a body alone](#pressure-force-of-a-body-alone)), and this
-  error falls only slowly with a finer mesh. The part $c$ for the corner does
-  not change with the counts. To make it smaller, give more stations with a
-  smaller corner at each, if the real body is round there.
+* Linear body. The mesh has the exact axial shape at any axial count: the volume
+  error sees only the circumferential count, while the Munk moment error also
+  falls with the axial count. This part of the error comes from the corners. At
+  a convex corner the exact speed grows without a limit (see
+  [Pressure force of a body alone](#pressure-force-of-a-body-alone)). The load
+  error of a panel ring near the corner then goes like
+  $\delta^2\,l^{(\pi-\delta)/(\pi+\delta)}$. It is largest with few axial
+  intervals, where a long ring on a cylinder part begins at a corner, and it
+  falls only slowly with a finer mesh. The length $l_i$ is that of the longest
+  ring that is not farther from the corner than its own length, so a station
+  that splits a ring near the corner does not hide it. A body with many
+  stations has short rings also with few base intervals. The Munk moment goes
+  like $k_2-k_1$, which is small for a short body, so the same corner gives a
+  larger relative error there. At a concave corner the exact speed is zero,
+  and the error is small.
+  To make the sum smaller, give more axial intervals, or more stations with a
+  smaller corner at each if the real body is round there.
   `validation/panel3d_body_mesh.py --corner-table` measures the moment error of
   round bodies with corners against an independent Munk moment and derives $k$
   and $c$ together. They put the largest number of meshes in the band of
-  their error, minus the number of meshes in a better band. So the predicted
-  error is not a bound on each mesh. With a wing, the force at a corner is also
-  in the comparison of the near-field and the far-field drag
-  (`mesh_resolution`). Then the penalty for the corner and the penalty of this
-  comparison do not add: the larger one counts. The same option then rates
-  other bodies with random dimensions:
+  their error, minus two times the number of meshes in a better band. So the
+  predicted error is not a bound on each mesh. The option `--volume-table`
+  checks the result for a double cone, a hull and a body with elliptic
+  sections. With a wing, the force at a corner is also in the comparison of the
+  near-field and the far-field drag (`mesh_resolution`). Then the penalty for
+  the corners and the penalty of this comparison do not add: the larger one
+  counts. The option `--corner-table` also rates other bodies with random
+  dimensions. The table gives the ratings for each range of the axial count,
+  and then the error and the rating of one hull with four nose cones:
 
 :::{include} ../_measured.inc
 :start-after: <!-- body-corner-model:start -->
@@ -705,7 +724,8 @@ The check has these limits:
 * At a steep corner the level is high, so the check sees gross errors only.
 * The error of the mesh at a corner gives a force below the level. The check
   does not see this error. The graded body mesh rule (`body_resolution`) rates
-  it from the angle of the corner, as the table above shows.
+  it from the corners and the axial length of the panels there, as the table
+  above shows.
 
 The check does not act with body rates. In a steady turn the momentum of the
 fluid about the body turns too, and its change is a real force on the body

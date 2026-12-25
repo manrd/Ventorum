@@ -713,15 +713,18 @@ a minor version can change a public interface.
 
 ### Changed
 
-- The rating of a body mesh in the 3D panel method follows the largest corner
-  of a body with straight lines between its stations. The predicted error of the
-  Munk moment is 1.75 times the volume error of the mesh plus 0.05 times the
-  cube of the corner over 45 deg. Before, it was 3.3 times the volume error,
-  and the rule did not see the corners. On the default mesh, a body with a
-  steep corner goes from MODERATE to LOW, and a body with small corners only
-  goes from MODERATE to HIGH. The rule acts on a body alone and on a wing with
-  bodies. The manual gives the limits of the corner and the counts of right
-  and wrong ratings (Ventorum-3DP, body mesh).
+- The rating of a body mesh in the 3D panel method follows the corners of a
+  body with straight lines between its stations. The predicted error of the
+  Munk moment is 1.25 times the volume error of the mesh plus 0.08 times a sum
+  over the convex corners. A corner counts with the square of its turn, with
+  its section, and with the axial length of the panels near it, and more on a
+  short body. Before, the predicted error was 3.3 times the volume error, and
+  the rule did not see the corners. On the default mesh, a body with a steep
+  corner goes from MODERATE to LOW, and a body with small corners only goes
+  from MODERATE to HIGH. With few axial intervals, a rating can go up or down.
+  The rule acts on a body alone and on a wing with bodies. The manual gives the
+  counts of right and wrong ratings from 4 axial intervals on (Ventorum-3DP,
+  body mesh).
 - The pressure force check of a body alone in the 3D panel method has one
   level for each body profile, on q times the largest section area. Before, all
   bodies had a warning level of 0.07 and a strong level of 0.21.

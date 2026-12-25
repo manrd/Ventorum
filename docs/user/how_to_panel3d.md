@@ -127,8 +127,8 @@ body cap: the refusal message names the setting and gives an example count
 with the full panel count it gives. Counts below a minimum are refused with
 `InputError`. The trust factor `body_resolution` grades each body mesh from
 the error of its enclosed volume against the exact body volume, and a body
-with straight lines between its stations also from its largest corner (see
-below).
+with straight lines between its stations also from its corners and the axial
+length of the panels there (see below).
 The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
 fineness 8: the default mesh keeps its Munk moment within 1 % of the exact
 Lamb value and its enclosed volume within 2 %, and the volume error falls
@@ -269,11 +269,12 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   Munk moment error is the volume factor of the body profile times the
   error of the enclosed volume of the mesh, and the penalty follows the
   error bands of the trust score. A linear body (straight lines between
-  stations) has a second part, which grows with the cube of its largest
-  convex corner. A predicted error of 2 % or more gives
-  the trust warning `Body mesh error` and the advice to raise the counts. A
-  finer mesh does not change the part of the corner: if the real body is round
-  there, give more stations with a smaller corner at each.
+  stations) has a second part for its convex corners: it grows with the square
+  of a corner and with the axial length of the panels there, so it is large
+  with few axial intervals. A predicted error of 2 % or more gives
+  the trust warning `Body mesh error` and the advice to raise the counts. More
+  axial intervals make the part of a corner smaller, but only slowly: if the
+  real body is round there, give more stations with a smaller corner at each.
   `validation/panel3d_body_mesh.py --volume-table` and `--corner-table` measure
   the constants.
 * A blunt end (a flat nose or base disk) is closed by a base disk with

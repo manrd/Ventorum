@@ -618,7 +618,7 @@ def _body_trust_rules() -> str:
         "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
         f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
         f"the body mesh. A linear body (straight lines between its stations) has in addition {trust._PANEL3D_BODY_CORNER_ERROR:g} "
-        f"times the cube of its largest convex corner over {trust._PANEL3D_BODY_CORNER_DEG:g} deg "
+        "times the sum over its convex corners "
         "(validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a "
         "body alone measures the pressure drag on q times the largest body section area: it gives the "
         f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid. The level of a "
@@ -641,27 +641,33 @@ def _body_trust_rules() -> str:
 def _body_corner_model(corners: list[dict]) -> str:
     """Return how the rating of linear bodies follows the error of the moment [-], on two sets of bodies.
 
-    *corners* are the rows of the corner table. The other bodies are not in it.
+    *corners* are the rows of the corner table. The other bodies are not in
+    it. The second table gives the error and the rating of one hull with four
+    nose cones at four axial counts.
     """
     from validation import panel3d_body_mesh as measurement
-    from ventorum.core import trust
 
     other = measurement.measure_corner_table(measurement.CHECK_COUNTS, measurement._check_bodies())
-    lines = ["| Round linear bodies | Meshes | Band of the error | One band too high | More than one band too high | Too low |",
-             "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for label, rows in (("of the derivation", corners), ("other bodies", other)):
-        counts = measurement.count_ratings(rows)
-        lines.append(f"| {len({row['body'] for row in rows})} {label} | {len(rows)} | {counts['right']} | {counts['high']} | "
-                     f"{counts['higher']} | {counts['low']} |")
-    # A round section is a regular polygon on the mesh. Its area error is the volume error of a linear body.
-    n = measurement.BODY_N_CIRC
-    volume = trust._PANEL3D_BODY_VOLUME_FACTOR["linear"] * (1.0 - n / (2.0 * math.pi) * math.sin(2.0 * math.pi / n))
-    high, moderate, low = (
-        trust._PANEL3D_BODY_CORNER_DEG * ((band - volume) / trust._PANEL3D_BODY_CORNER_ERROR) ** (1.0 / 3.0)
-        for band in (measurement.ERROR_BAND_HIGH, measurement.ERROR_BAND_MODERATE, measurement.ERROR_BAND_LOW))
-    return "\n".join(lines) + (
-        f"\n\nOn the default mesh ({measurement.BODY_N_RINGS} x {n}) of a round linear body, the rule alone gives HIGH up to a "
-        f"largest corner of {high:.0f} deg, MODERATE up to {moderate:.0f} deg and LOW up to {low:.0f} deg.")
+    lines = ["| Round linear bodies | Axial intervals | Meshes | Band of the error | One band too high | "
+             "More than one band too high | Too low |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    for label, group in (("of the derivation", corners), ("other bodies", other)):
+        bodies = len({row["body"] for row in group})
+        for rows in measurement.split_by_intervals(group):
+            rings = [row["n_rings"] for row in rows]
+            counts = measurement.count_ratings(rows)
+            lines.append(f"| {bodies} {label} | {min(rings)} to {max(rings)} | {len(rows)} | {counts['right']} | "
+                         f"{counts['high']} | {counts['higher']} | {counts['low']} |")
+    intervals, noses, around, length = (4, 8, 16, 28), (0.3, 0.6, 1.0, 3.0), measurement.BODY_N_CIRC, 6.0
+    lines += ["", f"The error of the moment and the rating of a cylinder of {length:g} D with a nose cone and a tail cone of "
+              f"2.5 D, with {around} panels around the body:", "",
+              "| Nose cone (largest corner) | " + " | ".join(f"{n} intervals" for n in intervals) + " |",
+              "| --- |" + " --- |" * len(intervals)]
+    for nose in noses:
+        rows = {row["n_rings"]: row for row in corners
+                if row["body"] == f"cylinder of {length:g} D, nose cone {nose:g} D" and row["n_circ"] == around}
+        cells = [f"{100.0 * rows[n]['error']:+.1f} %, {rows[n]['rating']}" for n in intervals]
+        lines.append(f"| {nose:g} D ({rows[intervals[0]]['corner_deg']:.0f} deg) | {' | '.join(cells)} |")
+    return "\n".join(lines)
 
 
 def _body_force_levels(corners: list[dict]) -> str:

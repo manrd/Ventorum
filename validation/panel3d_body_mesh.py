@@ -14,14 +14,16 @@ Options:
 
 * ``--volume-table`` measures the enclosed-volume error of body meshes
   against their Munk moment error (spheroids against Lamb, linear bodies
-  against a Richardson value), derives the volume factor of a spheroid and
-  checks it against the body mesh trust rule
-  (``ventorum.core.trust._PANEL3D_BODY_VOLUME_FACTOR``).
+  against a Richardson value), from 4 to 40 axial intervals. It derives the
+  volume factor of a spheroid and checks it against the body mesh trust rule
+  (``ventorum.core.trust._PANEL3D_BODY_VOLUME_FACTOR``). It also checks the
+  error that this rule predicts for the linear bodies of the table.
 * ``--corner-table`` measures the Munk moment error of round bodies with
-  corners of up to 60 deg against an independent Munk moment. It derives the
-  volume factor and the corner part of a linear body together and checks them
-  against the same trust rule (``_PANEL3D_BODY_CORNER_ERROR``). Then it rates
-  other bodies with random dimensions, which are not in the first table.
+  corners of up to 60 deg against an independent Munk moment, from 4 to 34
+  axial intervals. It derives the volume factor and the corner part of a
+  linear body together and checks them against the same trust rule
+  (``_PANEL3D_BODY_CORNER_ERROR``). Then it rates other bodies with random
+  dimensions, which are not in the first table.
 * ``--ground`` measures the lift (ground suction) error of the default body
   mesh of a spheroid alone in ground effect against a Richardson value and
   checks the range in the body ground trust note.
@@ -235,6 +237,8 @@ RICHARDSON_COUNTS = (40, 56, 80)
 VOLUME_FACTOR_PERCENTILE = 90.0
 #: Step [-] to which the volume factor is rounded up.
 VOLUME_FACTOR_STEP = 0.05
+#: Limit of the measured moment error over the predicted one [-] for the linear bodies of the volume table.
+LARGEST_MISS = 2.0
 
 
 def _volume_table_bodies() -> dict[str, SlenderBody]:
@@ -297,7 +301,8 @@ def measure_volume_table(counts: tuple[tuple[int, int], ...] = VOLUME_TABLE_COUN
     """Return the Munk moment error and the enclosed-volume error of each body and mesh count.
 
     Each row has the body name, its profile, the counts, the full panel
-    count, the volume error [-], the Munk moment error [-] against the exact
+    count, the volume error [-], the corner sum of the mesh [-]
+    (:func:`ventorum.panel3d.body_mesh._body_corners`), the Munk moment error [-] against the exact
     Lamb value (spheroids) or the Richardson value of the counts
     :data:`RICHARDSON_COUNTS` (linear bodies), and the ratio of the two
     errors [-].
@@ -325,6 +330,7 @@ def measure_volume_table(counts: tuple[tuple[int, int], ...] = VOLUME_TABLE_COUN
                 "n_circ": int(n_circ),
                 "panels": panels,
                 "volume_error": volume_error,
+                "corner_sum": _body_corners(body, n_rings, n_circ)["corner_sum"],
                 "error": error,
                 "ratio": abs(error) / abs(volume_error) if volume_error else math.inf,
                 "reference": source,
@@ -435,23 +441,26 @@ CORNER_ROUND_NOSES = (("elliptic", 0.0, 0.5, 3.0, 2.5, 0.0, 1), ("ogive", 0.0, 2
                       ("elliptic", 0.0, 1.5, 3.0, 3.0, 0.0, 2))
 #: Body mesh counts (n_rings, n_circ) [-] of the corner table. A mesh above the
 #: panel cap of the solver is left out.
-CORNER_TABLE_COUNTS = ((8, 16), (16, 16), (16, 24), (16, 32), (20, 20), (24, 24), (28, 28), (28, 32), (32, 32), (34, 34),
-                       (38, 38))
+CORNER_TABLE_COUNTS = ((4, 16), (4, 32), (6, 16), (6, 32), (8, 16), (8, 32), (12, 16), (12, 32), (16, 16), (16, 24),
+                       (16, 32), (20, 20), (24, 24), (28, 28), (28, 32), (32, 32), (34, 34), (38, 38))
+#: Axial intervals [-] below which a mesh counts as one with few intervals in the counts of the ratings.
+FEW_INTERVALS = 16
 #: Panels of the boundary solution on one straight part of a round body [-]. The
 #: fine solution has two times this number.
 CORNER_REFERENCE_PANELS = 32
 #: Largest corner [deg] from which :func:`count_corner_ratings` counts a body as one with a steep corner.
 STEEP_CORNER_DEG = 45.0
 #: Candidates of the two constants of a linear body [-]: the volume factor, and the
-#: predicted error from a corner of ``ventorum.core.trust._PANEL3D_BODY_CORNER_DEG``.
+#: predicted error for each unit of the corner sum of the mesh.
 CORNER_MODEL_FACTORS = tuple(0.25 * k for k in range(4, 15))
-CORNER_MODEL_ERRORS = tuple(0.01 * k for k in range(2, 11))
+CORNER_MODEL_ERRORS = tuple(0.01 * k for k in range(2, 26))
+#: Weight [-] of a mesh in a better band than its error, in the choice of the two constants. Such a mesh hides an error.
+BETTER_BAND_WEIGHT = 2
 #: Bodies that check the two constants: the seed and the number of random round
 #: bodies, and the body mesh counts [-].
 CHECK_SEED = 20261225
 CHECK_BODIES = 40
-CHECK_COUNTS = ((16, 16), (16, 24), (24, 24), (32, 32))
-
+CHECK_COUNTS = ((4, 16), (4, 32), (6, 24), (8, 32), (12, 24), (16, 16), (16, 24), (24, 24), (32, 32))
 #: Bodies with a concave corner for the levels of the pressure force: the seed
 #: and the number of random round bodies, and the body mesh counts [-].
 CONCAVE_SEED = 20261226
@@ -669,9 +678,10 @@ def measure_corner_table(counts: tuple[tuple[int, int], ...] = CORNER_TABLE_COUN
 
     *bodies* are round linear bodies. None takes :func:`_corner_bodies`. Each
     row has the body, its largest convex and concave corner [deg], the counts,
-    the full panel count, the volume error of the mesh [-], the error of the
-    moment [-] at the incidence of the script against :func:`_corner_moment`,
-    the trust rating at this incidence, and the force coefficient [-] with the
+    the full panel count, the volume error and the corner sum of the mesh [-]
+    (:func:`ventorum.panel3d.body_mesh._body_corners`), the error of the moment
+    [-] at the incidence of the script against :func:`_corner_moment`, the
+    trust rating at this incidence, and the force coefficient [-] with the
     largest magnitude over the incidences :data:`FORCE_TABLE_ALPHAS_DEG`.
     """
     rows = []
@@ -691,11 +701,11 @@ def measure_corner_table(counts: tuple[tuple[int, int], ...] = CORNER_TABLE_COUN
             totals = results[FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)].totals
             rows.append({
                 "body": name,
-                **_body_corners(body),
+                **{key: float(results[0].details["mesh_stats"]["body_meshes"][0][key])
+                   for key in ("corner_deg", "concave_deg", "corner_sum", "volume_error")},
                 "n_rings": int(n_rings),
                 "n_circ": int(n_circ),
                 "panels": 2 * int(results[0].details["mesh_stats"]["n_panels_total"]),
-                "volume_error": float(results[0].details["mesh_stats"]["body_meshes"][0]["volume_error"]),
                 "error": float(totals.Cm) / reference - 1.0,
                 "rating": totals.trust.rating,
                 "force": max((float(result.totals.CDi_nearfield) for result in results), key=abs),
@@ -819,7 +829,7 @@ def measure_wrong_hulls() -> list[dict]:
     middle = FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)
     for name, (x, diameter) in WRONG_HULLS.items():
         body = SlenderBody(name="Hull", x=x, width=diameter, height=diameter)
-        corners = _body_corners(body)
+        corners = _body_corners(body, BODY_N_RINGS, BODY_N_CIRC)
         _, right = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC)
         for half in ("front", "rear"):
             for factor in WRONG_HULL_FACTORS:
@@ -906,28 +916,47 @@ def derive_corner_model(corners: list[dict]) -> dict[str, float]:
     """Return the volume factor and the corner part [-] of the predicted moment error of a linear body.
 
     The predicted error is the volume factor times the volume error, plus the
-    corner part times the cube of the largest corner over the reference
-    corner of the trust rule. Each pair of the candidates
+    corner part times the corner sum of the mesh. Each pair of the candidates
     :data:`CORNER_MODEL_FACTORS` and :data:`CORNER_MODEL_ERRORS` gives a band
     for each row of :func:`measure_corner_table`. The best pair has the
-    largest number of rows in the band of their moment error, minus the number
-    of rows in a better band. Of equal pairs, the one with fewer rows in a
-    better band is the result.
+    largest number of rows in the band of their moment error, minus
+    :data:`BETTER_BAND_WEIGHT` times the number of rows in a better band. Of
+    equal pairs, the one with fewer rows in a better band is the result.
     """
-    from ventorum.core import trust
-
     volume = np.array([abs(row["volume_error"]) for row in corners])
-    turn = np.array([row["corner_deg"] for row in corners]) / trust._PANEL3D_BODY_CORNER_DEG
+    corner_sum = np.array([row["corner_sum"] for row in corners])
     true = _error_bands([abs(row["error"]) for row in corners])
     best = None
     for factor in CORNER_MODEL_FACTORS:
         for corner in CORNER_MODEL_ERRORS:
-            band = _error_bands(factor * volume + corner * turn**3)
+            band = _error_bands(factor * volume + corner * corner_sum)
             high = int(np.sum(band < true))
-            score = (int(np.sum(band == true)) - high, -high)
+            score = (int(np.sum(band == true)) - BETTER_BAND_WEIGHT * high, -high)
             if best is None or score > best[0]:
                 best = score, factor, corner
     return {"volume_factor": round(best[1], 10), "corner_error": round(best[2], 10)}
+
+
+def split_by_intervals(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Return the rows with at least :data:`FEW_INTERVALS` axial intervals, and those with fewer."""
+    return ([row for row in rows if row["n_rings"] >= FEW_INTERVALS], [row for row in rows if row["n_rings"] < FEW_INTERVALS])
+
+
+def count_predictions(rows: list[dict]) -> dict[str, float]:
+    """Return how the moment error that the trust rule predicts compares with the measured one.
+
+    The counts are those of :func:`count_ratings`, for the band of the
+    predicted error alone. ``largest`` is the largest measured error over the
+    predicted one [-]. The rows need the keys of
+    :func:`ventorum.core.trust._body_moment_error`.
+    """
+    from ventorum.core import trust
+
+    predicted = np.array([sum(trust._body_moment_error(row)) for row in rows])
+    measured = np.array([abs(row["error"]) for row in rows])
+    high = _error_bands(measured) - _error_bands(predicted)
+    return {"right": int(np.sum(high == 0)), "high": int(np.sum(high == 1)), "higher": int(np.sum(high > 1)),
+            "low": int(np.sum(high < 0)), "largest": float(np.max(measured / predicted))}
 
 
 def count_ratings(rows: list[dict]) -> dict[str, int]:
@@ -993,7 +1022,24 @@ def _run_volume_table() -> int:
     print(f"Volume factors ({VOLUME_FACTOR_PERCENTILE:g}th percentile, rounded up to "
           f"{VOLUME_FACTOR_STEP:g}): {derived}. The trust rule takes the factor of a spheroid from this table, and that of "
           "a linear body from --corner-table.")
-    return 0 if _check("Volume factor of a spheroid", trust._PANEL3D_BODY_VOLUME_FACTOR["spheroid"], derived["spheroid"]) else 1
+    good = _check("Volume factor of a spheroid", trust._PANEL3D_BODY_VOLUME_FACTOR["spheroid"], derived["spheroid"])
+    print()
+    print("The error that the trust rule predicts for the linear bodies of this table:")
+    print()
+    print("| axial intervals | meshes | right band | one band too high | more than one too high | too low | "
+          "largest measured over predicted error |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    many, few = split_by_intervals([row for row in rows if row["profile"] == "linear"])
+    for label, group in ((f"{FEW_INTERVALS} or more", many), (f"fewer than {FEW_INTERVALS}", few)):
+        counts = count_predictions(group)
+        print(f"| {label} | {len(group)} | {counts['right']} | {counts['high']} | {counts['higher']} | {counts['low']} | "
+              f"{counts['largest']:.2f} |")
+        good &= counts["higher"] == 0 and counts["largest"] < LARGEST_MISS and (group is few or counts["high"] == 0)
+    print()
+    print("Linear bodies check: " + (
+        f"no measured error is {LARGEST_MISS:g} times the predicted one, and no mesh with {FEW_INTERVALS} axial intervals or "
+        "more is in a better band than its error." if good else "the predicted error is too small, or the factor differs."))
+    return 0 if good else 1
 
 
 def _run_corner_table() -> int:
@@ -1011,11 +1057,14 @@ def _run_corner_table() -> int:
     print()
     _print_corner_rows(checked)
     print()
-    print("| bodies | meshes | right band | one band too high | more than one too high | too low |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: |")
-    for label, rows in (("table", corners), ("other", checked)):
-        counts = count_ratings(rows)
-        print(f"| {label} | {len(rows)} | {counts['right']} | {counts['high']} | {counts['higher']} | {counts['low']} |")
+    print("| bodies | axial intervals | meshes | right band | one band too high | more than one too high | too low |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    for label, group in (("table", corners), ("other", checked)):
+        many, few = split_by_intervals(group)
+        for intervals, rows in ((f"{FEW_INTERVALS} or more", many), (f"fewer than {FEW_INTERVALS}", few)):
+            counts = count_ratings(rows)
+            print(f"| {label} | {intervals} | {len(rows)} | {counts['right']} | {counts['high']} | {counts['higher']} | "
+                  f"{counts['low']} |")
     derived = derive_corner_model(corners)
     print()
     print(f"Constants of a linear body: {derived}.")
@@ -1026,11 +1075,11 @@ def _run_corner_table() -> int:
 def _print_corner_rows(rows: list[dict]) -> None:
     """Print rows of :func:`measure_corner_table`."""
     print("| body | largest convex corner [deg] | largest concave corner [deg] | counts | panels | volume error [%] | "
-          "moment error [%] | force coefficient [-] | rating |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+          "corner sum [-] | moment error [%] | force coefficient [-] | rating |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for row in rows:
         print(f"| {row['body']} | {row['corner_deg']:.1f} | {row['concave_deg']:.1f} | {row['n_rings']} x {row['n_circ']} | "
-              f"{row['panels']} | {100.0 * row['volume_error']:+.2f} | {100.0 * row['error']:+.2f} | "
+              f"{row['panels']} | {100.0 * row['volume_error']:+.2f} | {row['corner_sum']:.3f} | {100.0 * row['error']:+.2f} | "
               f"{row['force']:+.4f} | {row['rating']} |")
 
 

@@ -76,6 +76,7 @@ import math
 
 import numpy as np
 
+from ventorum.bodies.aerodynamics import lamb_factor
 from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.errors import InputError
 from ventorum.panel3d.mesh import PanelMesh
@@ -260,6 +261,12 @@ def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
     return np.asarray(keep, dtype=float)
 
 
+#: Least fineness [-] in the scale of the corner sum (:func:`_body_corners`). A
+#: sphere has no Munk moment, so the relative error of a body near a sphere has
+#: no limit. This value keeps the sum finite.
+_CORNER_SUM_MIN_FINENESS = 1.2
+
+
 def _corner_turns(body: SlenderBody) -> tuple[np.ndarray, np.ndarray]:
     """Return the corners at each inner station of a body with straight lines between its stations [rad].
 
@@ -293,27 +300,58 @@ def _corner_turns(body: SlenderBody) -> tuple[np.ndarray, np.ndarray]:
     return convex, concave
 
 
-def _body_corners(body: SlenderBody) -> dict[str, float]:
-    """Return the largest corners of a body with straight lines between its stations, for the trust rules of its mesh.
+def _body_corners(body: SlenderBody, n_rings: int, n_circ: int) -> dict[str, float]:
+    """Return what the trust rules of a body mesh read of the corners of a body with straight lines.
 
-    At a convex corner the exact speed is infinite. At a concave corner (the
-    start of a flare, the end of a rear step) it is zero.
+    At a convex corner with the turn d [rad] the exact speed grows like
+    s^(-d / (pi + d)) with the distance s to the corner. The error of the
+    load on a panel ring near the corner thus goes like d^2 l^q with
+    q = (pi - d) / (pi + d) and the axial length l of the ring. Each convex
+    corner adds (d / 45 deg)^2 (A / A_max) (l / D)^q to a sum, with
+    the area A [m^2] and the equivalent diameter D [m] of the section at the
+    corner. The ring is the longest one that is not farther from the corner
+    than its own length, so a short ring at the corner does not hide a long
+    one behind it. At a concave corner (the start of a flare, the end of a
+    rear step) the exact speed is zero, and the error of the load is small.
+
+    The sum is for a relative error of the Munk moment. This moment goes like
+    the apparent-mass difference k2 - k1 [-], which is small for a short body.
+    ``corner_sum`` is thus the sum over k2 - k1 of a spheroid with the
+    fineness of the body (H. Lamb, Hydrodynamics, 1932, article 114). The
+    fineness is the length over the equivalent diameter of the largest
+    section, and at least :data:`_CORNER_SUM_MIN_FINENESS`.
 
     Parameters
     ----------
     body : SlenderBody
         Body definition [m].
+    n_rings : int
+        Base intervals of the axial station distribution of the mesh [-].
+    n_circ : int
+        Circumferential panels of a full ring [-].
 
     Returns
     -------
     dict
         ``corner_deg`` and ``concave_deg``: the largest convex and the largest
-        concave corner [deg]. Both are zero for a spheroid.
+        concave corner [deg]. ``corner_sum``: the sum over the convex corners
+        over k2 - k1 [-]. All are zero for a spheroid.
     """
     if body.profile == "spheroid" or len(body.x) < 3:
-        return {"corner_deg": 0.0, "concave_deg": 0.0}
+        return {"corner_deg": 0.0, "concave_deg": 0.0, "corner_sum": 0.0}
     convex, concave = _corner_turns(body)
-    return {"corner_deg": float(np.degrees(np.max(convex))), "concave_deg": float(np.degrees(np.max(concave)))}
+    rings = _ring_stations(body, n_rings, n_circ, "cosine")[0]
+    rings = np.unique(np.concatenate([[body.x[0]], rings, [body.x[-1]]]))
+    start, end, corner = rings[:-1], rings[1:], body.x[1:-1, None]
+    gap = np.maximum(np.maximum(start - corner, corner - end), 0.0)
+    # The splits of the tip zones make equal distances, so the comparison needs a margin for round-off.
+    length = np.max(np.where(gap <= (end - start) * (1.0 + 1e-9), end - start, 0.0), axis=1)
+    area, largest = body.width[1:-1] * body.height[1:-1], np.max(body.width * body.height)
+    order = (np.pi - convex) / (np.pi + convex)
+    parts = (convex / np.radians(45.0)) ** 2 * area / largest * (length / np.sqrt(area)) ** order
+    couple = lamb_factor(max(body.length / math.sqrt(largest), _CORNER_SUM_MIN_FINENESS))
+    return {"corner_deg": float(np.degrees(np.max(convex))), "concave_deg": float(np.degrees(np.max(concave))),
+            "corner_sum": float(np.sum(parts)) / couple}
 
 
 def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:

@@ -1483,8 +1483,9 @@ def _body_mesh_entry(body, body_n_rings: int | None, body_n_circ: int | None, us
         "axis": [float(value) for value in body_axes[:, 0]],
         # Largest section area [m^2]: the force scale of the pressure force check.
         "largest_section_area": float(np.pi / 4.0 * (body.length / body.fineness()) ** 2),
-        # Largest corners at the stations [deg]: the body mesh rule and the pressure force check read them.
-        **_body_corners(body),
+        # Corners at the stations: the body mesh rule and the pressure force check read them.
+        **_body_corners(body, BODY_N_RINGS if body_n_rings is None else int(body_n_rings),
+                        BODY_N_CIRC if body_n_circ is None else int(body_n_circ)),
     }
     if info["n_rings"] < BODY_N_RINGS or info["n_circ"] < BODY_N_CIRC:
         try:

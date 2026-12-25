@@ -1840,9 +1840,10 @@ class SolverSettings:
         the default count of 32 intervals; the count must be at least 4.
         The trust factor ``body_resolution`` grades each body mesh from the
         error of its enclosed volume, and a body with straight lines
-        between its stations also from its largest corner. A body mesh above
-        the 2000-panel body cap is refused; the message gives a setting that
-        fits. The other solvers ignore it.
+        between its stations also from its corners and the axial length of
+        the panels there. A body mesh above the 2000-panel body cap is
+        refused; the message gives a setting that fits. The other solvers
+        ignore it.
     panel_body_n_circ : int or None
         Circumferential panels of a full body ring [-] of the 3D panel
         solver (the ``n_circ`` argument of
