@@ -213,12 +213,14 @@ def _solve3(xp, J, R):
         Rs = np.where(ok[:, None], R, 0.0)
         d = np.linalg.solve(Js, -Rs[..., None])[..., 0]
         return d, ok
-    det = xp.linalg.det(J)
+    from ventorum.gpu import linalg
+
+    det = linalg.det(J)
     ok = xp.isfinite(det) & (det.abs() > 1e-300) & xp.all(xp.isfinite(R), dim=-1)
     eye = xp.eye(3, dtype=J.dtype, device=J.device).expand_as(J)
     Js = xp.where(ok[:, None, None], J, eye)
     Rs = xp.where(ok[:, None], R, xp.zeros_like(R))
-    d = xp.linalg.solve(Js, -Rs[..., None])[..., 0]
+    d = linalg.solve(Js, -Rs[..., None])[..., 0]
     return d, ok
 
 

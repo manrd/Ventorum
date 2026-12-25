@@ -59,8 +59,12 @@ def correction_rows(a, b, cp, normal_bc, frac, chord, chord_dir, normal, a0, xp,
             raise ValidityError("A control point coincides with a vortex in the projected section.")
     # Unit onset speed. The derivative of the incidence residual is inc.
     a2 = (nx[:, :, None] * dz - nz[:, :, None] * dx) / (2 * np.pi * r2)
+    if xp is np:
+        from numpy import linalg
+    else:
+        from ventorum.gpu import linalg
     try:
-        u = xp.linalg.solve(a2, -inc[:, :, None])
+        u = linalg.solve(a2, -inc[:, :, None])
     except np.linalg.LinAlgError as exc:
         raise ValidityError("The isolated section influence matrix is singular.") from exc
     slope = 2 * u[:, :, 0].sum(-1) / chord

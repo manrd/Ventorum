@@ -3666,7 +3666,7 @@ class _TimeDomainStepper:
         """Assemble GPU bound influence matrix, caches and device wake buffers."""
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
         from ventorum.gpu import ring_kernels as RK
 
         rings = self.rings
@@ -3743,7 +3743,7 @@ class _TimeDomainStepper:
             self._seal_b.add(A_bb_real_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"], precision=prec)
         st["A_bb_real"] = A_bb_real_g
         if self.ground is None and not self.controls_vary:
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+            st["lu_Abb"], st["piv_Abb"] = linalg.lu_factor(
                 _ring_system(A_bb_real_g, self._slope_rows, None, copy=True)
             )
         else:
@@ -4302,7 +4302,7 @@ class _TimeDomainStepper:
         """Populate the ``n_initial_wake`` steady wake rows and steady circulations on the GPU."""
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
         from ventorum.gpu import ring_kernels as RK
 
         assert self._gpu_state is not None
@@ -4376,7 +4376,7 @@ class _TimeDomainStepper:
             if self._seal_b is not None:
                 self._seal_b.add(A_bb_mean_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
                                  ground=ground, image_only=True, precision=prec)
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+            st["lu_Abb"], st["piv_Abb"] = linalg.lu_factor(
                 _ring_system(A_bb_mean_g, self._slope_rows, ground, copy=True)
             )
             self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -4387,10 +4387,10 @@ class _TimeDomainStepper:
         A_steady_g = _ring_system(A_steady_g, self._slope_rows, ground)
         rhs_steady_g = torch.sum((-st["V_0"][None, :]) * st["normal_bc_b"], dim=1)
         if self._viscous is None:
-            gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+            gamma_steady_g = linalg.solve(A_steady_g, rhs_steady_g)
         else:
-            lu = torch.linalg.lu_factor(A_steady_g)
-            gamma_steady_g = self._steady_strips(torch.linalg.lu_solve(*lu, rhs_steady_g[:, None]).squeeze(1), lu)
+            lu = linalg.lu_factor(A_steady_g)
+            gamma_steady_g = self._steady_strips(linalg.lu_solve(*lu, rhs_steady_g[:, None]).squeeze(1), lu)
         st["wake_gamma_buf"][:n0] = gamma_steady_g[te_idx_g].unsqueeze(0).expand(n0, -1)
         self._steady_wake_ready = True
 
@@ -5186,7 +5186,7 @@ class _TimeDomainStepper:
         """Advance step ``self.step`` on the GPU using Warp ring kernels and PyTorch LU."""
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
         from ventorum.gpu import ring_kernels as RK
 
         assert self._gpu_state is not None
@@ -5294,7 +5294,7 @@ class _TimeDomainStepper:
                     self._seal_b.add(st["A_bb_real"], st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
                                      precision=prec)
                 if ground is None:
-                    st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                    st["lu_Abb"], st["piv_Abb"] = linalg.lu_factor(
                         _ring_system(st["A_bb_real"], self._slope_rows, None, copy=True)
                     )
                 self.prev_dd = dd_use.copy()
@@ -5406,7 +5406,7 @@ class _TimeDomainStepper:
                 if seal is not None:
                     seal.add(A_img_signed, cp_g, self.rc_ring, normals=normal_bc_g,
                              ground=ground, image_only=True, precision=prec)
-                st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                st["lu_Abb"], st["piv_Abb"] = linalg.lu_factor(
                     _ring_system(st["A_bb_real"] + A_img_signed, self._slope_rows, ground)
                 )
                 self.prev_pose_ge = pose_key
@@ -5454,7 +5454,7 @@ class _TimeDomainStepper:
                     precision=prec,
                 )
 
-        gamma_n_g = torch.linalg.lu_solve(
+        gamma_n_g = linalg.lu_solve(
             st["lu_Abb"], st["piv_Abb"], rhs_g.unsqueeze(-1),
         ).squeeze(-1)
 

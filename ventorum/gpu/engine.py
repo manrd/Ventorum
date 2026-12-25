@@ -61,7 +61,7 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
-from ventorum.gpu import kernels_torch
+from ventorum.gpu import kernels_torch, linalg
 
 try:  # NVIDIA Warp is optional: without it the PyTorch kernels run (see ventorum.gpu.kernel_backend).
     import warp as wp
@@ -976,7 +976,7 @@ HIP_LINALG_BATCH = 16
 
 
 def _linalg(fn, *args):
-    """Return ``fn(*args)`` for a batched torch.linalg function, in batches of HIP_LINALG_BATCH with ROCm.
+    """Return ``fn(*args)`` for a batched function of :mod:`ventorum.gpu.linalg`, in batches of HIP_LINALG_BATCH with ROCm.
 
     The tensors in *args* have the batch on their first axis. The results
     are the same as of one call (each system has its own factorisation).
@@ -991,15 +991,15 @@ def _linalg(fn, *args):
 
 
 def _solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    return _linalg(torch.linalg.solve, A, B)
+    return _linalg(linalg.solve, A, B)
 
 
 def _lu_factor_ex(A: torch.Tensor):
-    return _linalg(lambda a: tuple(torch.linalg.lu_factor_ex(a)), A)
+    return _linalg(lambda a: tuple(linalg.lu_factor_ex(a)), A)
 
 
 def _lu_solve(LU: torch.Tensor, piv: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    return _linalg(torch.linalg.lu_solve, LU, piv, B)
+    return _linalg(linalg.lu_solve, LU, piv, B)
 
 
 def _direct_tenuon(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, kern) -> torch.Tensor:
@@ -1111,7 +1111,7 @@ def batched_solve(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | No
     ng = max(1, min(REF_MAX_GROUPS, round(K / REF_CASES)))
     size = (K + ng - 1) // ng
     refs = [min(K - 1, g * size + size // 2) for g in range(ng)]
-    inv_info = [torch.linalg.inv_ex(_system(MT, diag64, [r]).to(torch.float32)) for r in refs]
+    inv_info = [linalg.inv_ex(_system(MT, diag64, [r]).to(torch.float32)) for r in refs]
     inv = torch.stack([iv[0] for iv, _ in inv_info])
     # A reference matrix without an inverse makes the preconditioner of its group unusable.
     ref_bad = torch.stack([info[0] != 0 for _, info in inv_info]) | ~torch.isfinite(inv).flatten(1).all(dim=1)
@@ -1743,7 +1743,7 @@ def check_section_ground(matrix: torch.Tensor, rows: torch.Tensor, *, rings: boo
     i = torch.arange(ns * nc, device=rows.device)
     forcing[i, i // nc] = rows.flatten()
     try:
-        u = torch.linalg.solve(matrix.to(_F64), forcing).reshape(ns, nc, ns)
+        u = linalg.solve(matrix.to(_F64), forcing).reshape(ns, nc, ns)
     except torch.linalg.LinAlgError as exc:
         raise ValidityError("The ground system is singular before the section slope correction.") from exc
     response = u[:, -1] if rings else u.sum(1)

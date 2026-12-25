@@ -1259,6 +1259,16 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Solver instances that use the GPU from parallel threads
+  (`run_parallel_instances`, or your own threads) give the results of serial
+  runs. Before, a sweep of a small lattice (a few tens of unknowns) could have
+  a wrong lift without a warning: the batched LU factorisation of PyTorch gives
+  wrong pivots now and then when several threads call it together. On Linux,
+  instances could also stop with "lazy wrapper should be called at most once",
+  because the first dense GPU solve of a process is not safe for threads in
+  PyTorch. All dense GPU solves now go through `ventorum.gpu.linalg`, which
+  lets one thread at a time call PyTorch. Runs without parallel GPU threads
+  keep their bits.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

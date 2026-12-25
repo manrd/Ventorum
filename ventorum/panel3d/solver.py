@@ -606,6 +606,8 @@ def transposed_lu_solve(lu_info, rhs):
         return scipy.linalg.lu_solve(lu_info, rhs, trans=1)
     import torch
 
+    from ventorum.gpu import linalg
+
     lu, piv = lu_info
     is_numpy = isinstance(rhs, np.ndarray)
     if is_numpy:
@@ -617,8 +619,8 @@ def transposed_lu_solve(lu_info, rhs):
     if is_1d:
         b = b.unsqueeze(-1)
     # A = P L U, so A^T = U^T L^T P^T: solve U^T y = b, L^T z = y, x = P z.
-    y = torch.linalg.solve_triangular(lu.mT, b, upper=False)
-    z = torch.linalg.solve_triangular(lu.mT, y, upper=True, unitriangular=True)
+    y = linalg.solve_triangular(lu.mT, b, upper=False)
+    z = linalg.solve_triangular(lu.mT, y, upper=True, unitriangular=True)
     # P applies the row swaps of the pivots in order. Track the swaps on the
     # identity indices on the host, then gather once on the device (the
     # gather of the row permutation P is the inverse of that index list).
@@ -1230,9 +1232,9 @@ class PanelSolver:
 
             if self._keep_factors_adjoint:
                 # The transposed solve of the adjoint needs the torch factors.
-                import torch
+                from ventorum.gpu import linalg
 
-                return torch.linalg.lu_factor(mat_a)
+                return linalg.lu_factor(mat_a)
             return gpu_mod.lu_factor_device(mat_a)
         if self.cpu_lu == "torch":
             import torch
@@ -1267,6 +1269,8 @@ class PanelSolver:
             return scipy.linalg.lu_solve(lu_info, rhs)
         import torch
 
+        from ventorum.gpu import linalg
+
         if isinstance(lu_info[0], torch.Tensor):
             lu, piv = lu_info
             if isinstance(rhs, np.ndarray):
@@ -1277,7 +1281,7 @@ class PanelSolver:
                     rhs_t = rhs_t.unsqueeze(-1)
                 if lu.device.type != "cpu" or rhs_t.dtype != lu.dtype:
                     rhs_t = rhs_t.to(device=lu.device, dtype=lu.dtype)
-                sol_t = torch.linalg.lu_solve(lu, piv, rhs_t)
+                sol_t = linalg.lu_solve(lu, piv, rhs_t)
                 if lu.device.type != "cpu":
                     sol_t = sol_t.to(torch.float64).cpu()
                 return sol_t.squeeze(-1).numpy() if is_1d else sol_t.numpy()
@@ -1285,7 +1289,7 @@ class PanelSolver:
             rhs_t = rhs.unsqueeze(-1) if is_1d else rhs
             if rhs_t.device != lu.device or rhs_t.dtype != lu.dtype:
                 rhs_t = rhs_t.to(device=lu.device, dtype=lu.dtype)
-            sol_t = torch.linalg.lu_solve(lu, piv, rhs_t)
+            sol_t = linalg.lu_solve(lu, piv, rhs_t)
             return sol_t.squeeze(-1) if is_1d else sol_t
         return scipy.linalg.lu_solve(lu_info, rhs)
 

@@ -336,6 +336,15 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     return lift, slope, x, delayed, drag, arm * normal, arm * d_normal, lag, target, age
 
 
+def _dense(xp):
+    """Return the module of the dense solves of *xp*: numpy, or PyTorch with one GPU call at a time."""
+    if xp is np:
+        return np.linalg
+    from ventorum.gpu import linalg
+
+    return linalg
+
+
 def _match(data, base, response, previous, model, ds, rate, xp):
     """Match circulation lift and, with two modes, the 2D pitch couple.
 
@@ -387,7 +396,7 @@ def _match(data, base, response, previous, model, ds, rate, xp):
             if float(xp.abs(residual).max()) < 1e-12:
                 break
             try:
-                step = xp.linalg.solve(jac, -residual)
+                step = _dense(xp).solve(jac, -residual)
             except xp.linalg.LinAlgError:
                 break
             cost = residual @ residual
@@ -544,7 +553,7 @@ class _StripCoupling:
                     block = np.hstack((block, self.shape[:, None] * block))
                 rhs.append(block)
             basis = upload(np.hstack(rhs))
-            change = sl.lu_solve(lu, basis) if xp is np else xp.linalg.lu_solve(*lu, basis)
+            change = sl.lu_solve(lu, basis) if xp is np else _dense(xp).lu_solve(*lu, basis)
             store["strip_basis"] = change
             store["strip_lu"] = lu[0]
             store["two_modes"] = self.plan.two

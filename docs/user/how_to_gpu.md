@@ -215,6 +215,8 @@ These pipelines use the GPU batches:
 
 A solve inside a pool of CPU workers (cases in parallel) stays on the CPU with the `"auto"` device: the pool was chosen for the CPU.
 
+Independent instances can use the GPU from the threads of one process (`run_parallel_instances`). The dense GPU solvers of PyTorch are not safe for threads: the first call of a process can fail ([PyTorch issue 90613](https://github.com/pytorch/pytorch/issues/90613)), and batches of small systems can get a wrong solution. Ventorum therefore lets one thread at a time call them (`ventorum.gpu.linalg`). Its lock does not cover your own calls of `torch.linalg`: do not make them on the GPU while a solve of Ventorum runs in another thread, or call the functions of `ventorum.gpu.linalg` instead.
+
 The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. Only a float64 sweep gives the CPU sweep results to round-off. Past maximum lift, a CPU restart can take its starting solution from the previous float32 GPU case. A small change in that solution can lead to a different root, even when the CPU repeats the solve in float64.
 
 ## Memory

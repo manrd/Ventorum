@@ -1484,13 +1484,14 @@ def _torch_checked_solve(A, rhs, name: str):
     """
     import torch
 
+    from ventorum.gpu import linalg
     from ventorum.utils.parallel import _panel2d_lu
 
     def linear_solve_error(exc):
         """Return the LinAlgError of a linear-algebra failure, with the diagnostic LU factorization."""
         detail = ""
         try:
-            factor, pivots = torch.linalg.lu_factor(A)
+            factor, pivots = linalg.lu_factor(A)
         except RuntimeError as diag_exc:
             if not isinstance(diag_exc, torch.linalg.LinAlgError) and not _is_linear_algebra_runtime_error(diag_exc):
                 raise
@@ -1505,7 +1506,7 @@ def _torch_checked_solve(A, rhs, name: str):
     ctx = _panel2d_lu() if A.device.type == "cpu" else contextlib.nullcontext()
     with ctx:
         try:
-            return torch.linalg.solve(A, rhs)
+            return linalg.solve(A, rhs)
         except torch.linalg.LinAlgError as exc:
             raise linear_solve_error(exc) from exc
         except RuntimeError as exc:
