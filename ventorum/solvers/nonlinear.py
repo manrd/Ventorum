@@ -99,6 +99,12 @@ HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 
+#: Largest number of times that the last solve runs again, because its
+#: converged state shows more strips for the onset-speed rule [-]. This is a
+#: code setting.
+_ONSET_SPEED_RECHECKS = 3
+
+
 def _last_solve(
     lattice: VortexLattice,
     condition: FlightCondition,
@@ -118,20 +124,45 @@ def _last_solve(
     solution *g_linear* [m^2/s] gives these strips. When the solve does not
     converge, its last state can add strips, and the solve runs again.
 
+    A converged state is tested too. When a strip with the full relation meets
+    the rule there, it joins the mask, and the solve runs again from this
+    state, at most ``_ONSET_SPEED_RECHECKS`` times. The converged state before
+    it stays when the new solve does not converge, or when the strips of the
+    new mask have too much area. The strip steps of the result count those of
+    all these solves.
+
     *starts* are the start circulations of all panels [m^2/s], in order.
     *options* are the other arguments of the solver.
     """
     influence, ref_point = options["Vt"], options["ref_point"]
+
+    def grown(result: tuple, strips: np.ndarray) -> np.ndarray | None:
+        """Return the mask with the strips that the state of *result* adds, or None."""
+        more = _llt_onset_speed_strips(lattice, condition, umap, influence, result[0][umap.unknown_panels],
+                                       ref_point, strips)
+        return None if more is None or np.array_equal(more, strips) else more
+
     first = _llt_onset_speed_strips(lattice, condition, umap, influence, g_linear[umap.unknown_panels], ref_point)
     for start in starts:
         strips = first
         while strips is not None:
             result = solve_llt_nonlinear(lattice, condition, ground, gamma0=start, _onset_strips=strips, **options)
-            if result[2].converged:
-                return result
-            more = _llt_onset_speed_strips(lattice, condition, umap, influence, result[0][umap.unknown_panels],
-                                           ref_point, strips)
-            strips = None if more is None or np.array_equal(more, strips) else more
+            if not result[2].converged:
+                strips = grown(result, strips)
+                continue
+            steps = result[2].strip_steps
+            for _ in range(_ONSET_SPEED_RECHECKS):
+                strips = grown(result, strips)
+                if strips is None:
+                    break
+                # The converged state is the start. The seed is in it already.
+                again = solve_llt_nonlinear(lattice, condition, ground, gamma0=result[0], _onset_strips=strips,
+                                            **dict(options, asymmetric_seed=0.0))
+                if not again[2].converged:
+                    break
+                result, steps = again, steps + again[2].strip_steps
+            result[2].strip_steps = steps
+            return result
     return None
 
 
@@ -162,7 +193,8 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         there then take the chordwise speed of their onset.
         ``info.onset_speed_strips`` holds these strips. The last solve also
         moves a single strip that stops the iteration. It starts from *gamma0*
-        and then from the linear solution. The influence (*Vt*, a
+        and then from the linear solution. It tests its converged state against
+        the rule of the strips again. The influence (*Vt*, a
         velocity tensor or the blockwise influence, built here if None) is
         shared by all starts. With ``settings.nonlinear_low_memory=True`` the
         built influence is blockwise and no full velocity tensor is kept; the

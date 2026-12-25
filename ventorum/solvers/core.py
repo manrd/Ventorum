@@ -1374,9 +1374,11 @@ def _llt_onset_speed_strips(
     (:func:`ventorum.aero.section_speed._onset_speed_strips`).
 
     *g* [m^2/s] is the circulation that gives the induced velocity of the test,
-    shape (n_unknowns,). The first test takes the linear solution, so the strips
-    depend on the case only, and not on the path of the iteration. *known* is
-    the mask of an earlier test. The result holds its strips too.
+    shape (n_unknowns,). The first test takes the linear solution, so its strips
+    depend on the case only, and not on the path of the iteration. The later
+    tests of the last solve take a state of the solve
+    (``ventorum.solvers.nonlinear._last_solve``). *known* is the mask of an
+    earlier test. The result holds its strips too.
 
     Returns
     -------

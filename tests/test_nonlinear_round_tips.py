@@ -338,6 +338,21 @@ def test_a_failed_last_solve_adds_the_strips_of_its_last_state():
     np.testing.assert_array_equal(result.details["onset_speed_strips"], np.flatnonzero(second))
 
 
+def test_the_converged_state_of_the_last_solve_is_tested_too():
+    """The linear solution can miss a strip. The converged state shows it, and the solve runs again with it."""
+    lattice, condition, _, umap, tensor = _system(SHAPES["ellipse 2"](), 8.0, beta=3.0)
+    gamma, _, info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear"), None)
+    assert info.converged and info.onset_speed_strips is not None
+    linear = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
+    first = core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear)
+    marked = np.isin(umap.unknown_panels, info.onset_speed_strips)
+    assert marked.sum() > first.sum()
+    # At the final state, no strip with the full relation meets the rule.
+    again = core._llt_onset_speed_strips(lattice, condition, umap, tensor, gamma[umap.unknown_panels], known=marked)
+    np.testing.assert_array_equal(again, marked)
+
+
 def test_a_large_part_of_the_wing_does_not_take_the_onset_speed(monkeypatch):
     """Above the area limit there is no last solve: the result stays without convergence."""
     wing = _ellipse(4.0)

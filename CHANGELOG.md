@@ -1316,7 +1316,8 @@ a minor version can change a public interface.
   (rating UNRELIABLE). The outer trailing leg of the last strip can pass over
   the section point of this strip. It gives a negative chordwise speed there,
   and the relation then has no solution. When all starts fail, a last solve
-  follows. It gives such strips the chordwise speed of the free stream. A note
+  follows. It gives such strips the chordwise speed of the free stream, and it
+  tests its converged state against this rule again. A note
   and `details["onset_speed_strips"]` give the strips. The last solve can also
   move one strip that stops the iteration at the maximum of its lift curve, so
   more cases converge past the maximum lift on all wings. A second note marks
