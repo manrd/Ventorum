@@ -55,8 +55,13 @@ def _systems(k=3, n=6):
     return a, torch.as_tensor(rng.normal(size=(k, n, 2)))
 
 
+def _assert_same(got, expected, name=""):
+    """Check two results of a dense solve to round-off: a LAPACK call can give other last bits at another address."""
+    torch.testing.assert_close(got, expected, rtol=1e-11, atol=1e-11, msg=lambda text: f"{name}: {text}")
+
+
 def test_the_functions_are_those_of_torch():
-    """Each function gives the bits of the function of ``torch.linalg`` with its name."""
+    """Each function gives the result of the function of ``torch.linalg`` with its name."""
     a, b = _systems()
     factors, pivots = torch.linalg.lu_factor(a)
     arguments = {"solve": (a, b), "lu_factor": (a,), "lu_factor_ex": (a,), "lu_solve": (factors, pivots, b),
@@ -65,10 +70,12 @@ def test_the_functions_are_those_of_torch():
         got, expected = getattr(linalg, name)(*args), getattr(torch.linalg, name)(*args)
         if isinstance(expected, torch.Tensor):
             got, expected = (got,), (expected,)
-        assert all(torch.equal(x, y) for x, y in zip(got, expected, strict=True)), name
+        assert len(got) == len(expected)
+        for x, y in zip(got, expected):
+            _assert_same(x, y, name)
     for upper in (True, False):
         got = linalg.solve_triangular(a, b, upper=upper, unitriangular=not upper)
-        assert torch.equal(got, torch.linalg.solve_triangular(a, b, upper=upper, unitriangular=not upper))
+        _assert_same(got, torch.linalg.solve_triangular(a, b, upper=upper, unitriangular=not upper))
 
 
 def test_a_singular_system_keeps_its_error():
@@ -140,7 +147,7 @@ def cuda(monkeypatch):
 @pytest.mark.gpu
 def test_a_singular_gpu_system_keeps_its_error(cuda):
     a, b = (t.cuda() for t in _systems())
-    assert torch.equal(linalg.solve(a, b), torch.linalg.solve(a, b))
+    _assert_same(linalg.solve(a, b), torch.linalg.solve(a, b))
     a[1] = 0.0
     with pytest.raises(torch.linalg.LinAlgError, match="singular"):
         linalg.solve(a, b)
@@ -284,6 +291,11 @@ def run(threads):
     return rows, [[r.totals.CL for r in inst.sweep_results] for inst in rows if inst.status == "completed"]
 
 
+def other(lift, alone):
+    # Wrong pivots change the lift by about 1 %. The last bits can depend on the GPU libraries.
+    return len(lift) != len(alone) or not np.allclose(lift, alone, rtol=1e-5, atol=1e-7)
+
+
 rows, lift = run(4)
 data = {
     "errors": [inst.error for inst in rows if inst.status != "completed"],
@@ -292,7 +304,7 @@ data = {
                        for r in inst.sweep_results}),
 }
 alone = run(1)[1]
-data["different"] = int(lift != alone) + sum(run(4)[1] != alone for _ in range(60))
+data["different"] = sum(other(row, alone) for row in (lift, *(run(4)[1] for _ in range(60))))
 print(json.dumps(data))
 """
 
@@ -301,7 +313,7 @@ print(json.dumps(data))
 @pytest.mark.slow
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_parallel_gpu_instances_in_a_new_process(monkeypatch, precision):
-    """Four instances in threads make the first GPU solves of a process together, and give the bits of serial runs.
+    """Four instances in threads make the first GPU solves of a process together, and give the results of serial runs.
 
     Without the lock, only one instance passed the first call on a PyTorch
     build with a lazy dense library, and a repeated run gave a wrong lift now
@@ -367,7 +379,7 @@ for t in threads:
 wrong = []
 for i, rows in enumerate(kept):
     alone = torch.cat([r.double().flatten() for r in results(*systems[i])])
-    if any(not torch.equal(row, alone) for row in rows):
+    if any(not torch.allclose(row, alone, rtol=1e-4, atol=1e-6) for row in rows):
         wrong.append(shapes[i])
 print(json.dumps({"errors": sorted(set(errors)), "wrong": wrong}))
 """
@@ -378,10 +390,11 @@ print(json.dumps({"errors": sorted(set(errors)), "wrong": wrong}))
 @pytest.mark.parametrize("module", ["ventorum.gpu.linalg", pytest.param("torch.linalg", marks=pytest.mark.xfail(
     strict=False, reason="PyTorch itself is not safe for threads here"))])
 def test_dense_solves_of_eight_threads(module):
-    """Eight threads factorise and solve batches together in a new process, and each result has the bits of a call alone.
+    """Eight threads factorise and solve batches together in a new process, and each result is the one of a call alone.
 
     With the plain functions of PyTorch (2.6.0, Windows) some batches of
-    small systems get wrong pivots. This case is not a rule for Ventorum: it
+    small systems get wrong pivots, and larger solves next to them can be
+    wrong too. This case is not a rule for Ventorum: it
     shows whether the installed PyTorch needs the lock.
     """
     if not gpu.available():
