@@ -371,6 +371,18 @@ def test_an_unsteady_run_reads_one_polar_as_the_steady_coupling():
         assert other.CL[-1] / free.CL[-1] == pytest.approx(steady / steady_free, rel=2e-4)
 
 
+def test_a_motion_in_height_gives_one_note():
+    """The note names the heights of the strips. Each step of the motion had its own note."""
+    from ventorum.unsteady.response import time_response
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = time_response(make_wing(FLAT, 8.0), _case(0.8), SETTINGS["vlm"], n_steps=5, motion={"z": np.linspace(0.0, 0.2, 6)},
+                               initial_wake="steady", polars=one_polar(FLAT, 0.8))
+    note, = _height_notes(result.trust.warnings)
+    assert "made at h/c 0.8." in note
+
+
 def test_the_ground_line_of_the_polar_follows_a_pitch_motion(monkeypatch):
     """The unsteady reads keep their values while the inputs do not change. The attitude is such an input."""
     from ventorum.unsteady.response import time_response
