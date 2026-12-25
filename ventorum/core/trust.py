@@ -1404,6 +1404,18 @@ def _negligible_side_force(CY: float | None, CY_farfield: float | None) -> bool:
     return True
 
 
+def _within_floor(near: object, far: object, floor: float) -> bool:
+    """Return True when a near-field and a far-field value are finite and differ by *floor* or less.
+
+    :func:`near_far_lateral_warnings` gives no warning for such a pair. This
+    test compares Python floats, as that function does, so a numpy float32
+    value gives the same answer, and infinities make no numpy warning.
+    """
+    if near is None or far is None or not (_is_finite(near) and _is_finite(far)):
+        return False
+    return abs(float(near) - float(far)) <= floor
+
+
 def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, str]:
     """Return the envelope penalty and warning for nonzero sideslip [rad].
 
@@ -5726,10 +5738,9 @@ def _evaluate_aerodynamic_trust_case(
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
     beta = getattr(condition, "beta", None)
-    lateral = (CY, CY_farfield, Cn_stability, Cn_trefftz)
     # The usual case, both differences within their floors, gives no warning.
-    if not body_only and (None in lateral or not (abs(CY - CY_farfield) <= NEAR_FAR_FLOOR_CY
-                                                  and abs(Cn_stability - Cn_trefftz) <= NEAR_FAR_FLOOR_CN)):
+    if not body_only and not (_within_floor(CY, CY_farfield, NEAR_FAR_FLOOR_CY)
+                              and _within_floor(Cn_stability, Cn_trefftz, NEAR_FAR_FLOOR_CN)):
         warnings.extend(near_far_lateral_warnings(
             CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
         ))

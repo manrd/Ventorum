@@ -8,6 +8,8 @@ with the way that repeats the work.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -569,6 +571,22 @@ def test_the_short_ways_of_the_rating_agree_with_the_rules():
         assert rated.factors["stall_proximity"] == penalty
         seen[bool(lateral)] += 1
     assert min(seen.values()) > 20
+
+
+@pytest.mark.parametrize("CY, CY_farfield", [(np.float32(0.0029372547), 0.001937254678138396),
+                                             (np.float32(0.001), np.float32(0.0)), (np.float64(np.inf), np.inf)],
+                         ids=["float32_and_float", "float32", "infinity"])
+def test_the_short_way_of_the_lateral_rule_reads_numpy_values_as_the_rule_does(CY, CY_farfield):
+    """A numpy float32 near a floor gives the note of the rule, and infinities give no numpy warning."""
+    from ventorum.core import trust
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        rated = trust.evaluate_aerodynamic_trust(AR=8.0, CL=0.4, CDi=0.01, solver_type="vlm", n_chord=16, n_panels=60,
+                                                 CY=CY, CY_farfield=CY_farfield, Cn_stability=0.0, Cn_trefftz=0.0)
+    lateral = trust.near_far_lateral_warnings(CY, CY_farfield, 0.0, 0.0)
+    assert [w for w in rated.warnings if w.startswith("Near field and far field")] == lateral
+    assert not [str(w.message) for w in recorded if issubclass(w.category, RuntimeWarning)]
 
 
 @pytest.mark.parametrize("drag, negative", [([0.01, 0.02], False), ([0.01, -1e-9], True), ([0.0, np.nan], False),
