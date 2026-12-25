@@ -306,6 +306,7 @@ class TabulatedAirfoil:
     _gap_warned: bool = field(default=False, init=False, repr=False)
     _cached_a0: float | None = field(default=None, init=False, repr=False)
     _cached_alpha_L0: float | None = field(default=None, init=False, repr=False)
+    _cached_points: tuple | None = field(default=None, init=False, repr=False)
     _interp: dict | None = field(default=None, init=False, repr=False)
     _prepared_arrays: tuple | None = field(default=None, init=False, repr=False)
     _prepared_circulation: np.ndarray | None = field(default=None, init=False, repr=False)
@@ -320,6 +321,7 @@ class TabulatedAirfoil:
             object.__setattr__(self, "_interp", None)
             object.__setattr__(self, "_cached_a0", None)
             object.__setattr__(self, "_cached_alpha_L0", None)
+            object.__setattr__(self, "_cached_points", None)
             object.__setattr__(self, "_prepared_arrays", None)
             object.__setattr__(self, "_prepared_circulation", None)
             object.__setattr__(self, "_prepared_two_solution", None)
@@ -347,6 +349,7 @@ class TabulatedAirfoil:
         )
         inst._cached_a0 = self._cached_a0
         inst._cached_alpha_L0 = self._cached_alpha_L0
+        inst._cached_points = self._cached_points
         inst._prepared_arrays = self._prepared_arrays
         inst._prepared_circulation = self._prepared_circulation
         return inst
@@ -665,19 +668,17 @@ class TabulatedAirfoil:
         out = np.where((a >= lo) & (a <= hi), f["dClc"](np.clip(a, lo, hi)), 0.0)
         return out if np.ndim(alpha) else float(out)
 
-    def _compute_linear_fit(self) -> None:
-        """Lift slope and zero-lift angle from the points near the zero-lift angle.
+    def _linear_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Return the angles [rad], the lift and the circulation lift (or None) of the points of the linear fit.
 
         The zero lift angle is first found where Cl changes sign nearest to
-        alpha = 0; the line is then fitted to the points from 4 deg below to
-        6 deg above it (at least 3 points), so a cambered or low-Reynolds
-        polar is fitted in its own linear range.
+        alpha = 0. The points are those from 4 deg below to 6 deg above it
+        (at least 3 points), so a cambered or low-Reynolds polar is fitted
+        in its own linear range.
         """
+        if self._cached_points is not None:
+            return self._cached_points
         a, cl, _, _ = self._prepare_arrays()
-        if len(a) < 2:
-            self._cached_a0 = 2.0 * np.pi
-            self._cached_alpha_L0 = 0.0
-            return
         sign_change = np.flatnonzero(np.sign(cl[:-1]) * np.sign(cl[1:]) <= 0)
         if sign_change.size:
             k = sign_change[np.argmin(np.abs(a[sign_change]))]
@@ -690,7 +691,18 @@ class TabulatedAirfoil:
             order = np.argsort(np.abs(a - aL0_guess))[:3]
             mask = np.zeros_like(a, dtype=bool)
             mask[order] = True
-        coeffs = np.polyfit(a[mask], cl[mask], 1)
+        circulation = self._prepared_circulation
+        self._cached_points = a[mask], cl[mask], None if circulation is None else circulation[mask]
+        return self._cached_points
+
+    def _compute_linear_fit(self) -> None:
+        """Lift slope and zero-lift angle from the points near the zero-lift angle (:meth:`_linear_points`)."""
+        a, cl, _ = self._linear_points()
+        if len(a) < 2:
+            self._cached_a0 = 2.0 * np.pi
+            self._cached_alpha_L0 = 0.0
+            return
+        coeffs = np.polyfit(a, cl, 1)
         self._cached_a0 = float(coeffs[0])
         self._cached_alpha_L0 = float(-coeffs[1] / coeffs[0]) if abs(coeffs[0]) > 1e-12 else 0.0
 
