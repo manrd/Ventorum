@@ -113,6 +113,23 @@ def zero_lift_direction(normal, axis, alpha_L0):
     return normal - alpha_L0[:, None] * axis
 
 
+def _dot(a, b):
+    """Return the dot product over the last axis, with the bits of ``(a * b).sum(-1)``.
+
+    numpy adds three values in this order. The short form makes no array of
+    the products, which is large for a batch.
+    """
+    if isinstance(a, np.ndarray):
+        return a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1] + a[..., 2] * b[..., 2]
+    return (a * b).sum(-1)
+
+
+def _span_flow(U, chord_dir, dl):
+    """Return ``(U . e) / (dl . e)`` of each strip, shape (..., n): the flow along its bound vortex in lengths of ``dl``."""
+    across = dl - (dl * chord_dir).sum(-1)[:, None] * chord_dir
+    return _dot(U, across) / _dot(across, across)
+
+
 def section_onset(U, chord_dir, dl):
     """Return the onset in the section plane of each strip, shape (..., n, 3), in the unit of *U*.
 
@@ -130,9 +147,7 @@ def section_onset(U, chord_dir, dl):
     chord_dir, dl : (n, 3) arrays
         Unit chord direction [-] and bound vortex [m] of each strip.
     """
-    along = (dl * chord_dir).sum(-1)[:, None]
-    across = dl - along * chord_dir
-    return U - dl * ((U * across).sum(-1) / (across * across).sum(-1))[..., None]
+    return U - dl * _span_flow(U, chord_dir, dl)[..., None]
 
 
 def section_speed_ratio(U, chord_dir, dl, xp):
@@ -142,8 +157,10 @@ def section_speed_ratio(U, chord_dir, dl, xp):
     strip with its onset along the bound vortex has no flow in its section
     plane. The lower limit 1e-9 keeps a quotient with this ratio finite.
     """
-    squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2]
-               for v in (section_onset(U, chord_dir, dl), U)]
+    flow = _span_flow(U, chord_dir, dl)
+    # The components of U and of section_onset(U), one by one: no array of the size (K, n, 3).
+    squares = [v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+               for v in ([U[..., c] - dl[:, c] * flow for c in range(3)], [U[..., c] for c in range(3)])]
     return xp.sqrt(xp.clip(squares[0] / squares[1], 1e-18, None))
 
 

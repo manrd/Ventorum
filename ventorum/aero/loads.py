@@ -1313,7 +1313,7 @@ def compute_loads_batch(
     # relation. This chord axis differs from the chord direction only on a
     # swept strip, in a flow along the span.
     line = lattice.collocation == "llt"
-    chord_axis = section_axis(lattice.chord_dir, lattice.dl) if line else lattice.chord_dir
+    chord_axis = _section_axes(lattice) if line else lattice.chord_dir
     for k in range(K):
         alpha_geom[k] = np.arctan2(lattice.normal @ D[k], chord_axis @ D[k])
     if local:
@@ -1672,6 +1672,19 @@ def _core_group_of(lattice: VortexLattice) -> np.ndarray:
     """Core group of every strip (the surface index when the lattice has no joined groups)."""
     g = lattice.strip_core_group
     return lattice.strip_surface if g is None else g
+
+
+def _section_axes(lattice: VortexLattice) -> np.ndarray:
+    """Return :func:`ventorum.aero.section_speed.section_axis` of each strip [-], shape (n_strips, 3).
+
+    Lattice-only, cached on the lattice.
+    """
+    axes = lattice.geom_cache.get("section_axes")
+    if axes is None:
+        axes = section_axis(lattice.chord_dir, lattice.dl)
+        axes.setflags(write=False)
+        lattice.geom_cache["section_axes"] = axes
+    return axes
 
 
 def _airfoil_split(lattice: VortexLattice) -> tuple:

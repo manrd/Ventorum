@@ -213,3 +213,44 @@ def test_the_loads_find_the_angle_of_the_free_stream_with_the_bits_of_pytorch(gp
     second = vt.analyze_sweep(_wing(flat), np.linspace(-3.0, 9.0, 7), settings=settings)
     assert len(given) == 1
     _same_results(first, second)
+
+
+def test_the_section_speed_has_the_bits_of_the_sums_of_numpy():
+    """The form of the dot product without an array of the products has the bits of numpy.sum."""
+    from ventorum.aero.section_speed import _dot, section_onset, section_speed_ratio
+
+    rng = np.random.default_rng(5)
+    for n, K in ((1, 1), (7, 3), (160, 33), (301, 5)):
+        strips = rng.normal(size=(n, 3))
+        for onset in (rng.normal(size=3), rng.normal(size=(n, 3)), rng.normal(size=(K, 1, 3)), rng.normal(size=(K, n, 3))):
+            assert np.array_equal(_dot(onset, strips), (onset * strips).sum(-1))
+            chord_dir = strips / np.linalg.norm(strips, axis=1)[:, None]
+            dl = rng.normal(size=(n, 3))
+            plane = section_onset(onset, chord_dir, dl)
+            squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2] for v in (plane, onset)]
+            expected = np.sqrt(np.clip(squares[0] / squares[1], 1e-18, None))
+            assert np.array_equal(section_speed_ratio(onset, chord_dir, dl, np), expected)
+
+
+# ----------------------------------------------------------------------------- one choice per solve
+def _sweep(solver, angles=(0.0, 2.0, 4.0, 6.0), panels=12):
+    return vt.analyze_sweep(_wing(), np.array(angles), settings=vt.SolverSettings(solver_type=solver, n_panels=panels))
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
+    """The chord axes of the section relation belong to the lattice, so the next solve does not make them again."""
+    from ventorum.aero import loads
+    from ventorum.geometry import lattice_cache
+
+    lattice_cache.clear()
+    calls = []
+    real = loads.section_axis
+    monkeypatch.setattr(loads, "section_axis", lambda *a: calls.append(1) or real(*a))
+    first = _sweep(solver)
+    second = _sweep(solver)
+    assert len(calls) == 1
+    _same_results(first, second)
+    lattice = first[0].details["lattice"]
+    axes = loads._section_axes(lattice)
+    assert np.array_equal(axes, real(lattice.chord_dir, lattice.dl)) and not axes.flags.writeable
