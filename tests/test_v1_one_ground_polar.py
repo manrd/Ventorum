@@ -27,6 +27,7 @@ from ventorum.aero.polar_table import PolarTable
 from ventorum.aero.system import ground_plane_from_condition
 from ventorum.core.datatypes import FlightCondition, SolverSettings
 from ventorum.core.errors import InputError
+from ventorum.geometry.controls import flap_effectiveness
 from ventorum.solvers.factory import make_solver
 from ventorum.viscous import _strip_reads
 from ventorum.viscous.alpha_correction import (
@@ -326,6 +327,14 @@ def test_a_flap_on_one_ground_polar_has_the_error_and_the_warning_of_the_table(h
     assert result.totals.trust.rating != "HIGH"
 
 
+def test_the_shift_of_the_polar_and_its_reference_have_the_same_ground_factor():
+    """The factor is that of a level section at the height of the polar, whatever the attitude of the strip."""
+    h, flap_deg = 0.4, 10.0
+    result, _ = _solve(make_wing(FLAT, 8.0, flap_deg), _case(h, 8.0), one_polar(FLAT, h))
+    shift = flap_effectiveness(HINGE) * math.radians(flap_deg) * _level_flap_factor(HINGE, h)
+    np.testing.assert_allclose(result.details["alpha0_thin_airfoil"], -shift, rtol=1e-12)
+
+
 def test_the_flap_warning_uses_the_height_of_the_polar():
     """The error comes from the polar. A wing high above the ground has it too when the polar was made at h/c 0.3."""
     wing, settings = make_wing(FLAT, 8.0, 5.0), SolverSettings(solver_type="vlm", n_panels=16, n_chord=32)
@@ -356,8 +365,10 @@ def test_an_unsteady_run_reads_one_polar_as_the_steady_coupling():
         other = run(h, polar)
         assert len(_height_notes(other.trust.warnings)) == 1
         free = run(h, one_polar(TURNED, None))
-        steady, steady_free = (_solve(wing, _case(h), p, tol=1e-11)[0].totals.CL for p in (polar, one_polar(TURNED, None)))
-        assert other.CL[-1] / free.CL[-1] == pytest.approx(steady / steady_free, rel=2e-3)
+        # The march has two modes, because the polars have moment data.
+        steady, steady_free = (_solve(wing, _case(h), p, decambering="two_variable", tol=1e-11)[0].totals.CL
+                               for p in (polar, one_polar(TURNED, None)))
+        assert other.CL[-1] / free.CL[-1] == pytest.approx(steady / steady_free, rel=2e-4)
 
 
 def test_the_ground_line_of_the_polar_follows_a_pitch_motion(monkeypatch):
