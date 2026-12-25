@@ -346,7 +346,7 @@ def _joint_slits() -> str:
     """
     from unittest import mock
 
-    from ventorum.core.trust import error_band, joint_slit_error
+    from ventorum.core.trust import _joint_slit_error, error_band
     from ventorum.geometry import lattice as lattice_module
     from ventorum.geometry import lattice_cache
 
@@ -382,7 +382,7 @@ def _joint_slits() -> str:
             lattice_cache.clear()
             mesh = parts.details["lattice"]
             gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
-            error = joint_slit_error(mesh, parts.details["gamma"])
+            error = _joint_slit_error(mesh, parts.details["gamma"])
             a, b, c = parts.totals, one.totals, closed.totals
             rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {percent(a.CL, b.CL)} | {percent(a.CDi, b.CDi)} | "
                         f"{percent(a.CL - rest.totals.CL, b.CL - rest_one.totals.CL)} | {100.0 * error:.1f} % | "

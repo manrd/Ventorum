@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ventorum.aero.system import GroundPlane
-    from ventorum.geometry.lattice import OpenSlit, VortexLattice
+    from ventorum.geometry.lattice import _OpenSlit, VortexLattice
     from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
@@ -985,7 +985,7 @@ _ERROR_SCORE_POINTS = (
 )
 
 
-#: Fit of the error of an open slit at a joint (:func:`joint_slit_error`) [-].
+#: Fit of the error of an open slit at a joint (:func:`_joint_slit_error`) [-].
 _JOINT_SLIT_A = 1.9
 _JOINT_SLIT_B = 16.5
 _JOINT_SLIT_K = 1.55
@@ -1026,14 +1026,14 @@ def error_score(k_error: float) -> float:
     return float(min(1.0, max(0.0, s0 + (s1 - s0) * (x - x0) / (x1 - x0))))
 
 
-def slit_error(slit: OpenSlit) -> float:
-    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`joint_slit_error`)."""
+def _slit_error(slit: _OpenSlit) -> float:
+    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`_joint_slit_error`)."""
     square = slit.gap**2
     error = _JOINT_SLIT_K * _JOINT_SLIT_A * square / (1.0 + _JOINT_SLIT_B * square)
     return min(1.0, max(error, _JOINT_SLIT_OVER * square**2)) if slit.over else error
 
 
-def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list[OpenSlit] | None = None) -> float:
+def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list[_OpenSlit] | None = None) -> float:
     """Return the predicted error ``k E`` of the loads with an open slit at a joint of two surfaces [-].
 
     A deflected control that ends at a joint opens a slit between the
@@ -1074,8 +1074,8 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     gamma : numpy.ndarray or None
         Circulation of every panel [m^2/s], shape (n_panels,). None takes all
         surfaces as loaded.
-    slits : list of OpenSlit or None
-        The slits (:func:`ventorum.geometry.lattice.joint_slits`). None uses the
+    slits : list of _OpenSlit or None
+        The slits (:func:`ventorum.geometry.lattice._joint_slits`). None uses the
         slits of the deflections of *lattice*.
 
     Returns
@@ -1098,14 +1098,14 @@ def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: li
     error = 0.0
     for slit in slits:
         load = min(float(strip[owner == owner[k]].max()) for k in (slit.strip, slit.other))
-        error = max(error, slit_error(slit) * min(1.0, 3.0 * load / largest))
+        error = max(error, _slit_error(slit) * min(1.0, 3.0 * load / largest))
     return error
 
 
 def _joint_slit_outcome(error: float) -> tuple[float, list[str], list[str]]:
     """Return the penalty [-], the warnings and the recommendations of an open slit at a joint.
 
-    *error* is the result of :func:`joint_slit_error` [-]. The penalty is one
+    *error* is the result of :func:`_joint_slit_error` [-]. The penalty is one
     minus the score of this error, so the rating follows the error bands.
     """
     if error < ERROR_BAND_HIGH:
@@ -5467,7 +5467,7 @@ def _evaluate_aerodynamic_trust_case(
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose held tip strips need a correction of 90 deg
     or more, because the polar table is too short. *joint_slit* is the result of
-    :func:`joint_slit_error` [-].
+    :func:`_joint_slit_error` [-].
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))

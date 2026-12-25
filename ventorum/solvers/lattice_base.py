@@ -59,7 +59,7 @@ from ventorum.core.trust import (
     _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
-    joint_slit_error,
+    _joint_slit_error,
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
@@ -1239,7 +1239,7 @@ class LatticeSolver(BaseSolver):
         if thick is not None:
             trust_inputs["thick_wing"] = thick
             evaluate = _evaluate_aerodynamic_trust_case
-        slit = joint_slit_error(lattice, gamma)
+        slit = _joint_slit_error(lattice, gamma)
         if slit:
             trust_inputs["joint_slit"] = slit
             evaluate = _evaluate_aerodynamic_trust_case

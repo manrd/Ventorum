@@ -218,7 +218,7 @@ from ventorum.core.trust import (
     _llt_sweep_notes,
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
-    joint_slit_error,
+    _joint_slit_error,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -3816,7 +3816,7 @@ def _solve_condition(
         # The public trust entry does not take these five inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
-        slit = joint_slit_error(lattice, gamma_unk[umap.panel_column]) if model == "vlm" else 0.0
+        slit = _joint_slit_error(lattice, gamma_unk[umap.panel_column]) if model == "vlm" else 0.0
         if slit:
             private_inputs["joint_slit"] = slit
         if "short_table" in sol:

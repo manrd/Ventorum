@@ -134,7 +134,7 @@ $$
 k E = k\,\frac{A q^2}{1 + B q^2}, \qquad q = g / w_\text{min},
 $$
 
-with the smaller strip width $w_\text{min}$ [m] at the joint. The constants $A$, $B$ and $k$ are a fit to lattices with a joint against the same wing as one surface (`ventorum.core.trust.joint_slit_error`).
+with the smaller strip width $w_\text{min}$ [m] at the joint. The constants $A$, $B$ and $k$ are a fit to lattices with a joint against the same wing as one surface (`ventorum.core.trust._joint_slit_error`).
 
 The deflected edge can also move along the span of another surface at the joint. An example is a flap that goes down next to a winglet that points down. The trailing vortex of the deflected edge then lies on this surface. It passes the control points of the first strip when the gap is about half of the strip width. The velocity there is almost singular, and the induced drag can even be negative. So the predicted error is at least $C q^4$ in this case, and the result is unreliable from a gap of about a quarter of the strip width.
 
