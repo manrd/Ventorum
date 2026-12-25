@@ -3003,8 +3003,10 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
     continues the lift curve of each held strip with the slope of the last
     table interval and makes one Newton step of the strip equations from the
     final state. The step uses the matrix of the state, so it includes the
-    effect on the other strips. An end past a stall, where the lift does not
-    rise, has no such continuation and does not count.
+    effect on the other strips. When the lift falls from the first point of a
+    table that starts past a stall, the curve goes straight to the zero-lift
+    angle of the section. A strip past the falling end of its table does not
+    count.
 
     Parameters
     ----------
@@ -3029,11 +3031,15 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
             continue
         # The first or the last interval of the table, with its outer end first.
         near, far = (0, 1) if angle < table[0][0] else (-1, -2)
-        slope = (table[1][far] - table[1][near]) / (table[0][far] - table[0][near])
+        end, lift, zero = table[0][near], table[1][near], state["section_zero"][j]
+        slope = (table[1][far] - lift) / (table[0][far] - end)
+        if slope <= 0.0 and (angle - end) * (zero - end) > 0.0:
+            # The table starts past a stall. The lift still goes to zero at the zero-lift angle.
+            slope = lift / (end - zero)
         if slope > 0.0:
             matrix[j] -= slope / state["section_slope"][j] * state["dc"][j]
             matrix[j, j] -= slope
-            rhs[j] = slope * (angle - table[0][near])
+            rhs[j] = slope * (angle - end)
     if not np.any(rhs):
         return 0.0
     return float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs)))
@@ -3048,7 +3054,7 @@ def _short_table_note(found: dict) -> str:
     if "CL" in found:
         return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain "
                 f"their angle (largest correction {np.degrees(found['largest']):.1f} deg). An estimate that continues the "
-                f"lift curve of the table with its end slope changes CL from {found['CL'][0]:.3f} to {found['CL'][1]:.3f}. "
+                f"lift curve past the end of the table changes CL from {found['CL'][0]:.3f} to {found['CL'][1]:.3f}. "
                 "The lift and the drag of this result are not usable. Extend the polar table, so that it contains the "
                 "angles of all strips. The lift goes to zero at a tip, so the table of a wing must contain the zero-lift "
                 "angle.")

@@ -464,8 +464,10 @@ This changes the residual of the strip by
 $-s_j(\alpha_{v,j}-\alpha_{\text{end},j})$ and its row of the Jacobian by the
 terms of the slope $s_j$. One Newton step from the final state then gives the
 change of the lift of all strips, and their sum is the change $\Delta C_L$ of the
-lift of the wing. An end where the lift does not rise ($s_j\le0$) has no
-continuation. A fin counts with the vertical part of its force only. When
+lift of the wing. The lift can fall from the first point of a table that starts
+past a stall. $s_j$ is then the slope of the line from this point to the zero-lift
+angle of the section. A strip past the falling end of its table does not count. A
+fin counts with the vertical part of its force only. When
 
 $$\left|\Delta C_L\right|>0.05\left|C_L+\Delta C_L\right|,$$
 

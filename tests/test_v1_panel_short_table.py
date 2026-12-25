@@ -255,7 +255,8 @@ def _affine_state(slopes, ends):
     matrix = dc - active[:, None] * (dc / section[:, None] + np.eye(2))
     x = np.linalg.solve(matrix, held + active * c0 / section - c0)
     lift = c0 + dc @ x
-    state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "section_slope": section}
+    state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "section_slope": section,
+             "section_zero": np.zeros(2)}
     angles = np.linspace(ends, ends + 0.4, 9)
     polars = [vt.TabulatedAirfoil(name=str(k), alpha=angles if k == 0 else np.linspace(-0.4, 0.4, 9),
                                   Cl_data=s * (angles if k == 0 else np.linspace(-0.4, 0.4, 9)),
@@ -276,14 +277,46 @@ def test_the_estimate_is_exact_for_linear_polars():
 
 
 def test_an_end_past_a_stall_has_no_longer_curve():
-    """A table whose lift falls towards its end, a strip inside its table and a polar without a table give no change."""
+    """A strip past the falling end of its table, a strip inside its table and a polar without a table give no change."""
     state, polars, _ = _affine_state((5.5, 5.2), 0.2)
-    angles = polars[0].alpha
-    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=2.0 - angles, Cd_data=np.full(9, 0.01))
+    angles = np.linspace(-0.6, -0.2, 9)
+    assert state["alpha_v"][0] > angles[-1]
+    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=0.2 - angles, Cd_data=np.full(9, 0.01))
+    state["section_zero"][0] = -0.7
     area = np.ones(2)
     assert alpha_correction._held_lift_change(state, [falling, polars[1]], area) == 0.0
     assert alpha_correction._held_lift_change(state, [polars[1], polars[1]], area) == 0.0
     assert alpha_correction._held_lift_change(state, [vt.LinearAirfoil(), polars[1]], area) == 0.0
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_table_that_starts_past_a_stall_goes_to_zero_lift(sign):
+    """The lift of such a table falls from its first point. The curve then goes straight to the zero-lift angle."""
+    state, polars, exact = _affine_state((5.5, 5.2), 0.2)
+    first = polars[0].tables()[1][0]
+    for key in ("cl", "alpha_v"):
+        state[key] *= sign
+    angles = np.sort(sign * np.linspace(0.2, 0.6, 9))
+    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=sign * (first + 0.2 - np.abs(angles)),
+                                  Cd_data=np.full(9, 0.01))
+    area = np.array([0.3, 1.7])
+    # The line from the first point to zero lift at zero angle is the linear polar of the exact solution.
+    change = alpha_correction._held_lift_change(state, [falling, polars[1]], area)
+    assert change == pytest.approx(area @ (sign * exact - state["cl"]), rel=1e-12) and abs(change) > 0.05
+
+
+def test_a_table_past_the_maximum_lift_is_too_short():
+    """A table that starts at the maximum lift does not contain the angles of an attached wing.
+
+    Regression: its lift does not rise at the first point, so the held strips had no longer curve and
+    the rating stayed LOW with a lift error of more than 10 %.
+    """
+    results = [_panel(_wing(5.0), _condition(12.0), dict(n_panels=4, n_chord=16, spacing="uniform"), polar)
+               for polar in (study.section_polar(15.0, 30.0), COMPLETE)]
+    short, complete = results
+    assert short.converged and complete.converged and short.details["outside_table_strips"].any()
+    assert abs(short.totals.CL / complete.totals.CL - 1.0) > 0.1
+    assert short.totals.trust.rating == "UNRELIABLE" and _notes(short)
 
 
 @pytest.mark.parametrize(("case", "converged"), [
