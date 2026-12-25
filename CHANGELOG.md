@@ -1022,9 +1022,15 @@ a minor version can change a public interface.
   device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
   has a value for each solver, precision, kernel backend and kind of section
   points. It counts the data that stay on the GPU between two solves, the
-  section polar tables, and each case that a batch holds together. A large
-  sweep that does not fit goes to the CPU as a whole, and its results say
-  so. The estimates of the CPU solves do not change.
+  section polar tables, and each case that a batch holds together. The
+  estimates of the CPU solves do not change.
+- A GPU sweep or batch of a lattice solver that does not fit in the free
+  device memory runs on the GPU in parts, each with as many cases as fit. A
+  nonlinear sweep starts each part from the last case of the part before it.
+  An out-of-memory error halves the number of cases of a part. Before, the
+  CPU solved the whole batch; now it does so only when one case alone does
+  not fit. The dispatch reason gives the number of parts. A batch that fits
+  is not divided, so its results do not change.
 - The tuner adds the one-time PyTorch import to the time of the PyTorch LU
   of the 3D panel solver when the import has no other use: on a machine
   without a GPU driver and in a `--no-gpu` run. It measures the import in a

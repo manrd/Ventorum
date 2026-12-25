@@ -32,6 +32,7 @@ from ventorum.aero.system import (
     check_ground_clearance,
     ground_plane_from_condition,
     has_rates,
+    is_symmetric_condition,
     rotation_velocity,
     wake_direction,
 )
@@ -213,6 +214,20 @@ def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
 
     return _unknown_map(surface_lattice(lattice), condition, ground,
                         use_symmetry and bool(model.symmetric), store=False).n
+
+
+def _batch_unknown_count(lattice: VortexLattice, conditions, grounds, settings: SolverSettings, ref_point) -> int:
+    """Return the largest unknown count of the cases of a batch [-], for the memory check.
+
+    A case with sideslip, rates or a banked ground plane does not fold the
+    symmetry. The count depends only on this, so one case of each kind is
+    counted (:func:`_unknown_count`) and not each case of a sweep.
+    """
+    kinds: dict = {}
+    for condition, ground in zip(conditions, grounds):
+        ground = _memory_ground(lattice, condition, ground, ref_point)
+        kinds.setdefault(is_symmetric_condition(condition, ground), (condition, ground))
+    return max(_unknown_count(lattice, condition, ground, settings) for condition, ground in kinds.values())
 
 
 def _nonlinear_low_memory(settings: SolverSettings, solver_name: str) -> bool:
@@ -1485,12 +1500,9 @@ class LatticeSolver(BaseSolver):
             return []
         with _memory_query_scope():
             explicit = [None] * len(conditions) if grounds is None else list(grounds)
-            # The largest unknown count of the cases (a case with sideslip, rates
-            # or a banked ground plane does not fold the symmetry). The ground
-            # plane is the one of the solve (condition.h with its bank).
+            # The ground plane is the one of the solve (condition.h with its bank).
             check_solve_memory(
-                max(_unknown_count(lattice, c, _memory_ground(lattice, c, g, ref_point), settings)
-                    for c, g in zip(conditions, explicit)),
+                _batch_unknown_count(lattice, conditions, explicit, settings, ref_point),
                 self.name, batch=True, low_memory=_nonlinear_low_memory(settings, self.name),
                 full_tensor=self.name == "nonlinear" and _full_tensor_batch(lattice, conditions, explicit,
                                                                             ref_point),

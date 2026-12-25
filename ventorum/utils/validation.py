@@ -8,6 +8,7 @@ Each function raises :class:`~ventorum.core.errors.InputError` (a
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import contextvars
 import dataclasses
@@ -1013,18 +1014,12 @@ def gpu_bytes_per_unknown2(solver: str, itemsize: int, kernels: str | None = Non
     return int(math.ceil(peak * (1.0 + GPU_LLT_PEAK_MARGIN)))
 
 
-#: Values per unknown squared [count] of the velocity tensor (3) and the system matrix (1) of one case of a
-#: linear GPU batch (:func:`ventorum.gpu.engine.llt_linear`). The arrays of a chunk live until those of the
-#: next chunk exist.
-_LINEAR_CASE_VALUES = 4
-
-
-def gpu_batch_chunks(cases: int, n_unknowns: int, solver: str, itemsize: int) -> tuple[int, int]:
-    """Return the number of cases in the first and in the second chunk of a lifting-line GPU batch [-].
+def gpu_cases_together(cases: int, n_unknowns: int, solver: str, itemsize: int) -> int:
+    """Return how many cases of a lifting-line GPU batch have their matrices on the GPU at the same time [-].
 
     The nonlinear batch computes all its cases together. The linear batch
-    works in chunks (:func:`ventorum.gpu.engine.linear_chunks`). The second
-    number is 0 for a batch of one chunk.
+    works in chunks (:func:`ventorum.gpu.engine.linear_chunks`), and each
+    chunk uses the memory of the chunk before it.
 
     Parameters
     ----------
@@ -1039,15 +1034,69 @@ def gpu_batch_chunks(cases: int, n_unknowns: int, solver: str, itemsize: int) ->
 
     Returns
     -------
-    tuple of int
-        Cases of the first and of the second chunk.
+    int
+        Number of cases of the largest chunk.
     """
     if cases <= 1 or solver != "linear":
-        return int(cases), 0
+        return max(int(cases), 1)
     from ventorum.gpu.engine import linear_chunks
 
-    sizes = [k1 - k0 for k0, k1 in linear_chunks(int(cases), int(n_unknowns), int(itemsize))]
-    return sizes[0], (sizes[1] if len(sizes) > 1 else 0)
+    first, last = next(iter(linear_chunks(int(cases), int(n_unknowns), int(itemsize))))
+    return last - first
+
+
+@dataclasses.dataclass(frozen=True)
+class _DeviceNeed:
+    """Device memory of a GPU solve with measured peaks as a function of its number of cases.
+
+    The lattice, the kernel backend and the records are read once, when the
+    object is made (:func:`_device_need`).
+
+    Attributes
+    ----------
+    one : float
+        Measured solve peak of one case per unknown squared [B], without margin.
+    further : float
+        Measured memory of each further case on the GPU at the same time, per unknown squared [B].
+    together : int
+        Largest number of cases on the GPU at the same time [-].
+    unknowns2 : int
+        Square of the number of unknowns [-].
+    tables : int
+        Bytes that do not depend on the number of cases (the section polar tables) [B].
+    """
+
+    one: float
+    further: float
+    together: int
+    unknowns2: int
+    tables: int
+
+    def bytes(self, cases: int) -> int:
+        """Return the device term of a batch of *cases* cases [B]."""
+        held = min(max(int(cases), 1), self.together)
+        per = (self.one + (held - 1) * self.further) * (1.0 + GPU_LLT_PEAK_MARGIN)
+        return int(math.ceil(per)) * self.unknowns2 + self.tables
+
+    def largest(self, cases: int, room: float) -> int:
+        """Return the largest number of cases, at most *cases*, with a device term of at most *room* [B] [-]."""
+        if self.bytes(cases) <= room:
+            return int(cases)
+        return bisect.bisect_right(range(1, min(int(cases), self.together)), room, key=self.bytes)
+
+
+def _device_need(n_unknowns: int, solver: str, itemsize: int, *, kernels: str | None = None, lattice=None,
+                 cases: int = 1) -> _DeviceNeed:
+    """Return the device memory of a lifting-line GPU solve (the parameters of :func:`gpu_dense_work_bytes`)."""
+    section_points, tables = True, 0
+    if lattice is not None:
+        from ventorum.gpu.memory import polar_table_bytes, uses_section_points
+
+        section_points = uses_section_points(lattice)
+        tables = polar_table_bytes(lattice, solver, n_unknowns)
+    peak, warm = _gpu_peak_records(solver, itemsize, kernels, section_points)
+    return _DeviceNeed(peak, warm, gpu_cases_together(int(cases), n_unknowns, solver, itemsize),
+                       int(n_unknowns) ** 2, int(tables))
 
 
 def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: bool = False,
@@ -1068,12 +1117,10 @@ def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: 
     A lifting-line batch (*cases* above 1) needs more. Each case that the
     GPU computes together with the first one adds the measured warm peak
     (:data:`ventorum.utils.gpu_peak_records.WARM_BYTES_PER_UNKNOWN2`). The
-    nonlinear batch holds all its cases together. The linear batch works in
-    chunks (:func:`gpu_batch_chunks`), and the velocity tensors and the
-    matrices of a chunk live until those of the next chunk exist (the next
-    chunk has a second matrix with section points). The larger of the two
-    phases counts. The margin applies to the sum. A linear chunk of four or
-    more cases shares one factorisation, so it can need less than this count.
+    nonlinear batch holds all its cases together, and the linear batch the
+    cases of one chunk (:func:`gpu_cases_together`). The margin applies to
+    the sum. A linear chunk of four or more cases shares one factorisation,
+    so it can need less than this count.
 
     The other solvers use :func:`dense_work_bytes` with *itemsize* (the CPU
     counts with the element size of the GPU precision) for one case.
@@ -1113,20 +1160,51 @@ def gpu_dense_work_bytes(n_unknowns: int, solver: str, *, itemsize: int, batch: 
     """
     if solver not in GPU_MEASURED_SOLVERS:
         return dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch)
-    section_points, tables = True, 0
-    if lattice is not None:
-        from ventorum.gpu.memory import polar_table_bytes, uses_section_points
+    return _device_need(n_unknowns, solver, itemsize, kernels=kernels, lattice=lattice, cases=cases).bytes(cases)
 
-        section_points = uses_section_points(lattice)
-        tables = polar_table_bytes(lattice, solver, n_unknowns)
-    peak, warm = _gpu_peak_records(solver, itemsize, kernels, section_points)
-    first, second = gpu_batch_chunks(int(cases), n_unknowns, solver, itemsize)
-    work = first * warm
-    if second:
-        # The tensors of the second chunk next to those of the first one.
-        new = _LINEAR_CASE_VALUES + (1 if section_points else 0)
-        work = max(work, (first * _LINEAR_CASE_VALUES + second * new) * int(itemsize))
-    return int(math.ceil((peak + work - warm) * (1.0 + GPU_LLT_PEAK_MARGIN))) * int(n_unknowns) ** 2 + tables
+
+#: Part of the free device memory that one part of a divided GPU batch can take [-] (:func:`gpu_part_cases`).
+#: A smaller part costs little time. The rest is for the unused parts of the allocator segments, for the
+#: arrays that grow with the number of unknowns only, and for other processes on the GPU.
+GPU_PART_FRACTION = 0.8
+
+
+def gpu_part_cases(n_unknowns: int, solver: str, *, dtype, lattice, cases: int) -> int:
+    """Return how many of the next *cases* cases of a GPU batch the GPU solves as one part, at least one [-].
+
+    The GPU pipeline calls this function for a batch that does not fit in
+    the free device memory as a whole. The device term of the part
+    (:func:`gpu_dense_work_bytes`), without the device data that the lattice
+    already holds, is at most :data:`GPU_PART_FRACTION` of the free device
+    memory. The result is 1 when only one case or no case fits: the memory
+    check of the part decides then (:func:`check_solve_memory`).
+
+    Parameters
+    ----------
+    n_unknowns : int
+        Number of unknowns of each case after symmetry [-].
+    solver : str
+        Solver name (see :func:`dense_work_bytes`).
+    dtype : optional
+        Precision of the solve (see :func:`check_solve_memory`).
+    lattice : VortexLattice
+        The lattice of the solve.
+    cases : int
+        Number of cases that are not solved yet [-].
+
+    Returns
+    -------
+    int
+        Number of cases of the part.
+    """
+    itemsize = _precision_itemsize(dtype)
+    room = GPU_PART_FRACTION * _free_device_memory()
+    if solver not in GPU_MEASURED_SOLVERS:
+        return int(cases) if gpu_dense_work_bytes(n_unknowns, solver, itemsize=itemsize) <= room else 1
+    from ventorum.gpu.memory import held_bytes
+
+    need = _device_need(n_unknowns, solver, itemsize, lattice=lattice, cases=cases)
+    return max(need.largest(cases, room + held_bytes(lattice, _precision_name(itemsize), solver, n_unknowns)), 1)
 
 
 #: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
@@ -1296,6 +1374,11 @@ def _precision_itemsize(dtype) -> int:
     return _precision_itemsize(str(dtype))
 
 
+def _precision_name(itemsize: int) -> str:
+    """Return the precision name of an element size [B]."""
+    return "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+
+
 def _solve_memory_device(device: str | None, dtype, host_only: bool = False) -> tuple[str, int, str, int]:
     """Return (device, limit [B], limit source, element size [B]) of the memory check.
 
@@ -1444,17 +1527,17 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
                                       cases=cases)
         if memory > limit and lattice is not None and solver in GPU_MEASURED_SOLVERS:
             # Read the data that the lattice holds only when the full term does not fit.
-            from ventorum.gpu.memory import fixed_tensor_bytes, held_polar_bytes, polar_table_bytes
+            from ventorum.gpu.memory import held_bytes, held_polar_bytes, polar_table_bytes
 
             full = memory
-            name = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
-            held = held_polar_bytes(lattice, name, solver, n_unknowns)
-            tables = polar_table_bytes(lattice, solver, n_unknowns) - held
-            memory -= fixed_tensor_bytes(lattice, name, n_unknowns) + held
+            name = _precision_name(itemsize)
+            tables = (polar_table_bytes(lattice, solver, n_unknowns)
+                      - held_polar_bytes(lattice, name, solver, n_unknowns))
+            memory -= held_bytes(lattice, name, solver, n_unknowns)
     else:
         memory = dense_work_bytes(n_unknowns, solver, itemsize=itemsize, batch=batch, low_memory=host_low_memory)
     if memory > limit:
-        precision = "float32" if itemsize == GPU_PRECISION_ITEMSIZE["float32"] else "float64"
+        precision = _precision_name(itemsize)
         hint = None
         if dev == "gpu" and solver in GPU_MEASURED_SOLVERS:
             count = (memory - tables) / (int(itemsize) * max(int(n_unknowns), 1) ** 2)
@@ -1476,8 +1559,8 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
             hint = _low_memory_hint(solver, hint_low_memory) if dev != "gpu" else None
         what = f"The {solver} solve with {int(n_unknowns)} unknowns ({arrays})"
         if dev == "gpu" and cases > 1 and solver in GPU_MEASURED_SOLVERS:
-            first, second = gpu_batch_chunks(int(cases), n_unknowns, solver, itemsize)
-            together = f"in chunks of {first}" if second else "together"
+            chunk = gpu_cases_together(int(cases), n_unknowns, solver, itemsize)
+            together = f"in chunks of {chunk}" if chunk < cases else "together"
             what = f"The {solver} solve of {int(cases)} cases {together} with {int(n_unknowns)} unknowns ({arrays})"
         if dev == "gpu" and raise_short:
             from ventorum.gpu.memory import DeviceMemoryShort

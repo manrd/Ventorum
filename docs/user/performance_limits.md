@@ -616,13 +616,22 @@ device memory than one case. The check counts the cases that the GPU holds
 together: each further case adds the largest warm peak of the table below, with
 the same margin. The nonlinear GPU batch holds all its cases together, so its
 device memory grows with the number of cases. The linear GPU batch works in
-chunks of cases (`ventorum.gpu.engine.linear_chunks`), and the velocity tensors
-of a chunk live until those of the next chunk exist. For a linear chunk of four
-or more cases the count is on the safe side, because these cases share one
-factorisation. A batch that does not fit goes to the CPU as a whole, with the
-warning and the result note of the CPU fallback (see below). The text gives the
-number of cases. To keep a large sweep on the GPU, divide it into sweeps with
-fewer cases.
+chunks of cases (`ventorum.gpu.engine.linear_chunks`), and each chunk uses the
+memory of the chunk before it. For a linear chunk of four or more cases the
+count is on the safe side, because these cases share one factorisation.
+
+A batch that does not fit is divided. The GPU solves it in parts, and each part
+has as many cases as fit in a fixed fraction of the free device memory
+(`ventorum.utils.validation.GPU_PART_FRACTION`), one case at least. A smaller
+part costs little time, and the rest of the memory is for the points below. The
+results of a part go to the host before the next part starts. In a nonlinear
+sweep out of ground effect, the first case of a part starts from the last case
+of the part before it. When the GPU still runs out of memory, the parts get
+half the number of cases. The dispatch reason of the results gives the number of
+parts. The results agree with those of the whole batch to round-off. Past
+maximum lift, a sweep can have several roots, and round-off can change the root
+that it finds (see [GPU guide](how_to_gpu.md)). Only a batch that does not fit is
+divided, so a batch with enough memory keeps its bits.
 
 **Near the limit.** The term counts the bytes of the tensors. A solve takes more
 memory from the driver, so the check is not exact when the free memory is only
@@ -894,13 +903,15 @@ trim or a mesh study, gives one warning for each of them. This covers the
 lattice, lifting-line, viscous and 3D panel solves and the time marches.
 
 The lattice and lifting-line GPU path first releases the cached GPU data, reads
-the free device memory again and tries once more. Only a second short device
-memory sends the case to the CPU. Some cases are too large also without the
-cached data: their full need is above the free memory plus all live GPU tensors
-of the process. Such a case goes to the CPU at once, and the other cached
-lattices keep their GPU data. The cases of a batch that differ in their unknowns
-or in the ground presence form groups. Each group has its own check, with the
-free memory after the groups before it.
+the free device memory again and tries once more. After a second short device
+memory, a batch is divided into parts (see above), and a single case goes to the
+CPU. A batch goes to the CPU only when the memory is too small for one of its
+cases alone. Some cases are too large also without the cached data: their full
+need is above the free memory plus all live GPU tensors of the process. Such a
+case goes to the CPU at once (and such a batch to its parts), and the other
+cached lattices keep their GPU data. The cases of a batch that differ in their
+unknowns or in the ground presence form groups. Each group has its own check,
+with the free memory after the groups before it.
 
 The warning gives the estimate, the free device memory and the device. The
 dispatch record of a lattice, lifting-line, viscous or 3D panel result gives the

@@ -682,6 +682,16 @@ def held_polar_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int)
     return total
 
 
+def held_bytes(lattice: Any, precision: str, solver: str, n_unknowns: int) -> int:
+    """Return the bytes on the GPU that the device term counts and that a solve of *lattice* can use again [B].
+
+    The parameters are those of :func:`held_polar_bytes`. The result is the
+    sum of :func:`fixed_tensor_bytes` and :func:`held_polar_bytes`.
+    """
+    return (fixed_tensor_bytes(lattice, precision, n_unknowns)
+            + held_polar_bytes(lattice, precision, solver, n_unknowns))
+
+
 def drop(lattice: Any) -> bool:
     """Remove the GPU data of *lattice* from its ``geom_cache``.
 

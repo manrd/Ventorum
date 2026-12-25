@@ -1356,7 +1356,6 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     elem = 8 if dl.T == torch.float64 else 4
     diag, rhs, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
     for k0, k1 in linear_chunks(K, n, elem):
-        # The arrays of the chunk before live until the new ones exist.
         Vt, An = llt_tensors(dl, md, cs, k0, k1)
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
         g_all[k0:k1] = g
@@ -1364,6 +1363,8 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
         fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
         kern = dl.k.fold.contract if fold else dl.k.contract
         launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold), view(g, wp.float64), view(v, wp.vec3d)])
+        # The next chunk uses the memory of these arrays again.
+        del Vt, An
     return g_all, v_all
 
 
@@ -1873,6 +1874,7 @@ def vlm_solve(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Ten
     for k0, k1 in _chunks(K, n * n * elem * 3):
         An = vlm_system(dl, md, cs, k0, k1, lattice)
         g_all[k0:k1] = batched_solve(An, rhs[k0:k1], kern=dl.k)
+        del An   # The next chunk uses this memory again.
     return g_all
 
 

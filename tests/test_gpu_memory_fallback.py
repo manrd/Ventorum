@@ -8,6 +8,7 @@ gpu need CUDA for the real GPU path; the others patch the estimate only.
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -576,15 +577,21 @@ def _combined_results():
 
 
 def _short_groups(monkeypatch):
-    """Let every GPU group find the device memory short, each with another free memory (0.5 MiB, 1.0 MiB, 1.5 MiB ...)."""
+    """Let every GPU group find the device memory short, each with another free memory (0.5 MiB, 1.0 MiB, 1.5 MiB ...).
+
+    The tries of one group (all its cases, then its first case alone) find the same free memory.
+    """
     from itertools import count
 
     from ventorum.gpu import pipeline
 
     free = count(2**19, 2**19)
+    last = [None, 0]
 
-    def short(*args, **kwargs):
-        raise memory.DeviceMemoryShort("The test system", 2**40, next(free), "cuda:0")
+    def short(solver, lattice, conditions, *args, **kwargs):
+        if conditions[0] is not last[0]:
+            last[:] = conditions[0], next(free)
+        raise memory.DeviceMemoryShort("The test system", 2**40, last[1], "cuda:0")
 
     monkeypatch.setattr(pipeline, "_solve_group", short)
     monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
@@ -1726,43 +1733,197 @@ def test_repeated_gpu_solve_does_not_count_the_tensors_it_holds(monkeypatch, sol
     _memory_note(short)
 
 
-@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
-def test_sweep_that_does_not_fit_as_one_batch_solves_on_the_cpu_and_says_so(monkeypatch, solver_name):
-    """A sweep whose batch does not fit goes to the CPU with one warning and a note on each result (CPU test).
+def _plain_sweep(solver_name, n=6, angles=5, last=4.0, **options):
+    """Return a function that solves a sweep of a rectangular wing with *n* strips per half."""
+    wing = vt.LiftingSurface(semi_span=3.0, n_panels=n, sections=[vt.WingSection(0.0, 1.0, **options),
+                                                                  vt.WingSection(1.0, 1.0, **options)])
+    settings = vt.SolverSettings(solver_type=solver_name, n_panels=n, max_iterations=30)
+    return lambda: vt.analyze_sweep(wing, np.linspace(0.0, last, angles), V_inf=30.0, settings=settings, backend="serial")
 
-    The free device memory is enough for one case and not for the five cases
-    that the GPU holds together. Before the change the check counted one
-    case. The device check comes before the first use of the GPU, so the test
-    needs no GPU.
+
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_sweep_without_the_memory_of_one_case_solves_on_the_cpu_and_says_so(monkeypatch, solver_name):
+    """A sweep goes to the CPU only when not even one case fits: one warning, and a note on each result (CPU test).
+
+    The device check comes before the first use of the GPU, so the test
+    needs no GPU. The warning gives the need of one case.
     """
     pytest.importorskip("torch")
     _gpu_dispatch(monkeypatch)
     monkeypatch.setattr(gpu, "_precision", "float32")
     n = 6
     one = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4)
-    batch = validation.gpu_dense_work_bytes(n, solver_name, itemsize=4, cases=5)
-    assert batch > 2 * one
-    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: batch - 1)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: one - 1)
     monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
-    wing = vt.LiftingSurface(semi_span=3.0, n_panels=n, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
-    settings = vt.SolverSettings(solver_type=solver_name, n_panels=n, max_iterations=30)
-
-    def sweep():
-        return vt.analyze_sweep(wing, np.linspace(0.0, 4.0, 5), V_inf=30.0, settings=settings, backend="serial")
-
+    sweep = _plain_sweep(solver_name, n)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         results = sweep()
     texts = [str(w.message) for w in _memory_warnings(caught)]
     assert len(texts) == 1 and "falls back to the CPU" in texts[0]
-    assert f"The {solver_name} solve of 5 cases together with {n} unknowns" in texts[0]
+    assert f"The {solver_name} solve with {n} unknowns" in texts[0]
     for result in results:
         assert result.details["dispatch"]["device"] == "cpu"
-        assert "solve of 5 cases together" in _memory_note(result)
+        assert f"The {solver_name} solve with {n} unknowns" in _memory_note(result)
     monkeypatch.setattr(gpu, "_device", "cpu")
     for result, cpu in zip(results, sweep(), strict=True):
         assert result.totals.CL == cpu.totals.CL
         np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+
+
+class _Parts:
+    """A group solve of the GPU path that accepts at most *fits* cases, and a record of its calls (no GPU needed).
+
+    *fits* maps the number of the try to the largest number of cases that the
+    GPU can solve in it. A larger part raises an out-of-memory error.
+    """
+
+    def __init__(self, monkeypatch, fits, *, short=False, part=None):
+        from types import SimpleNamespace
+
+        from ventorum.gpu import pipeline
+
+        self.calls, self.releases = [], 0
+        _gpu_dispatch(monkeypatch)
+        monkeypatch.setattr(memory, "_allocated_bytes", lambda: None)
+
+        def group(solver, lattice, conditions, *args, previous=None, first=True, **kwargs):
+            k = len(conditions)
+            self.calls.append((k, None if previous is None else previous[0], first))
+            if k > fits(len(self.calls)):
+                if short:
+                    raise memory.DeviceMemoryShort(f"The test system of {k} cases", 2**20, 2**19, "cuda:0")
+                raise MemoryError(f"CUDA out of memory. Tried to allocate {k}.00 MiB.")
+            alphas = [c.alpha for c in conditions]
+            infos = [SimpleNamespace(converged=a < 0.0599) for a in alphas]
+            return ({"gamma": np.array([[a, 0.0] for a in alphas])}, infos, None, {}), None
+
+        def results(solver, lattice, conditions, arrays, setups, umap, *args, dispatch_reason, **kwargs):
+            return [(c.alpha, row[0], dispatch_reason) for c, row in zip(conditions, arrays["gamma"])]
+
+        def release():
+            self.releases += 1
+            return 0
+
+        monkeypatch.setattr(pipeline, "_solve_group", group)
+        monkeypatch.setattr(pipeline, "_results", results)
+        monkeypatch.setattr(memory, "release", release)
+        monkeypatch.setattr(validation, "gpu_part_cases", part or (lambda n, solver, *, cases, **kwargs: cases))
+
+    def solve(self, cases=8, solver_name="nonlinear"):
+        """Run a sweep of *cases* angles (0.01 rad apart); return the results, the reason and the warnings."""
+        import time
+
+        from ventorum.gpu import pipeline
+        from ventorum.solvers.factory import make_solver
+
+        aircraft = vt.Aircraft(surfaces=[_wing()])
+        aircraft.compute_reference_values()
+        settings = vt.SolverSettings(solver_type=solver_name, n_panels=6)
+        conditions = [vt.FlightCondition(alpha=0.01 * i) for i in range(cases)]
+        solver, ref_point = make_solver(solver_name), aircraft.moment_reference()
+        lattice = solver.build(aircraft, settings, conditions[0], None, ref_point)
+        refs = (aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            results, reason = pipeline.solve_batch(solver, lattice, conditions, settings, *refs, ref_point, 0, True,
+                                                   time.perf_counter(), return_reason=True)
+        return results, reason, [str(w.message) for w in _memory_warnings(caught)]
+
+
+def test_batch_that_fits_is_not_divided(monkeypatch):
+    run = _Parts(monkeypatch, lambda k: 8)
+    results, reason, texts = run.solve()
+    assert run.calls == [(8, None, True)] and run.releases == 0 and texts == []
+    assert [r[2] for r in results] == [reason] * 8
+
+
+def test_batch_with_a_short_device_memory_runs_in_the_parts_that_fit(monkeypatch):
+    """After the second short memory, the free memory gives the size of each part; a part continues the one before it.
+
+    The part of three cases fits once more than the first part, because the
+    lattice holds its device data then. The cases of 0.06 rad and more do not
+    converge in this test, so the last part does not start from them.
+    """
+    sizes = iter([2, 5, 1])
+    run = _Parts(monkeypatch, lambda k: 5 if k > 2 else 0, short=True,
+                 part=lambda n, solver, *, cases, **kwargs: min(next(sizes), cases))
+    results, reason, texts = run.solve()
+    assert run.calls == [(8, None, True), (8, None, True), (2, None, True), (5, 0.01, False), (1, None, False)]
+    assert run.releases == 1 and texts == []
+    assert [r[0] for r in results] == [r[1] for r in results] == [0.01 * i for i in range(8)]
+    assert {r[2] for r in results} == {f"{reason}; solved in 3 parts for the free device memory"}
+
+
+def test_out_of_memory_halves_the_cases_of_a_batch(monkeypatch):
+    """An out-of-memory error in spite of the check halves the parts; the parts that are solved stay solved."""
+    run = _Parts(monkeypatch, lambda k: 2)
+    results, reason, texts = run.solve()
+    assert [c[0] for c in run.calls] == [8, 8, 4, 2, 2, 2, 2]
+    assert run.releases == 3 and texts == []
+    assert all(r is not None for r in results)
+    assert {r[2] for r in results} == {f"{reason}; solved in 4 parts for the free device memory"}
+
+
+def test_batch_without_the_memory_of_one_case_goes_to_the_cpu(monkeypatch):
+    """One case alone without memory ends the GPU path with one warning, also after a solved part."""
+    from ventorum.gpu import pipeline
+
+    run = _Parts(monkeypatch, lambda k: 0)
+    results, reason, texts = run.solve()
+    assert results is None and reason == pipeline.REASON_OUT_OF_MEMORY and len(texts) == 1
+    assert [c[0] for c in run.calls] == [8, 8, 4, 2, 1]
+    run = _Parts(monkeypatch, lambda k: 4 if k == 3 else 0)
+    results, reason, texts = run.solve()
+    assert results is None and reason == pipeline.REASON_OUT_OF_MEMORY and len(texts) == 1
+    assert [c[0] for c in run.calls] == [8, 8, 4, 4, 2, 1]
+    run = _Parts(monkeypatch, lambda k: 0, short=True, part=lambda n, solver, *, cases, **kwargs: 1)
+    results, reason, texts = run.solve()
+    assert results is None and "The test system of 1 cases" in reason and len(texts) == 1
+    assert [c[0] for c in run.calls] == [8, 8, 1]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kernels", ["warp", "torch"])
+@pytest.mark.parametrize("solver_name", ["linear", "nonlinear"])
+def test_gpu_sweep_in_parts_gives_the_results_of_one_batch(monkeypatch, solver_name, kernels):
+    """A sweep with the memory of a few cases runs on the GPU in parts, with the results of the whole batch.
+
+    The nonlinear sweep starts each part from the last case of the part
+    before it. Another start gives the same root, but only within the
+    tolerance of the solver (about 1e-7 m^2/s here).
+    """
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.geometry import lattice_cache
+
+    if kernels == "warp" and not gpu.warp_available():
+        pytest.skip("NVIDIA Warp cannot run on this machine.")
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    monkeypatch.setattr(gpu, "_kernels", kernels)
+    alpha = np.radians(np.linspace(-20.0, 20.0, 81))
+    polar = vt.TabulatedAirfoil(name="stall", alpha=alpha, Cl_data=1.2 * np.sin(np.pi * alpha / np.radians(24.0)),
+                                Cd_data=0.01 + 0.0 * alpha, Cm_data=0.0 * alpha, Re=1.0e6)
+    sweep = _plain_sweep(solver_name, n=8, angles=14, last=13.0, airfoil=polar)
+    whole = sweep()
+    lattice = whole[0].details["lattice"]
+    room = math.ceil(validation.gpu_dense_work_bytes(8, solver_name, itemsize=8, lattice=lattice, cases=4)
+                     / validation.GPU_PART_FRACTION)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda device=None: room)
+    monkeypatch.setattr(memory, "_allocated_bytes", lambda: 0)
+    lattice_cache.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        parts = sweep()
+    assert _memory_warnings(caught) == []
+    reasons = {r.details["dispatch"]["reason"] for r in parts}
+    assert len(reasons) == 1 and " parts for the free device memory" in reasons.pop()
+    for a, b in zip(parts, whole, strict=True):
+        assert a.details["dispatch"]["device"] == b.details["dispatch"]["device"]
+        assert a.converged == b.converged
+        np.testing.assert_allclose(a.details["gamma"], b.details["gamma"], rtol=0, atol=1e-11)
+        assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in a.details["notes"])
 
 
 @pytest.mark.gpu
