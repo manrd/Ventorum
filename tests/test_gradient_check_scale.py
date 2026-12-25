@@ -556,8 +556,8 @@ def test_v1_response_shows_an_error_of_a_surface_without_load(rows: str, columns
                                                               monkeypatch: pytest.MonkeyPatch) -> None:
     """The response to one equal correction loads all strips: the V1 check sees an error of the wing at zero lift.
 
-    The rows of this second system have scales of the same order, so the
-    floor of the row scale does not change its value.
+    No row of this second system has a very small scale, so the floor of the
+    row scale almost does not change its value.
     """
     settings, _ = UNLOADED["lattice"]
     with device("cpu", "float64"):
