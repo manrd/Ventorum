@@ -758,14 +758,17 @@ def _build_wing_body(
     }
 
 
-def _half_panel_count(surface, body: SlenderBody, n_chord: int, n_span: int) -> int:
-    """Return the number of panels [-] of the half mesh of an analysis with the default body counts.
+def _half_panel_count(surface, body: SlenderBody, n_chord: int, n_span: int, n_rings: int = BODY_N_RINGS,
+                      n_circ: int = BODY_N_CIRC) -> int:
+    """Return the number of panels [-] of the half mesh of an analysis.
 
     The rings at the root chord depend on the wing and on the body, so the
-    function builds the mesh. It does not solve it.
+    function builds the mesh. It does not solve it. The defaults of the axial
+    intervals *n_rings* [-] and of the panels around the body *n_circ* [-]
+    are the default body counts.
     """
     half, _ = _build_wing_body(
-        surface, _section_coords(surface), body, n_chord, n_span, "cosine", None, BODY_N_RINGS, BODY_N_CIRC, "cosine",
+        surface, _section_coords(surface), body, n_chord, n_span, "cosine", None, n_rings, n_circ, "cosine",
         JUNCTION_RING_GROWTH,
     )
     return int(len(half.panels))

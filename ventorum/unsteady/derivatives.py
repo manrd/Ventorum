@@ -102,7 +102,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import _GROUND_POLAR_END, _rating_from_score, isa_speed_of_sound
+from ventorum.core.trust import _GROUND_POLAR_END, _later_score, isa_speed_of_sound
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.unsteady.harmonic import _HarmonicResponse, _HarmonicRingSystem, _ey_cross
 
@@ -880,11 +880,7 @@ def _build_unsteady_trust(
                 old_penalty = trust_copy.factors.get("stall_proximity", 0.0)
                 if worst_penalty > old_penalty:
                     trust_copy.factors["stall_proximity"] = worst_penalty
-                    cap = max(0.0, 1.0 - min(1.0, sum(
-                        value for name, value in trust_copy.factors.items() if name != "error_model"
-                    )))
-                    trust_copy.score = min(trust_copy.score, cap)
-                    trust_copy.rating = _rating_from_score(trust_copy.score)
+                    trust_copy.score, trust_copy.rating = _later_score(trust_copy, trust_copy.factors)
                     if base_totals is not None:
                         # The bands follow the score (same rule as the steady trust).
                         (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
@@ -923,11 +919,7 @@ def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mac
             trust_copy.recommendations.append("Reduce the local onset speed, or use a compressible method.")
             if penalty > trust_copy.factors.get("compressibility", 0.0):
                 trust_copy.factors["compressibility"] = penalty
-                cap = max(0.0, 1.0 - min(1.0, sum(
-                    value for name, value in trust_copy.factors.items() if name != "error_model"
-                )))
-                trust_copy.score = min(trust_copy.score, cap)
-                trust_copy.rating = _rating_from_score(trust_copy.score)
+                trust_copy.score, trust_copy.rating = _later_score(trust_copy, trust_copy.factors)
                 if base_totals is not None:
                     (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
                      trust_copy.uncertainty_LD) = _rated_bands(

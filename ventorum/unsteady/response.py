@@ -69,7 +69,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError
-from ventorum.core.trust import _rating_from_score
+from ventorum.core.trust import _later_score
 from ventorum.unsteady.derivatives import (
     MIN_TRUST_WAKE_CHORDS,
     _build_unsteady_trust,
@@ -339,15 +339,11 @@ def _add_viscous_notes(
         changed = True
     if not changed:
         return
-    cap = max(0.0, 1.0 - min(1.0, sum(
-        value for name, value in trust.factors.items() if name != "error_model"
-    )))
-    trust.score = min(trust.score, cap)
-    trust.rating = _rating_from_score(trust.score)
+    trust.score, trust.rating = _later_score(trust, trust.factors)
     if base_totals is not None:
         trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = _rated_bands(
             float(base_totals.CL), float(base_totals.CDi),
-            getattr(base_totals, "CD_total", None), float(trust.score), False, trust._lift_effect)
+            getattr(base_totals, "CD_total", None), float(trust.score), trust._drag_limited, trust._lift_effect)
 
 
 def _pack_panel_fields(result, out):
