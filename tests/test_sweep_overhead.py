@@ -404,6 +404,58 @@ def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
     assert np.array_equal(axes, real(lattice.chord_dir, lattice.dl)) and not axes.flags.writeable
 
 
+# ----------------------------------------------------------------------------- kernels and terms of the CPU sweeps
+@pytest.mark.parametrize("kernels", [None, {}, {"influence": "numpy"}, {"induced": "none", "tensor": 3},
+                                     {"tensor": "numba", "influence": "cython", "induced": "numpy", "trefftz": "tenuon"}])
+@pytest.mark.parametrize("setting", ["auto", "numpy"])
+def test_the_backends_of_all_kernels_are_those_of_each_kernel(monkeypatch, kernels, setting):
+    """One read of the profile gives the same backends as one read for each kernel."""
+    from ventorum.aero import vortex
+    from ventorum.hardware import profile
+
+    fake = None if kernels is None else {"settings": {"kernels": {"small": kernels, "medium": {"tensor": "numpy"}}}}
+    monkeypatch.setattr(vortex, "_kernel_backend", setting)
+    monkeypatch.setattr(profile, "active_profile", lambda: fake)
+    for n in (None, 10, 500, 10 ** 5):
+        expected = {kernel: vortex.kernel_backend_for(kernel, n) for kernel in vortex.KERNELS}
+        assert vortex._all_kernel_backends(n) == expected == vortex._kernel_backends_for(n)
+        assert vortex._kernel_cache_tag(("key",), n)[1] == tuple(expected.items())
+    assert vortex._kernel_backends_for(10, {"induced"})["induced"] == vortex.BATCH_BACKEND
+
+
+def test_a_kernel_cache_tag_reads_the_profile_once(monkeypatch):
+    """The tag names the backend of four kernels. It reads the machine profile once."""
+    from ventorum.aero import vortex
+    from ventorum.hardware import profile
+
+    calls = []
+    monkeypatch.setattr(profile, "active_profile", lambda: calls.append(1))
+    vortex._kernel_cache_tag(("key",), 100)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("rates", [{}, {"q": 0.2, "p": 0.1}])
+def test_a_linear_batch_makes_the_terms_of_the_lattice_once(monkeypatch, rates):
+    """Only the right-hand side depends on the case. The batch keeps the bits of the single solves."""
+    from ventorum.solvers import core
+    from ventorum.solvers.linear import LinearLLTSolver
+
+    aircraft = vt.Aircraft(surfaces=[_wing()])
+    aircraft.compute_reference_values()
+    settings = vt.SolverSettings(solver_type="linear", n_panels=70)   # above the limit of the threaded contractions
+    conditions = [vt.FlightCondition(V_inf=30.0 + k, alpha=0.02 * k, **rates) for k in range(5)]
+    solver = LinearLLTSolver()
+    lattice = solver.build(aircraft, settings, conditions[0])
+    reference = (aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
+    single = [solver.solve_lattice(lattice, c, settings, *reference) for c in conditions]
+    calls = []
+    real = core._linear_llt_terms
+    monkeypatch.setattr(core, "_linear_llt_terms", lambda *a: calls.append(1) or real(*a))
+    batch = solver.solve_batch(lattice, conditions, settings, *reference)
+    assert len(calls) == 1
+    _same_results(single, batch)
+
+
 # ----------------------------------------------------------------------------- rules of the rating
 def test_the_short_ways_of_the_rating_agree_with_the_rules():
     """The rating skips a rule only when the rule gives no penalty and no text."""

@@ -318,7 +318,11 @@ def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
         return get_kernel_backend()
     hint = getattr(_parallel_local, "n_panels", None)
     cls = _size_class(hint if hint is not None else n_panels)
-    backend = _tuned_setting("kernels", cls, kernel, default=None)
+    return _usable_backend(_tuned_setting("kernels", cls, kernel, default=None))
+
+
+def _usable_backend(backend: object) -> str:
+    """Return the *backend* of a machine profile when it can run, else the default of the platform."""
     if backend == "tenuon":
         from ventorum.utils import tenuon_parity as _tu_parity
 
@@ -331,6 +335,16 @@ def kernel_backend_for(kernel: str, n_panels: int | None = None) -> str:
             or (backend == "numba" and not _nb.HAVE_NUMBA)):
         return _default_backend()
     return backend
+
+
+def _all_kernel_backends(n_panels: int | None = None) -> dict[str, str]:
+    """Return :func:`kernel_backend_for` of each kernel, with one read of the setting and of the machine profile."""
+    if _backend_setting() != "auto":
+        return dict.fromkeys(KERNELS, get_kernel_backend())
+    hint = getattr(_parallel_local, "n_panels", None)
+    tuned = _tuned_setting("kernels", _size_class(hint if hint is not None else n_panels), default=None)
+    names = tuned if isinstance(tuned, dict) else {}
+    return {kernel: _usable_backend(names.get(kernel)) for kernel in KERNELS}
 
 
 def _kernel_backends_for(n_panels: int | None = None, batched=()) -> dict[str, str]:
@@ -355,7 +369,7 @@ def _kernel_backends_for(n_panels: int | None = None, batched=()) -> dict[str, s
         ``"cython"``, ``"torch"``, ``"tenuon"``, ``"numpy"`` or
         ``"numba-batch"``).
     """
-    return {k: BATCH_BACKEND if k in batched else kernel_backend_for(k, n_panels) for k in KERNELS}
+    return {k: BATCH_BACKEND if k in batched else name for k, name in _all_kernel_backends(n_panels).items()}
 
 
 def _kernel_threads() -> int:
@@ -1476,7 +1490,7 @@ def _kernel_cache_tag(cache_key: object, n: int) -> object:
         return None
     if isinstance(cache_key, tuple) and cache_key and cache_key[0] == _CACHE_TAG:
         return cache_key
-    backends = tuple((k, kernel_backend_for(k, n)) for k in KERNELS)
+    backends = tuple(_all_kernel_backends(n).items())
     build = None
     if any(b == "tenuon" for _, b in backends):
         build = _tn_probe.capability_key()

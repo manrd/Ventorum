@@ -722,11 +722,19 @@ def _linear_llt_terms(
         Onset ``U_i`` along the direction [m/s], shape (n,).
     """
     sd = _llt_strip_data(lattice, umap)
+    direction = sd["zero_lift"]
+    return direction, 2.0 / (sd["a0"] * sd["chord"]), _linear_llt_rhs(lattice, condition, umap, ref_point, direction)
+
+
+def _linear_llt_rhs(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
+    direction: np.ndarray,
+) -> np.ndarray:
+    """Return the right-hand side of :func:`_linear_llt_terms` [m/s], the only term that depends on the case."""
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
         onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
-    direction = sd["zero_lift"]
-    return direction, 2.0 / (sd["a0"] * sd["chord"]), np.sum(onset * direction, axis=1)
+    return (onset * direction).sum(axis=1)
 
 
 def _linear_llt_matrix(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarray) -> np.ndarray:
@@ -1159,9 +1167,11 @@ def solve_llt_linear_batch(
     memory.check_case_fits(_llt_batch_case_bytes(n), n, "lifting-line batch")
 
     rhs = np.empty((K, n))
-    for k, c in enumerate(conditions):
-        # The direction and the diagonal are the same for all cases.
-        direction, diagonal, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point)
+    # The direction and the diagonal are the same for all cases.
+    direction, diagonal, rhs[0] = _linear_llt_terms(lattice, conditions[0], umap, ref_point)
+    for k in range(1, K):
+        rhs[k] = _linear_llt_rhs(lattice, conditions[k], umap, ref_point, direction)
+    minus = -direction
 
     # The cases are solved in chunks: the velocity tensors and the dense
     # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
@@ -1176,12 +1186,14 @@ def solve_llt_linear_batch(
         with memory.allocation_guard("lifting-line batch", _llt_batch_case_bytes(n) * (k1 - k0)):
             Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
 
-            def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
-                return _linear_llt_matrix(Vts[j], direction, diagonal)
+            def system(j: int, Vts=Vts) -> np.ndarray:
+                return np.einsum("ijk,ik->ij", Vts[j], minus)
 
+            # The matrices of _linear_llt_matrix, with one addition of the diagonal for all cases.
             M = np.empty((k1 - k0, n, n))
             for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):
                 M[j] = Mj
+            M.reshape(k1 - k0, n * n)[:, ::n + 1] += diagonal
             if report_condition:
                 for j in range(k1 - k0):
                     g[k0 + j], conds[k0 + j] = lu_solve_with_condition(M[j], rhs[k0 + j])
