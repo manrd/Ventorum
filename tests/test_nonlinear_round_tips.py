@@ -298,6 +298,11 @@ def test_own_circulation_is_the_nearest_solution_of_one_strip():
             nearer = np.linspace(0.4, 0.4 + 0.999 * (x - 0.4), 400)
             values = [residual(y, 0.4, flow, own, 0.05) for y in nearer]
             assert min(values) > 0.0 or max(values) < 0.0
+    # This strip has three solutions. The start selects the stalled one or the attached one.
+    for start, angle in ((0.4, 19.8), (0.85, 9.7)):
+        normal = 13.0 - 20.0 * (start - 0.4)
+        x = core._own_circulation(start, (normal, 30.0), (-20.0, 0.0), 0.05, lift)
+        assert math.degrees(math.atan2(normal - 20.0 * (x - start), 30.0)) == pytest.approx(angle, abs=0.1)
     # The linear section of a strip with a negative chordwise speed has only the jump over 180 deg.
     slope = 2.0 * math.pi
     assert core._own_circulation(0.24, (0.1, -25.0), (-208.0, -250.0), 0.03, lambda alpha: slope * alpha) is None
