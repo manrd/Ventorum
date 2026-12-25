@@ -918,6 +918,14 @@ a minor version can change a public interface.
   see a stall past the end of the table, and it does not check the drag, the side
   force and the moments. The note on the coverage of the section polars (all V1
   couplings) now says so for each result with strips outside their table.
+- The V1 viscous coupling of the vortex lattice and of the lifting line has the
+  same rule for the lift, also with the two-variable mode, with polars that have a
+  circulation lift, and on the GPU. Before, a table that did not contain the angles
+  of the strips could give a wrong lift with the rating MODERATE. For example, a wing
+  of aspect ratio 8 at 10 deg with a table to 6 deg had 23 % too little lift. The
+  rating is now UNRELIABLE, and a note gives the estimated lift coefficient. The
+  loads and `converged` do not change. A time history with section polars does not
+  have this rule.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
   reported as not converged. The turn is the largest change of angle on the

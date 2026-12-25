@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Measure the lift error of a polar table that is too short in the viscous coupling of the 3D panel method.
+"""Measure the lift error of a polar table that is too short in the viscous coupling by angle-of-attack correction.
 
 Run from the repository root::
 
@@ -25,6 +25,8 @@ solution:
 
 Cases
 -----
+* Models: the 3D panel method (:data:`CASES`), the vortex lattice and the lifting
+  line (:data:`LATTICE_CASES`).
 * Geometry: rectangular wings of NACA 0012, chord 1 m, uniform strips.
 * Polar: a smooth lift curve of a viscous section with a slope below the
   inviscid value and a maximum near 14 deg, at each full degree. The complete
@@ -59,8 +61,22 @@ CASES = (
     (8.0, 4, 8.0, -20.0, 6.0),
     (5.0, 8, 8.0, -20.0, 5.0),
 )
-#: Chordwise panels of each side of the wing [-].
+#: The same values for the vortex lattice and the lifting line.
+LATTICE_CASES = (
+    (8.0, 40, 6.0, -20.0, 5.0),
+    (8.0, 40, 8.0, -20.0, 6.0),
+    (8.0, 40, 10.0, -20.0, 6.0),
+    (16.0, 24, 4.0, 3.0, 20.0),
+    (5.0, 12, 4.0, 3.0, 20.0),
+    (8.0, 40, 8.0, 4.0, 20.0),
+    (8.0, 40, 6.0, 5.0, 20.0),
+)
+#: Names of the models in the tables.
+MODELS = {"panel3d": "3D panel method", "vlm": "vortex lattice", "llt": "lifting line"}
+#: Chordwise panels of each side of the wing in the 3D panel method [-].
 N_CHORD = 16
+#: Chordwise panels of the vortex lattice [-].
+N_CHORD_LATTICE = 4
 #: First and last angle of the complete table [deg].
 COMPLETE_DEG = (-20.0, 20.0)
 #: Speed [m/s].
@@ -84,7 +100,7 @@ def section_polar(first_deg: float, last_deg: float) -> vt.TabulatedAirfoil:
 
 
 def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
-          n_chord: int = N_CHORD) -> tuple[vt.SolverResult, float]:
+          n_chord: int = N_CHORD, model: str = "panel3d") -> tuple[vt.SolverResult, float]:
     """Solve one wing and return the result and the estimated lift error of the trust rule [-].
 
     Parameters
@@ -98,7 +114,9 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
     polar : TabulatedAirfoil
         Section polar of all strips.
     n_chord : int, optional
-        Chordwise panels of each side of the wing [-].
+        Chordwise panels of each side of the wing in the 3D panel method [-].
+    model : {"panel3d", "vlm", "llt"}, optional
+        Solver of the coupling.
 
     Returns
     -------
@@ -108,13 +126,16 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
     """
     wing = vt.LiftingSurface(name="Wing", semi_span=0.5 * ar, sections=[
         vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
-    settings = vt.SolverSettings(solver_type="panel3d", n_panels=strips, n_chord=n_chord, spacing="uniform",
-                                 panel_backend="numba")
+    if model == "panel3d":
+        settings = vt.SolverSettings(solver_type="panel3d", n_panels=strips, n_chord=n_chord, spacing="uniform",
+                                     panel_backend="numba")
+    else:
+        settings = vt.SolverSettings(n_panels=strips, n_chord=N_CHORD_LATTICE if model == "vlm" else None, spacing="uniform")
     changes = []
     estimate = alpha_correction._held_lift_change
 
-    def record(state, polars, lift_area):
-        found = estimate(state, polars, lift_area)
+    def record(*args):
+        found = estimate(*args)
         changes.append(found[0])
         return found
 
@@ -124,7 +145,7 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
         with mock.patch.object(alpha_correction, "_held_lift_change", record), warnings.catch_warnings():
             warnings.simplefilter("ignore")
             result = alpha_correction.solve_viscous(
-                wing, vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg)), settings, polar, model="panel3d")
+                wing, vt.FlightCondition(V_inf=V_INF, alpha=math.radians(alpha_deg)), settings, polar, model=model)
     finally:
         gpu.set_device(device)
     if not result.details["outside_table_strips"].any():
@@ -134,18 +155,20 @@ def solve(ar: float, strips: int, alpha_deg: float, polar: vt.TabulatedAirfoil,
     return result, result.totals.CL / estimated - 1.0
 
 
-def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES) -> list[dict]:
+def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES, model: str = "panel3d") -> list[dict]:
     """Return one row for each case of :data:`CASES`.
 
     Parameters
     ----------
     cases : tuple of tuple, optional
         Aspect ratio [-], strips per semi-span [-], angle of attack [deg], first and last angle of the short table [deg].
+    model : {"panel3d", "vlm", "llt"}, optional
+        Solver of the coupling.
 
     Returns
     -------
     list of dict
-        The case (``ar``, ``strips``, ``alpha_deg``, ``table_deg``), the largest
+        The ``model`` and the case (``ar``, ``strips``, ``alpha_deg``, ``table_deg``), the largest
         correction of the strips outside the table (``turn_deg`` [deg]), the
         errors of CL and CDi against the complete table (``CL``, ``CDi`` [%]),
         the estimate of the lift error (``estimate`` [%]) and the results
@@ -153,13 +176,13 @@ def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES) -
     """
     rows = []
     for ar, strips, alpha_deg, first, last in cases:
-        complete, _ = solve(ar, strips, alpha_deg, section_polar(*COMPLETE_DEG))
-        short, estimate = solve(ar, strips, alpha_deg, section_polar(first, last))
+        complete, _ = solve(ar, strips, alpha_deg, section_polar(*COMPLETE_DEG), model=model)
+        short, estimate = solve(ar, strips, alpha_deg, section_polar(first, last), model=model)
         held = short.details["outside_table_strips"]
         if not (short.converged and complete.converged and held.any()):
             raise RuntimeError(f"The case {(ar, strips, alpha_deg, first, last)} has no converged result with held strips.")
         rows.append({
-            "ar": ar, "strips": strips, "alpha_deg": alpha_deg, "table_deg": (first, last),
+            "model": model, "ar": ar, "strips": strips, "alpha_deg": alpha_deg, "table_deg": (first, last),
             "turn_deg": float(np.degrees(np.max(np.abs(short.details["delta"][held])))),
             "CL": 100.0 * (short.totals.CL / complete.totals.CL - 1.0),
             "CDi": 100.0 * (short.totals.CDi / complete.totals.CDi - 1.0),
@@ -169,24 +192,30 @@ def measure(cases: tuple[tuple[float, int, float, float, float], ...] = CASES) -
 
 
 def summary_table(rows: list[dict]) -> str:
-    """Return the cases of :func:`measure` as a Markdown table, in the order of the correction."""
+    """Return the cases of :func:`measure` as a Markdown table, in the order of the correction.
+
+    Rows of more than one model have the name of the model in the first column.
+    """
+    models = [name for name in MODELS if any(row["model"] == name for row in rows)]
+    named = len(models) > 1
     lines = [
-        "| Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | "
-        "Error of CL [%] | Estimate [%] | Error of CDi [%] |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ("| Model " if named else "") + "| Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | "
+        "Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |",
+        ("| --- " if named else "") + "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for row in sorted(rows, key=lambda row: row["turn_deg"]):
+    for row in sorted(rows, key=lambda row: (models.index(row["model"]), row["turn_deg"])):
         first, last = row["table_deg"]
-        lines.append(f"| {row['ar']:g} | {row['strips']} | {row['alpha_deg']:g} | {first:g} to {last:g} | {row['turn_deg']:.1f} | "
+        lines.append((f"| {MODELS[row['model']]} " if named else "") +
+                     f"| {row['ar']:g} | {row['strips']} | {row['alpha_deg']:g} | {first:g} to {last:g} | {row['turn_deg']:.1f} | "
                      f"{row['CL']:+.1f} | {row['estimate']:+.1f} | {row['CDi']:+.0f} |")
     return "\n".join(lines)
 
 
 def main() -> int:
-    """Print the table."""
-    rows = measure()
-    print(summary_table(rows))
-    print(f"\nLargest difference of the estimate from the error of CL: {max(abs(r['estimate'] - r['CL']) for r in rows):.2f} %")
+    """Print the tables."""
+    for rows in (measure(), [row for model in ("vlm", "llt") for row in measure(LATTICE_CASES, model)]):
+        print(summary_table(rows))
+        print(f"\nLargest difference of the estimate from the error of CL: {max(abs(r['estimate'] - r['CL']) for r in rows):.2f} %\n")
     return 0
 
 

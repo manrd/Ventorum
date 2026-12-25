@@ -461,21 +461,20 @@ The result keeps `converged`. Its trust rating is UNRELIABLE (the factor
 `short_polar_table` of the [trust score](trust_score.md#rules)), and a note
 names the held strips. The held lift ends in a strong tip vortex, which can
 multiply the induced drag. The induced drag and the total drag of such a
-result are thus not usable. In the vortex lattice and the lifting line, the
-lift of the complete wing changes little when the held part of the span is
-small. In the 3D panel model the lift can change much more, also when the
-corrections stay below 90 deg (see the next section). Give a table that
+result are thus not usable. The lift can also be wrong, with large and with
+small corrections (see the next section). Give a table that
 contains the angles of all strips. The lift goes to zero at a tip, so the
 table must contain the zero-lift angle of the section.
 
-### Lift error of a short table in the 3D panel model
+### Lift error of a short table
 
-The panel coupling can converge to a wrong lift when strips are outside their
+The coupling can converge to a wrong lift when strips are outside their
 polar table. The angle of the correction does not show this error. A narrow
 strip at a tip needs a large turn for a small part of the lift of the wing. A
 wide strip needs a small turn for a large part. The strips at mid-span hold a
 lift that is too small when the table ends too early, and their corrections are
 small too. The coupling thus estimates the lift of the wing with a longer table.
+The vortex lattice, the lifting line and the 3D panel method use the same rule.
 
 For a strip $j$ outside its table, let $\alpha_{\text{end},j}$ be the nearest end
 of the table and $s_j$ [1/rad] the slope of the last table interval at this end.
@@ -493,6 +492,8 @@ $s_j$ is not smaller than the slope of the line from this end to that angle. The
 first two points of a table can have nearly the same lift, and the lift falls from
 the first point of a table that starts past a stall. A strip past the falling end
 of its table does not count. A fin counts with the vertical part of its force only.
+A strip that reads the circulation lift of its polar continues this lift. In the
+two-variable mode, the moment curve of the strip also continues with its end slope.
 When
 
 $$\left|\Delta C_L\right|>\max\left(0.05\left|C_L+\Delta C_L\right|,\;0.015\right),$$
@@ -511,11 +512,19 @@ lift curve, or past the end of its table and 30 deg from the zero-lift angle. Th
 rating is the same, and the note says that the lift with a longer table is not known.
 
 The script `validation/v1_panel_short_table.py` solves rectangular wings with a
-short table and with the complete table of the same section:
+short table and with the complete table of the same section. The first table is for
+the 3D panel method:
 
 :::{include} ../_measured.inc
 :start-after: <!-- v1-panel-short-table:start -->
 :end-before: <!-- v1-panel-short-table:end -->
+:::
+
+The second table is for the vortex lattice and the lifting line:
+
+:::{include} ../_measured.inc
+:start-after: <!-- v1-lattice-short-table:start -->
+:end-before: <!-- v1-lattice-short-table:end -->
 :::
 
 The rule has these limits:
@@ -531,8 +540,9 @@ The rule has these limits:
 - It applies to a state that converged and has no strip past the stall of its
   polar. Past a stall the estimate has no meaning. The stall rule or the rule for a
   solve that did not converge then gives the rating UNRELIABLE.
-- The vortex lattice and the lifting line do not make this estimate. Their lift can
-  also be wrong when strips on a large part of the span are outside the table.
+- A time history with section polars solves its own strip equations and does not
+  make this estimate. A note gives the number of strips outside their table, but the
+  rating does not change. Check the mean state with a steady solve.
 
 ## Two-variable decambering
 

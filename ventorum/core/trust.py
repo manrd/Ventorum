@@ -161,7 +161,7 @@ _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 #: Cap penalty [-] of a viscous coupling whose section polar table is too short:
 #: tip strips hold an end value and need a correction of 90 deg or more (see
 #: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`), or the
-#: strips outside the table make the lift of the 3D panel method wrong (see
+#: strips outside the table make the lift wrong (see
 #: :func:`ventorum.viscous.alpha_correction._wrong_held_lift`). These
 #: strips also get the penalty 0.30 of a held end value (``polar_range``). The
 #: score is thus at most 0.35 and the rating is UNRELIABLE (owner rule). The

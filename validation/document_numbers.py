@@ -1003,6 +1003,19 @@ def _v1_panel_short_table() -> str:
     )
 
 
+def _v1_lattice_short_table() -> str:
+    """Return the lift errors of the coupled lattice and lifting line with a short polar table (Markdown)."""
+    from validation import v1_panel_short_table as measurement
+
+    rows = [row for model in ("vlm", "llt") for row in measurement.measure(measurement.LATTICE_CASES, model)]
+    apart = max(abs(row["estimate"] - row["CL"]) for row in rows)
+    return (
+        f"{measurement.summary_table(rows)}\n\n"
+        f"The wings and the polar are the same. The vortex lattice has {measurement.N_CHORD_LATTICE} chordwise panels. "
+        f"The estimate is within {apart:.1f} % of CL of the error."
+    )
+
+
 def _lifting_line_irodov() -> str:
     """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
 
@@ -1054,6 +1067,7 @@ def measurements() -> dict[str, str]:
         "v1-line-ground-polar": _v1_line_ground_polar(),
         "v1-ground-camber": _v1_ground_camber(),
         "v1-panel-short-table": _v1_panel_short_table(),
+        "v1-lattice-short-table": _v1_lattice_short_table(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),
