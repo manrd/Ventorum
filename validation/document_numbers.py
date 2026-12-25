@@ -197,13 +197,14 @@ def _tip_lift() -> str:
     )
 
 
-def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
+def _wing_parts(spacing: str | None, count: int, solver: str, even: int | None = None) -> tuple:
     """Return CL [-], CDi over CL squared [-] and the lattice of a rectangular wing.
 
     The wing has the chord 1 m and the semi-span 3 m. It is one surface when
     *spacing* is None. Otherwise it has three parts that meet at half of the
     semi-span, with *count* strips on each part of one side and the spacing
-    *spacing* on all parts.
+    *spacing* on all parts. *even* gives the middle part this number of even
+    strips on each side.
     """
     def part(name: str, semi_span: float, **options) -> vt.LiftingSurface:
         return vt.LiftingSurface(name=name, semi_span=semi_span, **options,
@@ -213,7 +214,8 @@ def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
         surfaces = [part("wing", 3.0)]
     else:
         outer = part("outer", 1.5, position=np.array([0.0, 1.5, 0.0]), is_symmetric=False)
-        surfaces = [part("middle", 1.5), outer, outer.mirrored()]
+        middle = part("middle", 1.5) if even is None else part("middle", 1.5, spacing="uniform", n_panels=even)
+        surfaces = [middle, outer, outer.mirrored()]
     aircraft = vt.Aircraft(surfaces=surfaces, S_ref=6.0, b_ref=6.0, c_ref=1.0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -227,14 +229,33 @@ def _joint_widths() -> str:
     """Compare a wing in three parts with the same wing as one surface [%]."""
     lattice, line = _wing_parts(None, 160, "vlm"), _wing_parts(None, 160, "linear")
     rows = ["| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice "
-            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line | $C_{Di}/C_L^2$, lifting line |",
+            "| --- | --- | --- | --- | --- | --- | --- |"]
     for spacing in ("half-cosine", "auto"):
         for count in (8, 16, 32, 80):
             lift, drag, mesh = _wing_parts(spacing, count, "vlm")
             middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
-            values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
+            parts = _wing_parts(spacing, count, "linear")
+            values = [lift / lattice[0], drag / lattice[1], parts[0] / line[0], parts[1] / line[1]]
             rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
                         + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in values) + " |")
+    return "\n".join(rows)
+
+
+def _joint_ratios() -> str:
+    """Compare the wing in three parts with the wing as one surface for several width ratios at the joint [%]."""
+    solvers = ("vlm", "linear")
+    one = {solver: _wing_parts(None, 160, solver) for solver in solvers}
+    rows = ["| even strips on the middle part | width ratio at the joint | $C_L$, lattice | $C_{Di}$, lattice "
+            "| $C_L$, lifting line | $C_{Di}$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+    for even in (8, 15, 31, 77, 230):
+        cells = []
+        for solver in solvers:
+            lift, drag, mesh = _wing_parts("half-cosine", 12, solver, even)
+            middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
+            cells += [lift / one[solver][0], drag * lift**2 / (one[solver][1] * one[solver][0]**2)]
+        rows.append(f"| {even} | {outer[0] / middle[-1]:.1f} | "
+                    + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in cells) + " |")
     return "\n".join(rows)
 
 
@@ -949,6 +970,7 @@ def measurements() -> dict[str, str]:
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
         "joint-widths": _joint_widths(),
+        "joint-ratios": _joint_ratios(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

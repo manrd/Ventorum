@@ -26,18 +26,7 @@ A section where the planform has a kink or the airfoil changes gets priority for
 
 Two surfaces can share an edge: two parts of a wing, a wing and its winglet, or a fin and the tail on its tip. A tip needs narrow strips because the circulation falls to zero at the free edge with an infinite slope. At a tip where another surface starts there is no free edge. With the `auto` rule, a surface gets no narrow strips at such an end, and all the ends at one joint get the same strip width (`ventorum.geometry.lattice._aircraft_spacings`).
 
-A step of the strip width at a joint gives two errors.
-
-1. The two legs at the joint lie on each other. Each leg has the [core radius](vortex_kernels.md#core-model) of its own strip. Let the narrow strip have the width $w_1$ [m] and the wide strip the width $w_2$ [m]. The core of the wide strip is $f_c w_2$, with $f_c$ = `CORE_RADIUS_FRACTION`, when the strip is narrower than its panels are long. Let $d$ [m] be the distance from the joint to the control point of the narrow strip. With `half-cosine` spacing it is about $w_1/4$. There the velocity of the wide leg loses the fraction
-
-   $$
-   \frac{1}{1+\left(\dfrac{d}{f_c w_2}\right)^2} .
-   $$
-
-   The velocity of the narrow leg keeps almost its full value. With equal circulation the two velocities must cancel. The rest is a false wash that is proportional to the full circulation of the strip, and not to its step. It becomes larger when the ratio $w_2/w_1$ increases. In the Trefftz plane of the vortex lattice the two ends share [one core](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so there is no such error there, but the drag uses the circulation of the near field. The numerical lifting line keeps the core of each strip also in the Trefftz plane.
-2. With a smooth change of the strip width, the control stations above make the error of the lattice fall faster than the strip width (R. M. James 1972 explains the reason). A step of the width at the joint makes the error first order in the width. M. Drela and H. Youngren recommend smooth changes of the strip width in the [AVL User Primer](https://web.mit.edu/drela/Public/web/avl/avl_doc.txt).
-
-`half-cosine` spacing on two parts of equal span shows the size of the error. With $n$ strips on each part, the first strip of the outer part is about $4n/\pi$ times wider than the last strip of the inner part, so more strips do not remove the error.
+With a smooth change of the strip width, the control stations above make the error of the lattice fall faster than the strip width (R. M. James 1972 explains the reason). A step of the width at the joint makes the error first order in the width. M. Drela and H. Youngren recommend smooth changes of the strip width in the [AVL User Primer](https://web.mit.edu/drela/Public/web/avl/avl_doc.txt).
 
 The rule uses a part of the cosine map between two angles $q_0$ and $q_1$ [rad]:
 
@@ -60,7 +49,36 @@ The table gives the error of a rectangular wing of aspect ratio 6 in three parts
 :end-before: <!-- joint-widths:end -->
 :::
 
-With `half-cosine` spacing on all parts, the induced drag at equal lift is below that of the elliptic wing, which is not possible for a planar wing. The lattice gives a mesh warning, which is also a note of the trust score without a penalty, when the ratio of the two widths at a joint is above `ventorum.geometry.lattice.JOINT_WIDTH_RATIO_MAX` (4). This can occur with an explicit spacing, or with very different strip counts. The limit is a Ventorum setting with no published source.
+With `half-cosine` spacing on all parts, the width ratio at the joint is about $4n/\pi$ for $n$ strips on each part. The error falls about with $1/n$, although the ratio increases. The `auto` rule removes the step, and the error falls about with $1/n^2$. The lattice gives a mesh warning, which is also a note of the trust score without a penalty, when the ratio of the two widths at a joint is above `ventorum.geometry.lattice.JOINT_WIDTH_RATIO_MAX` (4). This can occur with an explicit spacing, or with very different strip counts. The limit is a Ventorum setting with no published source.
+
+### Vortex core at a joint
+
+The trailing vorticity is the change of the circulation across the span (Katz and Plotkin 2001, chapter 12). The circulation continues across a joint. So the trailing legs of the two strips there must cancel, except for the change of the circulation. The code adds the velocity of each leg with the full circulation of its strip. The [core model](vortex_kernels.md#core-model) multiplies the exact velocity of a leg at the distance $d$ [m] by $d^2/(d^2+r^2)$, with $r$ [m] the core radius. Let the narrow strip have the circulation $\Gamma_1$ [m$^2$/s] and the core $r_1$, and the wide strip $\Gamma_2$ and $r_2$. The two legs on one line then give a velocity in proportion to
+
+$$
+\Gamma_1\frac{d^2}{d^2+r_1^2}-\Gamma_2\frac{d^2}{d^2+r_2^2}
+=(\Gamma_1-\Gamma_2)\frac{d^2}{d^2+r_1^2}
++\Gamma_2\left(\frac{r_2^2}{d^2+r_2^2}-\frac{r_1^2}{d^2+r_1^2}\right).
+$$
+
+The first term is the trailing vortex of the joint. The second term is a false vortex. It is proportional to the full circulation, and it is zero only when $r_1=r_2$. Consider strips of the widths $w_1$ and $w_2$ [m] with a core of their own, $r_i=f_c w_i$, with $f_c$ = `CORE_RADIUS_FRACTION`. The control point of the narrow strip is at $d=w_1/2$ with even strips, and at about $w_1/4$ at the end of a cosine spacing. The false vortex there has about the fraction $4f_c^2(w_2/w_1)^2$ of the circulation for even strips, while the fraction of the true vortex falls with the strip width. So more strips do not remove this error, and a clustering at the joint makes it larger.
+
+Thus all the strips at a joint have the core radius of the narrowest strip there (`VortexLattice.core_width`, `VortexLattice.strip_joint`). This is a Ventorum rule. It uses the smallest strip width at the joint in place of the width of each strip; the [limit by the panel length](vortex_kernels.md#core-model) stays. A strip edge inside a surface, for example the root of a tail on a fin, has a strip on both sides. The rule does not change a single surface, equal strips at a joint, and surfaces that do not meet.
+
+The next table shows what remains. The wing is the one of the table above. The outer parts keep 12 strips with `half-cosine` spacing, and the middle part has more and more even strips.
+
+:::{include} ../_measured.inc
+:start-after: <!-- joint-ratios:start -->
+:end-before: <!-- joint-ratios:end -->
+:::
+
+This is the first-order error of the width step. Most of it is there at a ratio of 4, and it hardly grows with a larger ratio. It falls when the wide strips become narrower.
+
+A strip has one core for its bound vortex and its two legs. So the other leg of a wide strip at a joint also gets the small core, and the next strip keeps its own core. The nearest control points are half of a wide strip away from this edge. There the false vortex has only about the fraction $4f_c^2$ of the circulation, as between any two strips of different width in one surface. So a fin without load can change the loads of the tail on it a little when the strips of the fin are narrower.
+
+The Trefftz plane must use the same core as the near field. On a straight lifting line with the wake in its plane, a leg with the circulation $\Gamma$ and the core $r$ induces the velocity $\Gamma d/(4\pi(d^2+r^2))$ [m/s] at the bound vortex and two times this value in the Trefftz plane. So the drag of the near field and the drag of the Trefftz plane agree, vortex by vortex, when the cores are the same. With different cores the false vortex acts in only one of the two. The numerical lifting line thus uses the core of each strip also in the Trefftz plane. The vortex lattice uses [one core for each wake node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so the two legs at a joint also cancel there. With a small gap between the two edges there are two nodes. They have the core of the joint too.
+
+The gradients differentiate the smallest width. At equal strips the derivative of the smallest width has a jump. There the surfaces share the derivative equally, as a central difference does.
 
 ### Trailing-edge nodes
 
@@ -76,7 +94,9 @@ The vortex positions stay on their respective edges. Wakes that only
 cross in projection keep separate nodes.
 
 Each end uses the [core of its node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane).
-The shortest adjacent strip sets this core. The two signed terms then
+The shortest adjacent strip sets this core, with the
+[width of the joint](#vortex-core-at-a-joint) for a strip at a joint.
+The two signed terms then
 give the circulation jump of J. Katz and A. Plotkin (2001, chapters 8
 and 12). A ground image keeps the radius of its source and reverses
 the circulation. A symmetry fold reduces only the set of targets.

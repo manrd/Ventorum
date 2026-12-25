@@ -181,6 +181,50 @@ def chunk_rows(m: int, n: int) -> int:
     return max(1, min(int(m), int(chunk_budget() // per_row)))
 
 
+def joint_core_layout(width: np.ndarray, joint: np.ndarray | None, surface: np.ndarray) -> tuple | None:
+    """Return the strips at the joints of a lattice for :func:`core_widths`, or None without a joint.
+
+    The arguments are ``width`` [m], ``strip_joint`` and ``strip_surface`` of
+    the lattice. The result holds the strip numbers, the joint of each strip
+    (from 0) and the weight [-] of its width in the core width of the joint.
+    Only the narrowest strips have a weight. The surfaces with such strips
+    share it equally, and so do the strips of one surface. This is the
+    central difference of the minimum when one surface moves, because the two
+    strips at the root of a symmetric surface always change together.
+    """
+    from ventorum.geometry.lattice import _joint_strips
+
+    if joint is None:
+        return None
+    strips, _, narrow = _joint_strips(width, joint)
+    number = np.unique(joint[strips], return_inverse=True)[1]
+    weight = np.zeros(strips.size)
+    for k in range(int(number.max()) + 1):
+        rows = np.flatnonzero((number == k) & narrow)
+        _, part, count = np.unique(surface[strips[rows]], return_inverse=True, return_counts=True)
+        weight[rows] = 1.0 / (count.size * count[part])
+    return strips, number, weight
+
+
+def core_widths(width: torch.Tensor, joint: tuple | None) -> torch.Tensor:
+    """Return the strip widths that set the vortex cores [m] (differentiable).
+
+    The strips at one joint have the width of the narrowest strip there, as
+    in :func:`ventorum.geometry.lattice._core_widths`. *joint* holds the
+    tensors of :func:`joint_core_layout`: the narrowest strips stay the ones
+    of the production lattice. At a tie they share the derivative, and each
+    one keeps its own value, bit for bit.
+    """
+    if joint is None:
+        return width
+    strips, number, weight = joint
+    own = width[strips]
+    least = torch.zeros(int(number.max()) + 1, dtype=width.dtype, device=width.device)
+    least = least.index_add(0, number, weight * own)[number]
+    roundoff = torch.where(weight > 0.0, own - least, torch.zeros_like(own)).detach()
+    return width.index_copy(0, strips, least + roundoff)
+
+
 def rod_rot(v: torch.Tensor, axis: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
     """Rotate rows of *v* about unit *axis* rows by *angle* [rad] (Rodrigues)."""
     c = torch.cos(angle)
@@ -789,7 +833,10 @@ class TorchReference:
         b_te = te_r[panel_strip]
         d_xi = xi[:, 1:] - xi[:, :-1]
         panel_length = (d_xi * chord[:, None]).reshape(-1)
-        rc_panel = 0.01 * torch.minimum(width[panel_strip], panel_length)
+        # The strips at a joint of two surfaces have one core (production:
+        # VortexLattice.core_width).
+        core_width = core_widths(width, b["joint_cores"])
+        rc_panel = 0.01 * torch.minimum(core_width[panel_strip], panel_length)
 
         n_bc = normal_bc_strip[panel_strip].clone()
         if cd is not None:
@@ -1399,7 +1446,7 @@ class TorchReference:
 
         # --- Trefftz induced drag --------------------------------------------
         di, w_n, _seg = self._trefftz(te_l, te_r, strip_gamma, wd, rho, frac,
-                                      normal_g, offset, n_s, width)
+                                      normal_g, offset, n_s, width, core_width)
 
         f_near = f_panel.sum(0)
         f_prof_sum = f_prof.sum(0)
@@ -1943,8 +1990,13 @@ class TorchReference:
     def _trefftz(self, te_l: torch.Tensor, te_r: torch.Tensor, sg: torch.Tensor,
                  wd: torch.Tensor, rho: torch.Tensor, frac: torch.Tensor,
                  normal_g: torch.Tensor | None, offset: torch.Tensor | None,
-                 n_s: int, width: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Trefftz induced drag, normal wash and segment lengths (differentiable)."""
+                 n_s: int, width: torch.Tensor,
+                 core_width: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Trefftz induced drag, normal wash and segment lengths (differentiable).
+
+        The strip widths *width* [m] set the cross-surface cores, and the
+        widths *core_width* [m] of :func:`core_widths` the vortex cores.
+        """
         d = wd / torch.clamp_min(torch.linalg.norm(wd), 1e-300)
         dot_l = te_l @ d
         dot_r = te_r @ d
@@ -1961,7 +2013,7 @@ class TorchReference:
         src_group = torch.cat((groups, groups), dim=0)
         from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
 
-        end_width = torch.cat((width, width))
+        end_width = torch.cat((core_width, core_width))
         node = self.b["wake_nodes"]
         if node is not None:
             # A symmetric pair of widths [m] can differ by round-off.

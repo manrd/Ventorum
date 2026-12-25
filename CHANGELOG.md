@@ -793,6 +793,20 @@ a minor version can change a public interface.
   old strips of a joined surface no longer fit the mesh: make them again with
   `undeformed_nodes`. The planform gradients include the motion of the strips
   with the spans of the neighbours. The 3D panel method does not change.
+- All strips at a joint of two surfaces have the vortex core of the narrowest
+  strip there. Before, each strip had the core of its own width. With strips of
+  different width the two trailing legs at the joint then did not cancel. The
+  lift was too low and the induced drag was wrong, also with more strips. The new
+  core applies to the near field and to the Trefftz plane of the vortex lattice
+  and of the numerical lifting lines, on the CPU and on the GPU, and to the
+  viscous coupling, the unsteady solvers and the gradients. The error of the
+  loads now falls with the strip width. The results change for joints with
+  strips of different width: an explicit spacing, very different strip counts,
+  or a strip edge that moved to a section or to a control limit. A single
+  surface, equal strips at a joint and surfaces that do not meet keep their
+  results bit for bit. With equal strips only the derivatives with respect to
+  the geometry of the joint change a little. The theory manual gives the reason
+  and a table.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the

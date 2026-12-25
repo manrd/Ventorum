@@ -68,7 +68,7 @@ The factor $D^2/(D^2 + r_c^2)$ is the core profile of M. P. Scully (1975), the c
 
 The two forms agree at the end points of the filament, where $D = \rho$. $D^2$ and its first derivative are continuous there ($D^2 = \rho^2 + s^2|\mathbf r_0|^2$ outside, with $s$ the distance from the end point along the line in segment lengths), so the velocity and its derivatives with respect to the geometry have no jump. A core that acts on the distance $\rho$ from the extended line of the filament (the form of the first two equations everywhere) also removes the velocity at points near the extended line, far outside the filament, where the exact law is finite. Such points are common: the force point of a bound vortex lies on the extended line of the bound vortex of the next strip. That core changed the node gradients of the lifting line by an amount of order one against the exact law, with a length scale $r_c$ that finite differences with small steps do not show. The core on the distance from the finite filament has no such effect; the tests check the node gradients against an exact-law reference and the independence of the finite differences from the step (`tests/test_core_node_gradients.py`). The form and the core sizes are choices of Ventorum.
 
-The core of a horseshoe is a fixed fraction (`ventorum.geometry.lattice.CORE_RADIUS_FRACTION`) of the smaller panel dimension (strip width or chordwise panel length). The nearest control point of the same surface is half a panel dimension away, so at the control points this core changes the velocity very little; its task is to cap the velocity when a point comes close to a filament.
+The core of a horseshoe is a fixed fraction (`ventorum.geometry.lattice.CORE_RADIUS_FRACTION`) of the smaller panel dimension (strip width or chordwise panel length). The nearest control point of the same surface is half a panel dimension away, so at the control points this core changes the velocity very little; its task is to cap the velocity when a point comes close to a filament. The strips of two surfaces that meet at a joint can have very different widths. They have one core there, from the narrowest strip (see [Vortex core at a joint](vortex_lattice.md#vortex-core-at-a-joint)).
 
 ## VLM wake nodes in the Trefftz plane
 
@@ -88,7 +88,8 @@ r_j=f_c\min_{s\text{ at }j} w_s .
 $$
 
 Here $\mathbf p_j$ [m] is the projected node, $w_s$ [m] is the physical
-strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
+strip width, or the [width of the joint](vortex_lattice.md#vortex-core-at-a-joint)
+for a strip at a joint, and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
 [m$^2$/s] give zero velocity [m/s]. Different radii would leave two
 different denominators, even for equal circulation.
 
@@ -103,8 +104,8 @@ The load calculation uses the minimum width at each node. At a free
 tip the only adjacent strip sets the radius. Ground images use the
 same radii as the physical wake. For a target in another core group
 the same target term enters both denominators. The numerical lifting
-line uses each strip's own width at both ends. The near-field
-horseshoes retain the panel core given above.
+line uses the near-field core of each strip at both ends of the strip.
+The near-field horseshoes retain the panel core given above.
 
 ## Cross-surface core
 

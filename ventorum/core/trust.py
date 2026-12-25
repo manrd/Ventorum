@@ -1582,7 +1582,7 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
     # The owner of a read-only view can still edit its storage. Compare
     # exact bytes in logical order, including the type and shape of each array.
     inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
-              lattice.panel_length, lattice.width, groups)
+              lattice.panel_length, lattice.width, lattice.core_width, groups)
     # The source core radii (lattice.rc) and the target core radii use the
     # module core fractions when this function runs. Keep them in the key.
     geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,

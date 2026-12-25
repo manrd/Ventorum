@@ -110,7 +110,8 @@ CLAF_MAX = 2.0
 # value. The core caps the velocity when a point of one surface comes close
 # to a vortex of another surface. (A core that scales with the strip width
 # only is too large for short chordwise panels on wide strips: it weakens
-# the self-influence and over-predicts lift.)
+# the self-influence and over-predicts lift.) At a joint of two surfaces the
+# strip width is the width of the narrowest strip there (see ``_core_widths``).
 CORE_RADIUS_FRACTION = 0.01
 # Core added when a vortex of one surface acts on a point of another surface
 # (a fraction of the target strip width). A wing trailing vortex that passes
@@ -604,6 +605,11 @@ class VortexLattice:
         Strip width [m].
     area : numpy.ndarray
         Strip area [m^2].
+    strip_joint : numpy.ndarray or None
+        Joint of each strip, shape (n_strips,) int, or None without joined
+        surfaces. The strips with the same non-negative number have an edge
+        at one joint, and they have one vortex core (see
+        :attr:`core_width`). The value is -1 on all other strips.
 
     Panels are ordered strip by strip; inside a strip from leading edge to
     trailing edge. Strips are ordered surface by surface; on a symmetric
@@ -684,6 +690,8 @@ class VortexLattice:
     control_edge_step: np.ndarray | None = None
     # Apply the section lift slope in the system matrix on a fixed mesh.
     fixed_control_points: bool = False
+    # Joint of each strip (see ``strip_joint`` in the class notes).
+    strip_joint: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         """Keep Trefftz and device data local and restore joined legs after rigid motion.
@@ -717,9 +725,14 @@ class VortexLattice:
         return int(self.chord.shape[0])
 
     @property
+    def core_width(self) -> np.ndarray:
+        """Strip width that sets the vortex core of each strip [m]: at a joint, the width of the narrowest strip."""
+        return self.width if self.strip_joint is None else _core_widths(self.width, self.strip_joint)
+
+    @property
     def rc(self) -> np.ndarray:
         """Core radius of every panel horseshoe [m]."""
-        return CORE_RADIUS_FRACTION * np.minimum(self.width[self.panel_strip], self.panel_length)
+        return CORE_RADIUS_FRACTION * np.minimum(self.core_width[self.panel_strip], self.panel_length)
 
     @property
     def force_points(self) -> np.ndarray:
@@ -779,15 +792,19 @@ NEAR_MISS_MAX_ANGLE_DEG = 10.0      # edges closer to parallel than this can be 
 NEAR_MISS_MAX_GAP_CHORDS = 2.0      # largest gap that is a near miss, in local chords
 
 #: Largest ratio of the strip widths of two surfaces at their common edge [-]
-#: without a mesh warning. The legs of the two strips lie on each other there,
-#: but each leg has the core radius of its own strip
-#: (:data:`CORE_RADIUS_FRACTION`), so their equal and opposite velocities do
-#: not cancel at the control points of the narrow strips. The width step also
-#: makes the lattice first-order accurate. This is a Ventorum mesh setting
-#: with no published source: the measured errors of CL and CDi stay below 2 %
-#: up to this ratio. M. Drela and H. Youngren (AVL User Primer) recommend
-#: smooth changes of the strip width.
+#: without a mesh warning. The strips there have one vortex core (see
+#: :func:`_core_widths`), but the step of the width makes the error of the
+#: lattice first order in the strip width. Most of this error is there at a
+#: ratio of 4, and it hardly grows with a larger ratio. This is a Ventorum
+#: mesh setting with no published source. M. Drela and H. Youngren (AVL User
+#: Primer) recommend smooth changes of the strip width.
 JOINT_WIDTH_RATIO_MAX = 4.0
+
+#: Largest relative difference of two strip widths at a joint that is
+#: round-off [-]. The automatic spacing gives equal widths to about 1e-12.
+#: Equal strips keep the core of their own width. It is a code setting with
+#: no published source.
+JOINT_WIDTH_RTOL = 1e-9
 
 
 def _edge_strip_widths(surf: SurfaceSlice) -> np.ndarray:
@@ -1060,6 +1077,72 @@ def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[lis
     return ends, partners, pairs
 
 
+def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> np.ndarray | None:
+    """Return the joint number of each strip, or None without a joint (see ``VortexLattice.strip_joint``).
+
+    *pairs* are the joined edges of :func:`_mark_joins`. The join tolerance
+    is about one strip width. So it can also accept the strip edges next to
+    the joint, on a swept surface and on surfaces with a small angle between
+    them. A pair counts only when it is closer than the pairs of the next
+    edges of the same two surfaces (the first one of pairs with one gap). An
+    interior edge has a strip on both sides. A strip at two joints connects
+    them to one joint, because a strip has one core.
+    """
+    gaps = []
+    for a, b in pairs:
+        (le, te), (le_b, te_b) = ((surfaces[i].edge_le[e], surfaces[i].edge_te[e]) for i, e in (a, b))
+        # The leading-edge node of one edge can lie at the trailing edge of the other.
+        gap = min(max(np.linalg.norm(le - p), np.linalg.norm(te - q)) for p, q in ((le_b, te_b), (te_b, le_b)))
+        gaps.append(round(float(gap / np.linalg.norm(te - le)), 9))
+    joint = np.full(n_strips, -1, dtype=np.int64)
+    for number, (a, b) in enumerate(pairs):
+        near = [k for k, (p, q) in enumerate(pairs) if p[0] == a[0] and q[0] == b[0]
+                and abs(p[1] - a[1]) <= 1 and abs(q[1] - b[1]) <= 1]
+        if min(near, key=gaps.__getitem__) != number:
+            continue
+        strips = np.concatenate([np.arange(surfaces[i].strips.start, surfaces[i].strips.stop)[max(e - 1, 0):e + 1]
+                                 for i, e in (a, b)])
+        joint[np.isin(joint, joint[strips][joint[strips] >= 0])] = number
+        joint[strips] = number
+    return joint if np.any(joint >= 0) else None
+
+
+def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the strips at a joint, the least width at the joint of each one [m] and a flag of the narrowest strips.
+
+    *joint* is the ``strip_joint`` array of a lattice. A strip is one of the
+    narrowest strips of its joint when its width is the least one to
+    :data:`JOINT_WIDTH_RTOL`.
+    """
+    strips = np.flatnonzero(joint >= 0)
+    number = joint[strips]
+    least = np.full(int(joint.max()) + 1, np.inf)
+    np.minimum.at(least, number, width[strips])
+    least = least[number]
+    return strips, least, width[strips] <= least * (1.0 + JOINT_WIDTH_RTOL)
+
+
+def _core_widths(width: np.ndarray, joint: np.ndarray) -> np.ndarray:
+    """Return the strip width that sets the vortex core of each strip [m].
+
+    The trailing vorticity is the spanwise change of the circulation
+    (J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001, chapter
+    12). At a joint the circulation continues on the next surface, so the
+    trailing legs of the strips there must cancel except for this change. The
+    code sums the leg of each strip with the full circulation of the strip.
+    Two legs with different cores leave a rest that is proportional to the
+    full circulation. So all strips at a joint (*joint*, see
+    :func:`_strip_joints`) have the core of the narrowest strip. This is a
+    Ventorum rule. The narrowest strips keep the bits of their own width.
+    """
+    strips, least, narrow = _joint_strips(width, joint)
+    if narrow.all():
+        return width
+    out = width.copy()
+    out[strips[~narrow]] = least[~narrow]
+    return out
+
+
 def _joint_width_note(surfaces: list[SurfaceSlice], width: np.ndarray, pairs: list) -> str | None:
     """Return the mesh warning of the joint with the largest step of the strip width [m], or None.
 
@@ -1081,10 +1164,10 @@ def _joint_width_note(surfaces: list[SurfaceSlice], width: np.ndarray, pairs: li
     (w0, narrow), (w1, wide) = ends
     return (
         f"Strip widths at a joint: at the common edge of surfaces '{narrow}' and '{wide}' the strips are "
-        f"{w0:.3g} m and {w1:.3g} m wide, a factor of {worst:.3g} (limit {JOINT_WIDTH_RATIO_MAX:g}). The lift "
-        "can be several percent too low, and the induced drag can be wrong by more than 10 %. More panels with "
-        "the same spacing do not remove the error. Set spacing and n_panels of these surfaces so that the "
-        "strips at the joint have about the same width."
+        f"{w0:.3g} m and {w1:.3g} m wide, a factor of {worst:.3g} (limit {JOINT_WIDTH_RATIO_MAX:g}). The step "
+        "of the width makes the error of the lift and the drag first order in the strip width, so more panels "
+        "are necessary for the same accuracy. Set spacing and n_panels of these surfaces so that the strips "
+        "at the joint have about the same width."
     )
 
 
@@ -4337,6 +4420,7 @@ def _build_lattice(
         # 2D section model of the viscous coupling uses them).
         lattice.geom_cache["flap_points_clean"] = (undeflected[0], undeflected[1], undeflected[4])
     joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
+    lattice.strip_joint = _strip_joints(surfaces, joined_pairs, n_strips)
     check_overlaps(lattice)
     note = _joint_width_note(surfaces, width, joined_pairs)
     if note is not None:

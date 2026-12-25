@@ -494,7 +494,11 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     The VLM uses the narrowest adjacent strip width [m] to set one
     core radius [m] per physical wake node. The signed terms then give
     the circulation jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
-    The lifting line uses each strip's own width at both ends. Ground
+    The lifting line uses the core of each strip in the near field at both
+    ends of the strip. Then the wash is two times the downwash of the
+    trailing legs at the bound vortex of a straight lifting line, and the
+    two drags agree. In both models the strips at a joint have one core
+    (:attr:`~ventorum.geometry.lattice.VortexLattice.core_width`). Ground
     images repeat the source cores. The cross-surface core at each
     target follows the near-field rule of :func:`panel_targets`.
 
@@ -525,11 +529,11 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     base_prep = lattice.geom_cache.get(base_key)
     if base_prep is None:
         group = _core_group_of(lattice)
-        width = lattice.width
-        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
+        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * lattice.width)
+        width = lattice.core_width
         # Match the source order in trefftz_induced_drag_batch, right ends first.
         if lattice.collocation == "vlm":
-            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
+            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, lattice.width)
             shortest = np.full(node.max() + 1, np.inf)
             np.minimum.at(shortest, node, np.tile(width, 2))
             rc_vort = CORE_RADIUS_FRACTION * shortest[node]

@@ -938,22 +938,30 @@ def _held_surfaces(layout):
 @pytest.mark.parametrize("layout", ["T-tail", "T-tail of two halves", "wing on a pylon", "wing of three panels"])
 @pytest.mark.parametrize("condition", [{}, dict(q=0.2, h=1.5)])
 def test_fin_or_pylon_without_circulation_changes_nothing(layout, condition):
-    """A tail plane on a fin and a wing on a pylon clear the body, as without the fin or the pylon."""
-    body, surfaces, holders = _held_surfaces(layout)
-    case, results = vt.FlightCondition(alpha=0.05, **condition), []
-    for extra in ([], holders):
-        aircraft = _aircraft(surfaces=surfaces + extra, bodies=[body])
-        results.append(vt.analyze(aircraft, case, _settings(10, 4)))
-    free, held = results
-    groups = [len(set(result.details["lattice"].strip_core_group)) for result in results]
-    assert groups[0] == groups[1]
-    for key in ("CL", "Cm"):
-        assert getattr(held.totals, key) == pytest.approx(getattr(free.totals, key), rel=1e-9)
-    first, second = (result.details["body_induced_loads"][0] for result in results)
+    """A tail plane on a fin and a wing on a pylon clear the body, as without the fin or the pylon.
+
+    The first fin or pylon has strips that are not narrower than those of the
+    surface on it. The second one has narrower strips. They set the vortex
+    core of all the strips at the joint, and this changes the loads a little.
+    """
+    body, surfaces, narrow = _held_surfaces(layout)
+    wide = [holder.clone() for holder in narrow]
+    for holder in wide:
+        holder.n_panels, holder.spacing = 4, "uniform"
+    case = vt.FlightCondition(alpha=0.05, **condition)
+    free, *others = (vt.analyze(_aircraft(surfaces=surfaces + extra, bodies=[body]), case, _settings(20, 4))
+                     for extra in ([], wide, narrow))
+    first = free.details["body_induced_loads"][0]
     assert first.CL < 0.0
-    np.testing.assert_allclose([second.CL, second.Cm], [first.CL, first.Cm], rtol=1e-9)
-    # A fin in the plane of the body axis gives no load, so it needs no note.
-    assert _load_notes(held) == _load_notes(free)
+    for held, limit in zip(others, (1e-9, 2e-4)):
+        groups = [len(set(result.details["lattice"].strip_core_group)) for result in (free, held)]
+        assert groups[0] == groups[1]
+        for key in ("CL", "Cm"):
+            assert getattr(held.totals, key) == pytest.approx(getattr(free.totals, key), rel=limit)
+        second = held.details["body_induced_loads"][0]
+        np.testing.assert_allclose([second.CL, second.Cm], [first.CL, first.Cm], rtol=limit)
+        # A fin in the plane of the body axis gives no load, so it needs no note.
+        assert _load_notes(held) == _load_notes(free)
 
 
 def _load_notes(result):

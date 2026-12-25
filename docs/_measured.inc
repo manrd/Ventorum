@@ -33,17 +33,27 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 <!-- span-convergence:end -->
 
 <!-- joint-widths:start -->
-| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |
-| --- | --- | --- | --- | --- | --- |
-| `half-cosine` | 8 | 10.2 | -1.933 % | -5.961 % | -2.566 % |
-| `half-cosine` | 16 | 20.4 | -3.830 % | -19.424 % | -4.115 % |
-| `half-cosine` | 32 | 40.7 | -4.677 % | -18.775 % | -5.006 % |
-| `half-cosine` | 80 | 101.9 | -4.290 % | -12.992 % | -4.591 % |
-| `auto` | 8 | 1.0 | +0.065 % | -0.170 % | +0.069 % |
-| `auto` | 16 | 1.0 | +0.016 % | -0.039 % | +0.017 % |
-| `auto` | 32 | 1.0 | +0.004 % | -0.010 % | +0.004 % |
-| `auto` | 80 | 1.0 | +0.001 % | -0.001 % | +0.001 % |
+| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line | $C_{Di}/C_L^2$, lifting line |
+| --- | --- | --- | --- | --- | --- | --- |
+| `half-cosine` | 8 | 10.2 | -0.580 % | +1.484 % | -0.663 % | +1.550 % |
+| `half-cosine` | 16 | 20.4 | -0.286 % | +0.699 % | -0.328 % | +0.752 % |
+| `half-cosine` | 32 | 40.7 | -0.142 % | +0.325 % | -0.163 % | +0.369 % |
+| `half-cosine` | 80 | 101.9 | -0.057 % | +0.106 % | -0.064 % | +0.146 % |
+| `auto` | 8 | 1.0 | +0.065 % | -0.170 % | +0.069 % | -0.175 % |
+| `auto` | 16 | 1.0 | +0.016 % | -0.039 % | +0.017 % | -0.041 % |
+| `auto` | 32 | 1.0 | +0.004 % | -0.010 % | +0.004 % | -0.010 % |
+| `auto` | 80 | 1.0 | +0.001 % | -0.001 % | +0.001 % | -0.001 % |
 <!-- joint-widths:end -->
+
+<!-- joint-ratios:start -->
+| even strips on the middle part | width ratio at the joint | $C_L$, lattice | $C_{Di}$, lattice | $C_L$, lifting line | $C_{Di}$, lifting line |
+| --- | --- | --- | --- | --- | --- |
+| 8 | 1.0 | -0.011 % | +0.020 % | -0.017 % | +0.006 % |
+| 15 | 2.0 | -0.186 % | +0.108 % | -0.214 % | +0.065 % |
+| 31 | 4.0 | -0.290 % | +0.159 % | -0.332 % | +0.096 % |
+| 77 | 10.1 | -0.349 % | +0.187 % | -0.398 % | +0.113 % |
+| 230 | 30.0 | -0.375 % | +0.199 % | -0.428 % | +0.121 % |
+<!-- joint-ratios:end -->
 
 <!-- panel2d-reynolds:start -->
 | Chord Re | Section | Converged | Cl | Cd | Cm |

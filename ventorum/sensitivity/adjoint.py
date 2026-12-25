@@ -39,7 +39,7 @@ from typing import Any
 import numpy as np
 
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401 (re-export)
-from ventorum.sensitivity.reference import TorchReference, require_torch
+from ventorum.sensitivity.reference import TorchReference, joint_core_layout, require_torch
 from ventorum.core.datatypes import SolverSettings as _SolverSettings
 
 SCALAR_OUTPUTS = ("CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn")
@@ -1150,6 +1150,7 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     out["wake_nodes"] = (_wake_nodes(lattice.te_right, lattice.te_left, strip_groups, lattice.strip_surface,
                                      lattice.width)
                          if collocation == "vlm" else None)
+    out["joint_cores"] = joint_core_layout(lattice.width, lattice.strip_joint, lattice.strip_surface)
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -1275,6 +1276,8 @@ def build_reference(
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
         "wake_nodes": None if layout["wake_nodes"] is None else _l(layout["wake_nodes"]),
+        "joint_cores": (None if layout["joint_cores"] is None else
+                        (*map(_l, layout["joint_cores"][:2]), _t("jcw", layout["joint_cores"][2]))),
         "tgt_group_unknown": _l(layout["tg_u_group"]),
         "tgt_group_panels": _l(layout["tg_p_group"]),
         "cp_frac_panel": _t("cpf", cp_frac_panel),
