@@ -1310,6 +1310,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A swept wing with vertical winglets had a trust note for a wake that turns back
+  over the wing, and at most the rating MODERATE, for one sign of the sideslip
+  only. The check used the plan view, where a vertical strip has no width. It now
+  uses the surface of each strip, so the two signs of the sideslip give the same
+  rating. The loads do not change.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

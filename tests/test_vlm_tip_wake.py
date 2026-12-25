@@ -207,6 +207,35 @@ def test_inward_wake_at_a_rounded_tip(span, fixed, beta, mach):
     assert result.totals.trust.rating != "HIGH"
 
 
+@pytest.mark.parametrize("cant, alpha, fin", [(60.0, 4.0, False), (90.0, 4.0, False), (90.0, 15.0, True)])
+def test_a_winglet_is_not_a_fold_for_either_sign_of_sideslip(cant, alpha, fin):
+    """The wake of a winglet leaves its surface. In the plan view, a vertical strip has no width."""
+    from ventorum.core.trust import _WAKE_FOLD_NOTE
+
+    span, sweep = 3.0, np.tan(np.radians(30.0))
+    winglet = vt.LiftingSurface("Winglet", semi_span=0.6, dihedral=np.radians(cant), is_symmetric=False,
+                                position=np.array([span * sweep, span, 0.0]),
+                                sections=[vt.WingSection(0.0, 0.5), vt.WingSection(1.0, 0.25, x_le=0.5)])
+    wing = vt.LiftingSurface("Wing", semi_span=span, sections=[
+        vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.5, x_le=span * sweep)])
+    surfaces = [wing, winglet, winglet.mirrored()]
+    if fin:
+        # The stream also leaves the round tip of a fin above the wing.
+        angle = np.linspace(0.0, np.pi / 2, 21)
+        chord = np.maximum(np.cos(angle), 0.02)
+        surfaces.append(vt.LiftingSurface("Fin", semi_span=0.8, dihedral=np.pi / 2, is_symmetric=False,
+                                          position=np.array([4.0, 0.0, 0.0]), sections=[
+            vt.WingSection(eta, c, x_le=0.5 - 0.5 * c) for eta, c in zip(np.sin(angle), chord, strict=True)]))
+    settings = VLMSettings(n_panels=12, n_chord=4)
+    results = [vt.analyze(vt.Aircraft(surfaces=surfaces), vt.FlightCondition(
+        V_inf=30.0, alpha=np.radians(alpha), beta=np.radians(beta)), settings) for beta in (3.0, -3.0)]
+    right, left = (r.totals for r in results)
+    assert left.CL == pytest.approx(right.CL, rel=1e-10) and left.Cl == pytest.approx(-right.Cl, rel=1e-8)
+    assert all(_WAKE_FOLD_NOTE not in r.details["notes"] for r in results)
+    assert right.trust.rating == left.trust.rating and (fin or right.trust.rating == "HIGH")
+    assert left.trust.score == pytest.approx(right.trust.score, abs=1e-12)
+
+
 def test_wake_fold_caps_the_rating_at_moderate():
     """A rigid wake that crosses the planform cannot give a HIGH rating."""
     from ventorum.core.trust import _WAKE_FOLD_NOTE, evaluate_aerodynamic_trust

@@ -1055,7 +1055,7 @@ class LatticeSolver(BaseSolver):
             # The CPU and GPU share this setup. Other cases share only the lattice.
             if wd[1] != 0.0:
                 try:
-                    vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd)
+                    vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd, lattice.normal)
                 except ValidityError:
                     notes.append(_WAKE_FOLD_NOTE)
             note = _wake_core_warning(lattice, wd)
