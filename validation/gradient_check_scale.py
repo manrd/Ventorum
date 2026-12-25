@@ -37,11 +37,11 @@ Defective copies
 The script changes the reference copy on purpose, with several sizes of each
 defect: one entry of the matrix, the sign of one entry, the ground image
 (missing, wrong sign, one panel missing, wrong strength), the vortex core and
-the height. It compares the gradient of the defective copy
-with the gradient of the correct copy of the same production state. The error
-is relative to the largest derivative of each output. A copy is harmful when
-this error is above the tolerance of the gradients: 1e-3 for a float32 and
-1e-6 for a float64 production solve.
+the height. It compares the gradient of the defective copy with the gradient of
+the correct copy of the same production state. The error is relative to the
+largest derivative of each output. A copy is harmful when this error is above
+the tolerance of the gradients: 1e-3 for a float32 and 1e-6 for a float64
+production solve.
 
 The script stops with an error when a correct state is above a limit of the
 code, when a harmful copy passes in float64, or when a harmful copy passes in
@@ -111,7 +111,7 @@ HARMFUL = {"float32": 1e-3, "float64": 1e-6}
 
 #: Number of random wings and their seed.
 RANDOM_WINGS = 200
-SEED = 657
+SEED = 1
 
 #: Groups of the correct states and their text in the table.
 GROUPS = {
@@ -167,8 +167,9 @@ class Record:
 
     @property
     def where(self) -> str:
-        """Return the text of the defect and the state."""
-        return ", ".join([str(self.defect).lower(), *([] if self.size is None else [_size(self.size)]), self.label])
+        """Return the text of the defect (if any) and of the state."""
+        defect = [] if self.defect is None else [self.defect.lower()]
+        return ", ".join([*defect, *([] if self.size is None else [_size(self.size)]), self.label])
 
 
 # --------------------------------------------------------------------------- states
