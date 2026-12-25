@@ -1275,6 +1275,12 @@ a minor version can change a public interface.
   PyTorch. All dense GPU solves now go through `ventorum.gpu.linalg`, which
   lets one thread at a time call PyTorch. Runs without parallel GPU threads
   keep their bits.
+- The viscous coupling with the vortex lattice or the linear lifting line
+  (`solve_viscous`, models `"vlm"` and `"llt"`) goes to the CPU when the GPU
+  runs out of memory during a condition. It gives one warning, and the result
+  has the note and the dispatch reason of the other memory fallbacks. Before,
+  the error stopped the call, also in a sweep. The 3D panel model had this
+  fallback already.
 - A GPU batch with the PyTorch kernels no longer runs out of memory, and then
   goes to the CPU, when the device memory check has just passed (seen on a GPU
   with more memory than the one of the measurement). These kernels copy the

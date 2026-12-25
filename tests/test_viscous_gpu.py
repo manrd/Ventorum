@@ -1,5 +1,6 @@
 """Device selection, response solves and parity of the viscous coupling."""
 
+import warnings
 import weakref
 from dataclasses import replace
 
@@ -96,6 +97,55 @@ def test_memory_fallback_note_without_a_gpu(monkeypatch):
     assert not any(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in cpu.details["notes"])
     assert result.totals.CL == cpu.totals.CL
     np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+    assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
+
+
+@pytest.mark.parametrize("error, falls_back", [
+    (MemoryError("CUDA out of memory. Tried to allocate 206.00 MiB.\nMore text."), True),
+    (RuntimeError("cusolver error: CUSOLVER_STATUS_ALLOC_FAILED"), True),
+    (RuntimeError("another error"), False),
+])
+def test_out_of_memory_in_the_response_goes_to_the_cpu(monkeypatch, error, falls_back):
+    """An out-of-memory error of the GPU after the memory check runs the condition again on the CPU (CPU test).
+
+    The GPU preparation passes and its solve raises. Before the change, the
+    error went to the user. The result has the bits, the factorisation count
+    and the rating of a CPU solve, with one warning and one note. Another
+    error still goes to the user.
+    """
+    import sys
+    import types
+
+    from ventorum.gpu import memory
+
+    def solve(B, fact):
+        fact.count += 1    # The GPU factorised the matrix before the error.
+        raise error
+
+    fake = types.ModuleType("ventorum.gpu.viscous_lattice")
+    fake.prepare = lambda *args: types.SimpleNamespace(umap=args[6], solve=solve)
+    monkeypatch.setitem(sys.modules, "ventorum.gpu.viscous_lattice", fake)
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "use_gpu", lambda *args, **kwargs: (True, "the test sends the case to the GPU"))
+    if not falls_back:
+        with pytest.raises(RuntimeError, match="another error"):
+            solve_viscous(*_case("vlm"), model="vlm")
+        return
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = solve_viscous(*_case("vlm"), model="vlm")
+    texts = [str(w.message) for w in caught if "memory" in str(w.message)]
+    text = str(error).splitlines()[0]
+    assert texts == [f"The GPU ran out of memory ({text}). The viscous lattice solve falls back to the CPU."]
+    dispatch = result.details["dispatch"]
+    assert (dispatch["device"], dispatch["reason"]) == ("cpu", f"gpu: out of memory ({text}); solved on the cpu")
+    note = memory.device_memory_note(dispatch["reason"])
+    assert result.details["notes"].count(note) == result.totals.trust.warnings.count(note) == 1
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    cpu = solve_viscous(*_case("vlm"), model="vlm")
+    assert result.totals.CL == cpu.totals.CL and "device" not in result.details
+    np.testing.assert_array_equal(result.details["gamma"], cpu.details["gamma"])
+    assert result.details["factorization_count"] == cpu.details["factorization_count"]
     assert (result.totals.trust.score, result.totals.trust.rating) == (cpu.totals.trust.score, cpu.totals.trust.rating)
 
 
@@ -356,6 +406,83 @@ def test_v2_memory_estimate_counts_the_source_response(monkeypatch):
     monkeypatch.setattr(viscous_panel.gpu, "free_device_bytes", lambda device: 400_000)
     viscous_panel.ViscousPanelSolver._check_gpu_memory(fake, False, False, 1, False)
     assert fake.budget == (0, 256_000)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
+def test_out_of_memory_at_any_time_falls_back_to_the_cpu(cuda, monkeypatch, model):
+    """An out-of-memory error at any new GPU tensor of a coupling gives the CPU result, one warning and one note.
+
+    The error comes at tensors that cover the whole solve: the preparation,
+    the response and the loads. After it, the GPU solves the next case.
+    """
+    import torch
+
+    from ventorum.gpu import memory
+
+    args = _case(model)
+    count, stop = [0], [None]
+
+    def limited(real):
+        def make(*a, **k):
+            tensor = real(*a, **k)
+            if tensor.is_cuda:
+                count[0] += 1
+                if count[0] == stop[0]:
+                    raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.")
+            return tensor
+        return make
+
+    gpu.set_device("cpu")
+    cpu = solve_viscous(*args, model=model)
+    gpu.set_device("gpu")
+    for name in ("empty", "zeros", "as_tensor", "cat"):
+        monkeypatch.setattr(torch, name, limited(getattr(torch, name)))
+    solve_viscous(*args, model=model)
+    gpu.release()
+    count[0] = 0
+    on = solve_viscous(*args, model=model)
+    total = count[0]
+    assert on.details["device"] == "gpu" and total > 20
+    field = "cp" if model == "panel3d" else "gamma"
+    for at in np.linspace(1, total, 8).astype(int).tolist():
+        gpu.release()
+        count[0], stop[0] = 0, at
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = solve_viscous(*args, model=model)
+        stop[0] = None
+        assert sum("ran out of memory" in str(w.message) for w in caught) == 1, at
+        assert result.details["dispatch"]["device"] == "cpu"
+        assert "gpu: out of memory (CUDA out of memory." in result.details["dispatch"]["reason"]
+        assert sum(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in result.details["notes"]) == 1
+        np.testing.assert_array_equal(result.details[field], cpu.details[field])
+    np.testing.assert_array_equal(solve_viscous(*args, model=model).details[field], on.details[field])
+
+
+@pytest.mark.gpu
+def test_sweep_keeps_the_gpu_for_the_other_conditions_after_an_error(cuda, monkeypatch):
+    """Only the condition of the out-of-memory error goes to the CPU; it continues the sweep, and the next one too."""
+    from ventorum.gpu import memory, viscous_lattice
+
+    wing, condition, settings, polar = _case("vlm")
+    conditions = [replace(condition, alpha=np.radians(a)) for a in (1.0, 3.0, 5.0)]
+    whole = solve_viscous(wing, conditions, settings, polar, model="vlm")
+    real, calls = viscous_lattice._Response.solve, []
+
+    def second_fails(self, B, fact):
+        calls.append(1)
+        if len(calls) == 2:
+            raise MemoryError("CUDA out of memory. Tried to allocate 2.00 MiB.")
+        return real(self, B, fact)
+
+    monkeypatch.setattr(viscous_lattice._Response, "solve", second_fails)
+    with pytest.warns(RuntimeWarning, match="falls back to the CPU"):
+        results = solve_viscous(wing, conditions, settings, polar, model="vlm")
+    assert [r.details["dispatch"]["device"] for r in results] == ["gpu", "cpu", "gpu"]
+    assert [sum(n.startswith(memory.NOTE_DEVICE_MEMORY) for n in r.details["notes"]) for r in results] == [0, 1, 0]
+    for result, reference in zip(results, whole, strict=True):
+        assert result.totals.CL == pytest.approx(reference.totals.CL, rel=1e-5)
 
 
 @pytest.mark.gpu

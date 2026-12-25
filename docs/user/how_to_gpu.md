@@ -113,9 +113,9 @@ for the choice. For a float32 GPU solve, check `refinement_residual` and
 warning to `result.totals.trust` and caps the rating at MODERATE, or at
 UNRELIABLE above 1e-3. See
 [V1 precision and refinement](../theory/viscous_alpha_correction.md#hardware).
-If the dense system needs more GPU memory than is available, the coupling
-raises `MemoryError`. Use a coarser mesh or call `gpu.set_device("cpu")`
-with the default panel backend.
+If the coupling needs more GPU memory than is available, the CPU solves the
+condition. Ventorum gives one warning, and the result has the note and the
+dispatch reason of a memory fallback (see [Memory](#memory)).
 
 ## Select the kernel backend
 
