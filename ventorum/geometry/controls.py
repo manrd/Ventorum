@@ -530,26 +530,28 @@ class ControlJoinField:
         return any(b - half < eta < b + half for b, half, _, _ in self.joins if b in (self.lo, self.hi))
 
     def seal_ends(self, eta: np.ndarray, edge_hinge: np.ndarray) -> list[tuple[str, str]]:
-        """Give the nodes of a join across a joint one hinge fraction [-] when the two controls have different ones.
+        """Give the nodes of a join across a joint one hinge fraction [-].
 
         As at an edge between two controls inside a surface, the nodes of the
-        join use the mean of the two fractions. The method changes
+        join use the mean of the two fractions when the controls have
+        different ones. With one control they use its fraction, also on a
+        strip that has the hinge of another control. The method changes
         *edge_hinge* in place, shape (n_strips, 2), and returns the names of
-        the controls at each such end. *eta* are the signed span nodes [-].
+        the two controls at each end where they have different hinges. *eta*
+        are the signed span nodes [-].
         """
         pairs = []
         for b, half, left, right in self.joins:
-            if b not in (self.lo, self.hi) or left is None or right is None:
+            if b not in (self.lo, self.hi):
                 continue
-            first, second = float(left[2].hinge_x_c), float(right[2].hinge_x_c)
-            if first == second:
-                continue
+            hinges = [float(side[2].hinge_x_c) for side in (left, right) if side is not None]
             for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
                 if j > 0:
-                    edge_hinge[j - 1, 1] = 0.5 * (first + second)
+                    edge_hinge[j - 1, 1] = hinges[0] if hinges[0] == hinges[-1] else 0.5 * (hinges[0] + hinges[-1])
                 if j < edge_hinge.shape[0]:
-                    edge_hinge[j, 0] = 0.5 * (first + second)
-            pairs.append((left[2].name, right[2].name))
+                    edge_hinge[j, 0] = hinges[0] if hinges[0] == hinges[-1] else 0.5 * (hinges[0] + hinges[-1])
+            if hinges[0] != hinges[-1]:
+                pairs.append((left[2].name, right[2].name))
         return pairs
 
     def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):

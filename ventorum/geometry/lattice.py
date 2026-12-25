@@ -3986,16 +3986,19 @@ def _build_lattice(
             edge_hinge, sealed = join_field._seal_deflected_edges(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
             sealed += join_field.seal_ends(np.asarray(node_eta), edge_hinge)
-            has_transition_seal |= bool(sealed)
             # Two gap strips can take different hinges. If the cubic puts
             # their shared node inside one join, both sides must turn that
-            # node about the hinge of that join, also at zero command.
+            # node about the hinge of that join, also at zero command. A gap
+            # strip next to a joint can have the hinge of a control of the
+            # other surface, and its neighbour can be a control strip.
             for j in range(1, n_s):
                 owner = node_field[j][1]
-                if (owner is not None and ctrl_surf[j - 1] is None and ctrl_surf[j] is None
+                gaps = (ctrl_surf[j - 1] is None) + (ctrl_surf[j] is None)
+                if (owner is not None and gaps > (0 if any(join_ends[s_idx]) else 1) and not np.any(np.isnan(edge_hinge[[j - 1, j], [1, 0]]))
                         and edge_hinge[j - 1, 1] != edge_hinge[j, 0]):
                     edge_hinge[j - 1, 1] = edge_hinge[j, 0] = float(owner.hinge_x_c)
-                    has_transition_seal = True
+            own_hinge = np.array([np.nan if h is None else h for h in flap_hinge_surf])[:, None]
+            has_transition_seal |= bool(sealed) or bool(np.any(np.isfinite(own_hinge) & (edge_hinge != own_hinge)))
             for first, second in sorted({tuple(sorted(pair)) for pair in sealed}):
                 mesh_warnings.append(
                     f"[{surf.name}] the edge between controls {first!r} and {second!r} "

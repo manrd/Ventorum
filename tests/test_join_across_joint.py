@@ -97,6 +97,9 @@ SAME = {
     # The join has a length of 0.1 m on each side of the joint. A part of 0.08 m limits it.
     "short outer part": dict(inner=FLAP, inner_span=2.0, outer_span=0.08, strips=(100, 4)),
     "short inner part": dict(outer=FLAP, inner_span=0.08, outer_span=2.0, strips=(4, 100)),
+    # The aileron starts 0.2 m behind the joint, and one or two strips between the controls are in the joins of both.
+    "gap strip and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)]),
+    "two gap strips and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)], strips=(20, 20)),
 }
 
 
