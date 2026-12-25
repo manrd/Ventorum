@@ -160,7 +160,9 @@ _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 
 #: Cap penalty [-] of a viscous coupling whose section polar table is too short:
 #: tip strips hold an end value and need a correction of 90 deg or more (see
-#: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`). These
+#: :func:`ventorum.viscous.alpha_correction._refuse_large_correction`), or the
+#: strips outside the table make the lift of the 3D panel method wrong (see
+#: :func:`ventorum.viscous.alpha_correction._wrong_held_lift`). These
 #: strips also get the penalty 0.30 of a held end value (``polar_range``). The
 #: score is thus at most 0.35 and the rating is UNRELIABLE (owner rule). The
 #: value is below :data:`NONCONVERGENCE_PENALTY`: the same state does not get a
@@ -1328,11 +1330,15 @@ def control_chord_note(n_chord: int) -> str:
 
 def polar_coverage_note(coverage: dict[str, float]) -> str:
     """Report the span and absolute lift fractions [-] of both types of missing data."""
-    return (
+    note = (
         f"Section polar coverage. End values held on {coverage['held_span']:.3%} of span "
         f"and {coverage['held_lift']:.3%} of absolute lift. Reads in a gap cover "
         f"{coverage['gap_span']:.3%} of span and {coverage['gap_lift']:.3%} of absolute lift."
     )
+    if coverage["held_span"] > 0.0:
+        note += (" An end value hides a stall past the end of the table. The drag, the side force and the moments can be "
+                 "far wrong, also when the lift is right.")
+    return note
 
 
 def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -> str:
@@ -5323,8 +5329,9 @@ def _evaluate_aerodynamic_trust_case(
     the text of the ground proximity warning. *thick_wing* is the result of
     :func:`ventorum.core._thick_wing.case` for a thick main wing near the
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
-    True for a viscous coupling whose held tip strips need a correction of 90 deg
-    or more, because the polar table is too short.
+    True for a viscous coupling whose polar table is too short: held tip strips
+    need a correction of 90 deg or more, or the held strips make the lift of the
+    3D panel method wrong.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))

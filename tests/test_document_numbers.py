@@ -46,6 +46,7 @@ DOCS = ROOT / "docs"
     ("user/how_to_gpu", "float32-difference"),
     ("user/how_to_panel3d", "tenuon-mixed-solve"),
     ("theory/viscous_alpha_correction", "v1-line-ground-polar"),
+    ("theory/viscous_alpha_correction", "v1-panel-short-table"),
     ("user/ground_effect", "ground-spread"),
     ("user/ground_effect", "thick-wing-rule"),
     ("user/ground_effect", "thick-wing-limits"),

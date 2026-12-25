@@ -904,6 +904,20 @@ a minor version can change a public interface.
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
   extend the table past the zero-lift angle.
+- V1 viscous coupling of the 3D panel solver: a result whose estimated lift
+  error is above 5 % because strips are outside their polar table is now rated
+  UNRELIABLE. Such a strip holds the end lift of the table. The solve converges,
+  also with small corrections, and the rating was LOW or MODERATE. The coupling
+  now estimates the lift with a longer table: it continues the lift curve of each
+  held strip with the end slope of the table and makes one Newton step. When the
+  estimated error is above 5 % of the lift and above 0.015 in `CL`, the result gets
+  the factor `short_polar_table` and a note with the estimated lift coefficient and
+  the advice to extend the table. The angle of the correction does not show the
+  error, so the rule does not use it. `validation/v1_panel_short_table.py` compares
+  both with the error. The loads and `converged` do not change. The rule does not
+  see a stall past the end of the table, and it does not check the drag, the side
+  force and the moments. The note on the coverage of the section polars (all V1
+  couplings) now says so for each result with strips outside their table.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
   reported as not converged. The turn is the largest change of angle on the
@@ -1505,6 +1519,13 @@ a minor version can change a public interface.
   same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
   No other sum of the fixed penalties changes its rating, and the scores do not
   change.
+- The bands `uncertainty_CDi` and `uncertainty_LD` of a time history with the
+  drag rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also
+  use the score of zero after a later penalty. This applies to the 3D panel method
+  whose pressure Kutta condition did not converge, and to the lattice with section
+  polars (strips that did not converge, or a local Mach number above 0.3).
+  Before, the penalty made the two bands narrower. The loads, the scores, the
+  ratings and the lift band do not change.
 - Machine profile: when the system refuses the file (a folder that denies new
   files, a full disk, a folder that cannot be made), the tuner now gives one
   warning after one attempt and returns the measured profile with the entry

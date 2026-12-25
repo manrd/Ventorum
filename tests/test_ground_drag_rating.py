@@ -16,14 +16,17 @@ from ventorum.agent.tools import _stability_trust
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_batch,
+    cap_nonconvergence_trust,
     cap_refinement_trust,
     evaluate_aerodynamic_trust,
     trailing_edge_clearance,
     uncertainty_bands,
 )
 from ventorum.solvers.factory import make_solver
+from ventorum.unsteady import dynamic_stall
 from ventorum.unsteady.derivatives import _build_unsteady_trust
-from ventorum.unsteady.response import _pack_trust
+from ventorum.unsteady.response import _add_viscous_notes, _pack_trust
+from ventorum.viscous import strip_ibl
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
@@ -114,6 +117,41 @@ def test_refinement_keeps_the_drag_limit(gap):
     assert (capped.uncertainty_CDi, capped.uncertainty_LD) == (cdi, ld)
     for payload in (compact_trust(capped), compact_trust(trust_payload(capped))):
         assert payload["drag_rating"] == capped.drag_rating
+
+
+def _panel_march_not_converged(trust):
+    return cap_nonconvergence_trust(trust, **_LOADS)
+
+
+def _strip_solve_not_converged(trust):
+    trust = trust.clone()
+    _add_viscous_notes(trust, [], [dynamic_stall.NOT_CONVERGED_NOTE], SimpleNamespace(**_LOADS))
+    return trust
+
+
+def _strip_separation(trust):
+    totals = SimpleNamespace(trust=trust, **_LOADS)
+    strip_ibl._separation_trust(totals, np.array([[True, False]]))
+    return totals.trust
+
+
+@pytest.mark.parametrize("gap", [None, 0.08])
+@pytest.mark.parametrize("change", [_panel_march_not_converged, _strip_solve_not_converged, _strip_separation])
+def test_a_later_penalty_keeps_the_drag_limit(change, gap):
+    """A function that lowers a finished score computes the bands again, with the drag limit of the result.
+
+    Regression: these functions took the bands of CDi and L/D from the new score. The penalty
+    made the two bands of a result at the clearance limit narrower.
+    """
+    trust = evaluate_aerodynamic_trust(AR=8.0, solver_type="vlm", n_chord=16, te_clearance=gap, **_LOADS)
+    lower = change(trust)
+    assert lower.score < trust.score
+    assert lower.drag_rating == (lower.rating if gap is None else "UNRELIABLE")
+    cl, cdi, ld = uncertainty_bands(**_LOADS, score=lower.score)
+    if gap is not None:
+        _, cdi, ld = uncertainty_bands(**_LOADS, score=0.0)
+    assert (lower.uncertainty_CL, lower.uncertainty_CDi, lower.uncertainty_LD) == (cl, cdi, ld)
+    assert lower.uncertainty_CDi >= trust.uncertainty_CDi and lower.uncertainty_LD >= trust.uncertainty_LD
 
 
 @pytest.mark.parametrize("path", _PATHS)

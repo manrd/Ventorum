@@ -993,6 +993,21 @@ def _v1_ground_camber() -> str:
     )
 
 
+def _v1_panel_short_table() -> str:
+    """Return the lift errors of the coupled 3D panel method with a short polar table (Markdown)."""
+    from validation import v1_panel_short_table as measurement
+
+    rows = measurement.measure()
+    first, last = measurement.COMPLETE_DEG
+    apart = max(abs(row["estimate"] - row["CL"]) for row in rows)
+    return (
+        f"{measurement.summary_table(rows)}\n\n"
+        "The rows are in the order of the largest correction on a strip outside the table. All wings have uniform "
+        f"strips and {measurement.N_CHORD} chordwise panels per side. The errors compare the result with the complete "
+        f"table from {first:g} to {last:g} deg. In these cases, the estimate is within {apart:.1f} % of CL of the error."
+    )
+
+
 def _lifting_line_irodov() -> str:
     """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
 
@@ -1043,6 +1058,7 @@ def measurements() -> dict[str, str]:
         "float32-difference": _float32_difference(),
         "v1-line-ground-polar": _v1_line_ground_polar(),
         "v1-ground-camber": _v1_ground_camber(),
+        "v1-panel-short-table": _v1_panel_short_table(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),

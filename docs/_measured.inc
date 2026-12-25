@@ -248,6 +248,23 @@ The third table has one polar at all heights. It gives the difference of the `CL
 | NACA 0012, polar of h/c = 0.3 | -18.15 | -17.64 | -14.07 | +0.00 |
 <!-- v1-ground-camber:end -->
 
+<!-- v1-panel-short-table:start -->
+| Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | 6 | 4 | 3 to 20 | 0.1 | +1.4 | +1.4 | +5 |
+| 8 | 4 | 4 | 3 to 20 | 0.7 | +6.6 | +6.6 | +18 |
+| 8 | 4 | 8 | -20 to 6 | 2.6 | -8.8 | -8.9 | -13 |
+| 5 | 8 | 8 | -20 to 5 | 4.0 | -13.9 | -14.0 | -22 |
+| 16 | 24 | 8 | 4 to 20 | 4.5 | +1.4 | +1.4 | +9 |
+| 5 | 6 | 4 | 3 to 20 | 6.5 | +20.9 | +20.9 | +85 |
+| 5 | 12 | 8 | 3 to 20 | 6.6 | +3.8 | +3.8 | +13 |
+| 8 | 16 | 12 | 5 to 20 | 9.1 | +2.5 | +2.5 | +11 |
+| 16 | 24 | 4 | 3 to 20 | 9.6 | +5.5 | +5.5 | +54 |
+| 5 | 24 | 8 | 3 to 20 | 31.7 | +11.7 | +11.9 | +61 |
+
+The rows are in the order of the largest correction on a strip outside the table. All wings have uniform strips and 16 chordwise panels per side. The errors compare the result with the complete table from -20 to 20 deg. In these cases, the estimate is within 0.2 % of CL of the error.
+<!-- v1-panel-short-table:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

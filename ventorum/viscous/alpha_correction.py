@@ -316,6 +316,23 @@ _CORRECTION_LIMIT = 0.5 * np.pi
 #: from a source: with more held strips the table does not describe the surface.
 _SHORT_TABLE_INSIDE = 0.5
 
+#: Largest lift error [-], relative to the lift, that the 3D panel coupling accepts from
+#: strips outside their polar table. The rating of a result with a larger estimate
+#: (:func:`_held_lift_change`) is UNRELIABLE. The value is a decision.
+#: ``validation/v1_panel_short_table.py`` shows that the estimate gives the lift
+#: error, and that the angle of the correction does not.
+_HELD_LIFT_LIMIT = 0.05
+
+#: Lift error [-] that the same rule accepts at any lift coefficient. It is the smallest
+#: uncertainty band of CL (:func:`ventorum.core.trust.uncertainty_bands`), so the band of
+#: each rating contains a smaller error. The lift of an antisymmetric load is zero, and
+#: round-off would decide its rating without this value.
+_HELD_LIFT_FLOOR = 0.015
+
+#: Angle [rad] from the zero-lift angle past which each section is stalled (30 deg), also when its polar
+#: table ends before the stall. The same rule then gives no estimate of the lift. A code setting.
+_STALLED_ANGLE = np.radians(30.0)
+
 #: Hinge height of a control surface for a polar source, as a fraction of
 #: the local thickness [-] (ControlSurface has no hinge height).
 SOURCE_Y_HINGE = 0.5
@@ -3430,8 +3447,139 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
     return True
 
 
+def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray) -> tuple[float, bool]:
+    """Estimate the change of the lift when each polar table contains the angles of its strips.
+
+    A strip outside its table holds the end lift of the table. The estimate
+    continues the lift curve of each held strip with the slope of the last
+    table interval and makes one Newton step of the strip equations from the
+    final state. The step uses the matrix of the state, so it includes the
+    effect on the other strips. When the zero-lift angle of the section is
+    past the same end, the curve is not flatter than the line to this angle.
+    A table that starts past a stall falls from its first point, and it then
+    has the slope of this line. A strip past the falling end of its table
+    does not count.
+
+    Parameters
+    ----------
+    state : dict
+        A final state of the panel coupling, with the Jacobian ``jac``, the
+        derivatives ``dc`` of the strip lift and the slope ``local_slope``
+        [1/rad] of the 2D curve that gives the section angle of each strip.
+    polars : sequence
+        Polar of each solved strip.
+    lift_area : np.ndarray
+        Area [m^2] of each solved strip that gives lift.
+
+    Returns
+    -------
+    change : float
+        Change of the sum of area times strip lift coefficient [m^2]. It is
+        zero when no strip is held, and NaN when the step has no solution.
+    known : bool
+        False when the change does not give the right lift: the step has no
+        solution, the lift falls at the end of a table that a strip holds, or
+        a strip past the end that is away from its zero-lift angle is stalled
+        (``_STALLED_ANGLE``).
+    """
+    matrix, rhs = state["jac"].copy(), np.zeros(len(state["jac"]))
+    known = True
+    for j, (polar, angle) in enumerate(zip(polars, state["alpha_v"])):
+        table = _polar_lift_table(polar)
+        if table is None or table[0][0] <= angle <= table[0][-1]:
+            continue
+        # The first or the last interval of the table, with its outer end first.
+        near, far = (0, 1) if angle < table[0][0] else (-1, -2)
+        end, lift, zero = table[0][near], table[1][near], state["section_zero"][j]
+        slope = (table[1][far] - lift) / (table[0][far] - end)
+        known = known and bool(slope > 0.0)
+        if (angle - end) * (zero - end) > 0.0:
+            slope = max(slope, lift / (end - zero))
+        elif abs(angle - zero) > _STALLED_ANGLE:
+            known = False
+        if slope > 0.0:
+            # The derivative of the section angle. The angle of a strip past the end of its 2D curve does not follow its lift.
+            turn = np.zeros(len(rhs))
+            if state["local_slope"][j] != 0.0:
+                turn += state["dc"][j] / state["local_slope"][j]
+            turn[j] += 1.0
+            matrix[j] -= slope * turn
+            rhs[j] = slope * (angle - end)
+    if not np.any(rhs):
+        return 0.0, known
+    try:
+        change = float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs)))
+    except np.linalg.LinAlgError:
+        change = math.nan
+    return change, known and math.isfinite(change)
+
+
+def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, delta: np.ndarray, CL: float,
+                     per_area: float, full: Callable[[np.ndarray], np.ndarray]) -> dict | None:
+    """Return the entry ``short_table`` of a converged state with a wrong lift, or None.
+
+    The lift is wrong when strips hold an end value of their polar table and
+    :func:`_held_lift_change` is above ``_HELD_LIFT_LIMIT`` of the lift and
+    above ``_HELD_LIFT_FLOOR``.
+
+    Parameters
+    ----------
+    state, polars, lift_area
+        See :func:`_held_lift_change`. The rule also reads the strip lift
+        ``cl`` [-] and the slope ``m`` [1/rad] of the polar on each strip.
+    delta : np.ndarray
+        Correction [rad] of each solved strip.
+    CL : float
+        Lift coefficient of the result [-].
+    per_area : float
+        Lift coefficient per area times strip lift coefficient [1/m^2].
+    full : callable
+        Function that expands values of the solved strips to all strips.
+
+    Returns
+    -------
+    dict or None
+        ``largest`` (the largest absolute correction of a held strip [rad]),
+        ``strips`` and ``of`` (the numbers of held strips and of all strips)
+        and ``CL``: the lift coefficient and its estimate [-]. It is None when
+        the change is not known or a strip is past a peak of its lift curve
+        (:func:`_past_lift_peak`). The linear step then shows that the lift can
+        be wrong, but its value has no meaning.
+    """
+    held = _strip_stall_state(polars, state["alpha_v"], state["m"])[1]
+    if not np.any(held):
+        return None
+    change, known = _held_lift_change(state, polars, lift_area)
+    after = CL + per_area * change
+    # A change that is not a number is not below the limit.
+    if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
+        return None
+    if polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]:
+        # Past a stall the estimate has no meaning. The stall rule of the trust score then gives UNRELIABLE.
+        return None
+    known = known and not np.any(_past_lift_peak(polars, state["alpha_v"], state["m"], state["section_zero"]))
+    held = np.asarray(full(held), dtype=bool)
+    return {"largest": float(np.max(np.abs(full(delta)[held]))), "strips": int(np.count_nonzero(held)), "of": len(held),
+            "CL": (CL, after) if known else None}
+
+
 def _short_table_note(found: dict) -> str:
-    """Return the note of a state that :func:`_refuse_large_correction` keeps (*found* is its ``short_table``)."""
+    """Return the note of a state with a polar table that is too short (*found* is its ``short_table``).
+
+    The state is one that :func:`_refuse_large_correction` keeps, or one of
+    :func:`_wrong_held_lift`.
+    """
+    if "CL" in found:
+        estimate = ("A strip is past a stall, or the lift falls from the table end that it holds, so the lift with a longer "
+                    "table is not known. ")
+        if found["CL"] is not None:
+            estimate = ("An estimate that continues the lift curve past the end of the table changes CL from "
+                        f"{found['CL'][0]:.3f} to {found['CL'][1]:.3f}. It does not see a stall past the end of the table. ")
+        return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain "
+                f"their angle (largest correction {np.degrees(found['largest']):.1f} deg). {estimate}"
+                "The lift, the drag, the side force and the moments of this result are not usable. Extend the polar table, "
+                "so that it contains the angles of all strips. The lift goes to zero at a tip, so the table of a wing must "
+                "contain the zero-lift angle.")
     return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
             f"angle and need a correction of 90 deg or more (largest {np.degrees(found['largest']):.1f} deg). Their local "
             "loads are not physical. The induced drag and the total drag of this result are not usable, and its lift is "
@@ -4634,7 +4782,12 @@ def solve_viscous(
         correction and the number of strips. An attached wing whose tip
         strips read outside a table that is too short keeps ``converged``
         with the rating UNRELIABLE. Its induced drag and its total drag
-        are not usable. A note says to extend the table.
+        are not usable. A note says to extend the table. In the 3D panel
+        model, strips outside a table can give a wrong lift with a smaller
+        correction. When the estimated error is above 5 % of the lift and
+        above 0.015 in CL, the result has the same rating, and the note
+        gives the estimated lift. The drag, the side force and the moments
+        have no such check.
         With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
@@ -5327,7 +5480,7 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
         jac = np.vstack([jac, jump_rows])
         dc = np.vstack([dc, jump_rows])
     return dict(r=residual, jac=jac, dc=dc, cl=cl, alpha_e=alpha_e, alpha_v=alpha_v, m=m,
-                cp=cp, velocity=velocity, jump=jump, curve_outside=outside, cl_polar=clv,
+                cp=cp, velocity=velocity, jump=jump, curve_outside=outside, local_slope=local_slope, cl_polar=clv,
                 cl_mesh=cl_mesh, cl_conv=cl_conv)
 
 
@@ -5870,6 +6023,11 @@ class _PanelCoupling:
             state["two_flags"], state["two_unreliable"] = self.resolver.two_solution_flags(state["alpha_v"])
             state["two_note"] = self.resolver.two_solution_note(state["alpha_v"], self.full)
             state["extended"] = extended
+            if state["converged"]:
+                wrong = _wrong_held_lift(state, polars, residual_area * self.axes[:, 1], state["x"][:ns], state["panel"].CL,
+                                         (2 if solver.mesh.half else 1) / solver.S_ref, self.full)
+                if wrong is not None:
+                    state["short_table"] = wrong
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]
