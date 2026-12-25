@@ -185,9 +185,13 @@ def test_each_solver_gives_its_own_note():
         assert "solve_viscous" in note
         if solver != "linear":
             assert note.startswith("16 of") and "free-air section polars" in note
-        # A sweep passes the same way.
-        for case in _sweep(aircraft, condition, settings, [ALPHA, 1.5 * ALPHA]):
-            assert _notes(case) == [note]
+        # A sweep passes the same way. The note of the linear line counts the strips of each case, and a strip can
+        # cross the limit of the height between two angles of attack.
+        for alpha, case in zip((ALPHA, 1.5 * ALPHA), _sweep(aircraft, condition, settings, [ALPHA, 1.5 * ALPHA])):
+            single = vt.analyze(aircraft, dataclasses.replace(condition, alpha=alpha), settings)
+            assert _notes(case) == _notes(single)
+            if solver != "linear":
+                assert _notes(case) == [note]
     assert "a second time" in texts["vlm"]
     assert "removes the 2D image velocity" in texts["nonlinear"] and "second time" not in texts["nonlinear"]
     # The linear line names the strips whose polar has another height.
