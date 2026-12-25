@@ -1397,6 +1397,14 @@ a minor version can change a public interface.
   height that tends to zero. The core of the vortices near an end now has at
   least the difference of the two radii of the end as its radius. Ends with a
   ratio of height to width between 0.5 and 2 keep every digit.
+- An unsteady run with section polars reads the clean section of a wing with a
+  mean line correctly when a control moves from 0 deg. The lattice had no
+  separate normals of the section without the flap, so the coupling counted the
+  camber as a part of the flap. The lift of a NACA 4402 wing with a flap at 5 deg
+  was about 44 % too large in free air, also near the ground. The result is now
+  that of a lattice that is built with the flap at 5 deg. Free-flight runs use the
+  same coupling. Wings without a mean line, fixed controls and lattices that are
+  built with a deflection keep their results.
 - `ventorum-tune` runs also while a manual Tenuon selection is refused (the
   setting or `VENTORUM_KERNEL=tenuon` or `VENTORUM_GPU_KERNELS=tenuon`, with
   Tenuon absent or after a failed parity check). Before, the tuner stopped
