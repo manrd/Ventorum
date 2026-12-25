@@ -222,14 +222,17 @@ def _polars_without_slope(lattice: VortexLattice) -> np.ndarray:
     image then gets the slope floor, so the strip carries no lift
     (:func:`ventorum.solvers.core._llt_ground_strip_data`).
     """
-    out, found = np.zeros(lattice.n_strips, dtype=bool), {}
-    for i, (airfoil, weissinger) in enumerate(zip(lattice.airfoils, _llt_weissinger_mask(lattice), strict=True)):
-        key = id(airfoil), bool(weissinger)
-        if key not in found:
-            points = ground_polar_points(airfoil)
-            found[key] = points is not None and line_without_image(
-                *points, airfoil.h_over_c, 0.5 * key[1], np)[0] < _GROUND_LINE_SLOPE_FLOOR
-        out[i] = found[key]
+    rows: dict[int, list] = {}
+    for strip, airfoil in enumerate(lattice.airfoils):
+        points = ground_polar_points(airfoil)
+        if points is not None:
+            rows.setdefault(points[0].size, []).append((strip, *points, airfoil.h_over_c))
+    out, offset = np.zeros(lattice.n_strips, dtype=bool), 0.5 * _llt_weissinger_mask(lattice)
+    # One call for all strips whose fit has the same number of points: blended polars differ from strip to strip.
+    for group in rows.values():
+        strips, alpha, lift, height = (np.array(values) for values in zip(*group))
+        slope, _ = line_without_image(alpha, lift, height[:, None], offset[strips][:, None], np)
+        out[strips] = slope < _GROUND_LINE_SLOPE_FLOOR
     return out
 
 
