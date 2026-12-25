@@ -78,17 +78,26 @@ def _projection_case(precision, K, n, flat):
 @pytest.mark.parametrize("flat", [False, True])
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_the_projection_kernel_gives_the_bits_of_einsum(gpu_device, monkeypatch, precision, flat, fold):
-    """The kernel with the order of a size gives both projections with the bits of the product of PyTorch."""
+    """The kernel with the order of a size gives both projections with the bits of the product of PyTorch.
+
+    The solves use the kernel from ``PROJECTION_KERNEL_ENTRIES`` entries on.
+    A size there must get an order: without one the projections come from
+    PyTorch, and a comparison with PyTorch cannot fail.
+    """
     import torch
 
     from ventorum.gpu import engine
 
+    threshold = engine.PROJECTION_KERNEL_ENTRIES
     monkeypatch.setattr(engine, "PROJECTION_KERNEL_ENTRIES", 0)
+    monkeypatch.setattr(engine, "_projection_orders", {})   # no order of an earlier test
     if fold:
         monkeypatch.setattr(engine, "MAX_CASE_STRIDE", 1)
     for K, n in ((1, 1), (1, 7), (6, 5), (3, 40), (33, 40), (7, 80), (1, 250), (12, 100), (32, 150), (4, 300)):
         dl, md, Vt = _projection_case(precision, K, n, flat)
         order = engine._projection_order(dl, K, n)
+        if K * n * n >= threshold:
+            assert order is not None, f"no order gives the bits of cuBLAS for the size K={K}, n={n}"
         for got, name in zip(engine._projections(dl, md, Vt, order), ("normal", "axis")):
             assert got.is_contiguous()
             assert torch.equal(got, engine._project(Vt, md[name])), (K, n, name, order)
@@ -143,8 +152,11 @@ def test_a_nonlinear_sweep_does_not_depend_on_the_projection_kernel(gpu_device, 
     real = engine._launch_projections
     monkeypatch.setattr(engine, "_launch_projections", lambda *a: launched.append(1) or real(*a))
     monkeypatch.setattr(engine, "PROJECTION_KERNEL_ENTRIES", 0)
+    monkeypatch.setattr(engine, "_projection_orders", {})   # no order of an earlier test
     new = vt.analyze_sweep(_wing(flat), angles, settings=settings)
     count = len(launched)
+    # The sweep found an order, so its projections came from the kernel.
+    assert any(order is not None for order in engine._projection_orders.values()), engine._projection_orders
     monkeypatch.setattr(engine, "PROJECTION_KERNEL_ENTRIES", 10 ** 12)
     old = vt.analyze_sweep(_wing(flat), angles, settings=settings)
     assert count >= 1 and len(launched) == count
