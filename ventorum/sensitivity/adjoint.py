@@ -1945,7 +1945,7 @@ _RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
 # Advice in the refusal of a float32 production state (inviscid and V1 gradients).
 _FLOAT64_ADVICE = (
     "The float32 round-off can also be above this limit, for example on a lattice with a very high sweep and many "
-    "chordwise rows. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the CPU): the production state "
+    "chordwise rows, or on a surface almost without load beside a loaded one. Repeat the call in float64 (ventorum.gpu.set_precision('float64') or the CPU): the production state "
     "then has no float32 round-off.")
 # The nonlinear lifting line stops at its section Cl tolerance: its limit is
 # also at least this factor times the tolerance of the settings.
@@ -1958,14 +1958,24 @@ _RESIDUAL_TOL_NONLINEAR_FACTOR = 100.0
 _ROW_SCALE_FLOOR = 1e-4
 
 
+def _row_scales(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_terms: Any = None) -> Any:
+    """Return the scale ``E |g| + f`` of each row of ``A g = rhs`` [unit of *rhs*] (see :func:`_backward_error`)."""
+    import torch
+
+    f = torch.abs(rhs)
+    if rhs_terms is not None and tuple(rhs_terms.shape) == tuple(f.shape):
+        f = torch.maximum(f, torch.abs(rhs_terms).to(dtype=f.dtype, device=f.device))
+    return (torch.abs(A) if matrix_terms is None else matrix_terms) @ torch.abs(g) + f
+
+
 def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_terms: Any = None) -> float:
     """Return the backward error of *g* in ``A g = rhs`` (Oettli and Prager 1964), with a floor of the row scale.
 
     ``omega = max_i |A g - rhs|_i / (s_i + phi max_k s_k)`` [-], in the
     dtype of the tensors, with the scale ``s = E |g| + f`` of the rows and
     ``phi = _ROW_SCALE_FLOOR``. When all scales are zero, the value is 0 for
-    a residual of 0, else infinity. A value that is not a number gives a
-    result that is not finite.
+    a residual of 0, else infinity. A value that is not finite in the system
+    or in the state gives infinity.
 
     The tolerance matrix *E* is ``|A|`` when *matrix_terms* is None, else
     *matrix_terms*: the magnitude of the terms of each entry before they
@@ -2031,15 +2041,15 @@ def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_term
 
     with torch.no_grad():
         r = torch.abs(A @ g - rhs)
-        f = torch.abs(rhs)
-        if rhs_terms is not None and tuple(rhs_terms.shape) == tuple(f.shape):
-            f = torch.maximum(f, torch.abs(rhs_terms).to(dtype=f.dtype, device=f.device))
-        denom = (torch.abs(A) if matrix_terms is None else matrix_terms) @ torch.abs(g) + f
+        denom = _row_scales(A, rhs, g, rhs_terms, matrix_terms)
         if not denom.numel():
             return 0.0
-        denom = denom + _ROW_SCALE_FLOOR * torch.max(denom)
+        largest = torch.max(denom)
+        if not bool(torch.isfinite(largest)):
+            return float("inf")    # An infinite floor would make each finite residual 0.
+        denom = denom + _ROW_SCALE_FLOOR * largest
         tiny = torch.finfo(r.dtype).tiny
-        # A residual or a scale that is not a number is not equal to 0: it gives infinity.
+        # A residual that is not a number is not equal to 0: it gives infinity.
         ratio = torch.where(denom > tiny, r / torch.clamp(denom, min=tiny),
                             torch.where(r == 0.0, torch.zeros_like(r), torch.full_like(r, float("inf"))))
         return float(torch.max(ratio))
@@ -2116,6 +2126,11 @@ def _state_backward_error(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any, 
     enough : float
         Level [-] below which the check needs no smaller value.
     """
+    import torch
+
+    with torch.no_grad():
+        scales = _row_scales(A, rhs, g, rhs_terms)
+        prep["bc_weak_rows"] = int(torch.count_nonzero(scales < _ROW_SCALE_FLOOR * torch.max(scales))) if len(scales) else 0
     omega = _backward_error(A, rhs, g, rhs_terms)
     if not omega > enough or prep["base"]["h"] is None:
         return omega
@@ -2431,9 +2446,14 @@ def _bc_check_notes(prep: dict) -> list[str]:
     if "bc_backward_error" not in prep:
         return []
     coarse = float(prep["bc_backward_error"])
+    weak = []
+    if prep.get("bc_weak_rows"):
+        weak = [f"In {prep['bc_weak_rows']} equations of the boundary-condition check, all terms are below "
+                f"{_ROW_SCALE_FLOOR:g} of the largest equation (a surface almost without load beside a loaded one). The "
+                "check hardly sees an error of the reference copy there."]
     if "bc_backward_error_float64" not in prep:
         return [f"Boundary-condition check: backward error {coarse:.2e} of the production state in the "
-                f"float64 system of the reference copy (limit {_residual_check_limit(prep):g})."]
+                f"float64 system of the reference copy (limit {_residual_check_limit(prep):g}).", *weak]
     fine = float(prep["bc_backward_error_float64"])
     notes = [f"Boundary-condition checks: backward error {coarse:.2e} of the production state in the "
              f"{prep['precision']} system of the reference copy (coarse check, limit "
@@ -2441,7 +2461,7 @@ def _bc_check_notes(prep: dict) -> list[str]:
              f"(limit {_float64_check_limit(prep):.2e})."]
     if fine > _float64_check_floor(prep):
         notes.append(_above_floor_note(fine, "the production system"))
-    return notes
+    return notes + weak
 
 
 def _forward_check(prep: dict, outputs: dict, prod: dict[str, float],

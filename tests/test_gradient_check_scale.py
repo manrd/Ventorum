@@ -513,6 +513,28 @@ def test_backward_error_of_a_value_that_is_not_finite_is_not_finite(place: str, 
     assert not np.isfinite(adjoint._backward_error(matrix, rhs, g))
 
 
+def test_an_infinite_scale_does_not_switch_the_check_off() -> None:
+    """An infinite term of one row is refused: it would give an infinite floor, and each residual would then be 0."""
+    matrix, g = torch.eye(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)
+    terms = torch.tensor([1.0, float("inf"), 1.0], dtype=torch.float64)
+    assert adjoint._backward_error(matrix, matrix @ g, g, terms) == float("inf")
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_note_of_rows_that_the_check_hardly_sees(precision: str) -> None:
+    """A wing at zero lift beside a loaded fin gets a note with the number of its equations. A loaded wing gets none."""
+    settings, _ = UNLOADED["lattice"]
+    text = "The check hardly sees an error of the reference copy there."
+    with device("cpu", precision):
+        unloaded = unloaded_gradient("lattice", 5.0)
+        loaded = vt.gradients(wing_and_fin(), flight(4.0, None, 5.0), settings, outputs=("CY",), wrt=("beta",))
+    notes = [note for note in unloaded.notes if text in note]
+    assert len(notes) == 1
+    # All equations of the wing: two sides with 20 strips and 4 rows. The 40 equations of the fin do not count.
+    assert notes[0].startswith(f"In {2 * 20 * 4} equations of the boundary-condition check")
+    assert not any(text in note for note in loaded.notes)
+
+
 def scaled_block(rows: str, columns: str, factor: float) -> Callable[[pytest.MonkeyPatch, dict], None]:
     """Return a function that multiplies the influence of one surface on another in each reference matrix."""
     def patch(monkeypatch: pytest.MonkeyPatch, prep: dict) -> None:

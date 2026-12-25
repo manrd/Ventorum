@@ -938,6 +938,9 @@ with a small scale. The residual of a row is then bounded by the largest scale:
 r_i = |A G* - b|_i <= c u max_k s_k
 ```
 
+The factor `c` contains the number of unknowns and the growth of the pivots in the
+elimination. The growth can be large in theory and is small in practice.
+
 In the bound of the plain backward error (with the scale `s_i` of each row), this gives
 the factor `max_k s_k / min_k s_k` (Skeel 1979, theorem 4.4; Bornemann 2005, equations 6.1
 and 6.2). For a wing at zero lift beside a small fin with load, this factor can be 1e7 and
@@ -953,8 +956,9 @@ as the scale of a row. This is the backward error for the tolerance matrix
 error. The `omega` of a correct state is at most the sum of the relative error of its data
 and `c u / phi`.
 
-A float32 solve also solves its float32 matrix to about the float64 round-off. It uses a
-float64 factorisation for a small system. For a large system it refines the solution of
+A float32 solve also solves its float32 matrix to about the float64 round-off. Without
+section polars it uses a float64 factorisation for a small system. For a large system, and
+in the viscous coupling for each size, it refines the solution of
 a float32 factorisation with float64 residuals, and each refinement makes the residual of
 a row smaller, also relative to its own scale (Bornemann 2005, section 7). So the solve
 itself needs no higher floor. But the float32 matrix needs one in a row with a small scale.
@@ -963,8 +967,10 @@ legs, and the float32 error of each leg is not relative to this difference. The 
 the row is small relative to the largest scale only.
 
 A larger `phi` makes the check less strict in the rows with a small scale: there an error
-of the reference copy is visible only above the limit times `phi max_k s_k`. With a `phi`
-ten times smaller, correct float32 states come close to the limit (the values are at the
+of the reference copy is visible only above the limit times `phi max_k s_k`. Beside a very
+small surface with load, the inviscid check does not see the wing at all. When a row has a
+scale below `phi max_k s_k`, the gradient call gives a note. With a `phi`
+ten times smaller, correct float32 states are above the limit (the values are at the
 end of this section). The second value of the V1 check has no rows with a very small
 scale, because its correction loads all strips.
 
@@ -997,8 +1003,9 @@ there.
   below. A state between the floor and the limit gets a note. The note and the refusal
   recommend to repeat the call in float64, where the state has no float32 round-off.
 
-`validation/gradient_check_scale.py` measures both checks. No correct state is above a
-limit. The plain value in the table has the scale `|A| |G*| + f` of each row, without the
+`validation/gradient_check_scale.py` measures both checks. No correct state of the script
+is above a limit. Other correct float32 states can be: a wing at zero lift with a small fin
+in sideslip can reach 1.5e-5. The call then refuses the gradient, and it passes in float64. The plain value in the table has the scale `|A| |G*| + f` of each row, without the
 two parts and without the floor:
 
 :::{include} ../_gradient_check_scale.inc
