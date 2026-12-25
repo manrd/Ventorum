@@ -114,7 +114,14 @@ def _problem(component):
 V_INF_STEP = 1e-4
 
 
-def _check(prob, step: float = 1e-7):
+# Central-difference step of the other inputs (rad, m). One ulp of CL = 0.54
+# gives 5.6e-10 at h = 1e-7. Some partials are zero by symmetry (CL to the
+# aileron), and there a difference of 2 ulp was above atol = 1e-9. With
+# h = 1e-5 one ulp gives 5.6e-12.
+STEP = 1e-5
+
+
+def _check(prob, step: float = STEP):
     comp = prob.model.aero
     names = {name.rsplit(".", 1)[-1] for name, _ in comp.list_inputs(out_stream=None)}
     if "V_inf" in names:

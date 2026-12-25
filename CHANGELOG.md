@@ -769,8 +769,9 @@ a minor version can change a public interface.
     profile drag, the section moment, the hinge moment of a control in section mode
     and the stall warning change. In sideslip up to 20 deg, the stall warning now
     comes at the angle of attack of the nonlinear lifting line, within 0.25 deg, and
-    the profile drag is within 0.5 % of it (check `section_angle` of the script).
-    The strip `Cl` stays on the speed of the whole onset.
+    the profile drag in attached flow is within 0.5 % of it (check `section_angle`
+    of the script). The strip `Cl` stays on the speed of the whole onset, and so
+    does the dynamic pressure of the hinge moment in section mode.
   - Past the maximum lift, the coupling can find another solution than before.
 - The nonlinear lifting line on the GPU projects the influence matrix in another
   order. Its results on the GPU change at round-off. Its results on the CPU do not
