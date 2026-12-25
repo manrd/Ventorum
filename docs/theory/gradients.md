@@ -1156,17 +1156,20 @@ check fails when a component fails and when an input group has no compared compo
 
 Before each finite-difference evaluation, `check_gradients` compares the shared-hinge
 topology of the perturbed lattice with the base configuration. The adjoint gradients
-with node inputs are defined at a fixed shared-hinge topology. When an independent node
-move separates the shared hinge across joined surfaces, the production lattice loses the
-shared neighbor. If a perturbation changes the shared-hinge topology, `check_gradients`
-raises `GradientScopeError` naming the surfaces, the input and the step, and advises a
-smaller finite-difference step.
+with node inputs are defined at a fixed shared-hinge topology. At a joint of two surfaces
+the two edges turn about one hinge axis because the lattice joins them. So a node move
+does not change the topology there. At a joint of three or more surfaces only the place
+of the edges links their hinges. An independent node move can separate them, and the
+production lattice then loses the shared neighbor. If a perturbation changes the
+shared-hinge topology, `check_gradients` raises `GradientScopeError` naming the surfaces,
+the input and the step, and advises a smaller finite-difference step.
 
 ## Verification
 
 * `tests/test_gradients_hinge_topology.py`: shared-hinge topology matching with the
-  production lattice, `GradientScopeError` when a node perturbation breaks the shared
-  hinge, passing check when topology is preserved, and bit-identical parity on existing fixtures.
+  production lattice, node steps at a joint of two surfaces, `GradientScopeError` when a
+  node perturbation breaks the shared hinge, passing check when topology is preserved, and
+  bit-identical parity on existing fixtures.
 * `tests/test_gradients.py`: forward parity to 1e-12 (float64), also with the fold in
   the production solve and in the adjoint, adjoint against Richardson references (1e-6
   float64, 1e-3 float32, node directions included), translation and rotation
