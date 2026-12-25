@@ -405,6 +405,48 @@ def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
 
 
 # ----------------------------------------------------------------------------- rules of the rating
+def test_the_short_ways_of_the_rating_agree_with_the_rules():
+    """The rating skips a rule only when the rule gives no penalty and no text."""
+    from ventorum.core import trust
+
+    rng = np.random.default_rng(3)
+    limits = (trust.NEAR_FAR_FLOOR_CY, trust.NEAR_FAR_FLOOR_CN)
+    seen = {True: 0, False: 0}
+    for _ in range(400):
+        near = [float(rng.normal() * limit * 2.0) for limit in limits]
+        far = [None if rng.random() < 0.1 else float(value + rng.normal() * limit * 1.2)
+               for value, limit in zip(near, limits)]
+        if rng.random() < 0.05:
+            near[int(rng.integers(2))] = float("nan")
+        lift, angle = float(rng.uniform(0.9, 1.4)), float(rng.uniform(9.0, 14.0))
+        rated = trust.evaluate_aerodynamic_trust(
+            AR=8.0, CL=0.4, CDi=0.01, solver_type="vlm", n_chord=16, n_panels=60, CY=near[0], CY_farfield=far[0],
+            Cn_stability=near[1], Cn_trefftz=far[1],
+            spanwise_stats={"max_local_cl": lift, "max_alpha_eff_deg": angle, "sign_change_run": 0})
+        lateral = trust.near_far_lateral_warnings(near[0], far[0], near[1], far[1])
+        penalty, stall, _ = trust._section_stall_outcome(lift, angle, linear_model=True, polar=None)
+        assert [w for w in rated.warnings if w.startswith("Near field and far field")] == lateral
+        assert [w for w in rated.warnings if "section stall" in w] == stall
+        assert rated.factors["stall_proximity"] == penalty
+        seen[bool(lateral)] += 1
+    assert min(seen.values()) > 20
+
+
+@pytest.mark.parametrize("drag, negative", [([0.01, 0.02], False), ([0.01, -1e-9], True), ([0.0, np.nan], False),
+                                            ([-0.01, np.nan], True), ([], False), ([-0.0, 0.0], False)])
+def test_a_negative_section_drag_is_found_beside_a_nan(drag, negative):
+    """A negative section drag makes the result UNRELIABLE. A NaN has its own rule."""
+    from types import SimpleNamespace
+
+    from ventorum.core import trust
+
+    strips = SimpleNamespace(Cd_profile=np.array(drag, dtype=float), surface_name="W")
+    rated = trust.evaluate_aerodynamic_trust(
+        AR=8.0, CL=0.4, CDi=0.01, solver_type="vlm", n_chord=16, n_panels=60, spanwise_list=[strips],
+        spanwise_stats={"max_local_cl": 0.5, "max_alpha_eff_deg": 4.0, "sign_change_run": 0})
+    assert ("negative_drag" in rated.factors) is negative
+
+
 def test_the_number_checks_keep_their_refusals():
     """The short way of the checks is for a float in its range. Every other value gets the full check."""
     from ventorum.core.errors import InputError
