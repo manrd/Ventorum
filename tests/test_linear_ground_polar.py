@@ -408,6 +408,24 @@ def test_note_for_a_polar_of_another_height():
     assert not _notes(vt.analyze(aircraft, _condition(None), _settings()))
 
 
+def test_note_with_the_section_point_at_the_quarter_chord():
+    """At the quarter chord, the ground images give no upwash, so the note says that the upwash stays at h_p."""
+    tail = vt.LiftingSurface(name="tail", semi_span=1.5, position=np.array([4.5, 0.0, 0.7]),
+                             sections=[vt.WingSection(y, 0.7, airfoil=_polar(0.6)) for y in (0.0, 1.0)])
+    aircraft = vt.Aircraft(surfaces=[*_wing(_polar(0.6), _polar(0.6)).surfaces, tail])
+    aircraft.compute_reference_values()
+    # "auto" puts the unswept tail at the quarter chord and keeps the swept wing at the three-quarter chord.
+    notes = {}
+    for rule in ("auto", "quarter_chord", "weissinger"):
+        notes[rule], = _notes(vt.analyze(aircraft, _condition(1.8), _settings(rule)))
+    assert "once, at the height of the strip." in notes["weissinger"] and "upwash" not in notes["weissinger"]
+    assert "On these strips, the section point is at the quarter chord" in notes["quarter_chord"]
+    assert "On 16 of these strips" in notes["auto"] and "On the others, both are at" in notes["auto"]
+    for rule in ("auto", "quarter_chord"):
+        assert "the upwash stays that of the height of the polar" in notes[rule]
+        assert "once, at the height of the strip." not in notes[rule]
+
+
 def test_polar_without_circulation_lift_keeps_the_double_count_and_its_note():
     """The image needs the circulation. Without it, the solver reads the line of the polar and says so."""
     polar, plain = _polar(1.5), _polar(1.5)

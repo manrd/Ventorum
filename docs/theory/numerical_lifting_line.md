@@ -347,6 +347,14 @@ height of the strip, the wing would have the lift of the polar at each height. I
 would not change with the height. For a polar from `PolarTable.at` at the height of the strip,
 $h_p=H$, and the two rules are the same.
 
+**Section point at the quarter chord.** The argument above needs the section point at the
+three-quarter chord. At the quarter chord, the image of the bound vortex of a strip gives a
+loss of speed and no upwash. Both solvers then take only this loss out of the polar at $h_p$,
+and the images of the wing give it at the height of each strip. The upwash of the 2D ground
+effect stays that of the polar at $h_p$. A polar of another height than its strip thus keeps
+the upwash of its own height. With this section point, give the lifting lines a polar of the
+height of each strip.
+
 **The circulation lift.** The relation has the circulation on both sides, and the image
 velocity comes from the circulation. The lift of the force is lower, because the image
 lowers the speed at the bound vortex. The solver calculates this loss in the force of the

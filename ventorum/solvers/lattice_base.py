@@ -54,6 +54,7 @@ from ventorum.core.trust import (
     _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
     _evaluate_aerodynamic_trust_case,
+    _llt_weissinger_mask,
     _wake_core_warning,
     body_rate_note,
     _camber_chord_note,
@@ -205,7 +206,9 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
     counts the 2D ground effect once
     (:func:`ventorum.aero.section_speed.line_without_image`). Two cases need a
     note: a polar without circulation lift, which keeps its image, and a polar
-    of another height than its strip.
+    of another height than its strip. With the section point at the quarter
+    chord, the upwash of the ground effect stays that of the height of the
+    polar, and the note says so.
 
     Parameters
     ----------
@@ -233,13 +236,24 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
     ratio = heights * lattice.chord * across / ground.height(lattice.qc_mid)
     other = single & (np.abs(ratio - 1.0) > _POLAR_HEIGHT_TOLERANCE)
     if np.any(other):
+        count = np.count_nonzero(other)
+        # At the quarter chord, the image of the bound vortex of a strip gives only a loss of speed, and no upwash.
+        quarter = np.count_nonzero(other & ~_llt_weissinger_mask(lattice))
+        if quarter == 0:
+            once = "The solver counts the 2D ground effect of a thin section once, at the height of the strip."
+        else:
+            which = "these strips" if quarter == count else f"{quarter} of these strips"
+            once = (f"The solver counts the 2D ground effect of a thin section once. On {which}, the section point is "
+                    "at the quarter chord. There only the loss of speed is at the height of the strip, and the upwash "
+                    "stays that of the height of the polar.")
+            if quarter < count:
+                once += " On the others, both are at the height of the strip."
         notes.append(
-            f"{np.count_nonzero(other)} of {heights.size} strips have a section polar of a ground height that is not "
-            f"the height of the strip (lowest h/c {heights[other].min():.2f}). The solver counts the 2D ground effect "
-            "of a thin section once, at the height of the strip. The effects of the mean line, the thickness and the "
-            "viscosity stay those of the height of the polar. They can be large for a polar made below one chord. Use "
-            "polars of the height of each strip, or give the polar table with its height axis to the viscous coupling "
-            "(solve_viscous).")
+            f"{count} of {heights.size} strips have a section polar of a ground height that is not the height of the "
+            f"strip (lowest h/c {heights[other].min():.2f}). {once} The effects of the mean line, the thickness and "
+            "the viscosity stay those of the height of the polar. They can be large for a polar made below one chord. "
+            "Use polars of the height of each strip, or give the polar table with its height axis to the viscous "
+            "coupling (solve_viscous).")
     return " ".join(notes) or None
 
 

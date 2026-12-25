@@ -568,8 +568,10 @@ def _llt_ground_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str
     of such a polar are therefore those of the polar without its image
     (:func:`ventorum.aero.section_speed.line_without_image`). The image is at
     the height of the polar. The images of the wing give the 2D ground effect
-    at the height of the strip. A polar without circulation lift keeps its
-    line. Without a strip to change, the result is :func:`_llt_strip_data`.
+    at the height of the strip. With the section point at the quarter chord,
+    the image has no upwash there, so the upwash stays that of the height of
+    the polar. A polar without circulation lift keeps its line. Without a
+    strip to change, the result is :func:`_llt_strip_data`.
     """
     key = ("llt_ground_strip_data", umap.symmetric)
     data = lattice.geom_cache.get(key)

@@ -164,8 +164,11 @@ lift slope from it. The two lifting lines count it once: they take the image of
 the section out, at the height of the polar (see
 [Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
 The images of the wing then give the 2D ground effect at the height of each
-strip. The effects of the thickness and the viscosity stay those of the height of
-the polar. Follow these rules:
+strip. With the section point at the quarter chord (`section_point="quarter_chord"`,
+and `"auto"` on a surface without sweep), only the loss of speed is at the height
+of the strip. The upwash of the 2D ground effect then stays that of the height of
+the polar. The effects of the thickness and the viscosity stay those of the height
+of the polar. Follow these rules:
 
 - Give a polar its circulation lift (`Cl_circulation_data`). The 2D solver of
   Ventorum gives it.

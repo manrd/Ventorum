@@ -49,7 +49,8 @@ the image of such a polar (:func:`image_velocity`) from ``W``. The linear
 lifting line takes the image out of the polar before it fits the line
 (:func:`line_without_image`). In both, the image is at the height of the polar.
 The images of the wing then give the 2D ground effect at the height of each
-strip.
+strip. With the section point at the quarter chord, the image of the bound vortex
+gives only a loss of speed, so the upwash stays that of the height of the polar.
 
 The solvers on the CPU, the low-memory solver, the loads, the viscous coupling
 and the gradients call these functions. *xp* is numpy or torch. The GPU kernels
