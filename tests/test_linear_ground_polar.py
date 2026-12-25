@@ -259,6 +259,34 @@ def test_points_of_the_line():
 
 # ── The paths of the solver ──────────────────────────────────────────────────
 
+def _assert_relation(result, offset) -> int:
+    """Assert the linear section relation of each strip with the line of its polar without image.
+
+    *offset* [chord] is the distance of the section point of each strip from
+    the bound vortex. Return the number of strips with a ground polar.
+    """
+    lattice, ground, ref_point = (result.details[name] for name in ("lattice", "ground", "ref_point"))
+    condition = result.condition
+    offset = np.broadcast_to(offset, lattice.n_strips)
+    slope, zero_lift = lattice.a0.copy(), lattice.alpha_L0.copy()
+    changed = 0
+    for i, airfoil in enumerate(lattice.airfoils):
+        points = ground_polar_points(airfoil)
+        if points is not None:
+            slope[i], zero_lift[i] = line_without_image(*points, airfoil.h_over_c, offset[i], np)
+            changed += 1
+    umap = core._unknown_map(lattice, condition, ground, False)
+    tensor, = core.llt_velocity_tensors(lattice, umap, result.details["wake_dir"][None], [ground])
+    onset = core.llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        onset = condition.V_inf * core.freestream_direction(condition.alpha, condition.beta)[None]
+    gamma = result.details["gamma"]
+    flow = onset + np.einsum("ijk,j->ik", tensor, gamma)
+    direction = lattice.normal - zero_lift[:, None] * section_axis(lattice.chord_dir, lattice.dl)
+    np.testing.assert_allclose(2.0 * gamma / (slope * lattice.chord), (flow * direction).sum(1), rtol=1e-11)
+    return changed
+
+
 @pytest.mark.parametrize("rule", RULES)
 @pytest.mark.parametrize("state", CONDITIONS)
 def test_every_path_on_the_cpu(state, rule):
@@ -266,24 +294,7 @@ def test_every_path_on_the_cpu(state, rule):
     aircraft, condition, settings = _mixed(), _condition(**CONDITIONS[state]), _settings(rule)
     single = vt.analyze(aircraft, condition, settings)
     lattice, ground, ref_point = (single.details[name] for name in ("lattice", "ground", "ref_point"))
-    slope, zero_lift = lattice.a0.copy(), lattice.alpha_L0.copy()
-    offset = 0.5 if rule == "weissinger" else 0.0
-    changed = 0
-    for i, airfoil in enumerate(lattice.airfoils):
-        points = ground_polar_points(airfoil)
-        if points is not None:
-            slope[i], zero_lift[i] = line_without_image(*points, airfoil.h_over_c, offset, np)
-            changed += 1
-    assert changed >= lattice.n_strips - 2
-    umap = core._unknown_map(lattice, condition, ground, False)
-    tensor, = core.llt_velocity_tensors(lattice, umap, single.details["wake_dir"][None], [ground])
-    onset = core.llt_onset(lattice, umap, condition, ref_point)
-    if onset is None:
-        onset = condition.V_inf * core.freestream_direction(condition.alpha, condition.beta)[None]
-    gamma = single.details["gamma"]
-    flow = onset + np.einsum("ijk,j->ik", tensor, gamma)
-    direction = lattice.normal - zero_lift[:, None] * section_axis(lattice.chord_dir, lattice.dl)
-    np.testing.assert_allclose(2.0 * gamma / (slope * lattice.chord), (flow * direction).sum(1), rtol=1e-11)
+    assert _assert_relation(single, 0.5 if rule == "weissinger" else 0.0) >= lattice.n_strips - 2
 
     solver, reference = make_solver("linear"), (aircraft.S_ref, aircraft.b_ref, aircraft.c_ref)
     sweep = solver.solve_sweep(aircraft, condition, settings, np.array([0.5 * ALPHA, ALPHA]))
@@ -300,6 +311,20 @@ def test_every_path_on_the_cpu(state, rule):
             lattice, condition, folded, core.llt_velocity_tensors(lattice, folded, single.details["wake_dir"][None],
                                                                   [ground])[0], ref_point, ground)
         np.testing.assert_allclose(assemble_system_matrix(aircraft, condition, settings), expected, rtol=1e-11, atol=1e-13)
+
+
+def test_each_surface_takes_the_line_of_its_section_point():
+    """With "auto", one polar on a swept wing and an unswept tail loses the image at both section points."""
+    polar = _polar(1.5)
+    tail = vt.LiftingSurface(name="tail", semi_span=1.5, position=np.array([4.5, 0.0, 0.7]),
+                             sections=[vt.WingSection(y, 0.7, airfoil=polar) for y in (0.0, 1.0)])
+    aircraft = vt.Aircraft(surfaces=[*_wing(polar, polar).surfaces, tail])
+    aircraft.compute_reference_values()
+    result = vt.analyze(aircraft, _condition(), _settings("auto"))
+    lattice = result.details["lattice"]
+    # The swept wing has the three-quarter chord point, the unswept tail the quarter-chord point.
+    offset = np.where(lattice.strip_surface == 0, 0.5, 0.0)
+    assert _assert_relation(result, offset) == lattice.n_strips == 32
 
 
 def _with_body(airfoil) -> vt.Aircraft:
@@ -437,6 +462,29 @@ def test_note_for_a_polar_of_another_height():
     assert not _notes(vt.analyze(aircraft, _condition(None), _settings()))
 
 
+def test_note_takes_the_height_in_the_section_plane():
+    """With dihedral and bank, the note compares the height of a polar with the height in the section plane."""
+    polar = _polar(2.5)
+    surface = vt.LiftingSurface(name="v", semi_span=4.0, dihedral=math.radians(40.0),
+                                sections=[vt.WingSection(y, 1.0, airfoil=polar) for y in (0.0, 1.0)])
+    aircraft = vt.Aircraft(surfaces=[surface])
+    aircraft.compute_reference_values()
+    result = vt.analyze(aircraft, _condition(2.0, phi=math.radians(20.0)), _settings())
+    lattice, ground = result.details["lattice"], result.details["ground"]
+    # The section plane of a strip without sweep is normal to its bound vortex. The ground line in this plane is at
+    # the height over the length of the part of the ground normal in the plane.
+    axis = lattice.dl / np.linalg.norm(lattice.dl, axis=1)[:, None]
+    across = np.sqrt(1.0 - (axis @ ground.normal) ** 2)
+
+    def count(factor):
+        heights = ground.height(lattice.qc_mid) / (lattice.chord * factor)
+        return np.count_nonzero(np.abs(2.5 ** -2 - heights ** -2) > _POLAR_HEIGHT_LIMIT)
+
+    assert count(across) != count(1.0) and count(across) > 0
+    note, = _notes(result)
+    assert note.startswith(f"{count(across)} of {lattice.n_strips} strips")
+
+
 def test_note_with_the_section_point_at_the_quarter_chord():
     """At the quarter chord, the ground images give no upwash, so the note says that the upwash stays at h_p."""
     tail = vt.LiftingSurface(name="tail", semi_span=1.5, position=np.array([4.5, 0.0, 0.7]),
@@ -471,6 +519,17 @@ def test_polar_without_circulation_lift_keeps_the_double_count_and_its_note():
     aircraft.compute_reference_values()
     note, = _notes(vt.analyze(aircraft, _condition(2.2), _settings()))
     assert note.count("16 of 32 strips") == 2 and "a second time" in note and "not the height of the strip" in note
+
+
+def test_polar_with_a_circulation_lift_of_the_wrong_sign():
+    """A circulation lift that falls with the angle gives no lift slope. The solver takes a slope of about zero."""
+    alpha = np.radians(np.arange(-10.0, 11.0))
+    lift = 2.0 * math.pi * np.sin(alpha)
+    polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha, Cl_circulation_data=-lift,
+                                h_over_c=1.5)
+    result = vt.analyze(_wing(polar, polar), _condition(), _settings())
+    assert abs(result.totals.CL) < 1e-4
+    assert np.max(np.abs(result.details["gamma"])) < 1e-3
 
 
 def test_polar_without_lift():
