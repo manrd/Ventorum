@@ -140,8 +140,31 @@ The step is globalised as follows:
 1. A backtracking line search on the merit function $f = \tfrac12 \sum_i (R_i / (V_\infty c_i))^2$ halves the step until $f$ falls by a sufficient amount (a sufficient-decrease test of Armijo type; J. Nocedal and S. J. Wright 2006, chapter 3).
 2. If no Newton step is accepted (past the maximum lift the section slope is negative and the Newton direction can fail), a damped fixed-point step towards $\Gamma_i = \tfrac12 c_i W_{s,i} C_l(\alpha_i)$ is tried, with the largest step fraction (from one half down) that lowers $f$.
 3. If the solve does not converge, the solver starts again from scaled solutions of equation {eq}`eq-llt-linear` and keeps the result with the smallest residual.
+4. If no start converges, a last solve follows. In this solve, some strips at a round wing tip can take the chordwise speed of the free stream (see [Round wing tips](#round-wing-tips)). The last solve also has strip steps. When no step lowers $f$, the strip with the largest residual takes the solution of its own equation, with a constant circulation of the other strips. Newton's method then goes on. Without this step, one strip at the maximum of its lift curve can stop the iteration at a local minimum of $f$.
+
+The last solve does not change a state that converges before it. In a sweep, the case after a last solve has the same starts as after a case without convergence. Only its own last solve starts from the circulation of the case before it.
 
 The solve converges when $\max_i |R_i| / (V_\infty c_i)$, the largest error in the section lift coefficient, is below `SolverSettings.tolerance`. A solve that does not converge gives a warning, `converged=False`, and a trust penalty.
+
+### Round wing tips
+
+On a wing with round or elliptic tips, equation {eq}`eq-llt-nonlinear` can have no solution, also in attached flow. The cause is the outer trailing leg of the last strip. The chord falls to a small value at the tip, so this leg can leave the wing upstream of the [section point](#section-points-and-swept-lines) $P_i$ of its own strip. The leg then goes along the free stream and passes over $P_i$ at a distance smaller than the strip width. It gives a spanwise velocity of the order of $V_\infty$ at $P_i$. The bound vortex has a large sweep there, and the axis $\mathbf a_{s,i}$ turns the spanwise velocity into a chordwise velocity against the free stream. This velocity increases with the lift. Above a limit of the lift, the chordwise speed $\mathbf W_i\cdot\mathbf a_{s,i}$ is negative at the circulation that gives a small normal speed. The section angle is then near 180 deg, and no circulation gives the lift of this angle. The linear solver has only the normal speed when the section has no camber, so it has no such limit. With a wake along the body axis, the leg stays in the plane of a flat wing and gives no spanwise velocity.
+
+The chordwise speed at $P_i$ has no meaning in this case. It is the velocity at one point near one concentrated vortex. At the bound vortex of the same strip, upstream of the leg, the chordwise speed is almost that of the free stream (see the table). The last solve thus uses the chordwise speed of the onset $\mathbf U_i$ on such a strip:
+
+```{math}
+:label: eq-llt-onset-speed
+\mathbf W_i\cdot\mathbf a_{s,i}\ \rightarrow\ \mathbf U_i\cdot\hat{\mathbf a}_i .
+```
+
+The normal speed keeps the induced velocity. The speed of the onset is the leading term of the chordwise speed, and the linear solver uses it for the [section angle](#section-angle). It is positive and does not change with the circulation, so the equation of the strip always has a solution. The rule applies to the strips where the induced velocity takes more than one half of $\mathbf U_i\cdot\mathbf a_{s,i}$, and to the strips where the onset crosses the bound vortex from behind ($\mathbf U_i\cdot\mathbf a_{s,i} \le 0$, sideslip on a strip with a large sweep). The solution of equation {eq}`eq-llt-linear` gives these strips. If the last solve does not converge, its last state can add strips. All other strips keep equation {eq}`eq-llt-section`. The limit of one half is a code setting.
+
+A note and `details["onset_speed_strips"]` give these strips. An empty array shows that the result is from the last solve and that all strips have the full relation. When these strips have more than 5 % of the area of one surface, there is no last solve, and the result stays without convergence.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-round-tips:start -->
+:end-before: <!-- lifting-line-round-tips:end -->
+:::
 
 ### Multiple solutions, hysteresis and asymmetric seeds
 
@@ -327,6 +350,7 @@ strip, use the viscous coupling with a polar table that has a height axis.
 - **Kinks.** The lifting line is not verified at a winglet kink. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a joined edge (a winglet) gives a run-time warning without a penalty. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets. Dihedral, a gull break and the folds of a tail do not limit the rating.
 - **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count. The result gets a trust note without a penalty.
 - **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` (see [Lift increment near the ground](#lift-increment-near-the-ground)).
+- **Round tips.** On a round tip with a large lift, the strips at the tip can have the chordwise speed of the free stream (see [Round wing tips](#round-wing-tips)). Their load is less accurate. The table there gives their part of the area.
 - **Stall.** Past the maximum lift the solution of equation {eq}`eq-llt-nonlinear` need not be unique. The nonlinear solver reports `converged=False` when Newton's method does not reach the tolerance. Results past the stall of a polar get a trust penalty. The options of `solve_sweep(..., hysteresis=True)`, `analyze_sweep(..., hysteresis=True)` and `SolverSettings.asymmetric_seed` (see [Multiple solutions](#multiple-solutions-hysteresis-and-asymmetric-seeds)) report both branches of a sweep and start from an asymmetric state; the default path is unchanged.
 - **Low aspect ratio.** Chordwise effects are not modelled; the trust score lowers the rating at low aspect ratio.
 - **Tips with a finite chord.** Near a tip with a finite chord the load falls to zero over a region of about one chord, where strip theory does not hold. For a rectangular wing at equal $C_L$, the Fourier and linear lifting-line solvers gave more induced drag than the vortex lattice. The excess was 0.94 % at $A = 2$, 5.10 % at $A = 20$ and 5.30 % at $A = 30$. We computed $e$ at an angle of attack of 0.5 deg. We used 60 Fourier terms, 80 strips per semi-span for the linear lifting line and 80 by 16 panels per semi-span for the vortex lattice. At equal lift the ratio of the induced drags is $e_{\mathrm{VLM}}/e_{\mathrm{LL}}$. The elliptic wing has no tip chord and shows no such difference. A main surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty). Use the vortex lattice for the induced drag of wings with blunt tips.
@@ -383,6 +407,7 @@ moment and for $x_h$ near the ground.
 - `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice. `tests/test_lifting_line_ground.py` checks the values of the ground effect note.
+- `tests/test_nonlinear_round_tips.py` checks the convergence of the nonlinear solver on elliptic, round and pointed tips, in sideslip, near the ground, with body rates and with a polar that has a stall.
 - `tests/test_linear_section_speed.py` checks the section angle of the linear solver and of its viscous coupling on the CPU and the GPU, and the profile drag with a relaxed wake.
 - `validation/nonlinear_line_speed.py` checks the section relation of both solvers against exact and independent results (see [Checks of the section relation](#checks-of-the-section-relation)).
 

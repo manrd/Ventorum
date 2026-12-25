@@ -322,6 +322,19 @@ The table gives the range over unswept wings without camber at 2, 4 and 8 deg. T
 The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle and the difference of the profile drag from the nonlinear solver, 8 deg above the zero-lift angle. In all 20 cases in free air (with and without camber), the largest differences of the stall warning, the section angle, the profile drag and CL are 0.25 deg, 0.06 deg, 0.40 % and 0.16 %. In the 4 cases near the ground, they are 0.25 deg, 0.14 deg, 1.28 % and 0.35 %.
 <!-- lifting-line-section-angle:end -->
 
+<!-- lifting-line-round-tips:start -->
+| Wing | Aspect ratio | Strips per semi-span | Angle of attack [deg] | Chordwise speed of the last strip [V]: at the section point / at the bound vortex | Strips with the free-stream speed | Their part of the area [%] | CL, nonlinear solver | CL, linear solver |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ellipse | 4 | 20 | 4 | 0.52 / 1.00 | 0 | 0 | 0.2598 | 0.2598 |
+| ellipse | 4 | 20 | 8 | -0.85 / 1.02 | 2 | 0.019 | 0.5190 | 0.5187 |
+| ellipse | 4 | 40 | 8 | 1.08 / 1.02 | 0 | 0 | 0.5188 | 0.5185 |
+| round tip | 8 | 40 | 2 | 0.45 / 1.00 | 0 | 0 | 0.1630 | 0.1630 |
+| round tip | 8 | 40 | 4 | -1.13 / 1.01 | 2 | 0.0038 | 0.3260 | 0.3259 |
+| round tip | 8 | 40 | 8 | -6.85 / 1.04 | 4 | 0.038 | 0.6517 | 0.6507 |
+
+The chordwise speed has the induced velocity of the linear solution, and $V$ is the free-stream speed. The sections have no camber. The smallest tip chord is 2 % of the root chord. The script `validation/nonlinear_line_speed.py` solves such wings with aspect ratios from 2 to 20 and with 10 to 160 strips per semi-span, at 2 to 12 deg. The number of solves without convergence is 0. The largest difference of CL from the linear solver is +0.54 %.
+<!-- lifting-line-round-tips:end -->
+
 <!-- lifting-line-ground-polar:start -->
 | h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |
 | ---: | ---: | ---: | ---: |

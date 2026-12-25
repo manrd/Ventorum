@@ -879,6 +879,30 @@ def _lifting_line_long_wing() -> str:
     )
 
 
+def _lifting_line_round_tips() -> str:
+    """Return the chordwise speed and the lift of the nonlinear lifting line on round tips (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        table = measurement.round_tip_table()
+        solves, lift = measurement.round_tips()
+    finally:
+        vt.gpu.set_device(previous)
+    first, last = measurement.ROUND_TIP_ALPHAS_DEG[0], measurement.ROUND_TIP_ALPHAS_DEG[-1]
+    ratios = [value for values in measurement.ROUND_TIP_WINGS.values() for value in values]
+    return (
+        f"{table}\n\n"
+        "The chordwise speed has the induced velocity of the linear solution, and $V$ is the free-stream speed. The "
+        "sections have no camber. The smallest tip chord is 2 % of the root chord. The script "
+        f"`validation/nonlinear_line_speed.py` solves such wings with aspect ratios from {min(ratios):g} to "
+        f"{max(ratios):g} and with {measurement.ROUND_TIP_STRIPS[0]} to {measurement.ROUND_TIP_STRIPS[-1]} strips per "
+        f"semi-span, at {first:g} to {last:g} deg. The number of solves without convergence is {solves.measured}. The "
+        f"largest difference of CL from the linear solver is {lift.measured} %."
+    )
+
+
 def _lifting_line_section_angle() -> str:
     """Return the section angle of the linear lifting line and of its coupling against the nonlinear one (Markdown)."""
     from validation import nonlinear_line_speed as measurement
@@ -1044,6 +1068,7 @@ def measurements() -> dict[str, str]:
         "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
         "lifting-line-section-angle": _lifting_line_section_angle(),
+        "lifting-line-round-tips": _lifting_line_round_tips(),
         "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }

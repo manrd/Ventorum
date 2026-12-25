@@ -132,7 +132,10 @@ residual of the order of the solver tolerance, and the gradient has an error of 
 order. For a nonlinear lifting line, `check_gradients` limits the Newton
 tolerance to 1e-12 for the adjoint state and all finite differences.
 The gradient comparison tolerance stays the same.
-A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
+A solve that did not converge is refused. When some strips have the chordwise speed of the
+free stream (see [Round wing tips](numerical_lifting_line.md#round-wing-tips)), `wa_i` is
+`U_i . a_i` on these strips, and `t_i` has no part along `a_s,i`. The gradient keeps this
+set of strips, and a note names them. Where a section lift slope `Cl_i'` is
 zero or negative inside the table (past the maximum lift) the gradient is local and the
 solution may not be unique; the result warns. An angle outside the table also has a zero
 slope (the polar keeps its end value); the note on the angles outside the table covers
