@@ -80,7 +80,7 @@ from ventorum.geometry.lattice import (
     fitted_panel_growth,
 )
 from ventorum.solvers.base import BaseSolver
-from ventorum.solvers.core import SolveInfo
+from ventorum.solvers.core import SolveInfo, _next_start
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -208,10 +208,10 @@ def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
             "The load of these strips is less accurate.")
 
 
-def _next_start(result: SolverResult) -> np.ndarray | None:
-    """Return the start of the next case of a sweep from *result*, or None (``SolveInfo.next_start``)."""
+def _result_start(result: SolverResult) -> np.ndarray | None:
+    """Return the start of the next case of a sweep from *result*, or None (see ``ventorum.solvers.core._next_start``)."""
     info = SolveInfo(converged=result.converged, onset_speed_strips=result.details.get("onset_speed_strips"))
-    return info.next_start(result.details["gamma"])
+    return _next_start(info, result.details["gamma"])
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -1563,7 +1563,7 @@ class LatticeSolver(BaseSolver):
                         case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
                                                     previous, main_surface, setup, time.perf_counter(), gpu_reason)
                         results.append(case)
-                        previous = _next_start(case) if continuation else None
+                        previous = _result_start(case) if continuation else None
                     return results
                 wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
                 # The record names the kernels that ran as one batched Numba call.
@@ -1682,7 +1682,7 @@ class LatticeSolver(BaseSolver):
         for cond, ground, wd in zip(conditions, grounds, wake_dirs):
             sol = self.solve_circulation(lattice, cond, settings, ground, wd,
                                          gamma0=g_prev if continuation else None, ref_point=ref_point)
-            g_prev = sol[2].next_start(sol[0])
+            g_prev = _next_start(sol[2], sol[0])
             out.append(sol)
         return out
 

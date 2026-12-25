@@ -323,6 +323,7 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     from ventorum.gpu import bodies as gpu_bodies
     from ventorum.gpu import linalg_tenuon, memory
     from ventorum.gpu.memory import DeviceMemoryShort
+    from ventorum.solvers.core import _next_start
     from ventorum.utils.validation import _forget_free_device_memory, gpu_part_cases
 
     if solver.name in ("linear", "nonlinear"):
@@ -376,7 +377,9 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
                 todo = todo[size:]
                 parts += 1
                 problems = n_errors = 0
-                previous = sub[1][-1].next_start(sub[0]["gamma"][-1]) if continuation and sub[1] is not None else None
+                previous = None
+                if continuation and sub[1] is not None:
+                    previous = _next_start(sub[1][-1], sub[0]["gamma"][-1])
                 # The device data of this part stay on the GPU: the next check
                 # must read the free memory again.
                 _forget_free_device_memory()
@@ -672,7 +675,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     """
     import torch
 
-    from ventorum.solvers.core import SolveInfo, _LastSolveStart
+    from ventorum.solvers.core import SolveInfo, _LastSolveStart, _next_start
 
     K = cs.K
     tol = float(settings.tolerance)
@@ -759,7 +762,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 if gamma0 is not None and K == 1:
                     g_prev = np.asanyarray(gamma0, dtype=float)
                 elif continuation and k > 0:
-                    g_prev = infos[k - 1].next_start(G[k - 1].cpu().numpy())
+                    g_prev = _next_start(infos[k - 1], G[k - 1].cpu().numpy())
                 elif continuation and previous is not None:
                     g_prev = np.asanyarray(previous, dtype=float)
                 ground = grounds[k]

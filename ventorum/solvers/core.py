@@ -113,15 +113,17 @@ class SolveInfo:
     # is not from the last solve.
     onset_speed_strips: np.ndarray | None = None
 
-    def next_start(self, gamma: np.ndarray) -> np.ndarray | None:
-        """Return the start of the next case of a sweep from the solution *gamma* [m^2/s], or None.
 
-        A case without convergence gives no start. A solution of the last
-        solve is a start of the last solve only (:class:`_LastSolveStart`).
-        """
-        if not self.converged:
-            return None
-        return gamma if self.onset_speed_strips is None else np.asarray(gamma).view(_LastSolveStart)
+def _next_start(info: SolveInfo, gamma: np.ndarray) -> np.ndarray | None:
+    """Return the start of the next case of a sweep from the solution *gamma* [m^2/s], or None.
+
+    *info* is the information of the solve. A case without convergence gives
+    no start. A solution of the last solve is a start of the last solve only
+    (:class:`_LastSolveStart`).
+    """
+    if not info.converged:
+        return None
+    return gamma if getattr(info, "onset_speed_strips", None) is None else np.asarray(gamma).view(_LastSolveStart)
 
 
 _MIRROR_Y = np.array([1.0, -1.0, 1.0])

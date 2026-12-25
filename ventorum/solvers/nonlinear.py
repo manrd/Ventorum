@@ -62,6 +62,7 @@ from ventorum.solvers.core import (
     _llt_onset_speed_strips,
     _LLTInfluenceBlocks,
     _llt_velocity_blocks,
+    _next_start,
     _unknown_map,
     check_asymmetric_seed,
     linear_llt_from_tensor,
@@ -71,7 +72,7 @@ from ventorum.solvers.core import (
     solve_llt_nonlinear,
 )
 from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
-from ventorum.solvers.lattice_base import _next_start, as_aircraft
+from ventorum.solvers.lattice_base import _result_start, as_aircraft
 from ventorum.utils.validation import (
     check_alpha_sweep_values,
     checked_conditions,
@@ -293,7 +294,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=influence,
                                                  ref_point=ref_point)
-                    g_prev = sol[2].next_start(sol[0])
+                    g_prev = _next_start(sol[2], sol[0])
                     out.append(sol)
             else:
                 Vts = remove_polar_images(llt_velocity_tensors(lattice, umaps[0], wake_dirs[k0:k1], grounds[k0:k1]),
@@ -302,7 +303,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                     sol = self.solve_circulation(lattice, conditions[k], settings, grounds[k], wake_dirs[k],
                                                  gamma0=g_prev if continuation else None, Vt=Vts[j],
                                                  ref_point=ref_point)
-                    g_prev = sol[2].next_start(sol[0])
+                    g_prev = _next_start(sol[2], sol[0])
                     out.append(sol)
         return out
 
@@ -475,7 +476,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                 gamma0=previous if continuation else None, main_surface=main_surface,
             )
             out.append(res)
-            previous = _next_start(res) if continuation else None
+            previous = _result_start(res) if continuation else None
         return out
 
     def _linear_start_full(
@@ -582,7 +583,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
                         ref_point=rp, main_surface=main, cache=seed_cache,
                     )
                 out.append(res)
-                previous = _next_start(res)
+                previous = _result_start(res)
         return out
 
     def solve_sweep(
@@ -661,11 +662,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             up = self._ordered_pass(aircraft, condition, settings, up_alphas, ref_point,
                                     asymmetric_seed=seed, seed_cache=seed_cache)
         top_converged = bool(up[-1].converged)
-        start_vec = _next_start(up[-1])
+        start_vec = _result_start(up[-1])
         if not top_converged:
             for prev_res in reversed(up[:-1]):
                 if prev_res.converged:
-                    start_vec = _next_start(prev_res)
+                    start_vec = _result_start(prev_res)
                     break
         if seed > 0.0:
             down = self._ordered_pass(aircraft, condition, settings, up_alphas[::-1], ref_point,
