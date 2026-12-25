@@ -348,6 +348,43 @@ def test_the_groups_of_a_batch_split_by_symmetry_ground_and_mach(gpu_device):
                                                               False))
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+def test_a_sweep_reads_the_memory_of_the_machine_once(monkeypatch, request, solver, device):
+    """All memory checks of one solve use one value of the physical memory. The next solve reads it again.
+
+    The plan of a vortex-lattice sweep builds the lattice before the solve, with a check of its own.
+    """
+    from ventorum.utils import validation
+
+    if device == "gpu":
+        request.getfixturevalue("gpu_device")
+    _sweep(solver)
+    calls = []
+    real = validation._dense_matrix_limit
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: calls.append(1) or real())
+    expected = 2 if solver == "vlm" else 1
+    _sweep(solver)
+    assert len(calls) == expected
+    _sweep(solver)
+    assert len(calls) == 2 * expected
+
+
+def test_the_host_limit_is_read_again_outside_a_solve(monkeypatch):
+    """Outside a solve each check reads the machine, and a nested block keeps the value of the outer one."""
+    from ventorum.utils import validation
+
+    values = iter(range(1, 10))
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: next(values))
+    assert [validation._host_memory_limit() for _ in range(2)] == [1, 2]
+    with validation._memory_query_scope():
+        first = validation._host_memory_limit()
+        with validation._memory_query_scope():
+            assert validation._host_memory_limit() == first == 3
+        assert validation._host_memory_limit() == 3
+    assert validation._host_memory_limit() == 4
+
+
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
     """The chord axes of the section relation belong to the lattice, so the next solve does not make them again."""

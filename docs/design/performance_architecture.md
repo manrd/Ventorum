@@ -132,6 +132,7 @@ A short sweep and a small single solve need most of their time for the host work
 
 * The device lattice keeps the backend of its kernels (`DeviceLattice.backend`). A step (`engine.step_backend`) and a view (`engine.view_fold`) take it from the lattice or the kernel set. Only the memory check, `engine.device_lattice` and the dispatch record read the setting.
 * `engine.solve_stream` reads the current PyTorch stream at the first launch, and all kernels of the block run on it. The code of a solve must not change the current stream. A stream that the user sets around a solve is the stream of the solve.
+* The memory checks of a solve share one reading of the physical memory and, on the GPU, of the free device memory (`validation._memory_query_scope`). A group of cases, a release of GPU data and a new solve read the device again.
 * A chain of small PyTorch operations costs more host time than one kernel, because each operation is a launch of its own.
 
 ## Float32 panel kernels: a developer path only

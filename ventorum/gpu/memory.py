@@ -605,8 +605,10 @@ def _table_bytes(airfoils) -> int:
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    distinct = {id(af): af for af in airfoils}
-    points = [int(af.tables()[0].size) for af in distinct.values() if isinstance(af, TabulatedAirfoil)]
+    points: list[int] = []
+    if any(issubclass(kind, TabulatedAirfoil) for kind in set(map(type, airfoils))):
+        distinct = {id(af): af for af in airfoils}
+        points = [int(af.tables()[0].size) for af in distinct.values() if isinstance(af, TabulatedAirfoil)]
     size = max(points, default=2)
     return max(len(points), 1) * (_POLAR_POINT_BYTES * size + _POLAR_INTERVAL_BYTES * (size - 1))
 

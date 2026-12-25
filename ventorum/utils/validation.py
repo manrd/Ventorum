@@ -691,7 +691,7 @@ def _check_dense_matrix_size(n_panels: int, *, fold: bool = False) -> None:
     if fold and n % 2 == 0:
         n //= 2
     memory = 8 * n**2 * min(DENSE_WORK_MATRICES.values())
-    limit = _dense_matrix_limit()
+    limit = _host_memory_limit()
     if memory > limit:
         from ventorum.utils.memory import warn_memory_short
 
@@ -1307,18 +1307,19 @@ def gpu_part_cases(n_unknowns: int, solver: str, *, dtype, lattice, cases: int, 
     return max(need.largest(cases, GPU_PART_FRACTION * _free_device_memory()), 1)
 
 
-#: Thread-local free device memory value of one solve or sweep (see :func:`_memory_query_scope`).
+#: Thread-local memory values of one solve or sweep (see :func:`_memory_query_scope`).
 _memory_query = threading.local()
 
 
 @contextlib.contextmanager
 def _memory_query_scope() -> Iterator[None]:
-    """Reuse the free device memory value of all checks in one solve or sweep.
+    """Reuse the memory values of the machine in all checks of one solve or sweep.
 
     A solve can make several device checks, for example one per group of
     cases in the GPU pipeline. The first check in the block queries the free
     device memory and the other checks reuse that value. (The checks before
-    the GPU path compare only the host memory and make no query.) A nested
+    the GPU path compare only the host memory and make no query.) The
+    physical memory of the machine is read once in the same way. A nested
     block shares the value of the outer block. Outside
     the block every check reads the current memory state. A release of the
     cached GPU data (:func:`ventorum.gpu.memory.release`) inside the block
@@ -1338,12 +1339,12 @@ def _memory_query_scope() -> Iterator[None]:
             _memory_query.depth = depth
         return
     _memory_query.depth = 1
-    _memory_query.free_bytes = None
+    _memory_query.free_bytes = _memory_query.host_bytes = None
     try:
         yield
     finally:
         _memory_query.depth = 0
-        _memory_query.free_bytes = None
+        _memory_query.free_bytes = _memory_query.host_bytes = None
 
 
 def _forget_free_device_memory() -> None:
@@ -1357,6 +1358,15 @@ def _forget_free_device_memory() -> None:
     """
     if getattr(_memory_query, "depth", 0):
         _memory_query.free_bytes = None
+
+
+def _host_memory_limit() -> int:
+    """Return :func:`_dense_matrix_limit` [B], reused inside :func:`_memory_query_scope`."""
+    if not getattr(_memory_query, "depth", 0):
+        return _dense_matrix_limit()
+    if _memory_query.host_bytes is None:
+        _memory_query.host_bytes = _dense_matrix_limit()
+    return _memory_query.host_bytes
 
 
 def _free_device_memory() -> int:
@@ -1491,22 +1501,24 @@ def _solve_memory_device(device: str | None, dtype, host_only: bool = False) -> 
     dispatch decision (see :func:`ventorum.gpu.pipeline.solve_batch`).
 
     With *host_only* the check of a GPU solve does not read the free device
-    memory (the limit is then 0 and has no use), and a forced ``"gpu"``
-    setting without a usable GPU gives the check of the CPU solve.
+    memory (the limit is then 0 and has no use, and neither has the element
+    size), and a forced ``"gpu"`` setting without a usable GPU gives the check
+    of the CPU solve.
     """
     if device is None:
         from ventorum import gpu
 
         device = "gpu" if gpu.get_device() == "gpu" and (not host_only or gpu.available()) else "cpu"
     if str(device).strip().lower() != "gpu":
-        return "cpu", _dense_matrix_limit(), "the physical memory of this machine", 8
+        return "cpu", _host_memory_limit(), "the physical memory of this machine", 8
+    if host_only:
+        return "gpu", 0, "the free device memory of this GPU", 8
     if dtype is None:
         from ventorum import gpu
 
         dtype = gpu.get_precision()
     itemsize = _precision_itemsize(dtype)
-    free = 0 if host_only else _free_device_memory()
-    return "gpu", free, "the free device memory of this GPU", int(itemsize)
+    return "gpu", _free_device_memory(), "the free device memory of this GPU", int(itemsize)
 
 
 def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = None, dtype=None,
@@ -1678,7 +1690,7 @@ def check_solve_memory(n_unknowns: int, solver: str, *, device: str | None = Non
         warn_memory_short(what, memory, limit, source, hint=hint)
     if dev == "gpu":
         host = gpu_host_bytes(n_unknowns, solver, batch=batch, low_memory=host_low_memory)
-        host_limit = _dense_matrix_limit()
+        host_limit = _host_memory_limit()
         if host > host_limit:
             from ventorum.utils.memory import warn_memory_short
 
