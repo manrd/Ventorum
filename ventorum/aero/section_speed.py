@@ -23,6 +23,15 @@ polar therefore needs this chordwise speed in every flow. Without sweep,
 the strip, so the relation holds for each strip also with sideslip,
 dihedral, twist, body rates and ground images.
 
+A strip at a round wing tip is short, and its bound vortex has a large
+sweep. A trailing leg can pass over its section point at a small distance.
+The sweep turns the spanwise velocity of this leg into a chordwise speed
+``W . a_s`` that is near zero or negative. The relation then has no solution.
+The nonlinear lifting line solves such a case again: these strips take the
+chordwise speed of their onset ``U`` (:func:`_onset_speed_relation`)::
+
+    W . a_s  ->  U . a
+
 The linear lifting line uses the relation for a linear section and small
 angles, which is linear in the circulation
 (:func:`zero_lift_direction`)::
@@ -84,6 +93,13 @@ import numpy as np
 #: images in the section relation, and :func:`image_velocity` is zero. This
 #: limit is a code setting, not a value from a source.
 STEEP_STRIP_LIMIT_DEG = 60.0
+
+#: Largest part of the chordwise onset speed of a strip that the induced
+#: velocity can take. Above this part, the chordwise speed of the section
+#: relation has no meaning on the strip (:func:`_onset_speed_strips`). At one
+#: half, the section angle is about two times that of the onset speed. This
+#: limit is a code setting, not a value from a source.
+_CHORD_SPEED_LOSS_LIMIT = 0.5
 
 
 def section_axis(chord_dir, dl):
@@ -156,18 +172,59 @@ def section_speed_ratio(U, chord_dir, dl, xp):
     return xp.sqrt(xp.clip(squares[0] / squares[1], 1e-18, None))
 
 
-def section_flow(W, normal, axis, xp):
+def section_flow(W, normal, axis, xp, chord_onset=None):
     """Return the speed and the angle of the flow in the section plane of each strip.
 
     *W* [m/s] is the local velocity, *normal* and *axis* are ``n`` and
     ``a_s`` (:func:`section_axis`), all of the shape (n, 3). The result is
     ``(W . n, W . a_s, |W_s|, alpha_s)`` [m/s, m/s, m/s, rad], each of the
-    shape (n,).
+    shape (n,). *chord_onset* [m/s], shape (n,), is a fixed part of the
+    chordwise speed, or None (:func:`_onset_speed_relation`).
     """
     normal_speed = (W * normal).sum(-1)
     chord_speed = (W * axis).sum(-1)
+    if chord_onset is not None:
+        chord_speed = chord_speed + chord_onset
     speed = xp.sqrt(normal_speed * normal_speed + chord_speed * chord_speed)
     return normal_speed, chord_speed, speed, xp.arctan2(normal_speed, chord_speed)
+
+
+def _onset_speed_strips(W, U, axis):
+    """Return the strips whose chordwise speed has no meaning in the section relation, bool, shape (n,).
+
+    On such a strip the induced velocity takes more than
+    ``_CHORD_SPEED_LOSS_LIMIT`` of the chordwise onset speed ``U . a_s``, or
+    the onset crosses the bound vortex from behind (``U . a_s <= 0``: sideslip
+    on a strip with a large sweep). *W* [m/s] is the local velocity, *U* [m/s]
+    the onset and *axis* is ``a_s`` [-], shapes (n, 3).
+    """
+    onset = (U * axis).sum(-1)
+    return ((W * axis).sum(-1) < (1.0 - _CHORD_SPEED_LOSS_LIMIT) * onset) | (onset <= 0.0)
+
+
+def _onset_speed_relation(strips, U, chord_dir, axis, xp):
+    """Return the two terms of the chordwise speed when *strips* take the speed of their onset.
+
+    The chordwise speed of the relation is ``W . axis' + s'``. The strips of
+    the mask *strips* have ``axis' = 0`` and ``s' = U . a``, the speed of
+    their onset *U* [m/s] along the chord direction ``a``. This speed is
+    positive and does not change with the circulation. The section angle thus
+    stays between -90 and 90 deg and has no jump. When the vortices of a strip
+    give a downwash at the strip itself, its equation then has a solution.
+    This speed is the leading term of the chordwise speed: the linear lifting
+    line also takes the speed without circulation (see the module text). The
+    other strips have ``axis' = a_s`` and ``s' = 0``.
+
+    Returns
+    -------
+    axis : (n, 3) array
+        ``axis'`` [-], for :func:`section_flow` and :func:`residual_direction`.
+    chord_onset : (n,) array
+        ``s'`` [m/s], for :func:`section_flow`.
+    """
+    speed = (U * chord_dir).sum(-1)
+    return (xp.where(strips[:, None], xp.zeros_like(axis), axis),
+            xp.where(strips, speed, xp.zeros_like(speed)))
 
 
 def section_residual(g, chord, speed, cl):

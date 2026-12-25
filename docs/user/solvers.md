@@ -183,6 +183,12 @@ limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
 winglets or chordwise loads.
 
+On round and elliptic tips, the section relation of `nonlinear` can have no
+solution on the last strips. These strips then have the chordwise speed of the
+free stream. A note gives their number and their part of the area. The total
+loads change little, but do not use the load of these strips (see
+[Round wing tips](../theory/numerical_lifting_line.md#round-wing-tips)).
+
 ### Low-memory nonlinear solve
 
 The default nonlinear lifting line on the CPU is the fast path: it keeps the

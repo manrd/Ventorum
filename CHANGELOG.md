@@ -1391,6 +1391,24 @@ a minor version can change a public interface.
   wing with mirrored winglets could get it for one sign of the sideslip only.
   The check now takes each pair of strips with a common end of the trailing
   edge. The loads do not change.
+- The nonlinear lifting line converges on wings with round, elliptic and pointed
+  tips. Since the section relation has the local chordwise speed, many of these
+  cases did not converge in attached flow, and the lift could be much too low
+  (rating UNRELIABLE). The outer trailing leg of the last strip can pass over
+  the section point of this strip. It gives a negative chordwise speed there,
+  and the relation then has no solution. When all starts fail, a last solve
+  follows. It gives such strips the chordwise speed of the free stream, and it
+  tests its converged state against this rule again. A note
+  and `details["onset_speed_strips"]` give the strips. The last solve can also
+  move one strip that stops the iteration at the maximum of its lift curve, so
+  more cases converge past the maximum lift on all wings. A second note marks
+  such a state: the solution may not be unique. Each state that
+  converged before keeps its result to the last bit. Only in a hysteresis sweep
+  can its warnings and its rating change, for example from LOW to UNRELIABLE,
+  because the other branch now converges too. The sweeps, the batches, the
+  low-memory path, the GPU solves (the CPU solves such cases again), ground
+  effect and the gradients have the same rule. The lifting-line page gives the
+  cause and a table.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

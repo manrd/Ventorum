@@ -1,0 +1,725 @@
+"""The nonlinear lifting line converges on wings with round, elliptic and pointed tips."""
+
+import dataclasses
+import math
+import warnings
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.aero.system import freestream_direction, ground_plane_from_condition
+from ventorum.bodies.geometry import SlenderBody
+from ventorum.solvers import core
+from ventorum.solvers.factory import make_solver
+from ventorum.solvers.linear import LLTSettings
+
+V = 30.0
+CAMBERED = vt.LinearAirfoil(alpha_L0=math.radians(-3.0))
+SOLVE_NOTE = "Solve of the nonlinear lifting line:"
+STEP_NOTE = "The last solve moved single strips. The solution may not be unique."
+
+
+def _stall_polar():
+    """Return a polar with a steep stall near 14 deg (a negative slope after the maximum lift)."""
+    alpha = np.radians(np.arange(-60.0, 60.5, 1.0))
+    weight = 1.0 / (1.0 + np.exp((np.abs(np.degrees(alpha)) - 14.0) / 0.8))
+    lift = weight * 2.0 * math.pi * np.sin(alpha) * np.cos(alpha) + (1.0 - weight) * np.sin(2.0 * alpha)
+    return vt.TabulatedAirfoil(name="stall", alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha)
+
+
+def _noisy_polar():
+    """Return a linear section table with noise on the lift coefficient, in steps of 1 deg."""
+    alpha = np.radians(np.arange(-20.0, 20.5, 1.0))
+    lift = 2.0 * math.pi * alpha + 0.1 * np.random.default_rng(0).standard_normal(alpha.size)
+    return vt.TabulatedAirfoil(name="noisy", alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha)
+
+
+def _wing(y, chord, x_le, airfoil, name="Wing"):
+    return vt.LiftingSurface(name, semi_span=1.0, sections=[
+        vt.WingSection(float(a), float(c), x_le=float(x), airfoil=airfoil) for a, c, x in zip(y, chord, x_le)])
+
+
+def _ellipse(aspect_ratio, tip=0.02, line=0.5, airfoil=CAMBERED):
+    """Return an elliptic wing of semi-span 1 m. The line at the chord fraction *line* is straight.
+
+    *tip* is the tip chord over the root chord.
+    """
+    y = np.sin(np.linspace(0.0, 0.5 * math.pi, 25))
+    root = 8.0 / (math.pi * aspect_ratio)
+    chord = root * np.maximum(np.sqrt(np.clip(1.0 - y * y, 0.0, None)), tip)
+    return _wing(y, chord, line * (root - chord), airfoil)
+
+
+def _round_tip(aspect_ratio, tip=0.02, sweep=0.0, airfoil=CAMBERED):
+    """Return a wing of constant chord with a semicircular tip edge, semi-span 1 m."""
+    root = 2.0 / aspect_ratio
+    start = 1.0 - 0.5 * root
+    angle = np.linspace(0.0, 0.5 * math.pi, 9)
+    y = np.r_[0.0, start + 0.5 * root * np.sin(angle)]
+    chord = root * np.maximum(np.r_[1.0, np.cos(angle)], tip)
+    return _wing(y, chord, 0.5 * (root - chord) + y * math.tan(math.radians(sweep)), airfoil)
+
+
+def _pointed(aspect_ratio, line):
+    """Return a triangular half wing with almost no tip chord. The line at the chord fraction *line* is straight."""
+    root = 4.0 / aspect_ratio
+    return _wing([0.0, 1.0], [root, 1e-3 * root], [0.0, line * root * (1.0 - 1e-3)], CAMBERED)
+
+
+def _condition(alpha, beta=0.0, **more):
+    return vt.FlightCondition(V_inf=V, alpha=math.radians(alpha), beta=math.radians(beta), **more)
+
+
+def _solve(wing, alpha, beta=0.0, *, n_panels=20, solver="nonlinear", settings=None, **more):
+    """Return the result of one case. The mesh notes of these coarse wings are not a part of the tests."""
+    settings = LLTSettings(solver_type=solver, n_panels=n_panels, **(settings or {}))
+    return vt.analyze(wing, _condition(alpha, beta, **more), settings)
+
+
+def _inflow_strips(result):
+    """Return the number of strips whose trailing edge lets the stream in (their wake lies over the wing)."""
+    lattice = result.details["lattice"]
+    edge = lattice.te_right - lattice.te_left
+    return int(np.sum(np.cross(edge, lattice.normal) @ result.details["wake_dir"] <= 0.0))
+
+
+def _check_against_the_linear_line(wing, alpha, beta=0.0, tolerance=0.006, **more):
+    """The nonlinear solver converges, and a linear section gives the loads of the linear solver at small angles."""
+    result = _solve(wing, alpha, beta, **more)
+    linear = _solve(wing, alpha, beta, solver="linear", **more)
+    assert result.converged, result.residual_history[-3:]
+    assert result.totals.CL == pytest.approx(linear.totals.CL, rel=tolerance)
+    assert result.totals.CDi == pytest.approx(linear.totals.CDi, rel=4.0 * tolerance)
+    return result
+
+
+pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
+
+#: Wings with round tips. The ellipses have a straight line at the half chord, the quarter chord or the trailing edge.
+SHAPES = {
+    "ellipse 2": lambda airfoil=CAMBERED: _ellipse(2.0, airfoil=airfoil),
+    "ellipse 4": lambda airfoil=CAMBERED: _ellipse(4.0, airfoil=airfoil),
+    "ellipse 8": lambda airfoil=CAMBERED: _ellipse(8.0, 0.005, airfoil=airfoil),
+    "ellipse 20": lambda airfoil=CAMBERED: _ellipse(20.0, 0.005, airfoil=airfoil),
+    "ellipse 4, quarter chord": lambda airfoil=CAMBERED: _ellipse(4.0, line=0.25, airfoil=airfoil),
+    "ellipse 4, trailing edge": lambda airfoil=CAMBERED: _ellipse(4.0, line=1.0, airfoil=airfoil),
+    "round 4": lambda airfoil=CAMBERED: _round_tip(4.0, airfoil=airfoil),
+    "round 8": lambda airfoil=CAMBERED: _round_tip(8.0, airfoil=airfoil),
+    "round 16": lambda airfoil=CAMBERED: _round_tip(16.0, 0.005, airfoil=airfoil),
+    "round 8, swept": lambda airfoil=CAMBERED: _round_tip(8.0, sweep=30.0, airfoil=airfoil),
+}
+
+
+# ------------------------------------------------------------------------------------------------------- cause
+def _system(wing, alpha, n_panels=20, beta=0.0, h=None):
+    """Return the lattice, the condition, the ground plane, the unknown map and the velocity tensor of one case."""
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = _condition(alpha, beta, h=h)
+    ref_point = aircraft.moment_reference()
+    lattice = make_solver("nonlinear").build(
+        aircraft, LLTSettings(solver_type="nonlinear", n_panels=n_panels), condition, None, ref_point)
+    ground = None if h is None else ground_plane_from_condition(lattice, condition, ref_point)
+    umap = core._unknown_map(lattice, condition, ground, True)
+    wake = freestream_direction(condition.alpha, condition.beta)
+    tensor, = core.llt_velocity_tensors(lattice, umap, wake[None, :], [ground])
+    return lattice, condition, ground, umap, tensor
+
+
+def test_the_own_tip_leg_reverses_the_chordwise_speed():
+    """The full relation has no solution, because the outer leg of the tip strip passes over its own section point.
+
+    This leg leaves the wing upstream of the section point. The sweep turns its
+    spanwise velocity into a chordwise speed below zero, on the tip strip only.
+    """
+    lattice, condition, _, umap, tensor = _system(_ellipse(4.0), 8.0)
+    _, _, info = core.solve_llt_nonlinear(lattice, condition, Vt=tensor)
+    assert not info.converged
+    tip = umap.n - 1
+    strip = umap.unknown_panels[tip]
+    data = core._llt_strip_data(lattice, umap)
+    assert lattice.b_te[strip, 0] < data["section"][tip, 0]
+    g = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
+    induced = np.einsum("ijk,j->ik", tensor, g)
+    onset = V * freestream_direction(condition.alpha, 0.0)
+    speed = np.sum((onset + induced) * data["axis"], axis=1) / V
+    assert speed[tip] < -0.5 and speed[:tip].min() > 0.9
+    # The leg of the strip itself makes almost all of the spanwise velocity.
+    assert tensor[tip, tip, 1] * g[tip] == pytest.approx(induced[tip, 1], rel=0.05)
+    np.testing.assert_array_equal(
+        core._llt_onset_speed_strips(lattice, condition, umap, tensor, g), np.arange(umap.n) == tip)
+
+
+# ------------------------------------------------------------------------------------------------- convergence
+@pytest.mark.parametrize("alpha", [4.0, 8.0, 12.0])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_round_tips_converge_without_sideslip(shape, alpha):
+    """Attached flow with a linear section: every mesh converges to the loads of the linear lifting line."""
+    wing = SHAPES[shape]()
+    for n_panels in (10, 20, 40):
+        _check_against_the_linear_line(wing, alpha, n_panels=n_panels, tolerance=0.01)
+
+
+def test_a_state_near_the_wing_tip_keeps_the_linear_lift():
+    """The lift of an elliptic wing at 8 deg is that of the linear solver, not 45 % less."""
+    result = _solve(_ellipse(4.0, airfoil=vt.LinearAirfoil()), 8.0)
+    linear = _solve(_ellipse(4.0, airfoil=vt.LinearAirfoil()), 8.0, solver="linear")
+    assert result.converged and result.iterations <= 3
+    assert result.totals.CL == pytest.approx(linear.totals.CL, rel=2e-3)
+    assert result.totals.trust.rating == linear.totals.trust.rating == "LOW"
+    assert np.max(np.abs(result.spanwise[0].alpha_eff - linear.spanwise[0].alpha_eff)) < math.radians(0.6)
+
+
+@pytest.mark.parametrize("polar", ["linear", "stall"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_round_tips_converge_in_sideslip(shape, polar):
+    """The same in sideslip up to 20 deg, on the meshes where no wake lies over the wing."""
+    wing = SHAPES[shape](CAMBERED if polar == "linear" else _stall_polar())
+    checked = 0
+    for beta in (3.0, 5.0, 10.0, 20.0):
+        for n_panels in (10, 20, 40):
+            for alpha in (4.0, 10.0):
+                result = _solve(wing, alpha, beta, n_panels=n_panels)
+                if not _inflow_strips(result):
+                    checked += 1
+                    assert result.converged, (beta, n_panels, alpha)
+    assert checked >= 4
+
+
+@pytest.mark.parametrize("line", [0.0, 0.25, 0.5, 1.0])
+@pytest.mark.parametrize("aspect_ratio", [2.0, 6.0])
+def test_pointed_tips_converge(aspect_ratio, line):
+    """A straight taper to a point, with sweep forward or aft."""
+    for alpha in (4.0, 12.0):
+        _check_against_the_linear_line(_pointed(aspect_ratio, line), alpha, tolerance=0.01)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_round_tips_converge_with_a_stalling_polar(shape):
+    """A tabulated polar with a steep stall: attached flow, and the first tip strips past the maximum lift."""
+    wing = SHAPES[shape](_stall_polar())
+    for n_panels in (10, 20, 40):
+        for alpha in (4.0, 8.0, 12.0):
+            result = _solve(wing, alpha, n_panels=n_panels)
+            assert result.converged, (n_panels, alpha)
+
+
+@pytest.mark.parametrize("clearance", [1.2, 2.5])
+@pytest.mark.parametrize("shape", ["ellipse 4", "ellipse 8", "round 8"])
+def test_round_tips_converge_near_the_ground(shape, clearance):
+    """Ground images: the main part of the wing keeps the full section relation, so the lift agrees with the lattice."""
+    wing = SHAPES[shape]()
+    chord = max(section.chord for section in wing.sections)
+    last = 0
+    for n_panels in (20, 40):
+        for alpha in (4.0, 8.0):
+            h = (clearance + 0.75 * math.sin(math.radians(alpha))) * chord
+            free, near = (_solve(wing, alpha, n_panels=n_panels, **more) for more in ({}, {"h": h}))
+            assert free.converged and near.converged
+            last += "onset_speed_strips" in near.details
+            lattice = [_solve(wing, alpha, n_panels=20, solver="vlm", settings={}, **more).totals.CL
+                       for more in ({}, {"h": h})]
+            increment = near.totals.CL - free.totals.CL - (lattice[1] - lattice[0])
+            assert abs(increment) < 0.025 * free.totals.CL
+    assert last
+
+
+@pytest.mark.parametrize("rates", [{"p": 3.0}, {"r": 1.5}, {"p": -2.0, "q": 0.5, "r": 1.0}])
+def test_round_tips_converge_with_body_rates(rates):
+    """The chordwise speed of a strip is that of its own onset, with the rotation."""
+    result = _solve(_round_tip(8.0), 8.0, **rates)
+    assert result.converged and len(result.details["onset_speed_strips"])
+
+
+def test_the_strips_of_a_case_with_body_rates_use_the_free_stream_of_each_strip():
+    """A yaw and a roll rate change the chordwise speed along the span: the rule takes the speed of each strip.
+
+    With the speed without the rotation, the strip at the other tip (strip 0)
+    would take the free-stream speed too.
+    """
+    result = _solve(SHAPES["round 8"](), 8.0, n_panels=10, p=3.0, r=2.0)
+    assert result.converged
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], [19])
+
+
+# ---------------------------------------------------------------------------------------------- the last solve
+def test_the_solution_satisfies_the_relation():
+    """The marked strips have the chordwise speed ``U . a``. The other strips have the full relation."""
+    polar = _stall_polar()
+    lattice, condition, _, umap, tensor = _system(_round_tip(8.0, airfoil=polar), 8.0, n_panels=40)
+    gamma, alpha, info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear", tolerance=1e-12), None)
+    assert info.converged
+    half = umap.unknown_panels
+    marked = np.isin(half, info.onset_speed_strips)
+    assert 0 < marked.sum() < 5
+    onset = np.tile(V * freestream_direction(condition.alpha, 0.0), (umap.n, 1))
+    local = onset + np.einsum("ijk,j->ik", tensor, gamma[half])
+    data = core._llt_strip_data(lattice, umap)
+    normal = np.sum(local * data["normal"], axis=1)
+    chordwise = np.where(marked, np.sum(onset * data["chord_dir"], axis=1), np.sum(local * data["axis"], axis=1))
+    np.testing.assert_allclose(alpha[half], np.arctan2(normal, chordwise), rtol=1e-12)
+    lift = np.asarray(polar.Cl(alpha[half]))
+    np.testing.assert_allclose(gamma[half], 0.5 * data["chord"] * np.hypot(normal, chordwise) * lift, rtol=1e-9)
+    # The marks are symmetric, and they hold the strips of both halves.
+    np.testing.assert_array_equal(np.sort(lattice.strip_mirror[info.onset_speed_strips]), info.onset_speed_strips)
+
+
+@pytest.mark.parametrize("beta", [0.0, 3.0])
+@pytest.mark.parametrize("polar", ["linear", "stall"])
+def test_low_memory_solve_has_the_same_bits(polar, beta, monkeypatch):
+    """The blockwise solve gives the bits of the full-tensor solve, also in the last solve and its strip steps."""
+    monkeypatch.setattr(core, "_LLT_BLOCK_ROWS", 7)
+    wing = SHAPES["round 4"](CAMBERED if polar == "linear" else _stall_polar())
+    full, blocks = (_solve(wing, 12.0, beta, settings={"nonlinear_low_memory": low}) for low in (False, True))
+    assert full.converged and full.details["onset_speed_strips"].size
+    assert full.residual_history == blocks.residual_history
+    # A strip step can raise the residual. Newton's method alone never does.
+    assert (polar == "stall") == bool(np.any(np.diff(full.residual_history) > 0.0))
+    np.testing.assert_array_equal(full.details["gamma"], blocks.details["gamma"])
+    np.testing.assert_array_equal(full.details["onset_speed_strips"], blocks.details["onset_speed_strips"])
+    assert full.totals.CDi == blocks.totals.CDi
+
+
+def test_a_strip_at_its_maximum_lift_does_not_stop_the_solve():
+    """A tip strip with a low chordwise speed in sideslip is past its maximum lift: only the strip steps find this state."""
+    wing = _ellipse(20.0, 0.005, 0.5, _stall_polar())
+    lattice, condition, _, umap, tensor = _system(wing, 8.0, n_panels=80, beta=5.0)
+    starts = [None] + [f * core.solve_llt_linear(lattice, condition)[0] for f in (0.85, 0.7, 0.55, 1.15)]
+    assert not any(core.solve_llt_nonlinear(lattice, condition, Vt=tensor, gamma0=g)[2].converged for g in starts)
+    result = _solve(wing, 8.0, 5.0, n_panels=80)
+    assert result.converged
+    # All strips have the full relation, so the result has an empty record and no note.
+    assert result.details["onset_speed_strips"].size == 0
+    assert not any("Section relation" in note for note in result.details["notes"])
+    assert any(note.endswith(STEP_NOTE) for note in result.details["notes"])
+    # The strip is past its maximum lift, and the rating says so.
+    assert np.max(result.spanwise[0].alpha_eff) > math.radians(14.0)
+    assert result.totals.trust.rating in ("LOW", "UNRELIABLE")
+    assert any("1 of 160 strips are past the stall" in text for text in result.totals.trust.warnings)
+
+
+def test_a_state_can_need_more_than_one_strip_step():
+    """Past the maximum lift, the tip strips of this wing need two strip steps, one after the other."""
+    lattice, condition, _, _, _ = _system(SHAPES["round 8, swept"](_stall_polar()), 16.0, n_panels=10, beta=5.0)
+    info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear"), None)[2]
+    assert info.converged and info.strip_steps >= 2
+
+
+def test_own_circulation_is_the_nearest_solution_of_one_strip():
+    """The strip step solves the equation of one strip and does not take the jump of the angle for a solution."""
+    polar = _stall_polar()
+
+    def lift(alpha):
+        return np.asarray(polar.Cl(alpha))
+
+    def residual(x, g, flow, own, chord):
+        n, s = flow[0] + own[0] * (x - g), flow[1] + own[1] * (x - g)
+        return 2.0 * x - chord * math.hypot(n, s) * float(lift(np.array([math.atan2(n, s)]))[0])
+
+    # A strip near its maximum lift, whose self-induced downwash is strong.
+    for flow in ((7.0, 30.0), (9.0, 30.0), (2.0, 30.0), (-3.0, 20.0)):
+        for own in ((-40.0, 0.0), (-40.0, -5.0), (-3.0, 0.0)):
+            x = core._own_circulation(0.4, flow, own, 0.05, lift)
+            assert abs(residual(x, 0.4, flow, own, 0.05)) < 1e-6
+            nearer = np.linspace(0.4, 0.4 + 0.999 * (x - 0.4), 400)
+            values = [residual(y, 0.4, flow, own, 0.05) for y in nearer]
+            assert min(values) > 0.0 or max(values) < 0.0
+    # This strip has three solutions. The start selects the stalled one or the attached one.
+    for start, angle in ((0.4, 19.8), (0.85, 9.7)):
+        normal = 13.0 - 20.0 * (start - 0.4)
+        x = core._own_circulation(start, (normal, 30.0), (-20.0, 0.0), 0.05, lift)
+        assert math.degrees(math.atan2(normal - 20.0 * (x - start), 30.0)) == pytest.approx(angle, abs=0.1)
+    # The linear section of a strip with a negative chordwise speed has only the jump over 180 deg.
+    slope = 2.0 * math.pi
+    assert core._own_circulation(0.24, (0.1, -25.0), (-208.0, -250.0), 0.03, lambda alpha: slope * alpha) is None
+    assert core._own_circulation(0.4, (7.0, 30.0), (0.0, 0.0), 0.05, lift) is None
+
+
+def test_a_failed_last_solve_adds_the_strips_of_its_last_state():
+    """The tip strip changes the speed at its neighbour, so the linear solution alone does not show both strips."""
+    wing = SHAPES["round 16"]()
+    lattice, condition, _, umap, tensor = _system(wing, 4.0, n_panels=40, beta=5.0)
+    linear = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
+    first = core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear)
+    gamma, _, info = core.solve_llt_nonlinear(lattice, condition, Vt=tensor, _onset_strips=first)
+    assert not info.converged
+    second = core._llt_onset_speed_strips(lattice, condition, umap, tensor, gamma, known=first)
+    assert np.all(second[first]) and second.sum() == first.sum() + 1
+    # The known strips stay, also when the new state does not show them.
+    kept = core._llt_onset_speed_strips(lattice, condition, umap, tensor, np.zeros(umap.n), known=first)
+    np.testing.assert_array_equal(kept, first)
+    result = _solve(wing, 4.0, 5.0, n_panels=40)
+    assert result.converged
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], np.flatnonzero(second))
+
+
+def test_the_converged_state_of_the_last_solve_is_tested_too():
+    """The linear solution can miss a strip. The converged state shows it, and the solve runs again with it."""
+    lattice, condition, _, umap, tensor = _system(SHAPES["ellipse 2"](), 8.0, beta=3.0)
+    gamma, _, info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear"), None)
+    assert info.converged and info.onset_speed_strips is not None
+    linear = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
+    first = core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear)
+    marked = np.isin(umap.unknown_panels, info.onset_speed_strips)
+    assert marked.sum() > first.sum()
+    # At the final state, no strip with the full relation meets the rule.
+    again = core._llt_onset_speed_strips(lattice, condition, umap, tensor, gamma[umap.unknown_panels], known=marked)
+    np.testing.assert_array_equal(again, marked)
+
+
+def test_a_large_part_of_the_wing_does_not_take_the_onset_speed(monkeypatch):
+    """Above the area limit there is no last solve: the result stays without convergence."""
+    wing = _ellipse(4.0)
+    assert _solve(wing, 8.0).converged
+    monkeypatch.setattr(core, "_ONSET_SPEED_AREA_LIMIT", 1e-5)
+    result = _solve(wing, 8.0)
+    assert not result.converged and result.totals.trust.rating == "UNRELIABLE"
+    assert "onset_speed_strips" not in result.details
+
+
+def test_strips_of_a_few_percent_of_the_area_take_the_free_stream_speed():
+    """The area limit is 5 % of a surface. A wing of aspect ratio 1 needs strips with more than 1 % of it."""
+    result = _solve(_ellipse(1.0), 12.0, n_panels=8)
+    assert result.converged
+    strips, lattice = result.details["onset_speed_strips"], result.details["lattice"]
+    assert 0.01 < np.sum(lattice.area[strips]) / np.sum(lattice.area) < 0.05
+
+
+def test_the_result_names_the_strips():
+    """A note and ``details["onset_speed_strips"]`` give the strips, and a result of the first solve has neither."""
+    with warnings.catch_warnings(record=True) as issued:
+        warnings.simplefilter("always")
+        result = _solve(_ellipse(4.0), 8.0)
+    # It is a note of the result, not a run-time warning.
+    assert not any("Section relation" in str(item.message) for item in issued)
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], [0, 39])
+    note, = (note for note in result.details["notes"] if note.startswith("Section relation"))
+    lattice = result.details["lattice"]
+    share = 100.0 * np.sum(lattice.area[[0, 39]]) / np.sum(lattice.area)
+    assert "2 of 40 strips" in note and f"({share:.2g} % of the area)" in note
+    assert note in result.totals.trust.warnings
+    # No strip step: the strips with the onset speed explain the state.
+    assert not any(note.startswith(SOLVE_NOTE) for note in result.details["notes"])
+    first = _solve(_ellipse(4.0), 4.0)
+    assert first.converged and "onset_speed_strips" not in first.details
+    assert not any(note.startswith("Section relation") for note in first.details["notes"])
+
+
+def test_a_state_of_the_strip_steps_has_a_note():
+    """A noisy table stops the usual solves. A state that a strip step finds has a note, also without a mark."""
+    wing = _wing([0.0, 1.0], [1.0 / 3.0, 1.0 / 3.0], [0.0, 0.0], _noisy_polar())
+    with warnings.catch_warnings(record=True) as issued:
+        warnings.simplefilter("always")
+        result = _solve(wing, 3.0, n_panels=12)
+    assert result.converged and result.details["onset_speed_strips"].size == 0
+    note, = (note for note in result.details["notes"] if note.startswith(SOLVE_NOTE))
+    assert note.endswith(STEP_NOTE) and note in result.totals.trust.warnings
+    assert not any(SOLVE_NOTE in str(item.message) for item in issued)
+
+
+def test_a_state_with_marks_and_strip_steps_has_both_notes():
+    """A tip strip past its maximum lift needs a strip step also with the onset speed."""
+    result = _solve(SHAPES["round 4"](_stall_polar()), 12.0)
+    assert result.converged and result.details["onset_speed_strips"].size
+    notes = result.details["notes"]
+    assert any(note.startswith("Section relation") for note in notes)
+    assert any(note.startswith(SOLVE_NOTE) and note.endswith(STEP_NOTE) for note in notes)
+
+
+# ----------------------------------------------------------------------------------------------- sweeps and batches
+def _batch(wing, alphas, n_panels=20, continuation=True, h=None):
+    """Return the results of one batch of angles [deg] in the given order."""
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    settings = LLTSettings(solver_type="nonlinear", n_panels=n_panels)
+    solver = make_solver("nonlinear")
+    ref_point = aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, _condition(alphas[0], h=h), None, ref_point)
+    return solver.solve_batch(lattice, [_condition(a, h=h) for a in alphas], settings, aircraft.S_ref, aircraft.b_ref,
+                              aircraft.c_ref, ref_point=ref_point, continuation=continuation)
+
+
+def test_a_state_from_the_case_before_has_a_note():
+    """Without a mark and a strip step, a sweep can reach a state only from the case before. It has a note."""
+    wing = _wing([0.0, 1.0], [1.0 / 3.0, 1.0 / 3.0], [0.0, 0.0], _noisy_polar())
+    first, second = _batch(wing, [3.0, 3.25], n_panels=12)
+    assert first.converged and second.converged and second.details["onset_speed_strips"].size == 0
+    note, = (note for note in second.details["notes"] if note.startswith(SOLVE_NOTE))
+    assert note.endswith("found this state from the solution of the case before. The solution may not be unique.")
+
+
+def test_a_sweep_keeps_the_path_of_the_other_cases():
+    """A case after a last solve starts as after a case without convergence, so its bits are those of a single solve."""
+    wing = _ellipse(4.0)
+    results = _batch(wing, [8.0, 4.0, 5.0])
+    assert all(result.converged for result in results)
+    assert "onset_speed_strips" in results[0].details
+    single = _solve(wing, 4.0)
+    np.testing.assert_array_equal(results[1].details["gamma"], single.details["gamma"])
+    assert results[1].residual_history == single.residual_history
+    # The next case continues from the case at 4 deg.
+    assert results[2].residual_history[0] != _solve(wing, 5.0).residual_history[0]
+
+
+@pytest.mark.parametrize("continuation", [False, True])
+@pytest.mark.parametrize("polar", ["linear", "stall"])
+def test_every_case_of_a_sweep_converges(polar, continuation):
+    """A sweep over the limit of the full relation has a smooth lift curve in attached flow."""
+    wing = _round_tip(8.0, airfoil=CAMBERED if polar == "linear" else _stall_polar())
+    alphas = np.arange(0.0, 12.5, 0.5)
+    results = _batch(wing, alphas, n_panels=40, continuation=continuation)
+    assert all(result.converged for result in results)
+    last = [float(a) for a, result in zip(alphas, results) if "onset_speed_strips" in result.details]
+    assert 0 < len(last) < len(alphas)
+    slope = np.diff([result.totals.CL for result in results])
+    assert np.max(np.abs(np.diff(slope[:18]))) < 2e-3 * slope[0] / 0.5
+
+
+def test_a_start_of_the_last_solve_is_used_only_there():
+    """The start after a last solve has a tag, and the next last solve continues from it."""
+    wing = _ellipse(4.0, airfoil=_stall_polar())
+    lattice, condition, _, _, _ = _system(wing, 8.0)
+    solver, settings = make_solver("nonlinear"), LLTSettings(solver_type="nonlinear")
+    gamma, _, info = solver.solve_circulation(lattice, condition, settings, None)
+    start = core._next_start(info, gamma)
+    assert isinstance(start, core._LastSolveStart)
+    again, _, repeat = solver.solve_circulation(lattice, condition, settings, None, gamma0=start)
+    assert repeat.iterations == 0
+    np.testing.assert_array_equal(again, gamma)
+    # A case that the first solve converges ignores the tagged start.
+    low = dataclasses.replace(condition, alpha=math.radians(4.0))
+    a, b = (solver.solve_circulation(lattice, low, settings, None, gamma0=g) for g in (start, None))
+    np.testing.assert_array_equal(a[0], b[0])
+    assert a[2].residual_history == b[2].residual_history
+    assert core._next_start(a[2], a[0]) is a[0]
+    assert core._next_start(core.SolveInfo(converged=False), gamma) is None
+
+
+def test_the_last_solve_also_starts_from_the_linear_solution():
+    """A start that fails does not stop the case: the last solve then starts from the linear solution."""
+    lattice, condition, _, _, _ = _system(_ellipse(4.0), 8.0)
+    solver, settings = make_solver("nonlinear"), LLTSettings(solver_type="nonlinear")
+    bad = np.full(lattice.n_panels, np.nan)
+    results = [solver.solve_circulation(lattice, condition, settings, None, gamma0=start) for start in (None, bad)]
+    assert all(info.converged and info.onset_speed_strips.size for _, _, info in results)
+    np.testing.assert_array_equal(results[0][0], results[1][0])
+
+
+def test_a_hysteresis_sweep_follows_both_branches():
+    """The up branch and the down branch of a wing with round tips are continuations, also in the last solve."""
+    settings = LLTSettings(solver_type="nonlinear", n_panels=20)
+    aircraft = vt.Aircraft(surfaces=[_ellipse(4.0, airfoil=_stall_polar())])
+    alphas = np.radians(np.arange(10.0, 25.0, 1.0))
+    up = make_solver("nonlinear").solve_sweep(aircraft, _condition(0.0), settings, alphas, hysteresis=True)
+    down = [result.details["hysteresis"]["other_result"] for result in up]
+    assert all(result.converged and "onset_speed_strips" in result.details for result in up + down)
+    assert up[-1].totals.CL == pytest.approx(down[-1].totals.CL, abs=1e-6)
+    record = up[0].details["hysteresis"]
+    assert record["start"] == "top" and len(record["differing_deg"]) > 3
+    # The down branch is stalled below the maximum lift of the up branch.
+    k = 7
+    assert up[k].totals.CL > down[k].totals.CL + 0.2
+
+
+def test_an_asymmetric_seed_reaches_the_last_solve():
+    """The last solve starts from the seeded state, so a seed can select an asymmetric solution there too."""
+    wing = _ellipse(4.0, airfoil=_stall_polar())
+    results = [_solve(wing, 23.0, settings={"asymmetric_seed": seed}) for seed in (0.0, 0.3)]
+    assert all(result.converged and "onset_speed_strips" in result.details for result in results)
+    assert "asymmetry" in results[1].details and results[1].details["asymmetry"] > 0.05
+
+
+def test_an_asymmetric_seed_reaches_the_last_solve_of_a_direct_call():
+    """A direct solve of the circulation gives its seed also to the last solve."""
+    lattice, condition, _, _, _ = _system(_ellipse(4.0, airfoil=_stall_polar()), 23.0)
+    gamma, _, info = make_solver("nonlinear").solve_circulation(
+        lattice, condition, LLTSettings(solver_type="nonlinear", asymmetric_seed=0.3), None)
+    assert info.converged and info.onset_speed_strips is not None
+    assert np.max(np.abs(gamma - gamma[lattice.strip_mirror])) > 0.05 * np.max(np.abs(gamma))
+
+
+@pytest.mark.parametrize("path", ["batch", "sweep"])
+def test_a_seeded_pass_keeps_the_path_of_the_other_cases(path):
+    """A seeded case after a last solve starts from the seeded linear solution, as after a case without convergence."""
+    aircraft = vt.Aircraft(surfaces=[_ellipse(4.0)])
+    aircraft.compute_reference_values()
+    settings = LLTSettings(solver_type="nonlinear", n_panels=20, asymmetric_seed=0.1)
+    solver, alphas = make_solver("nonlinear"), (8.0, 4.0)
+    ref_point = aircraft.moment_reference()
+    if path == "batch":
+        lattice = solver.build(aircraft, settings, _condition(8.0), None, ref_point)
+        results = solver.solve_batch(lattice, [_condition(a) for a in alphas], settings, aircraft.S_ref,
+                                     aircraft.b_ref, aircraft.c_ref, ref_point=ref_point)
+    else:
+        results = solver.solve_sweep(aircraft, _condition(0.0), settings, np.radians(alphas))
+    single = _solve(aircraft, 4.0, settings={"asymmetric_seed": 0.1})
+    assert "onset_speed_strips" in results[0].details and "onset_speed_strips" not in results[1].details
+    np.testing.assert_array_equal(results[1].details["gamma"], single.details["gamma"])
+    assert results[1].residual_history == single.residual_history
+
+
+def test_a_slender_body_in_ground_effect_keeps_the_last_solve():
+    """The case-by-case path of bodies near the ground gives the strips and continues in the same way."""
+    wing = _ellipse(4.0)
+    width = [0.0, 0.10, 0.12, 0.12, 0.06, 0.0]
+    body = SlenderBody(x=[-0.4, -0.2, 0.0, 0.4, 0.8, 1.0], width=width, height=width)
+    aircraft = vt.Aircraft(surfaces=[wing], bodies=[body])
+    aircraft.compute_reference_values()
+    settings = LLTSettings(solver_type="nonlinear", n_panels=20)
+    solver = make_solver("nonlinear")
+    ref_point = aircraft.moment_reference()
+    conditions = [_condition(a, h=1.2) for a in (8.0, 4.0)]
+    lattice = solver.build(aircraft, settings, conditions[0], None, ref_point)
+    results, (second,) = (solver.solve_batch(lattice, cases, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                                             ref_point=ref_point) for cases in (conditions, conditions[1:]))
+    assert all(result.converged for result in results)
+    assert "onset_speed_strips" in results[0].details and "onset_speed_strips" not in results[1].details
+    np.testing.assert_array_equal(results[1].details["gamma"], second.details["gamma"])
+    assert results[1].residual_history == second.residual_history
+
+
+# ---------------------------------------------------------------------------------------------------- gradients
+@pytest.mark.parametrize("h", [None, 1.3])
+def test_gradients_of_a_last_solve(h):
+    """The adjoint uses the relation of the solve: it agrees with central differences of the solver."""
+    pytest.importorskip("torch")
+    old = gpu._precision
+    gpu.set_precision("float64")
+    try:
+        wing = _round_tip(8.0, airfoil=CAMBERED)
+        settings = LLTSettings(solver_type="nonlinear", n_panels=20, tolerance=1e-12)
+        condition = _condition(8.0, 3.0, h=h)
+        inputs = ("alpha", "beta") + (() if h is None else ("h",))
+        gradient = vt.gradients(wing, condition, settings, wrt=inputs, outputs=("CL", "CDi", "Cl", "Cm"))
+        result = vt.analyze(wing, condition, settings)
+        strips = result.details["onset_speed_strips"]
+        assert strips.size and any(str([int(s) for s in strips]) in note for note in gradient.notes)
+        for name in inputs:
+            step = 1e-5
+            ends = [vt.analyze(wing, dataclasses.replace(condition, **{name: getattr(condition, name) + d}), settings)
+                    for d in (step, -step)]
+            for end in ends:
+                np.testing.assert_array_equal(end.details["onset_speed_strips"], strips)
+            for output in ("CL", "CDi", "Cl", "Cm"):
+                difference = (getattr(ends[0].totals, output) - getattr(ends[1].totals, output)) / (2.0 * step)
+                assert gradient.jacobian[output][name] == pytest.approx(difference, rel=2e-6, abs=2e-8), (output, name)
+        check = vt.check_gradients(wing, condition, settings, wrt=("nodes",), outputs=("CL", "Cm"))
+        assert check["pass"], check["reasons"]
+    finally:
+        gpu.set_precision(old)
+
+
+def test_the_scale_of_the_gradient_check_holds_the_onset_speed():
+    """The magnitude of the terms of a row includes the chordwise speed of its onset.
+
+    The backward-error check of the gradients divides by this magnitude. The
+    normal of a flat wing has one component, so the sum of the terms has a
+    closed form there.
+    """
+    pytest.importorskip("torch")
+    from ventorum.sensitivity import adjoint
+
+    condition = _condition(8.0)
+    prep = adjoint._prepare_case(_ellipse(4.0), condition, LLTSettings(solver_type="nonlinear", n_panels=20), "body",
+                                 ("alpha",), ("CL",))
+    matrix, _, g, terms = (x.cpu().numpy() for x in adjoint.float64_check_system(prep, with_terms=True))
+    marked = prep["model"].b["onset_strips"].cpu().numpy()
+    strip = prep["model"].b["strip_of_unknown"].cpu().numpy()
+    result, lattice = prep["result"], prep["lattice"]
+    angle = np.concatenate([surface.alpha_eff for surface in result.spanwise])[strip][marked]
+    chordwise = V * math.cos(condition.alpha)
+    speed, normal = chordwise / np.cos(angle), chordwise * np.abs(np.tan(angle))
+    a0, zero_lift = CAMBERED.a0, abs(CAMBERED.alpha_L0)
+    expected = (np.abs(matrix) @ np.abs(g) + 2.0 * np.abs(g))[marked] + lattice.chord[strip][marked] * (
+        speed * a0 * np.abs(angle + zero_lift) + a0 * (2.0 * chordwise * normal / speed + speed * zero_lift))
+    assert marked.sum() == 1
+    np.testing.assert_allclose(terms[marked], expected, rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------------- GPU
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_gpu_batch_gives_the_cases_of_the_last_solve_to_the_cpu(precision, backend):
+    """The GPU solves the cases with the full relation. The CPU solves the others, with the same strips and loads."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    if backend == "warp" and not gpu.warp_available():
+        pytest.skip("NVIDIA Warp is unavailable.")
+    aircraft = vt.Aircraft(surfaces=[_ellipse(4.0, airfoil=_stall_polar())])
+    settings = LLTSettings(solver_type="nonlinear", n_panels=20, tolerance=1e-10)
+    alphas = np.radians([2.0, 4.0, 8.0, 10.0, 12.0, 3.0])
+    old = gpu.get_device(), gpu._precision, gpu.get_kernel_backend()
+    try:
+        gpu.set_kernel_backend(backend)
+        gpu.set_precision(precision)
+        runs = []
+        for device in ("cpu", "gpu"):
+            gpu.set_device(device)
+            runs.append(make_solver("nonlinear").solve_sweep(aircraft, _condition(0.0), settings, alphas))
+        single = vt.analyze(aircraft, _condition(8.0), settings)
+    finally:
+        gpu.set_device(old[0])
+        gpu.set_precision(old[1])
+        gpu.set_kernel_backend(old[2])
+    tolerance = 2e-5 if precision == "float32" else 1e-9
+    devices = [result.details["dispatch"]["device"] for result in runs[1]]
+    assert devices[:2] == ["gpu", "gpu"] and set(devices[2:5]) == {"cpu"}
+    # The last case follows a last solve. The CPU solves it on both paths, from the same start.
+    assert runs[0][5].residual_history == runs[1][5].residual_history
+    for cpu, cuda in zip(*runs):
+        assert cpu.converged and cuda.converged
+        np.testing.assert_array_equal(cpu.details.get("onset_speed_strips"), cuda.details.get("onset_speed_strips"))
+        assert cpu.totals.trust.rating == cuda.totals.trust.rating
+        for name in ("CL", "CDi", "Cm"):
+            assert getattr(cuda.totals, name) == pytest.approx(getattr(cpu.totals, name), abs=tolerance * cpu.totals.CL)
+    assert single.converged
+    np.testing.assert_array_equal(single.details["onset_speed_strips"], runs[0][2].details["onset_speed_strips"])
+    assert single.totals.CL == pytest.approx(runs[0][2].totals.CL, rel=tolerance)
+
+
+@pytest.mark.gpu
+def test_the_gpu_does_not_start_from_a_last_solve(monkeypatch):
+    """A single GPU solve and a part of a divided GPU sweep start from the linear solution after a last solve."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    from ventorum.gpu import memory, pipeline
+    from ventorum.utils import validation
+
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    aircraft = vt.Aircraft(surfaces=[_ellipse(4.0)])
+    aircraft.compute_reference_values()
+    settings = LLTSettings(solver_type="nonlinear", n_panels=20)
+    solver, ref_point = make_solver("nonlinear"), aircraft.moment_reference()
+    lattice = solver.build(aircraft, settings, _condition(4.0), None, ref_point)
+
+    def solve(alpha, start=None):
+        return solver.solve_lattice(lattice, _condition(alpha), settings, aircraft.S_ref, aircraft.b_ref,
+                                    aircraft.c_ref, ref_point=ref_point, gamma0=start)
+
+    first, plain = solve(8.0), solve(4.0)
+    assert "onset_speed_strips" in first.details and plain.details["dispatch"]["device"] == "gpu"
+    tagged = np.asarray(first.details["gamma"]).view(core._LastSolveStart)
+    assert solve(4.0, tagged).residual_history == plain.residual_history
+    # The CPU gives the last solve of the same angle its start.
+    assert solve(8.0, tagged).iterations == 0
+
+    group = pipeline._solve_group
+
+    def small_groups(solver, lattice, conditions, *args, **kwargs):
+        if len(conditions) > 2:
+            raise memory.DeviceMemoryShort("The test system", 2**20, 2**19, "cuda:0")
+        return group(solver, lattice, conditions, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_solve_group", small_groups)
+    monkeypatch.setattr(validation, "gpu_part_cases", lambda n, solver, *, cases, **kwargs: 2)
+    parts = solver.solve_sweep(aircraft, _condition(0.0), settings, np.radians([2.0, 8.0, 4.0, 3.0]))
+    assert all(result.converged for result in parts) and "onset_speed_strips" in parts[1].details
+    assert "in 2 parts" in parts[2].details["dispatch"]["reason"]
+    assert parts[2].residual_history == plain.residual_history

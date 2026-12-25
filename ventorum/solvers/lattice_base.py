@@ -90,6 +90,7 @@ from ventorum.geometry.lattice import (
     fitted_panel_growth,
 )
 from ventorum.solvers.base import BaseSolver
+from ventorum.solvers.core import SolveInfo, _next_start
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -307,6 +308,47 @@ def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.nd
             "Use polars of the height of each strip, or give the polar table with its height axis to the viscous "
             "coupling (solve_viscous).")
     return " ".join(notes) or None
+
+
+#: Start of the note of :func:`_onset_speed_note`.
+_ONSET_SPEED_PREFIX = "Section relation of the nonlinear lifting line"
+
+
+def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
+    """Return the note about the strips that took the speed of the free stream in the section relation.
+
+    *strips* are the strips of ``SolveInfo.onset_speed_strips``. See
+    :func:`ventorum.solvers.core._llt_onset_speed_strips`.
+    """
+    share = 100.0 * float(np.sum(lattice.area[strips]) / np.sum(lattice.area))
+    return (f"{_ONSET_SPEED_PREFIX}: {len(strips)} of {lattice.n_strips} strips ({share:.2g} % of the area) took the "
+            "chordwise speed of the free stream, without the induced velocity. On these strips, the bound vortex has a "
+            "large sweep, and the induced velocity can make the local chordwise speed too low or negative. The solver "
+            "found no solution of the full relation. The load of these strips is less accurate.")
+
+
+#: Start of the note of :func:`_last_solve_note`.
+_LAST_SOLVE_PREFIX = "Solve of the nonlinear lifting line"
+
+
+def _last_solve_note(strip_steps: int) -> str:
+    """Return the note about a state of the last solve that the strip rule does not explain.
+
+    The note is for a state with strip steps (*strip_steps* > 0, from
+    ``SolveInfo.strip_steps``) and for a state without marked strips. Such a
+    state without a strip step comes from the solution of the case before it
+    in a sweep. The usual solves did not find these states. See
+    :func:`ventorum.solvers.core.solve_llt_nonlinear`.
+    """
+    how = ("The last solve moved single strips." if strip_steps
+           else "The last solve found this state from the solution of the case before.")
+    return f"{_LAST_SOLVE_PREFIX}: the usual solves did not converge. {how} The solution may not be unique."
+
+
+def _result_start(result: SolverResult) -> np.ndarray | None:
+    """Return the start of the next case of a sweep from *result*, or None (see ``ventorum.solvers.core._next_start``)."""
+    info = SolveInfo(converged=result.converged, onset_speed_strips=result.details.get("onset_speed_strips"))
+    return _next_start(info, result.details["gamma"])
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -1310,6 +1352,13 @@ class LatticeSolver(BaseSolver):
                     if self.name == "linear" else _ground_polar_note(self.name, cst["polar_heights"]))
             if note is not None:
                 notes.append(note)
+        onset_strips = getattr(info, "onset_speed_strips", None)
+        if onset_strips is not None:
+            if len(onset_strips):
+                notes.append(_onset_speed_note(lattice, onset_strips))
+            strip_steps = getattr(info, "strip_steps", 0)
+            if strip_steps or not len(onset_strips):
+                notes.append(_last_solve_note(strip_steps))
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
@@ -1416,10 +1465,13 @@ class LatticeSolver(BaseSolver):
             res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:
             res.details["section_feedback_margin"] = margin
+        if onset_strips is not None:
+            res.details["onset_speed_strips"] = onset_strips
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _INFLOW_EDGE_NOTE, _WAKE_FOLD_NOTE)
-                    or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX))):
+                    or msg in quiet
+                    or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX, _ONSET_SPEED_PREFIX, _LAST_SOLVE_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
@@ -1671,7 +1723,7 @@ class LatticeSolver(BaseSolver):
                         case = self._solve_prepared(lattice, condition, settings, S_ref, b_ref, c_ref, ref_point,
                                                     previous, main_surface, setup, time.perf_counter(), gpu_reason)
                         results.append(case)
-                        previous = case.details["gamma"] if continuation and case.converged else None
+                        previous = _result_start(case) if continuation else None
                     return results
                 wds = np.array([st[3] for st in setups], dtype=float).reshape(len(conditions), 3)
                 # The record names the kernels that ran as one batched Numba call.
@@ -1790,7 +1842,7 @@ class LatticeSolver(BaseSolver):
         for cond, ground, wd in zip(conditions, grounds, wake_dirs):
             sol = self.solve_circulation(lattice, cond, settings, ground, wd,
                                          gamma0=g_prev if continuation else None, ref_point=ref_point)
-            g_prev = sol[0] if sol[2].converged else None
+            g_prev = _next_start(sol[2], sol[0])
             out.append(sol)
         return out
 

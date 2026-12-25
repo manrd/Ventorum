@@ -55,6 +55,7 @@ DOCS = ROOT / "docs"
     ("theory/trust_score", "thick-wing-rule"),
     ("theory/numerical_lifting_line", "lifting-line-long-wing"),
     ("theory/numerical_lifting_line", "lifting-line-section-angle"),
+    ("theory/numerical_lifting_line", "lifting-line-round-tips"),
     ("theory/numerical_lifting_line", "lifting-line-ground"),
     ("theory/numerical_lifting_line", "lifting-line-ground-polar"),
     ("theory/ground_effect", "lifting-line-irodov"),

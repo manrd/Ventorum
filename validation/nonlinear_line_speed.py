@@ -106,6 +106,12 @@ former
 convergence
     Number of cases without convergence for a section with a lift loss
     after the maximum lift, from 2 to 30 deg.
+round_tips
+    Number of cases without convergence on wings with elliptic and round
+    tips, and the largest difference of CL from the linear solver. On such a
+    tip, the relation can have no solution, because the outer trailing leg of
+    the last strip passes over the section point of this strip. The solver
+    then takes the chordwise speed of the free stream there.
 """
 
 from __future__ import annotations
@@ -176,6 +182,16 @@ ATTACHED_ALPHA_DEG, ATTACHED_LIMITS = 8.0, {"angle": 0.1, "drag": 0.5, "lift": 0
 FORMER_LIMITS = ((4.0, 0.25, 0.6), (10.0, 0.7, 1.7))
 #: Cases without convergence of the former relation in the cases of :func:`convergence`.
 CONVERGENCE_LIMIT = 18
+#: Wings of :func:`round_tips`: aspect ratios of the ellipses (with a straight half-chord line) and of the wings with a
+#: constant chord and a semicircular tip edge.
+ROUND_TIP_WINGS = {"ellipse": (2.0, 4.0, 8.0, 20.0), "round tip": (4.0, 8.0, 16.0)}
+#: Strips per semi-span and angles of attack [deg] of :func:`round_tips`.
+ROUND_TIP_STRIPS, ROUND_TIP_ALPHAS_DEG = (10, 20, 40, 80, 160), (2.0, 4.0, 6.0, 8.0, 12.0)
+#: Largest difference of CL from the linear solver on these wings [%].
+ROUND_TIP_LIFT_LIMIT = 0.7
+#: Cases of the table in the manual: wing, aspect ratio, strips per semi-span and angle of attack [deg].
+ROUND_TIP_TABLE = (("ellipse", 4.0, 20, 4.0), ("ellipse", 4.0, 20, 8.0), ("ellipse", 4.0, 40, 8.0),
+                   ("round tip", 8.0, 40, 2.0), ("round tip", 8.0, 40, 4.0), ("round tip", 8.0, 40, 8.0))
 
 
 class LongWing(NamedTuple):
@@ -1015,12 +1031,86 @@ def convergence() -> list[Row]:
                 failed <= CONVERGENCE_LIMIT)]
 
 
+# --------------------------------------------------------------------------------------- round tips
+def round_tip_wing(shape: str, ar: float) -> vt.Aircraft:
+    """Return a wing with elliptic or round tips and a semi-span of 1 m.
+
+    *shape* is a key of :data:`ROUND_TIP_WINGS`. *ar* is the aspect ratio of
+    the exact ellipse, or the span over the chord. The smallest tip chord is
+    2 % of the root chord.
+    """
+    angle = np.linspace(0.0, 0.5 * math.pi, 25 if shape == "ellipse" else 9)
+    if shape == "ellipse":
+        root = 8.0 / (math.pi * ar)
+        y, ratio = np.sin(angle), np.cos(angle)
+    else:
+        root = 2.0 / ar
+        y, ratio = np.r_[0.0, 1.0 - 0.5 * root * (1.0 - np.sin(angle))], np.r_[1.0, np.cos(angle)]
+    chord = root * np.maximum(ratio, 0.02)
+    # The half-chord line is straight, so the quarter chord is 0.25 (c_root - c) aft of that of the root.
+    return _aircraft(wing(tuple((0.25 * (root - c), float(b), 0.0, float(c)) for b, c in zip(y, chord))))
+
+
+def tip_chord_speed(aircraft: vt.Aircraft, strips: int, alpha_deg: float) -> tuple[float, float]:
+    """Return the chordwise speed over ``V_inf`` of the last strip at its section point and at its bound vortex.
+
+    The induced velocity is that of the circulation of the linear solver.
+    """
+    case = _tensor_case(aircraft, alpha_deg, 0.0, strips, symmetric=True)
+    lattice, umap = case.lattice, case.umap
+    gamma = core.linear_llt_from_tensor(lattice, case.condition, umap, case.tensor)
+    strip = lattice.panel_strip[umap.unknown_panels]
+    last = int(np.argmax(lattice.qc_mid[umap.unknown_panels, 1]))
+    onset = V_INF * freestream_direction(case.condition.alpha, 0.0)
+    vortex = core._llt_tensors_at(lattice, umap, onset[None, :] / V_INF, [None], lattice.cp[umap.unknown_panels])[0]
+    axis = section_speed.section_axis(lattice.chord_dir[strip], lattice.dl[strip])[last]
+    at_point, at_vortex = (float((onset + gamma @ tensor[last]) @ axis) / V_INF for tensor in (case.tensor, vortex))
+    return at_point, at_vortex
+
+
+def round_tip_table(cases: tuple[tuple[str, float, int, float], ...] = ROUND_TIP_TABLE) -> str:
+    """Return the chordwise speed at the tip and the lift of both solvers for *cases* as a Markdown table."""
+    lines = ["| Wing | Aspect ratio | Strips per semi-span | Angle of attack [deg] | Chordwise speed of the last strip "
+             "[V]: at the section point / at the bound vortex | Strips with the free-stream speed | Their part of the "
+             "area [%] | CL, nonlinear solver | CL, linear solver |", "| :--- |" + " ---: |" * 8]
+    for shape, ar, strips, alpha in cases:
+        aircraft = round_tip_wing(shape, ar)
+        result, linear = (_solve(aircraft, alpha, solver=solver, n_panels=strips) for solver in ("nonlinear", "linear"))
+        if not result.converged:
+            raise RuntimeError(f"The nonlinear lifting line did not converge for {(shape, ar, strips, alpha)}.")
+        lattice, onset = result.details["lattice"], result.details.get("onset_speed_strips", np.zeros(0, dtype=int))
+        area = 100.0 * float(np.sum(lattice.area[onset]) / np.sum(lattice.area))
+        speeds = " / ".join(f"{speed:.2f}" for speed in tip_chord_speed(aircraft, strips, alpha))
+        lines.append(f"| {shape} | {ar:g} | {strips} | {alpha:g} | {speeds} | {len(onset)} | {area:.2g} | "
+                     f"{result.totals.CL:.4f} | {linear.totals.CL:.4f} |")
+    return "\n".join(lines)
+
+
+def round_tips() -> list[Row]:
+    """Count the solves without convergence on round tips and compare the lift with the linear solver."""
+    failed, differences = 0, {}
+    for (shape, values), strips, alpha in itertools.product(ROUND_TIP_WINGS.items(), ROUND_TIP_STRIPS,
+                                                            ROUND_TIP_ALPHAS_DEG):
+        for ar in values:
+            aircraft = round_tip_wing(shape, ar)
+            result = _solve(aircraft, alpha, n_panels=strips)
+            linear = _solve(aircraft, alpha, solver="linear", n_panels=strips)
+            failed += not result.converged
+            differences[f"{shape}, aspect ratio {ar:g}, {strips} strips, {alpha:g} deg"] = (
+                100.0 * (result.totals.CL / linear.totals.CL - 1.0))
+    name = max(differences, key=lambda key: abs(differences[key]))
+    return [Row(f"Solves without convergence on round tips, {len(differences)} cases", str(failed), "0", failed == 0),
+            Row(f"CL of the nonlinear solver minus the linear solver on round tips, largest value ({name}) [%]",
+                f"{differences[name]:+.2f}", f"{ROUND_TIP_LIFT_LIMIT:g}",
+                abs(differences[name]) <= ROUND_TIP_LIFT_LIMIT)]
+
+
 #: Checks of the script, in the order of the report.
 CHECKS = {
     "long_wings": long_wings, "two_solvers": two_solvers, "section_angle": section_angle,
     "linear_section": linear_section, "derivatives": derivatives,
     "ground": ground, "ground_camber": ground_camber, "ground_polar": ground_polar, "sweep_effect": sweep_effect,
-    "former": former, "convergence": convergence,
+    "former": former, "convergence": convergence, "round_tips": round_tips,
 }
 
 

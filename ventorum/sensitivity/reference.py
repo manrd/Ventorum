@@ -34,6 +34,7 @@ import os
 import numpy as np
 
 from ventorum.aero.section_speed import (
+    _onset_speed_relation,
     image_velocity,
     line_without_image,
     residual_direction,
@@ -1643,6 +1644,8 @@ class TorchReference:
         receiver [m], ``v_ii`` includes the section velocity correction [1/m].
         In ground effect it leaves out the image velocity of a section polar
         of a ground height (``ventorum.solvers.core.polar_image_velocity``).
+        The unknowns of ``b["onset_strips"]`` take the chordwise speed of their
+        onset, as in the last solve of the production solver.
         ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the
@@ -1672,7 +1675,10 @@ class TorchReference:
         v_u = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, g_src,
                             tg_group, tg_rc, own=b["llt_own"])
         W = u_on + v_u + correction * g_unknown[:, None]
-        flow = section_flow(W, normal_u, axis_u, torch)
+        chord_onset = None
+        if b.get("onset_strips") is not None:
+            axis_u, chord_onset = _onset_speed_relation(b["onset_strips"], u_on, cdir[sou], axis_u, torch)
+        flow = section_flow(W, normal_u, axis_u, torch, chord_onset)
         alpha_u = flow[3]
         cl, dcl = self._section_cl_unknowns(alpha_u, a0, aL0, shift)
         R = section_residual(g_unknown, chord_u, flow[2], cl)
@@ -1699,6 +1705,8 @@ class TorchReference:
             W_d = torch.abs(W.detach())
             terms_n = (W_d * torch.abs(n_d)).sum(-1)
             terms_s = (W_d * torch.abs(axis_d)).sum(-1)
+            if chord_onset is not None:
+                terms_s = terms_s + torch.abs(chord_onset.detach())
             speed = torch.clamp_min(speed, 1e-300)
             speed_terms = (torch.abs(wn) * terms_n + torch.abs(ws) * terms_s) / speed
             angle_terms = (torch.abs(ws) * terms_n + torch.abs(wn) * terms_s) / speed
