@@ -1,0 +1,374 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""The rating of the coupling of the 3D panel method with a section polar table that is too short.
+
+The strips outside the table hold its end lift. The lift of the wing can then be
+wrong while the coupling converges and all corrections are small. The rule estimates
+this error. The angle of the correction does not show it.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from validation import v1_panel_short_table as study
+from ventorum import gpu
+from ventorum.core import trust as trust_rules
+from ventorum.viscous import alpha_correction
+from ventorum.viscous.alpha_correction import solve_viscous
+
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+#: Aspect ratio, strips per semi-span, angle of attack [deg], short table [deg] and chordwise panels.
+#: The tip strips turn by 0.6 deg and the lift is 6 % too large.
+SMALL_TURN = (8.0, 4, 4.0, (3.0, 20.0), 30)
+#: The tip strips turn by 6.6 deg and the lift is 3.8 % too large.
+LARGE_TURN = (5.0, 12, 8.0, (3.0, 20.0), 16)
+#: The inner strips turn by 2.6 deg and the lift is 8.8 % too small.
+INNER_STRIPS = (8.0, 4, 8.0, (-20.0, 6.0), 16)
+COMPLETE = study.section_polar(*study.COMPLETE_DEG)
+
+
+def _solve(case, table=None):
+    """Return the result of a case and the estimate of the lift error [-], with the short or another table."""
+    ar, strips, alpha_deg, short, n_chord = case
+    return study.solve(ar, strips, alpha_deg, study.section_polar(*(table or short)), n_chord)
+
+
+def _without_rule(monkeypatch, solve, *args):
+    """Solve with the rule switched off."""
+    with monkeypatch.context() as patch:
+        patch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", np.inf)
+        return solve(*args)
+
+
+def _notes(result) -> list[str]:
+    return [note for note in result.details["notes"] if "An estimate that continues the lift curve" in note]
+
+
+def _estimated_lift(result) -> float:
+    """Return the lift coefficient [-] of the note, and check the lift of the result in it."""
+    note, = _notes(result)
+    given, estimated = map(float, re.search(r"changes CL from (-?\d+\.\d{3}) to (-?\d+\.\d{3})\.", note).groups())
+    assert given == pytest.approx(result.totals.CL, abs=5.1e-4)
+    return estimated
+
+
+def _largest_turn(result) -> float:
+    """Return the largest absolute correction [deg] of the strips outside their table."""
+    return float(np.degrees(np.max(np.abs(result.details["delta"][result.details["outside_table_strips"]]))))
+
+
+@pytest.mark.parametrize(("case", "error"), [(SMALL_TURN, 0.061), (INNER_STRIPS, -0.088)], ids=["tips", "inner strips"])
+def test_a_wrong_lift_is_rated_unreliable(monkeypatch, case, error):
+    """A converged result with a lift error above 5 % has the rating UNRELIABLE and a note.
+
+    Regression: the held strips lowered the score by 0.30 only, so the rating could be LOW or
+    MODERATE. The rule of the correction starts at 90 deg.
+    """
+    result, estimate = _solve(case)
+    complete, none = _solve(case, study.COMPLETE_DEG)
+    former, _ = _without_rule(monkeypatch, _solve, case)
+    assert result.converged and _largest_turn(result) < 3.0
+    assert result.totals.CL / complete.totals.CL - 1.0 == pytest.approx(error, abs=5e-4)
+    assert estimate == pytest.approx(error, abs=2e-3) and none == 0.0
+    trust, old = result.totals.trust, former.totals.trust
+    assert trust.rating == trust.drag_rating == "UNRELIABLE" and trust.score < old.score
+    assert old.rating == ("LOW" if error > 0.0 else "UNRELIABLE")
+    assert {**old.factors, "short_polar_table": trust_rules._SHORT_TABLE_PENALTY} == trust.factors
+    # The note names the held strips, the largest correction, the estimated lift and the advice.
+    note, = _notes(result)
+    held = result.details["outside_table_strips"]
+    assert note in trust.warnings and not _notes(former) and not _notes(complete)
+    assert note.startswith(f"{held.sum()} of {held.size} strips hold the end value of a polar table that does not contain "
+                           f"their angle (largest correction {_largest_turn(result):.1f} deg).")
+    assert "The lift and the drag of this result are not usable. Extend the polar table" in note
+    assert _estimated_lift(result) == pytest.approx(complete.totals.CL, rel=3e-3)
+    # The rule reads the final state: the solution and the loads keep every bit.
+    assert result.residual_history == former.residual_history
+    for name in ("CL", "CDi", "CDp", "CD_total", "Cm", "Cl", "Cn", "CY"):
+        assert getattr(result.totals, name) == getattr(former.totals, name), name
+    np.testing.assert_array_equal(result.details["delta"], former.details["delta"])
+
+
+def test_a_large_turn_of_a_narrow_strip_can_be_harmless(monkeypatch):
+    """The lift error is below the limit, so the result does not change, although its correction is larger."""
+    result, estimate = _solve(LARGE_TURN)
+    complete, _ = _solve(LARGE_TURN, study.COMPLETE_DEG)
+    former, _ = _without_rule(monkeypatch, _solve, LARGE_TURN)
+    assert _largest_turn(result) > 6.0
+    assert 0.03 < estimate == pytest.approx(result.totals.CL / complete.totals.CL - 1.0, abs=1e-3)
+    assert result.totals.trust == former.totals.trust and result.totals.trust.rating == "LOW"
+    assert result.details["notes"] == former.details["notes"]
+
+
+def test_the_note_gives_the_correction_of_the_strips_outside_the_table():
+    """Near the maximum lift, a strip inside its table can have a larger correction."""
+    result, _ = _solve((8.0, 3, 12.0, (10.0, 20.0), 16))
+    note, = _notes(result)
+    turn = np.degrees(np.abs(result.details["delta"]))
+    held = result.details["outside_table_strips"]
+    assert turn[held].max() < 1.7 and turn[~held].max() > 2.0
+    assert f"(largest correction {turn[held].max():.1f} deg)" in note
+
+
+def test_the_note_with_the_lift_replaces_the_note_of_the_correction_limit(monkeypatch):
+    """A state that the limit of the correction keeps gets one note. Its lift is wrong, not approximate.
+
+    The held strips of this case need a correction of 8 deg, so the test lowers the limit to 6 deg.
+    """
+    monkeypatch.setattr(alpha_correction, "_CORRECTION_LIMIT", np.radians(6.0))
+    case = (5.0, 6, 8.0, (5.0, 20.0), 16)
+    result, estimate = _solve(case)
+    former, _ = _without_rule(monkeypatch, _solve, case)
+    assert result.converged and estimate > 0.1
+    assert [sum("does not contain their angle" in n for n in r.details["notes"]) for r in (result, former)] == [1, 1]
+    assert _notes(result) and "its lift is approximate" in " ".join(former.details["notes"])
+    assert result.totals.trust.score == former.totals.trust.score and result.totals.trust.rating == "UNRELIABLE"
+
+
+def test_the_limit_belongs_to_the_estimated_lift(monkeypatch):
+    """The rating changes at the limit. The limit is a part of the lift with the longer table."""
+    _, estimate = _solve(LARGE_TURN)
+    for factor, rating in ((0.999, "UNRELIABLE"), (1.001, "LOW")):
+        monkeypatch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", factor * estimate)
+        assert _solve(LARGE_TURN)[0].totals.trust.rating == rating
+
+
+def test_the_estimate_shows_the_error_and_the_correction_does_not():
+    """The cases of the manual: the estimate is within 0.3 % of the lift, and no limit of the angle separates the errors."""
+    rows = study.measure()
+    error, estimate, turn = (np.array([row[key] for row in rows]) for key in ("CL", "estimate", "turn_deg"))
+    assert np.max(np.abs(estimate - error)) < 0.3
+    wrong = np.abs(error) > 100.0 * alpha_correction._HELD_LIFT_LIMIT
+    np.testing.assert_array_equal([bool(_notes(row["short"])) for row in rows], wrong)
+    assert all(row["short"].totals.trust.rating == "UNRELIABLE" for row in rows if abs(row["CL"]) > 5.0)
+    # Each limit of the angle flags a good result or passes a wrong one, and mostly both.
+    assert turn[wrong].min() < 1.0 and turn[~wrong].max() > 9.0
+    missed = [np.count_nonzero(~wrong & (turn >= limit)) + np.count_nonzero(wrong & (turn < limit)) for limit in turn]
+    assert min(missed) >= 3
+
+
+def _panel(aircraft, conditions, settings, polars, **options):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return solve_viscous(aircraft, conditions, vt.SolverSettings(solver_type="panel3d", panel_backend="numba", **settings),
+                             polars, model="panel3d", **options)
+
+
+def _wing(semi_span=2.5, **values):
+    return vt.LiftingSurface(name="Wing", semi_span=semi_span, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)], **values)
+
+
+def _condition(alpha_deg=8.0, **values):
+    return vt.FlightCondition(V_inf=30.0, alpha=math.radians(alpha_deg), **values)
+
+
+GRID = dict(n_panels=6, n_chord=12, spacing="uniform")
+SHORT = study.section_polar(5.0, 20.0)
+
+
+@pytest.mark.parametrize("change", [
+    dict(settings=dict(use_symmetry=False)),
+    dict(settings=dict(panel_kutta="pressure")),
+    dict(wing=dict(dihedral=math.radians(25.0))),
+    dict(condition=dict(p=1.0, beta=math.radians(4.0))),
+    dict(condition=dict(q=-1.0)),
+    dict(wing=dict(is_symmetric=False), condition=dict(r=-5.0)),
+    dict(condition=dict(h=0.8)),
+    dict(options=dict(decambering="fixed_lift")),
+], ids=["full mesh", "pressure Kutta", "dihedral", "roll rate and sideslip", "pitch rate", "one side with yaw rate",
+        "ground", "fixed lift"])
+def test_the_estimate_holds_in_each_mode(change):
+    """The estimated lift is that of the complete table with other meshes, Kutta conditions, wings and flight states."""
+    wing, condition = _wing(**change.get("wing", {})), _condition(**change.get("condition", {}))
+    results = [_panel(wing, condition, {**GRID, **change.get("settings", {})}, polar, **change.get("options", {}))
+               for polar in (SHORT, COMPLETE)]
+    short, complete = results
+    assert short.converged and complete.converged and not _notes(complete)
+    assert short.totals.CL / complete.totals.CL > 1.07
+    assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=0.012)
+    assert short.totals.trust.rating == "UNRELIABLE" and complete.totals.trust.rating != "UNRELIABLE"
+
+
+def test_a_sweep_rates_each_angle_alone():
+    """The held strips disappear at a higher angle of attack. The rule does not stay on."""
+    angles = (6.0, 8.0, 12.0)
+    results = _panel(_wing(), [_condition(a) for a in angles], GRID, SHORT)
+    errors = [r.totals.CL / c.totals.CL - 1.0
+              for r, c in zip(results, _panel(_wing(), [_condition(a) for a in angles], GRID, COMPLETE), strict=True)]
+    assert errors[0] > errors[1] > 0.05 > errors[2]
+    assert [bool(_notes(r)) for r in results] == [True, True, False]
+
+
+@pytest.mark.parametrize(("start_deg", "wrong"), [(5.0, False), (5.5, True)])
+def test_a_tail_counts_with_its_part_of_the_lift(start_deg, wrong):
+    """The limit belongs to the lift of the aircraft. The load of a tail can have a larger error."""
+    tail = vt.LiftingSurface(name="Tail", semi_span=1.2, position=np.array([5.0, 0.0, 0.4]), sections=[
+        vt.WingSection(y_frac=eta, chord=0.6, shape="0012") for eta in (0.0, 1.0)])
+    aircraft = vt.Aircraft(name="wing and tail", surfaces=[_wing(4.0), tail])
+    short, complete = (_panel(aircraft, _condition(), dict(GRID, n_panels=4), {"Wing": COMPLETE, "Tail": polar})
+                       for polar in (study.section_polar(start_deg, 20.0), COMPLETE))
+    held = short.details["outside_table_strips"]
+    assert short.converged and complete.converged and held[8:].sum() == 4 and not held[:8].any()
+    assert short.spanwise[1].local_lift.sum() > 1.35 * complete.spanwise[1].local_lift.sum()
+    assert (short.totals.CL > 1.05 * complete.totals.CL) is wrong
+    assert bool(_notes(short)) is wrong
+    if wrong:
+        assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=3e-3)
+
+
+def test_the_side_force_of_a_fin_is_not_lift():
+    """A fin with a short table has a wrong side force in sideslip. The lift of the aircraft is right."""
+    fin = vt.LiftingSurface(name="Fin", semi_span=1.2, is_symmetric=False, dihedral=0.5 * math.pi,
+                            position=np.array([5.0, 0.0, 0.5]), sections=[
+                                vt.WingSection(y_frac=eta, chord=0.8, shape="0012") for eta in (0.0, 1.0)])
+    aircraft = vt.Aircraft(name="wing and fin", surfaces=[_wing(4.0), fin])
+    condition = _condition(beta=math.radians(8.0))
+    short, complete = (_panel(aircraft, condition, dict(GRID, n_panels=4), {"Wing": COMPLETE, "Fin": polar})
+                       for polar in (study.section_polar(6.0, 20.0), COMPLETE))
+    assert short.converged and complete.converged and short.details["outside_table_strips"][8:].any()
+    assert short.spanwise[1].local_lift.sum() > 1.9 * complete.spanwise[1].local_lift.sum()
+    assert short.totals.CL == pytest.approx(complete.totals.CL, rel=3e-3)
+    assert not _notes(short)
+
+
+def _affine_state(slopes, ends):
+    """Return a state of two strips with linear equations, its polars and the exact lift without the held value.
+
+    The strip lift is ``c0 + dc x``, and the target lift is a line of the slope *slopes* [1/rad] through zero.
+    The table of the first strip starts at *ends* [rad].
+    """
+    dc = np.array([[-4.0, 0.7], [0.5, -3.5]])
+    c0, section = np.array([0.35, 0.8]), np.array([6.4, 6.1])
+    slopes = np.asarray(slopes, dtype=float)
+    # alpha_v = (c0 + dc x) / section + x and c0 + dc x = target(alpha_v).
+    full = np.linalg.solve(dc - slopes[:, None] * (dc / section[:, None] + np.eye(2)), slopes * c0 / section - c0)
+    active = np.array([0.0, slopes[1]])
+    held = np.array([slopes[0] * ends, 0.0])
+    matrix = dc - active[:, None] * (dc / section[:, None] + np.eye(2))
+    x = np.linalg.solve(matrix, held + active * c0 / section - c0)
+    lift = c0 + dc @ x
+    state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "section_slope": section}
+    angles = np.linspace(ends, ends + 0.4, 9)
+    polars = [vt.TabulatedAirfoil(name=str(k), alpha=angles if k == 0 else np.linspace(-0.4, 0.4, 9),
+                                  Cl_data=s * (angles if k == 0 else np.linspace(-0.4, 0.4, 9)),
+                                  Cd_data=np.full(9, 0.01), Cm_data=np.zeros(9)) for k, s in enumerate(slopes)]
+    return state, polars, c0 + dc @ full
+
+
+def test_the_estimate_is_exact_for_linear_polars():
+    """One Newton step solves the linear strip equations with the longer table. The state does not change."""
+    state, polars, exact = _affine_state((5.5, 5.2), 0.2)
+    assert state["alpha_v"][0] < 0.2 and state["alpha_v"][1] > -0.4
+    before = {key: value.copy() for key, value in state.items()}
+    area = np.array([0.3, 1.7])
+    change = alpha_correction._held_lift_change(state, polars, area)
+    assert change == pytest.approx(area @ (exact - state["cl"]), rel=1e-12) and abs(change) > 0.05
+    for key, value in before.items():
+        np.testing.assert_array_equal(state[key], value)
+
+
+def test_an_end_past_a_stall_has_no_longer_curve():
+    """A table whose lift falls towards its end, a strip inside its table and a polar without a table give no change."""
+    state, polars, _ = _affine_state((5.5, 5.2), 0.2)
+    angles = polars[0].alpha
+    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=2.0 - angles, Cd_data=np.full(9, 0.01))
+    area = np.ones(2)
+    assert alpha_correction._held_lift_change(state, [falling, polars[1]], area) == 0.0
+    assert alpha_correction._held_lift_change(state, [polars[1], polars[1]], area) == 0.0
+    assert alpha_correction._held_lift_change(state, [vt.LinearAirfoil(), polars[1]], area) == 0.0
+
+
+@pytest.mark.parametrize(("case", "converged"), [
+    ((8.0, 8, 4.0, "cosine", 2.0), True), ((5.0, 6, 4.0, "uniform", 4.0), False)], ids=["past a stall", "not converged"])
+def test_other_rules_rate_a_state_without_an_estimate(case, converged):
+    """Past a stall the estimate has no meaning. The stall rule or the convergence rule gives UNRELIABLE."""
+    ar, strips, alpha_deg, spacing, start = case
+    result = _panel(_wing(0.5 * ar), _condition(alpha_deg), dict(n_panels=strips, n_chord=16, spacing=spacing),
+                    study.section_polar(start, 20.0))
+    trust = result.totals.trust
+    assert result.converged is converged and result.details["outside_table_strips"].any()
+    assert not _notes(result) and "short_polar_table" not in trust.factors
+    assert trust.rating == "UNRELIABLE" and trust.factors["polar_range"] == 0.30
+    assert trust.factors["stall_proximity" if converged else "numerical"] >= 0.50
+    assert "Extend the section polars over the range of alpha_eff." in trust.recommendations
+
+
+def test_each_branch_has_its_own_estimate(monkeypatch):
+    """The rule reads the primary state and each branch."""
+    deg = np.arange(-180.0, 181.0, 2.0)
+    attached = 1.0 / (1.0 + np.exp(np.abs(deg) - 14.0))
+    lift = attached * 6.0 * np.radians(deg) + (1.0 - attached) * 1.05 * np.sin(2.0 * np.radians(deg))
+    plate = vt.TabulatedAirfoil(name="plate", alpha=np.radians(deg), Cl_data=lift, Cd_data=np.full(deg.size, 0.01))
+    changes = iter((0.0, 10.0, 0.0, 0.0))
+    monkeypatch.setattr(alpha_correction, "_held_lift_change", lambda *args: next(changes))
+    monkeypatch.setattr(alpha_correction, "polar_stats", lambda *args: {"n_past_stall": 0})
+    monkeypatch.setattr(alpha_correction, "_strip_stall_state", lambda polars, alpha_v, m: (np.asarray(m) <= 0.0, np.asarray(m) <= 1e9))
+    captured = []
+    original = alpha_correction._PanelCoupling.evaluate
+
+    def evaluate(self, solver, cfg, condition):
+        panel = original(self, solver, cfg, condition)
+        primary, branches = self.states[id(condition)][:2]
+        captured.extend(["short_table" in state for state in (primary, *branches)])
+        return panel
+
+    monkeypatch.setattr(alpha_correction._PanelCoupling, "evaluate", evaluate)
+    monkeypatch.setattr(alpha_correction._PanelCoupling, "finish_result", lambda *args, **kwargs: None)
+    _panel(_wing(4.0), _condition(20.0), dict(n_panels=4, n_chord=10, spacing="uniform"), plate)
+    assert captured[:2] == [False, True]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("case", [SMALL_TURN, LARGE_TURN, INNER_STRIPS], ids=["small turn", "large turn", "inner strips"])
+def test_the_gpu_gives_the_same_rating(case, precision):
+    """The rule reads the strip equations of the GPU solve."""
+    if not gpu.available() or not gpu.has_kernels("panel3d"):
+        pytest.skip("Needs CUDA and the panel kernels.")
+    ar, strips, alpha_deg, table, n_chord = case
+    wing, condition = _wing(0.5 * ar), _condition(alpha_deg)
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=strips, n_chord=n_chord, spacing="uniform")
+    host, _ = _solve(case)
+    device, previous = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = solve_viscous(wing, condition, settings, study.section_polar(*table), model="panel3d")
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(previous)
+        gpu.release()
+    assert result.details["dispatch"]["device"] == "gpu" and result.details["dispatch"]["precision"] == precision
+    assert result.totals.trust.rating == host.totals.trust.rating
+    assert bool(_notes(result)) == bool(_notes(host)) == (case is not LARGE_TURN)
+    if _notes(host):
+        assert _estimated_lift(result) == pytest.approx(_estimated_lift(host), abs=1.1e-3)
+
+
+def test_the_study_runs_on_the_cpu_and_restores_the_device():
+    """The script does not leave a changed device or a changed function."""
+    device, function = gpu.get_device(), alpha_correction._held_lift_change
+    with pytest.raises(RuntimeError, match="has no converged result with held strips"):
+        study.measure(((5.0, 6, 4.0, -10.0, 20.0),))
+    assert gpu.get_device() == device and alpha_correction._held_lift_change is function
+
+
+def test_the_pages_give_the_limit_of_the_code():
+    """The theory page includes the measured table. The include file and the trust page name the limit."""
+    limit = f"{100.0 * alpha_correction._HELD_LIFT_LIMIT:g} %"
+    page = (DOCS / "theory" / "trust_score.md").read_text(encoding="utf-8")
+    row, = [line for line in page.splitlines() if line.startswith("| `short_polar_table` |")]
+    assert f"above {limit} of the lift" in row
+    for name in ("theory/viscous_alpha_correction", "user/solvers"):
+        text = " ".join((DOCS / f"{name}.md").read_text(encoding="utf-8").split())
+        assert f"above {limit} of the lift" in text, name

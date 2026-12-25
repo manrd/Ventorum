@@ -293,6 +293,13 @@ _CORRECTION_LIMIT = 0.5 * np.pi
 #: from a source: with more held strips the table does not describe the surface.
 _SHORT_TABLE_INSIDE = 0.5
 
+#: Largest lift error [-], relative to the lift, that the 3D panel coupling accepts from
+#: strips outside their polar table. The rating of a result with a larger estimate
+#: (:func:`_held_lift_change`) is UNRELIABLE. The value is a decision.
+#: ``validation/v1_panel_short_table.py`` shows that the estimate gives the lift
+#: error, and that the angle of the correction does not.
+_HELD_LIFT_LIMIT = 0.05
+
 #: Hinge height of a control surface for a polar source, as a fraction of
 #: the local thickness [-] (ControlSurface has no hinge height).
 SOURCE_Y_HINGE = 0.5
@@ -2989,8 +2996,62 @@ def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarra
     return True
 
 
+def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray) -> float:
+    """Estimate the change of the lift when each polar table contains the angles of its strips.
+
+    A strip outside its table holds the end lift of the table. The estimate
+    continues the lift curve of each held strip with the slope of the last
+    table interval and makes one Newton step of the strip equations from the
+    final state. The step uses the matrix of the state, so it includes the
+    effect on the other strips. An end past a stall, where the lift does not
+    rise, has no such continuation and does not count.
+
+    Parameters
+    ----------
+    state : dict
+        A final state of the panel coupling, with the Jacobian ``jac`` and
+        the derivatives ``dc`` of the strip lift.
+    polars : sequence
+        Polar of each solved strip.
+    lift_area : np.ndarray
+        Area [m^2] of each solved strip that gives lift.
+
+    Returns
+    -------
+    float
+        Change of the sum of area times strip lift coefficient [m^2]. It is
+        zero when no strip is held.
+    """
+    matrix, rhs = state["jac"].copy(), np.zeros(len(state["jac"]))
+    for j, (polar, angle) in enumerate(zip(polars, state["alpha_v"])):
+        table = _polar_lift_table(polar)
+        if table is None or table[0][0] <= angle <= table[0][-1]:
+            continue
+        # The first or the last interval of the table, with its outer end first.
+        near, far = (0, 1) if angle < table[0][0] else (-1, -2)
+        slope = (table[1][far] - table[1][near]) / (table[0][far] - table[0][near])
+        if slope > 0.0:
+            matrix[j] -= slope / state["section_slope"][j] * state["dc"][j]
+            matrix[j, j] -= slope
+            rhs[j] = slope * (angle - table[0][near])
+    if not np.any(rhs):
+        return 0.0
+    return float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs)))
+
+
 def _short_table_note(found: dict) -> str:
-    """Return the note of a state that :func:`_refuse_large_correction` keeps (*found* is its ``short_table``)."""
+    """Return the note of a state with a polar table that is too short (*found* is its ``short_table``).
+
+    The state is one that :func:`_refuse_large_correction` keeps, or a state
+    of the panel coupling with a large :func:`_held_lift_change`.
+    """
+    if "CL" in found:
+        return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain "
+                f"their angle (largest correction {np.degrees(found['largest']):.1f} deg). An estimate that continues the "
+                f"lift curve of the table with its end slope changes CL from {found['CL'][0]:.3f} to {found['CL'][1]:.3f}. "
+                "The lift and the drag of this result are not usable. Extend the polar table, so that it contains the "
+                "angles of all strips. The lift goes to zero at a tip, so the table of a wing must contain the zero-lift "
+                "angle.")
     return (f"{found['strips']} of {found['of']} strips hold the end value of a polar table that does not contain their "
             f"angle and need a correction of 90 deg or more (largest {np.degrees(found['largest']):.1f} deg). Their local "
             "loads are not physical. The induced drag and the total drag of this result are not usable, and its lift is "
@@ -4174,7 +4235,10 @@ def solve_viscous(
         correction and the number of strips. An attached wing whose tip
         strips read outside a table that is too short keeps ``converged``
         with the rating UNRELIABLE. Its induced drag and its total drag
-        are not usable. A note says to extend the table.
+        are not usable. A note says to extend the table. In the 3D panel
+        model, strips outside a table can give a wrong lift with a smaller
+        correction. When the estimated error is above 5 % of the lift, the
+        result has the same rating, and the note gives the estimated lift.
         With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
@@ -5400,6 +5464,18 @@ class _PanelCoupling:
             state["two_flags"], state["two_unreliable"] = self.resolver.two_solution_flags(state["alpha_v"])
             state["two_note"] = self.resolver.two_solution_note(state["alpha_v"], self.full)
             state["extended"] = extended
+            if state["converged"]:
+                lift_area = residual_area * self.axes[:, 1]
+                lift, change = lift_area @ state["cl"], _held_lift_change(state, polars, lift_area)
+                # Past a stall the estimate has no meaning. The stall rule of the trust score then gives UNRELIABLE.
+                if (abs(change) > _HELD_LIFT_LIMIT * abs(lift + change)
+                        and not polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]):
+                    held = self.full(_strip_stall_state(polars, state["alpha_v"], state["m"])[1])
+                    CL = state["panel"].CL
+                    state["short_table"] = {
+                        "largest": float(np.max(np.abs(self.full(state["x"][:ns])[held]))),
+                        "strips": int(np.count_nonzero(held)), "of": len(held),
+                        "CL": (CL, CL + (2 if solver.mesh.half else 1) * change / solver.S_ref)}
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]

@@ -193,6 +193,23 @@ For a tapered wing with a tail, the float32 results of the GPU and the float64 r
 The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
 <!-- v1-line-ground-polar:end -->
 
+<!-- v1-panel-short-table:start -->
+| Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | 6 | 4 | 3 to 20 | 0.1 | +1.4 | +1.4 | +5 |
+| 8 | 4 | 4 | 3 to 20 | 0.7 | +6.6 | +6.5 | +18 |
+| 8 | 4 | 8 | -20 to 6 | 2.6 | -8.8 | -8.9 | -13 |
+| 5 | 8 | 8 | -20 to 5 | 4.0 | -13.9 | -14.0 | -22 |
+| 16 | 24 | 8 | 4 to 20 | 4.5 | +1.4 | +1.4 | +9 |
+| 5 | 6 | 4 | 3 to 20 | 6.5 | +20.9 | +20.8 | +85 |
+| 5 | 12 | 8 | 3 to 20 | 6.6 | +3.8 | +3.8 | +13 |
+| 8 | 16 | 12 | 5 to 20 | 9.1 | +2.5 | +2.5 | +11 |
+| 16 | 24 | 4 | 3 to 20 | 9.6 | +5.5 | +5.5 | +54 |
+| 5 | 24 | 8 | 3 to 20 | 31.7 | +11.7 | +11.9 | +61 |
+
+The rows are in the order of the largest correction on a strip outside the table. All wings have uniform strips and 16 chordwise panels per side. The errors compare the result with the complete table from -20 to 20 deg. In these cases, the estimate is within 0.2 % of CL of the error.
+<!-- v1-panel-short-table:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

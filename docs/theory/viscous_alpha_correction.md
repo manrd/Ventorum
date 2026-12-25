@@ -440,9 +440,57 @@ multiply the induced drag. The induced drag and the total drag of such a
 result are thus not usable. In the vortex lattice and the lifting line, the
 lift of the complete wing changes little when the held part of the span is
 small. In the 3D panel model the lift can change much more, also when the
-corrections stay below 90 deg and the limit does not apply. Give a table that
+corrections stay below 90 deg (see the next section). Give a table that
 contains the angles of all strips. The lift goes to zero at a tip, so the
 table must contain the zero-lift angle of the section.
+
+### Lift error of a short table in the 3D panel model
+
+The panel coupling can converge to a wrong lift when strips are outside their
+polar table. The angle of the correction does not show this error. A narrow
+strip at a tip needs a large turn for a small part of the lift of the wing. A
+wide strip needs a small turn for a large part. The strips at mid-span hold a
+lift that is too small when the table ends too early, and their corrections are
+small too. The coupling thus estimates the lift of the wing with a longer table.
+
+For a strip $j$ outside its table, let $\alpha_{\text{end},j}$ be the nearest end
+of the table and $s_j$ [1/rad] the slope of the last table interval at this end.
+The estimate continues the lift curve of the strip with this slope:
+
+$$C_{l,\text{visc},j}(\alpha_v)=C_{l,\text{visc},j}(\alpha_{\text{end},j})
++s_j\left(\alpha_v-\alpha_{\text{end},j}\right).$$
+
+This changes the residual of the strip by
+$-s_j(\alpha_{v,j}-\alpha_{\text{end},j})$ and its row of the Jacobian by the
+terms of the slope $s_j$. One Newton step from the final state then gives the
+change of the lift of all strips, and their sum is the change $\Delta C_L$ of the
+lift of the wing. An end where the lift does not rise ($s_j\le0$) has no
+continuation. A fin counts with the vertical part of its force only. When
+
+$$\left|\Delta C_L\right|>0.05\left|C_L+\Delta C_L\right|,$$
+
+the estimated error is above 5 % of the lift. The trust rating is then UNRELIABLE
+(the factor `short_polar_table` of the [trust score](trust_score.md#rules)). A
+note gives $C_L$ and $C_L+\Delta C_L$ and says to extend the table. The result
+keeps `converged`, and its loads do not change. The value of 5 % is a code setting.
+
+The script `validation/v1_panel_short_table.py` solves rectangular wings with a
+short table and with the complete table of the same section:
+
+:::{include} ../_measured.inc
+:start-after: <!-- v1-panel-short-table:start -->
+:end-before: <!-- v1-panel-short-table:end -->
+:::
+
+The error of the induced drag is larger than the error of the lift, and the rule
+does not check it. Do not use the drag of a result with strips outside their
+table, also when its lift error is below the limit.
+
+The rule applies to a state that converged and has no strip past the stall of
+its polar. Past a stall the estimate has no meaning. The stall rule or the rule
+for a solve that did not converge then gives the rating UNRELIABLE. The vortex
+lattice and the lifting line do not make this estimate. Their lift can also be
+wrong when strips on a large part of the span are outside the table.
 
 ## Two-variable decambering
 

@@ -862,6 +862,17 @@ a minor version can change a public interface.
   UNRELIABLE (new factor `short_polar_table`). A new note names these strips,
   says that the induced drag and the total drag are not usable, and says to
   extend the table past the zero-lift angle.
+- V1 viscous coupling of the 3D panel solver: a result whose lift is wrong
+  because strips are outside their polar table is now rated UNRELIABLE. Such a
+  strip holds the end lift of the table. The solve converges, also with small
+  corrections, and the rating was LOW or MODERATE. The coupling now estimates the
+  lift with a longer table: it continues the lift curve of each held strip with the
+  end slope of the table and makes one Newton step. When the estimated error is
+  above 5 % of the lift, the result gets the factor `short_polar_table` and a note
+  with the estimated lift coefficient and the advice to extend the table. The angle
+  of the correction does not show the error, so the rule does not use it.
+  `validation/v1_panel_short_table.py` compares both with the error. The loads and
+  `converged` do not change.
 - The two-variable mode of the V1 coupling (`decambering="two_variable"`) has
   the same limit. A final state with a turn of 90 deg or more on a strip is
   reported as not converged. The turn is the largest change of angle on the

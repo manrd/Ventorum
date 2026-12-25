@@ -413,7 +413,12 @@ note names the strips. Do not use the induced drag and the total drag of
 such a result: the held lift at the tips can multiply the induced drag. In
 the vortex lattice and the lifting line, the lift changes little when the
 held part of the span is small. In the 3D panel model the lift can change
-much more, also when the corrections stay below 90 deg. Extend the table
+much more, also when the corrections stay below 90 deg. This model thus
+estimates the lift with a longer table. When the estimated error is above 5 %
+of the lift, the rating is UNRELIABLE, and a note gives the estimated lift
+coefficient (see the
+[lift error of a short table](../theory/viscous_alpha_correction.md#lift-error-of-a-short-table-in-the-3d-panel-model)).
+The error of the induced drag is larger, also below this limit. Extend the table
 until it contains the angles of all strips. The lift goes to zero at a tip,
 so the table must contain the zero-lift angle of the section. (The angles
 `result.details["alpha_eff"]` of the held strips do not show this range.)
