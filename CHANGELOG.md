@@ -1322,7 +1322,9 @@ a minor version can change a public interface.
   move one strip that stops the iteration at the maximum of its lift curve, so
   more cases converge past the maximum lift on all wings. A second note marks
   such a state: the solution may not be unique. Each state that
-  converged before keeps its result to the last bit. The sweeps, the batches, the
+  converged before keeps its result to the last bit. Only in a hysteresis sweep
+  can its warnings and its rating change, for example from LOW to UNRELIABLE,
+  because the other branch now converges too. The sweeps, the batches, the
   low-memory path, the GPU solves (the CPU solves such cases again), ground
   effect and the gradients have the same rule. The lifting-line page gives the
   cause and a table.
