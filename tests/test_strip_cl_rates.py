@@ -8,9 +8,10 @@ lift coefficient has two possible normalisations:
   ``Cl = 2 Gamma / (|U_qc| c)``, with ``U_qc`` the local onset (free stream
   plus body-rate velocity, no induced velocity) at the quarter-chord
   mid-point of the strip. The effective angle ``alpha_eff = alpha_L0 + Cl /
-  a0`` of the vortex lattice and of the linear lifting line uses this
-  value, and so do the section polar ``Cd(alpha_eff)`` and
-  ``Cm(alpha_eff)``.
+  a0`` of the vortex lattice uses this value, and so do the section polar
+  ``Cd(alpha_eff)`` and ``Cm(alpha_eff)``. The linear lifting line uses in
+  this angle the part of the onset in the section plane: a yaw rate also
+  gives a flow along the bound vortex, which makes no lift.
 * ``SpanwiseResult.Cl_freestream``: the free-stream dynamic pressure,
   ``2 Gamma / (V_inf c)``.
 
@@ -131,16 +132,32 @@ def test_rated_strip_induced_drag_uses_the_free_stream_and_local_lift_the_local_
     assert np.max(np.abs(local_lift - cond.rho * cond.V_inf * gamma)) > 1e-3 * np.max(np.abs(local_lift))
 
 
+def _expected_angle(solver: str, ac: vt.Aircraft, cond: vt.FlightCondition, lattice, res) -> np.ndarray:
+    """Return alpha_L0 + 2 Gamma / (a0 c U) [rad] with the speed U of the onset at the quarter chord.
+
+    The lifting line has the part of the onset in the section plane, the x-z
+    plane of this flat wing, without the flow along the bound vortex.
+    """
+    onset = (cond.V_inf * freestream_direction(cond.alpha, cond.beta)[None, :]
+             + rotation_velocity(cond, lattice.qc_mid, ac.ref_point))
+    if solver == "linear":
+        onset = onset - lattice.dl * (onset[:, 1] / lattice.dl[:, 1])[:, None]
+    speed = np.linalg.norm(onset, axis=1)
+    return lattice.alpha_L0 + 2.0 * _strip(lattice, res, "gamma") / (lattice.a0 * lattice.chord * speed)
+
+
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
 @pytest.mark.parametrize("rate", list(_RATES))
-def test_alpha_eff_uses_the_local_strip_cl(solver, rate):
-    """alpha_eff = alpha_L0 + Cl / a0 with the local Cl (vortex lattice and linear lifting line)."""
+def test_alpha_eff_uses_the_local_onset(solver, rate):
+    """alpha_eff belongs to the circulation and to the local onset speed (vortex lattice and linear lifting line)."""
     ac = _tapered()
     cond = vt.FlightCondition(V_inf=_V, alpha=np.radians(4.0), **_RATES[rate])
     lattice, res = _solve(solver, ac, cond)
-    cl = _strip(lattice, res, "Cl")
-    expected = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
+    expected = _expected_angle(solver, ac, cond, lattice, res)
     np.testing.assert_allclose(_strip(lattice, res, "alpha_eff"), expected, rtol=1e-12, atol=1e-14)
+    if solver == "vlm":
+        cl = _strip(lattice, res, "Cl")
+        np.testing.assert_allclose(expected, lattice.alpha_L0 + cl / lattice.a0, rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
@@ -188,14 +205,13 @@ def test_cl_freestream_is_serialised_and_cloned():
 
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
 def test_profile_drag_uses_the_local_alpha_eff(solver):
-    """The section polar is read at the alpha_eff of the local Cl (yaw rate, tabulated polar)."""
+    """The section polar is read at the alpha_eff of the local onset (yaw rate, tabulated polar)."""
     from ventorum.geometry.lattice import section_cd
 
     ac = _tapered()
     cond = vt.FlightCondition(V_inf=_V, alpha=np.radians(4.0), **_RATES["yaw"])
     lattice, res = _solve(solver, ac, cond)
-    cl = _strip(lattice, res, "Cl")
-    ae = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
+    ae = _expected_angle(solver, ac, cond, lattice, res)
     np.testing.assert_allclose(_strip(lattice, res, "Cd_profile"), section_cd(_polar(), ae), rtol=1e-12)
 
 
