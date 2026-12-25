@@ -52,13 +52,17 @@ def test_swept_viscous_section_and_force_points(monkeypatch):
     def onset(points):
         return case.V_inf * direction + rotation_velocity(case, points, data["ref_point"])
 
-    # The polar uses the onset speed at the strip quarter-chord midpoint.
+    # The strip coefficient uses the onset speed at the quarter-chord midpoint.
     qc = onset(lattice.qc_mid)
     speed = np.linalg.norm(qc, axis=1)
-    cl = 2 * gamma / (speed * lattice.chord)
+    np.testing.assert_allclose(strip.Cl, 2 * gamma / (speed * lattice.chord), rtol=1e-12)
+    # The polar uses the part of this onset in the section plane, without the
+    # flow along the bound vortex. This plane is the x-z plane of the flat wing.
+    plane = qc - lattice.dl * (qc[:, 1] / lattice.dl[:, 1])[:, None]
+    assert np.max(np.abs(np.linalg.norm(plane, axis=1) / speed - 1)) > 0.01
+    cl = 2 * gamma / (np.linalg.norm(plane, axis=1) * lattice.chord)
     angle = cl / (2 * np.pi) + data["delta"]
     assert np.max(np.abs(data["delta"])) > 1e-3
-    np.testing.assert_allclose(strip.Cl, cl, rtol=1e-12)
     np.testing.assert_allclose(strip.alpha_eff, angle, rtol=1e-12)
     reynolds = case.rho * speed * lattice.chord / MU_SL
     sections = [polar.at(re, 0.0) for re in reynolds]
@@ -75,9 +79,10 @@ def test_swept_viscous_section_and_force_points(monkeypatch):
     induced = induced_velocity(p34, sources, gamma, targets)
     normal = u34[:, 2] + induced[:, 2] + gamma / (np.pi * lattice.chord)
     # The section has no camber, so the relation is 2 G / (a0 c) = W . n. On this
-    # flat wing a unit correction lowers the normal velocity by U_qc,x.
+    # flat wing a unit correction lowers the normal velocity by the x component
+    # of the onset in the section plane.
     lhs = 2 * gamma / (lattice.a0 * lattice.chord)
-    np.testing.assert_allclose(lhs, normal - qc[:, 0] * data["delta"], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(lhs, normal - plane[:, 0] * data["delta"], rtol=1e-12, atol=1e-14)
 
     velocity = onset(lattice.cp) + induced_velocity(lattice.cp, sources, gamma, targets)
     force = case.rho * gamma[:, None] * np.cross(velocity, lattice.dl)

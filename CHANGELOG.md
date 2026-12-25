@@ -251,6 +251,13 @@ a minor version can change a public interface.
 
 ### Added
 
+- The agent tool `ventorum_panel_analysis` takes the body mesh counts
+  `panel_body_n_rings` and `panel_body_n_circ` in `settings`. Before, the
+  solver refused a slender body or a body with many stations above its cap of
+  2000 panels for one body, and the message named two settings that the tool
+  did not take. When a call gives no body counts, the tool now solves such a
+  body with smaller counts that fit, and a note gives them. The solver itself
+  still refuses the body.
 - `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
   `PolarTable.at` and the live 2D solver source set it, and copies, blends,
   control deflections and the JSON files keep it. None is free air. A section
@@ -705,6 +712,25 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The pressure force check of a body alone in the 3D panel method has one
+  level for each body profile, on q times the largest section area. Before, all
+  bodies had a warning level of 0.07 and a strong level of 0.21.
+  - A spheroid gets the penalty 0.40 above 0.01. Its mesh is the same at the
+    nose and at the tail, so a correct solution has such a force only on a
+    coarse mesh in a very small gap to the ground or to another body. Before,
+    a wrong solution of a spheroid could have the rating HIGH.
+  - A body with straight lines between its stations gets the penalty 0.40 above
+    0.4, and a note without a penalty above 0.07. Its corners give a force also
+    on a correct solution. Before, a body with a steep nose could be LOW or
+    UNRELIABLE on one mesh and MODERATE on the next one.
+  - The ratings of bodies with steep corners go up, for example from LOW to
+    MODERATE. This is a known gap: the ratings of many bodies with a corner of
+    45 deg or more are now too high for the error of their moment. The graded
+    body mesh rule does not see the angle of a corner. The manual gives the
+    counts (Ventorum-3DP, Pressure force of a body alone). Compare the moment
+    of such a body with that of a finer body mesh.
+  - With body rates, and above a ground plane that is not parallel to the
+    stream, a body has a real drag. The check no longer reads it as an error.
 - The nonlinear lifting line takes the section lift at the local speed and the
   local angle in the section plane: `G = 1/2 c W_s Cl(alpha_s)` (M. Drela,
   "QPROP Formulation", 2006, equation 16; A. van Garrel, ECN-C--03-079, 2003).
@@ -759,7 +785,23 @@ a minor version can change a public interface.
     keeps its increment. With section polars of the ground height, the section of
     a strip in the coupling has the velocity of the image along the chord too, so
     the coupling still counts the 2D ground effect once.
+  - `alpha_eff` belongs to the new relation: `alpha_eff - alpha_L0 = 2 G / (a0 c |U_s|)`,
+    with the onset `U_s` (without the induced velocity) in the section plane.
+    Before, it used the speed of the whole onset. The coupling reads the polar at
+    this angle, and its correction turns `U_s`. `alpha_i` uses the chord axis of the
+    relation. The two speeds differ when the onset has a part along the bound
+    vortex: in sideslip, with a yaw rate, on strips with dihedral, and on swept
+    strips with incidence or twist. In these cases `alpha_eff`, `alpha_i`, the
+    profile drag, the section moment, the hinge moment of a control in section mode
+    and the stall warning change. In sideslip up to 20 deg, the stall warning now
+    comes at the angle of attack of the nonlinear lifting line, within 0.25 deg, and
+    the profile drag in attached flow is within 0.5 % of it (check `section_angle`
+    of the script). The strip `Cl` stays on the speed of the whole onset, and so
+    does the dynamic pressure of the hinge moment in section mode.
   - Past the maximum lift, the coupling can find another solution than before.
+- The nonlinear lifting line on the GPU projects the influence matrix in another
+  order. Its results on the GPU change at round-off. Its results on the CPU do not
+  change.
 - The Newton solve of the nonlinear lifting line needs less host memory on the
   default path. The estimate is 6 dense matrices (48 bytes per unknown squared,
   before: 88).
@@ -1270,6 +1312,55 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A slender body whose centre line is on or below the ground filled the host
+  memory without an end when the device was "auto" (the default) or "gpu", and
+  also in the agent tools. The work estimate divided the centre line into ever
+  smaller parts. The solve now gives the error of a ground strike, as on the CPU.
+- Two rules lower the trust rating by one band: two converged solutions, and
+  reverse flow at a trailing edge with the pressure Kutta condition. Their
+  step now keeps the order of the scores. Before, each LOW score became 0,
+  while an UNRELIABLE score did not change, so a LOW result ended below an
+  UNRELIABLE one and got the wider uncertainty bands. The step is now that of
+  the body incidence rule: a score below MODERATE is multiplied by 0.40/0.65.
+  The ratings do not change; the scores and the uncertainty bands of LOW and
+  UNRELIABLE results with one of the two rules do.
+- A rule that acts on a finished trust score never improves the result.
+  Three cases were wrong:
+  - After a rule of one band, a second branch from a hysteresis pass or from
+    a seeded search of the viscous coupling could give a higher score and
+    narrower uncertainty bands.
+  - The stall, Mach number and convergence rules of a time history gave an
+    ill-conditioned lattice the rating of its score, for example HIGH in
+    place of UNRELIABLE.
+  - Open separation of the strip layers on the 3D panels gave the drag a
+    narrower band at a small ground clearance, where the drag rating is
+    UNRELIABLE.
+- The stall rule of a wing no longer acts on a body alone in the 3D panel
+  method. The rule read 1.25 times the total lift coefficient as the load of
+  a wing section. A body close to the ground with a small reference area
+  could thus get a stall warning and a lower rating, and the rating changed
+  with the reference area.
+- The viscous coupling of the vortex lattice counts the loss of camber lift
+  near the ground once. The ground images lower the speed along the chord. The
+  lattice and a section polar of a ground height both hold this loss, and the
+  section relation did not take it out, so the lift was too small with positive
+  camber. At 4 deg with a zero-lift angle of -4 deg, the lift of a long wing
+  was 1.4 % below its own ground polar at h/c 1.2 and 4.6 % below at h/c 0.3
+  (now 0.14 %). At aspect ratio 8, `CL` was 0.8 % and 3.2 % below the lattice
+  without polars (now less than 0.4 % above). The change applies to sections
+  with camber (a zero-lift angle or a mean line) and ground polars, also in
+  unsteady runs. It also applies to a deflected flap on a lattice with one
+  chordwise row of panels, with or without camber: the normal of the strip holds
+  the flap there, as it holds a zero-lift angle. A long flat wing with a flap of
+  10 deg was then 1.9 % (h/c 1.2) to 5.9 % (h/c 0.3) below its ground polar (now
+  within 0.13 %). Free air, free-air polars, all other sections without camber
+  and the lifting line keep every digit.
+- The same coupling gives a warning when a deflected flap has ground polars, and
+  the rating is at most MODERATE. The section relation does not take out the
+  loss of flap lift near the ground, so the lift is too small with the flap
+  down. Before, such a result could have the rating HIGH. The rule applies
+  above an estimated error of 1 % of the lift, also in unsteady runs. The lift
+  does not change.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its
@@ -1360,14 +1451,13 @@ a minor version can change a public interface.
   same applies to other sums of exactly 0.60, for example 0.20 + 0.20 + 0.20.
   No other sum of the fixed penalties changes its rating, and the scores do not
   change.
-- The bands `uncertainty_CDi` and `uncertainty_LD` of a result with the drag
-  rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also use
-  the score of zero after a later penalty. This applies to a time history of the
-  3D panel method whose pressure Kutta condition did not converge, to a time
-  history of the lattice with section polars (strips that did not converge, or a
-  local Mach number above 0.3) and to the strip boundary layers with open
-  separation. Before, the penalty made the two bands narrower. The loads, the
-  scores, the ratings and the lift band do not change.
+- The bands `uncertainty_CDi` and `uncertainty_LD` of a time history with the
+  drag rating UNRELIABLE near the ground (a clearance of 0.10 chord or less) also
+  use the score of zero after a later penalty. This applies to the 3D panel method
+  whose pressure Kutta condition did not converge, and to the lattice with section
+  polars (strips that did not converge, or a local Mach number above 0.3).
+  Before, the penalty made the two bands narrower. The loads, the scores, the
+  ratings and the lift band do not change.
 - Machine profile: when the system refuses the file (a folder that denies new
   files, a full disk, a folder that cannot be made), the tuner now gives one
   warning after one attempt and returns the measured profile with the entry

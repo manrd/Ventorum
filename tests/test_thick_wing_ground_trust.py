@@ -1,6 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Trust rule of a thick wing near the ground at low lift: limits, texts and solver paths."""
 
+import dataclasses
 import math
 import warnings
 
@@ -478,6 +479,38 @@ def test_unsteady_coupling_with_ground_polars_has_the_rule_of_its_coupled_steady
     assert {name: trust.factors[name] for name in factors} == factors
     # The band has no thickness effect any more.
     assert trust.uncertainty_CL == tr.uncertainty_bands(result.base.totals.CL, 0.01, 0.01, trust.score)[0]
+
+
+def test_the_steady_start_of_a_lattice_history_has_no_step_of_one_band(monkeypatch):
+    """A two-solution flag of the section polars does not reach the trust that the ground rule builds again.
+
+    The ground rule of a history adds the factors to a new score. That is
+    right only when no rule lowered the rating by one band before.
+    """
+    ground = dataclasses.replace(GROUND, two_solution_rating=np.full(GROUND.Cl.shape, "MODERATE", dtype=object))
+    # The sections of the wing have a polar with the flag too.
+    alpha = np.radians(np.linspace(-10.0, 20.0, 31))
+    airfoil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=5.9 * alpha, Cd_data=np.full(alpha.size, 0.01),
+                                  two_solution_rating=np.full(alpha.size, "MODERATE", dtype=object))
+    wing = vt.Aircraft(surfaces=[vt.LiftingSurface(name="Wing", semi_span=3.0, sections=[
+        vt.WingSection(y, 1.0, shape="0012", airfoil=airfoil) for y in (0.0, 1.0)])])
+    wing.compute_reference_values()
+    starts = []
+    rule_of_the_ground = tr._coupled_ground_trust
+
+    def record(trust, *args):
+        starts.append(trust)
+        return rule_of_the_ground(trust, *args)
+
+    monkeypatch.setattr(tr, "_coupled_ground_trust", record)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        coupled = _coupled(ground, 0.25, "vlm", wing)
+        vt.time_response(wing, _condition(0.25), _settings("vlm"), n_steps=2, polars=ground)
+    # The coupled steady state has the step. The start of the history does not have it.
+    steps = {"two_solution_rating", "two_solution_pair", "pressure_kutta_reverse_flow", "body_incidence"}
+    assert steps & set(coupled.totals.trust.factors) == {"two_solution_rating"}
+    assert starts and not any(steps & set(trust.factors) for trust in starts)
 
 
 def test_unsteady_coupling_with_ground_polars_on_the_tail_only_keeps_the_rule():

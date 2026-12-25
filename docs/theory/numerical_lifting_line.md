@@ -89,6 +89,37 @@ The linear solver solves equation {eq}`eq-llt-linear` with one dense LU factoris
 
 With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
 
+### Section angle
+
+The linear solver gives the circulation. The profile drag, the section moment, the stall warning and the hinge moment of a control in section mode also need the section angle. Equation {eq}`eq-llt-nonlinear` with the linear section gives the angle that belongs to the circulation:
+
+```{math}
+:label: eq-llt-section-angle
+\alpha_i = \alpha_{L0,i} + \frac{2\,\Gamma_i}{a_{0,i}\, c_i\, |\mathbf U_{s,i}|} ,\qquad
+\mathbf U_{s,i} = \mathbf U_i - \frac{\mathbf U_i\cdot\hat{\mathbf e}_i}{\mathbf{dl}_i\cdot\hat{\mathbf e}_i}\,\mathbf{dl}_i .
+```
+
+$\mathbf U_i$ [m/s] is the onset of the strip at its quarter chord: the free stream, the velocity of the body rates and the wash of a body. $\mathbf U_{s,i}$ is its part in the section plane. The remaining part is along the bound vortex and makes no lift. Thus $\mathbf U_{s,i}\cdot\hat{\mathbf n}_i = \mathbf U_i\cdot\hat{\mathbf n}_i$ and $\mathbf U_{s,i}\cdot\hat{\mathbf a}_i = \mathbf U_i\cdot\mathbf a_{s,i}$, as in equation {eq}`eq-llt-section`. The code is `ventorum.aero.section_speed.section_onset`.
+
+The free-stream speed does not belong in this equation. In sideslip, the flow in the section plane is slower than the free stream on one half of a swept wing, and faster on the other half. With the free-stream speed, the angle of the slow half is too small, and the stall warning comes too late.
+
+Equation {eq}`eq-llt-nonlinear` has the local speed $W_{s,i}$, which is the onset plus the induced velocity. The angle above $\alpha_{L0}$ is of first order in the circulation, and the linear solver keeps only the terms of this order. The speed in the equation is therefore the speed without circulation. The effect of the induced velocity on this speed depends on its direction:
+
+- On a flat wing in free air, the induced velocity is nearly normal to the onset. The change of the speed is a product of two small angles.
+- A vortex above or below the strip gives a velocity along its chord. Near the ground, the image of the bound vortex lowers the speed by about $\Gamma/(4\pi h)$ at the height $h$ [m]. This is the part $C_l c/(8\pi h)$ of the speed. The linear solver does not have this part in the section angle, so the angle is a little too small near the ground. Use the nonlinear solver for the stall there.
+- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed.
+
+Body rates change the onset along the span, and this change is in $\mathbf U_i$. The point on the chord is not important: the velocity of the rotation has the same component along the chord at each point of the chord line.
+
+The strip lift coefficient of the result (`Cl`) stays on the speed of the whole onset. The section angle is thus not $\alpha_{L0} + C_l/a_0$ when the onset has a part along the bound vortex. This occurs in sideslip, with a yaw rate, on a strip with dihedral, and on a swept strip with incidence or twist. On a strip without this part, the two speeds are equal. The [viscous coupling](viscous_alpha_correction.md#section-plane-of-a-strip) of the linear solver uses the same onset.
+
+The table compares the linear solver and its viscous coupling with the nonlinear solver.
+
+:::{include} ../_measured.inc
+:start-after: <!-- lifting-line-section-angle:start -->
+:end-before: <!-- lifting-line-section-angle:end -->
+:::
+
 ### Newton's method
 
 The nonlinear solver starts from the solution of the linear system {eq}`eq-llt-linear`, or from a given start value (for example the previous angle of a sweep). For a tabulated airfoil, $a_0$ and $\alpha_{L0}$ are those of its linear fit.
@@ -352,6 +383,7 @@ moment and for $x_h$ near the ground.
 - `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice. `tests/test_lifting_line_ground.py` checks the values of the ground effect note.
+- `tests/test_linear_section_speed.py` checks the section angle of the linear solver and of its viscous coupling on the CPU and the GPU, and the profile drag with a relaxed wake.
 - `validation/nonlinear_line_speed.py` checks the section relation of both solvers against exact and independent results (see [Checks of the section relation](#checks-of-the-section-relation)).
 
 ### Checks of the section relation

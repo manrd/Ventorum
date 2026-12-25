@@ -2,7 +2,8 @@
 
 The reported strip lift coefficient is 2 Gamma / (|U_qc| c), with U_qc the
 onset (free stream and body rates) at the strip quarter chord
-(docs/theory/rotation_rates.md). Before the fix the coupling closed the
+(docs/theory/rotation_rates.md). The lifting line reads its polar on the part
+of U_qc in the section plane of the strip. Before the fix the coupling closed the
 residual with 2 Gamma / (V_inf c). With a yaw rate the reported Cl then
 differed from the polar Cl at the reported effective angle by about 9 %,
 although the coupling had converged. The polar Reynolds number used V_inf
@@ -16,6 +17,7 @@ import pytest
 
 from ventorum.aero.loads import strip_onset_speed
 from ventorum.aero.polar_table import PolarTable
+from ventorum.aero.system import freestream_direction, rotation_velocity
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -40,10 +42,16 @@ def test_reported_strip_lift_closes_on_the_polar_with_body_rates(model, rates):
     assert result.converged
     cl = _strip_values(result, "Cl")
     alpha_eff = _strip_values(result, "alpha_eff")
-    np.testing.assert_allclose(cl, polar.Cl(alpha_eff), rtol=0, atol=1e-9)
+    lattice, center = result.details["lattice"], result.details["ref_point"]
+    speed = strip_onset_speed(lattice, condition, center)
     # The local onset speed differs from V_inf, so the check is not trivial.
-    speed = strip_onset_speed(result.details["lattice"], condition, result.details["ref_point"])
     assert np.max(np.abs(speed / 25.0 - 1.0)) > 1e-4
+    if model == "llt":
+        # The section plane of this wing is the x-z plane. The yaw rate also gives a flow along y.
+        onset = 25.0 * freestream_direction(condition.alpha, condition.beta) + rotation_velocity(
+            condition, lattice.qc_mid, center)
+        cl = cl * speed / np.hypot(onset[:, 0], onset[:, 2])
+    np.testing.assert_allclose(cl, polar.Cl(alpha_eff), rtol=0, atol=1e-9)
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])

@@ -780,15 +780,14 @@ def _separation_trust(totals, open_tail):
 
     Use the magnitude of the existing viscous branch penalty. A local
     reversal alone gives no evidence of multiple solution branches.
-    Keep the mesh score as a separate cap, as in the steady solver.
+    Keep the mesh score as a separate cap, as in the steady solver, and the
+    drag limit of a small ground clearance.
     """
     if not np.any(open_tail):
         return
     old = totals.trust
     factors = {**old.factors, "strip_separation": trust.POST_STALL_BRANCH_PENALTY}
-    cap = 1.0 - sum(value for key, value in factors.items() if key != "error_model")
-    score = min(old.score, max(0.0, cap))
-    rating = min(old.rating, trust._rating_from_score(score), key=trust.TRUST_RATING_ORDER.index)
+    score, rating = trust._later_score(old, factors)
     cl, cdi, ld = trust._rated_bands(totals.CL, totals.CDi, totals.CD_total, score, old._drag_limited, old._lift_effect)
     totals.trust = replace(old, factors=factors, rating=rating, score=score,
                            uncertainty_CL=cl, uncertainty_CDi=cdi, uncertainty_LD=ld)

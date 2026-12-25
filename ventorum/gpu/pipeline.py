@@ -109,6 +109,10 @@ def body_work_estimate(lattice, conditions, solver_name: str, ref_point=None, gr
             plane = ground_plane_from_condition(lattice, condition, ref_point)
         if plane is not None:
             planes.append(plane)
+    from ventorum.bodies.geometry import _body_gap
+
+    # The solve refuses a case with a body that touches the ground, so it adds no work.
+    planes = [plane for plane in planes if all(_body_gap(body, plane) > 0 for body in model.bodies)]
     if not planes:
         return 0
     from ventorum.aero.loads import leg_segments
@@ -558,7 +562,7 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
                             ref_point, alpha_eff, use_leg=solver.name == "vlm", extra={"gamma": G},
                             symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega, body_flow=flow,
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0,
-                            polar_token=polar_token, section_axis=solver.name == "nonlinear")
+                            polar_token=polar_token)
 
     arrays = solve_loads(G, v_points)
     if solver.name == "vlm" and engine.any_deferred_bad(pending):

@@ -196,7 +196,9 @@ $$C_{h,i} = C_{h\alpha}\,\alpha_{fp,i} + C_{h\delta}\,\delta_i, \qquad \alpha_{f
 Here $\alpha_{L0,i}$ is the zero-lift angle of the deflected strip section
 and $\delta_i$ is the local deflection. In the linear range,
 $\alpha_{fp,i} = C_{l,i}/a_0 - \tau\,\delta_i$ is the flat-plate angle
-that gives the strip lift together with the flap. The camber of the base
+that gives the strip lift together with the flap. On a lifting line, $C_{l,i}$
+of this relation is on the onset speed in the section plane of the strip. The
+dynamic pressure of the hinge moment is that of the whole onset. The camber of the base
 section enters only through the strip lift, as the equivalent flat-plate
 angle $-\alpha_{L0}$ of the base section. The model omits the hinge moment
 of the camber line itself.

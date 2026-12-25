@@ -29,8 +29,22 @@ angles, which is linear in the circulation
 
     2 G / (a0 c) = W . (n - alpha_L0 a_s)
 
-The solvers on the CPU, the low-memory solver, the viscous coupling and the
-gradients call these functions. *xp* is numpy or torch. The GPU kernels
+The same relation gives the section angle that belongs to a circulation of
+the linear line::
+
+    alpha_s = alpha_L0 + 2 G / (a0 c |U_s|)
+
+``U_s`` is the onset (free stream, body rates and body wash) in the section
+plane (:func:`section_onset`). The relation has the local speed ``|W_s|`` in
+its place. The angle above ``alpha_L0`` is of first order in the circulation,
+so the linear line takes the speed without circulation. On a flat wing in
+free air, the two speeds differ only by a product of two small angles. Near
+the ground, the images lower the local speed by about ``G / (4 pi h)`` at the
+height ``h``, and the linear line does not have this part. A section polar of
+a ground height has its coefficients on the onset speed.
+
+The solvers on the CPU, the low-memory solver, the loads, the viscous coupling
+and the gradients call these functions. *xp* is numpy or torch. The GPU kernels
 (:mod:`ventorum.gpu.kernels` and :mod:`ventorum.gpu.kernels_torch`) have the
 same equations, and the tests compare them with this module.
 
@@ -97,6 +111,40 @@ def zero_lift_direction(normal, axis, alpha_L0):
     speed along the chord lowers the lift of the camber too.
     """
     return normal - alpha_L0[:, None] * axis
+
+
+def section_onset(U, chord_dir, dl):
+    """Return the onset in the section plane of each strip, shape (..., n, 3), in the unit of *U*.
+
+    An onset is a flow in the plane of the chord and the normal of the strip
+    plus a flow along its bound vortex. The flow along the vortex makes no
+    lift, so the onset of the section is ``U_s = U - dl (U . e) / (dl . e)``.
+    Thus ``U_s . n = U . n`` and ``U_s . a = U . a_s``, and the length of
+    ``U_s`` is the speed of the section relation without induced velocity.
+    A strip without flow along its span axis ``e`` gets the bits of *U*.
+
+    Parameters
+    ----------
+    U : (3,), (n, 3), (K, 1, 3) or (K, n, 3) array
+        The onset [m/s], or its unit direction [-].
+    chord_dir, dl : (n, 3) arrays
+        Unit chord direction [-] and bound vortex [m] of each strip.
+    """
+    along = (dl * chord_dir).sum(-1)[:, None]
+    across = dl - along * chord_dir
+    return U - dl * ((U * across).sum(-1) / (across * across).sum(-1))[..., None]
+
+
+def section_speed_ratio(U, chord_dir, dl, xp):
+    """Return ``|U_s| / |U|`` of each strip [-], shape (..., n): see :func:`section_onset`.
+
+    It is 1 to the last bit on a strip without flow along its span axis. A
+    strip with its onset along the bound vortex has no flow in its section
+    plane. The lower limit 1e-9 keeps a quotient with this ratio finite.
+    """
+    squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2]
+               for v in (section_onset(U, chord_dir, dl), U)]
+    return xp.sqrt(xp.clip(squares[0] / squares[1], 1e-18, None))
 
 
 def section_flow(W, normal, axis, xp):

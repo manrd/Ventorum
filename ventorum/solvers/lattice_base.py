@@ -940,7 +940,7 @@ class LatticeSolver(BaseSolver):
         loads = compute_loads(
             case, gamma, condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
-            v_control=getattr(info, "v_control", None), _section_axis=alpha_eff is not None,
+            v_control=getattr(info, "v_control", None),
         )
         res = self._case_result(
             lattice, condition, loads, info, gamma, ground, h_min, notes, wd,
@@ -1537,7 +1537,6 @@ class LatticeSolver(BaseSolver):
                         work, gammas, conditions, S_ref, b_ref, c_ref, grounds=grounds, ref_point=ref_point,
                         alpha_eff_strips=alpha_effs, wake_dirs=wds,
                         v_controls=None if any(v is None for v in vcs) else np.array(vcs),
-                        _section_axis=alpha_effs is not None,
                     )
                 dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name, batched,
                                          bodies="body_model" in lattice.geom_cache)

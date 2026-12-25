@@ -126,14 +126,14 @@ def test_lifting_line_matches_glauert_monoplane(AR, taper):
     alpha = np.radians(2.0)
     four = vt.analyze(ac, alpha_deg=2.0, solver="fourier", n_panels=60).totals
     settings = LLTSettings(solver_type="linear", n_panels=40, section_point="quarter_chord")
-    ps = vt.analyze(ac, alpha_deg=2.0, settings=settings).totals
+    line = vt.analyze(ac, alpha_deg=2.0, settings=settings).totals
     # Tolerances: about four times the largest measured error of the nine
     # cases (Fourier CL_alpha 1.3e-4, e 7.8e-5; lifting line 2.6e-4, 5.3e-4).
     assert abs(four.CL / alpha / cla_ref - 1.0) < 5e-4
     assert abs(four.e / e_ref - 1.0) < 3e-4
-    # The Phillips & Snyder system is linear in sin(alpha).
-    assert abs(ps.CL / np.sin(alpha) / cla_ref - 1.0) < 1e-3
-    assert abs(ps.e / e_ref - 1.0) < 2e-3
+    # Without camber, the right-hand side of the lifting line is V sin(alpha).
+    assert abs(line.CL / np.sin(alpha) / cla_ref - 1.0) < 1e-3
+    assert abs(line.e / e_ref - 1.0) < 2e-3
 
 
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])

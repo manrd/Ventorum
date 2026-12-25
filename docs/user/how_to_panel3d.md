@@ -260,7 +260,9 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   and is refused above the hard cap of 10000 solved panels with `InputError`.
   A body mesh above 2000 panels is refused with `InputError`; the message
   names `panel_body_n_rings` and `panel_body_n_circ` and gives an example
-  count that fits.
+  count that fits. The agent tool `ventorum_panel_analysis` takes both
+  counts. When a call gives none and the default mesh is above the cap, the
+  tool uses counts that fit and says so in a note.
 * The trust factor `body_resolution` grades each body mesh: the predicted
   Munk moment error is the volume factor of the body profile times the
   error of the enclosed volume of the mesh, and the penalty follows the
@@ -291,18 +293,23 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   lower, and then also at most LOW.
 * A body alone (no lifting surface) has no wing trust rules: the spanwise
   count warning, the calibrated wing error model, the chordwise lift bias,
-  the Morino Kutta note, the Trefftz lateral comparison and the sideslip
-  penalty do not apply (the body incidence rule counts beta, so an
+  the Morino Kutta note, the Trefftz lateral comparison, the section stall
+  rule and the sideslip penalty do not apply (the body incidence rule counts beta, so an
   axisymmetric body gets the same rating in sideslip as at the same angle
   of attack).
   The near-field pressure drag and far-field induced drag comparison stays
   as the body pressure force check: a closed body without a wake has no
   pressure force in potential flow, and a blunt base or a sharp edge gives
   a spurious force. The check measures the force on q times the largest
-  body section area, so the check does not depend on `S_ref`; its levels
-  are above the largest corner force of the pointed bodies that
-  `validation/panel3d_body_mesh.py --force-table` measures. Its rating
-  comes from the body rules: the body mesh
+  body section area, so the check does not depend on `S_ref`. On a spheroid
+  a small force already shows a probable error, and the result is at most
+  LOW. A linear body has corners at its stations, and a correct solution has
+  a corner force there. Such a body gets a note without a penalty first:
+  compare its moment with that of a finer body mesh. Do this for each body
+  with a corner of 45 deg or more, because its rating can be too high. With
+  body rates the force is physical, and the check does not act. See
+  [Pressure force of a body alone](../theory/panel3d.md#pressure-force-of-a-body-alone).
+  The rating comes from the body rules: the body mesh
   resolution (`body_resolution`), the pressure force check
   (`mesh_resolution`), the blunt end rule (`body_blunt_end`), the ground and
   incidence rules and the panel validity rules (`mesh_adequacy`). A body

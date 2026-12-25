@@ -69,7 +69,7 @@ from ventorum.core.datatypes import (
     TrustScore,
 )
 from ventorum.core.errors import InputError
-from ventorum.core.trust import _rating_from_score
+from ventorum.core.trust import _later_score
 from ventorum.unsteady.derivatives import (
     MIN_TRUST_WAKE_CHORDS,
     _build_unsteady_trust,
@@ -315,8 +315,14 @@ def _add_viscous_notes(
     ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
     the penalty of the steady local-Mach envelope rule.
     """
-    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, _rated_bands
+    from ventorum.core.trust import (
+        NOT_CONVERGED_PENALTY,
+        _cap_ground_flap_trust,
+        _compressibility_penalty,
+        _rated_bands,
+    )
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
+    from ventorum.viscous.alpha_correction import _GROUND_FLAP_NOTE
 
     for note in notes:
         if note not in trust_notes:
@@ -326,6 +332,10 @@ def _add_viscous_notes(
     if trust is None:
         return
     changed = False
+    if _GROUND_FLAP_NOTE in notes:
+        # At most MODERATE, as the steady coupling. The factor lowers the score below.
+        trust.factors.update(_cap_ground_flap_trust(trust, 0.0, 0.0, None).factors)
+        changed = "ground_polar_flap" in trust.factors
     if any(note.startswith(LOCAL_MACH_NOTE) for note in notes):
         # Use the larger value, as the steady rule does for the local Mach number.
         penalty = _compressibility_penalty(float(peak_local_mach))
@@ -339,11 +349,7 @@ def _add_viscous_notes(
         changed = True
     if not changed:
         return
-    cap = max(0.0, 1.0 - min(1.0, sum(
-        value for name, value in trust.factors.items() if name != "error_model"
-    )))
-    trust.score = min(trust.score, cap)
-    trust.rating = _rating_from_score(trust.score)
+    trust.score, trust.rating = _later_score(trust, trust.factors)
     if base_totals is not None:
         trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = _rated_bands(
             float(base_totals.CL), float(base_totals.CDi),

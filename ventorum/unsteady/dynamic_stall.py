@@ -28,6 +28,9 @@ from ventorum.viscous._strip_reads import gap_flags, read_strips, resolve_strips
 from ventorum.viscous.alpha_correction import (
     _chord_position,
     _clean_section_points,
+    _ground_flap_effect,
+    _GROUND_FLAP_LIMIT,
+    _GROUND_FLAP_NOTE,
     _GROUND_LIFT_NOTE,
     _StripPolars,
 )
@@ -512,6 +515,9 @@ class _StripCoupling:
             notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
             if np.any(data["uses_height"] & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
+            if _ground_flap_effect(lattice, self.resolver.aircraft, np.arange(lattice.n_strips), ground,
+                                   data["uses_height"], lattice.area) > _GROUND_FLAP_LIMIT:
+                notes.append(_GROUND_FLAP_NOTE)
             if isinstance(self.model, ShengGalbraithCoton):
                 notes.append(_late_onset_note(data, self.model))
             for note in notes:

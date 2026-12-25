@@ -608,12 +608,12 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         l = vt.gradients(aircraft, condition, llt, outputs=outputs,
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=polar, tol=1e-13)
-        check(l.jacobian["CL"]["alpha"], 4.0950845433752106)
-        check(l.jacobian["CL"]["beta"], -0.025336052655221094)
+        check(l.jacobian["CL"]["alpha"], 4.0948442290150755)
+        check(l.jacobian["CL"]["beta"], -0.026547613573933072)
         lref = l.jacobian["Cm"]["reference"]
-        check(lref["S_ref"], 0.010461206065583659)
-        check(lref["c_ref"], 0.08368964852466927)
-        for got, want in zip(lref["ref_point"], [0.35819668192968984, 0.0, 0.015984376906444563],
+        check(lref["S_ref"], 0.01046157826010699)
+        check(lref["c_ref"], 0.08369262608085593)
+        for got, want in zip(lref["ref_point"], [0.3581755360248207, 0.0, 0.01598310966968109],
                              strict=True):
             check(got, want)
 
@@ -621,11 +621,11 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         gl = vt.gradients(aircraft, ground, llt, outputs=outputs,
                           wrt=("alpha", "beta", "V_inf", "rho", "h", "reference"), coupling="v1",
                           polars=polar, tol=1e-13)
-        check(gl.jacobian["CL"]["alpha"], 4.224360169790318)
-        check(gl.jacobian["CL"]["h"], -0.0101980752757548)
+        check(gl.jacobian["CL"]["alpha"], 4.224104072096915)
+        check(gl.jacobian["CL"]["h"], -0.010196774625190095)
         glref = gl.jacobian["Cm"]["reference"]
-        check(glref["S_ref"], 0.010360913000498427)
-        for got, want in zip(glref["ref_point"], [0.37299065184773006, 0.0, 0.018661642878014178],
+        check(glref["S_ref"], 0.010361309084192121)
+        for got, want in zip(glref["ref_point"], [0.3729676790377646, 0.0, 0.018660000968382814],
                              strict=True):
             check(got, want)
 

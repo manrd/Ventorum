@@ -621,6 +621,7 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
         # The mesh check rejects an oversized mesh before any solve.
         return work
     from ventorum.aero.loads import leg_segments
+    from ventorum.bodies.geometry import _body_gap
     from ventorum.bodies.lattice import _quadrature, bind_bodies
 
     solver = resolve_solver_type(sett.solver_type)
@@ -636,6 +637,8 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
         from ventorum.aero.system import ground_plane_from_condition
 
         ground = ground_plane_from_condition(lattice, condition, ac.moment_reference())
+        if any(_body_gap(body, ground) <= 0 for body in model.bodies):
+            ground = None  # The solve refuses a body that touches the ground, before the image work.
     work += 3 * sum(len(body.x) - 1 for body in model.bodies)
     if not model.tail.any():
         if ground is not None:
@@ -884,10 +887,60 @@ def _panel_body_half_supported(body) -> bool:
     )
 
 
-def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> tuple[int, int]:
+def _fit_body_counts(ac: Aircraft) -> tuple[int, int, str] | None:
+    """Return smaller body mesh counts when the default mesh of a body is above the body panel cap.
+
+    The 3D panel solver refuses a body mesh above
+    :data:`ventorum.core.trust.PANEL3D_BODY_PANEL_CAP` panels. A slender body
+    or a body with many stations is above it at the default counts. The
+    counts come from the same function as those of the refusal message of the
+    solver. For one body on a half mesh they are equal. On a full mesh the
+    message can give an odd count around the body, and this function gives an
+    even one. One pair of counts applies to all bodies, so it fits the body
+    that needs the smallest mesh.
+
+    Parameters
+    ----------
+    ac : Aircraft
+        Case geometry.
+
+    Returns
+    -------
+    tuple of (int, int, str) or None
+        Axial base intervals [-], panels around the body [-] and the note of
+        the result. None when the default counts fit, and when no accepted
+        counts fit: the solver then refuses the body and gives the reason.
+    """
+    from ventorum.bodies import check_body_support
+    from ventorum.core.trust import PANEL3D_BODY_PANEL_CAP
+    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, mesh_body
+    from ventorum.solvers.panel3d import _body_mesh_reduction
+
+    counts, above = (BODY_N_RINGS, BODY_N_CIRC), []
+    for body in ac.bodies:
+        panels = len(mesh_body(body, *counts).panels)
+        if panels > PANEL3D_BODY_PANEL_CAP:
+            # An even count for the half mesh. The mesh of a wing on a body needs a multiple of 4.
+            step = 4 if ac.surfaces and check_body_support(ac, "panel3d") is not None else 2
+            fit = _body_mesh_reduction(body, *counts, half=False, circ_step=step)
+            if fit is None:
+                return None
+            above.append(f"{body.name!r} ({counts[0]} x {counts[1]}: {panels} panels)")
+            counts = fit[:2]
+    if not above:
+        return None
+    return *counts, (
+        f"Smaller body mesh: the mesh of body {', '.join(above)} is above the cap of {PANEL3D_BODY_PANEL_CAP} "
+        f"panels for one body. This call used panel_body_n_rings={counts[0]} and panel_body_n_circ={counts[1]} for "
+        "each body. Give the counts in settings to choose another mesh."
+    )
+
+
+def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float,
+                  body_counts: tuple[int, int] | None = None) -> tuple[int, int]:
     """Return the half-mesh and the solved panel counts of a 3D panel mesh, without solving.
 
-    The body panels of ``ac.bodies`` (the default body mesh of
+    The body panels of ``ac.bodies`` (the body mesh of
     :func:`ventorum.panel3d.body_mesh.mesh_body`) are included in both
     counts. A wing on a body has one closed mesh with its own rings at the
     root chord (:mod:`ventorum.panel3d.junction`), and its count comes from
@@ -903,6 +956,9 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
         Chordwise panels per surface [-].
     beta_deg : float
         Sideslip angle [deg]. A nonzero value solves the full mesh.
+    body_counts : tuple of (int, int) or None, optional
+        Axial base intervals and panels around the body of each body mesh
+        [-]. None uses the default counts.
 
     Returns
     -------
@@ -919,14 +975,16 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
         :func:`ventorum.panel3d.junction.check_junction`.
     """
     from ventorum.bodies import check_body_support
-    from ventorum.panel3d.body_mesh import mesh_body
+    from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS, mesh_body
 
+    n_rings, n_circ = (BODY_N_RINGS, BODY_N_CIRC) if body_counts is None else body_counts
     if ac.surfaces and check_body_support(ac, "panel3d") is not None:
         from ventorum.panel3d.junction import _half_panel_count
 
         surface = ac.surfaces[0]
         half = _half_panel_count(surface, ac.bodies[0], int(n_chord),
-                                 int(surface.n_panels if surface.n_panels is not None else n_span))
+                                 int(surface.n_panels if surface.n_panels is not None else n_span),
+                                 int(n_rings), int(n_circ))
         return half, half if abs(float(beta_deg)) <= 1e-12 else 2 * half
     total_half_panels = sum(
         (2 * int(s.n_panels if s.n_panels is not None else n_span) + 1) * int(n_chord)
@@ -936,7 +994,7 @@ def _panel_counts(ac: Aircraft, n_span: int, n_chord: int, beta_deg: float) -> t
     body_half = 0
     body_full = 0
     for body in bodies:
-        full_count = int(np.asarray(mesh_body(body, half=False).panels).shape[0])
+        full_count = int(np.asarray(mesh_body(body, int(n_rings), int(n_circ), half=False).panels).shape[0])
         body_full += full_count
         body_half += full_count // 2 if _panel_body_half_supported(body) else full_count
     is_symmetric_mesh = (
@@ -1083,7 +1141,9 @@ def panel_analysis(
     cp : bool, default=False
         True to return panel pressure coefficients Cp [-] and panel centroids [m] in the result.
     settings : dict or None
-        Panel solver settings (n_chord, n_panels, spacing, panel_kutta, panel_backend, panel_ground_solver, panel_cache).
+        Panel solver settings (n_chord, n_panels, spacing, panel_kutta, panel_backend, panel_ground_solver, panel_cache,
+        panel_body_n_rings, panel_body_n_circ). Without the two body counts a body whose default mesh is above the
+        panel cap gets smaller counts, and a note gives them. An aircraft without bodies does not use the two counts.
     detail_level : 'summary', 'standard' or 'full'
         Detail level of the output.
     axes : 'body', 'stability', 'wind' or 'all'
@@ -1149,7 +1209,23 @@ def panel_analysis(
     else:
         ns = 80
 
-    total_half_panels, solved_panels = _panel_counts(ac, ns, nc, float(c.get("beta_deg", 0.0)))
+    body_counts, mesh_note = {}, None
+    for key in ("panel_body_n_rings", "panel_body_n_circ"):
+        if key in sett_dict:
+            prop = PANEL_SETTINGS_PROPS[key]
+            body_counts[key] = integer(_whole(f"settings.{key}", sett_dict[key]), f"settings.{key}",
+                                       minimum=prop["minimum"], maximum=prop["maximum"])
+    if ac.bodies:
+        from ventorum.panel3d.body_mesh import BODY_N_CIRC, BODY_N_RINGS
+
+        fit = None if body_counts else _fit_body_counts(ac)
+        used = (BODY_N_RINGS, BODY_N_CIRC) if fit is None else fit[:2]
+        mesh_note = None if fit is None else fit[2]
+        body_counts = {"panel_body_n_rings": used[0], "panel_body_n_circ": used[1], **body_counts}
+
+    total_half_panels, solved_panels = _panel_counts(
+        ac, ns, nc, float(c.get("beta_deg", 0.0)),
+        (body_counts["panel_body_n_rings"], body_counts["panel_body_n_circ"]) if ac.bodies else None)
     _check_panel_mesh(total_half_panels)
 
     n_configs = 1
@@ -1169,6 +1245,7 @@ def panel_analysis(
         panel_backend=backend,
         panel_ground_solver=ground_solver,
         panel_cache=cache,
+        **body_counts,
     )
 
     fc = make_flight_condition(c)
@@ -1179,6 +1256,8 @@ def panel_analysis(
 
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     notes = list(res.details.get("notes", []))
+    if mesh_note is not None:
+        notes.insert(0, mesh_note)
     if airfoil_note is not None:
         if airfoil_note not in notes:
             notes.append(airfoil_note)
@@ -1253,6 +1332,8 @@ def panel_analysis(
             "panel_backend": solver_sett.panel_backend,
             "panel_ground_solver": solver_sett.panel_ground_solver,
             "panel_cache": solver_sett.panel_cache,
+            **(body_counts if ac.bodies else {}),
+            **({} if mesh_note is None else {"mesh_note": mesh_note}),
         },
         "axes": ax,
     }

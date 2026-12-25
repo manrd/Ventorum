@@ -680,8 +680,9 @@ def test_v2_trust_sees_a_reverse_flow_strip(monkeypatch):
     assert result.details["panel_result"].reverse_flow_strips == (0,)
     trust = result.totals.trust
     assert trust.rating == "UNRELIABLE"
-    assert trust.score == 0.0
-    assert trust.factors["pressure_kutta_reverse_flow"] == pytest.approx(plain.totals.trust.score)
+    # One band lower than LOW, on the scale of the limits of LOW and MODERATE.
+    assert trust.score == pytest.approx(plain.totals.trust.score * 0.40 / 0.65)
+    assert trust.factors["pressure_kutta_reverse_flow"] == pytest.approx(plain.totals.trust.score - trust.score)
     assert any("reverse flow" in warning for warning in trust.warnings)
 
 

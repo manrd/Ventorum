@@ -298,27 +298,49 @@ PANEL3D_PENALTY_BODY_RESOLUTION = PANEL3D_PENALTY_RESOLUTION_WARN
 #: panel count, while its Munk moment error does: its factor is larger.
 _PANEL3D_BODY_VOLUME_FACTOR = _MappingProxyType({"linear": 3.3, "spheroid": 1.25})
 
-#: Warning and strong levels [-] of the pressure force check of a 3D panel
-#: result with a body alone. A closed body without a wake has no pressure
-#: force in steady potential flow (d'Alembert), so the check measures the
-#: near-field pressure drag (minus the far-field Trefftz induced drag, zero
-#: without a wake) on q times the largest section area of the bodies, not on
-#: the user's reference area. Above the first level the factor
-#: ``mesh_resolution`` gets the warning penalty, above the second the strong
-#: penalty. validation/panel3d_body_mesh.py --force-table measures the force
-#: of pointed bodies alone (three spheroids, and a double cone, a
+#: Levels [-] of the pressure force check of a 3D panel result with a body
+#: alone, by body profile (:attr:`ventorum.bodies.SlenderBody.profile`). A
+#: closed body without a wake has no pressure force in steady potential flow
+#: (d'Alembert), so the check measures the near-field pressure drag (minus
+#: the far-field Trefftz induced drag, zero without a wake) on q times the
+#: largest section area of the bodies, not on the user's reference area. A
+#: force above the level gives the strong penalty of the factor
+#: ``mesh_resolution``. validation/panel3d_body_mesh.py --force-table measures
+#: the forces and checks the levels:
+#:
+#: * A spheroid mesh is the same at the nose and at the tail, so a correct
+#:   solution has no force in free air. Near the ground it has a small one. The
+#:   level is the largest one measured at gaps of 0.05 and 0.3 diameters, rounded
+#:   up to 0.01. In a smaller gap to the ground or to a second body, a correct
+#:   solution on a coarse mesh can have a larger force. The level is below the
+#:   force of a solution with an error of 5 % in the Munk moment from wrong
+#:   sources on one half of the body (up to a fineness of 8 at 4 deg). An error
+#:   that is the same at the nose and at the tail gives no force: the check
+#:   cannot see it.
+#: * A linear body (straight lines between stations) has corners at its
+#:   stations. The exact pressure is singular there, so a correct solution
+#:   has a corner force. It changes sign with the mesh and grows with the turn
+#:   at the corner. The level is the largest force of a mesh with a Munk moment
+#:   error below 5 %, rounded up to 0.1. So the penalty sees gross errors only,
+#:   and it does not act on ordinary hulls: the wrong solutions of three hulls in
+#:   the script are all below the level. The graded body mesh rule does not see
+#:   the angle of a corner. It rates many meshes with a corner of 45 deg or more
+#:   too high (the script counts them).
+#:
+#: Several bodies get the level of a linear body when one of them is linear. With
+#: body rates the pressure force is physical (the momentum of the fluid turns
+#: with the body), so the check does not act. A body with a blunt end keeps
+#: its own rule (``body_blunt_end``).
+_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.40, "spheroid": 0.01})
+
+#: Level [-] of the pressure force note of a linear body alone. The note has no
+#: penalty: a correct solution can have this force, but most measured meshes
+#: with such a force had an error of 5 % or more in the Munk moment. The level
+#: is the largest force of a few pointed bodies (a double cone, a
 #: cone-cylinder-cone hull and a pointed body with elliptic sections, each at
 #: three section sizes) at counts from the refusal limits to 40 x 40 and at
-#: alpha 0, 4 and 8 deg. The corner force of a linear body (slope
-#: discontinuities at its inner stations) changes sign with the mesh. The
-#: warning level is the largest measured force, rounded up to 0.01, so the
-#: measured bodies get no penalty at the measured counts. Another count, or a
-#: body with a steeper nose or tail cone, can give a corner force above the
-#: level: the check then lowers the rating of a correct solution. The strong level is that value times the ratio of the
-#: two levels of the lifting-surface drag rule (``PANEL3D_DRAG_STRONG_REL`` /
-#: ``PANEL3D_DRAG_WARN_REL``). The script checks both values. A body with a
-#: blunt end keeps its own rule (``body_blunt_end``).
-_PANEL3D_BODY_FORCE_LEVELS = (0.07, 0.21)
+#: alpha 0, 4 and 8 deg, rounded up to 0.01 (the same script).
+_PANEL3D_BODY_FORCE_NOTE_LEVEL = 0.07
 
 #: Penalty [-] of the factor ``body_blunt_end`` of a 3D panel result with a
 #: body alone that has a blunt end (an end with a positive section, which the
@@ -2353,6 +2375,57 @@ def _body_force_scale(mesh_stats: dict) -> float:
     return float(s_ref) / max(areas)
 
 
+def _body_force_outcome(force: float, entries: Sequence[Mapping[str, Any]]) -> tuple[int, list[str], list[str]]:
+    """Return the level of the pressure force of a body alone, with the warnings and the recommendations.
+
+    Parameters
+    ----------
+    force : float
+        Magnitude of the pressure drag on q times the largest section area [-].
+        Above a ground plane that is not parallel to the stream it is the
+        pressure force along the plane.
+    entries : sequence of mapping
+        Entries ``body_meshes`` of the mesh statistics. The key ``profile``
+        selects the level (``_PANEL3D_BODY_FORCE_LEVELS``). An entry without
+        it counts as a linear body.
+
+    Returns
+    -------
+    tuple of (int, list of str, list of str)
+        2 above the level (the strong penalty) and 0 below it, the warnings and
+        the recommendations.
+    """
+    smooth = bool(entries) and all(info.get("profile") == "spheroid" for info in entries)
+    limit = _PANEL3D_BODY_FORCE_LEVELS["spheroid" if smooth else "linear"]
+    if force <= (limit if smooth else _PANEL3D_BODY_FORCE_NOTE_LEVEL):
+        return 0, [], []
+    size = ("the magnitude of the near-field pressure drag (above a ground plane that is not parallel to the stream, of the "
+            f"pressure force along the plane) is {force:.4f} times q times the largest body section area")
+    source = "(validation/panel3d_body_mesh.py --force-table)"
+    law = "A closed body without a wake has no such force in steady potential flow (d'Alembert's paradox)"
+    if smooth:
+        return 2, [
+            f"Body pressure force check: {size}, above the level {limit:g} of a spheroid {source}. {law}. A correct "
+            "solution of a spheroid has a force above this level only on a coarse body mesh very close to the ground or to "
+            "another body. In each other case this is probably a wrong solution."
+        ], ["Solve the body again with another body mesh (panel_body_n_rings, panel_body_n_circ) and with another "
+            "kernel backend (panel_backend), and compare."]
+    law += "; a blunt base or a sharp edge gives a spurious force"
+    advice = ["Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that does not decrease "
+              "with the body mesh comes from a blunt end or a sharp edge."]
+    if force > limit:
+        return 2, [
+            f"Body pressure force check: {size}, above the level {limit:g} of a body with straight lines between its "
+            f"stations {source}. {law}. Each mesh of this script with a Munk moment error below 5 % had a smaller force, so "
+            "this is probably a wrong solution or a body mesh that is too coarse."
+        ], advice
+    return 0, [
+        f"Body pressure force note: {size}, above {_PANEL3D_BODY_FORCE_NOTE_LEVEL:g} {source}. {law}. The corners at the "
+        "stations can give this force on a correct solution, so the note does not lower the rating. But most measured "
+        "meshes with such a force had a Munk moment error of 5 % or more: compare the moment with that of a finer body mesh."
+    ], advice
+
+
 def panel3d_mesh_checks(
     mesh_stats: dict | None,
     CDi: float | None = None,
@@ -2391,9 +2464,12 @@ def panel3d_mesh_checks(
       times the largest body section area (``largest_section_area`` [m^2]
       of the ``body_meshes`` entries; the coefficients are on ``S_ref``
       [m^2] of *mesh_stats*, and without these keys they are taken as on
-      the largest section area) and compares it with the levels
-      ``_PANEL3D_BODY_FORCE_LEVELS``, so the rating does not depend on the
-      reference area. For a wing on a body the drag comparison includes the
+      the largest section area), so the rating does not depend on the
+      reference area. A force above the level of the body ``profile``
+      (``_PANEL3D_BODY_FORCE_LEVELS``) gives the strong penalty. A linear
+      body with a smaller force above ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``
+      gets a note without a penalty: its corners can give this force on a
+      correct solution. For a wing on a body the drag comparison includes the
       load on the rigid wake (``CD_wake`` of the entry ``junction``): the
       cross flow of a body that closes behind the wing loads the wake, so the
       surface pressures alone give less drag than the Trefftz plane, also on
@@ -2505,17 +2581,9 @@ def panel3d_mesh_checks(
             and _is_finite(CDi)):
         # A closed body alone: the pressure force on q times the largest body section area.
         force = abs(float(CD_nearfield) - float(CDi)) * _body_force_scale(mesh_stats)
-        warn_level, strong_level = _PANEL3D_BODY_FORCE_LEVELS
-        level = 2 if force > strong_level else (1 if force > warn_level else 0)
-        if level:
-            warnings.append(
-                f"Body pressure force check: the magnitude of the near-field pressure drag of the body is {force:.4f} times "
-                f"q times the largest body section area, above the {('warning', 'strong')[level - 1]} "
-                f"level {(warn_level, strong_level)[level - 1]:g} (the levels are above the largest corner "
-                "force of the measured pointed bodies: validation/panel3d_body_mesh.py --force-table). A "
-                "closed body without a wake has no pressure force in steady potential flow (d'Alembert's "
-                "paradox); a blunt base or a sharp edge gives a spurious force."
-            )
+        level, body_messages, body_advice = _body_force_outcome(force, mesh_stats.get("body_meshes") or [])
+        warnings.extend(body_messages)
+        recommendations.extend(body_advice)
         levels.append(level)
     elif CD_nearfield is not None and CDi is not None and _is_finite(CD_nearfield) and _is_finite(CDi):
         near, wake_text = float(CD_nearfield), ""
@@ -2558,13 +2626,8 @@ def panel3d_mesh_checks(
     if levels:
         worst = max(levels)
         penalties["mesh_resolution"] = (0.0, PANEL3D_PENALTY_RESOLUTION_WARN, PANEL3D_PENALTY_RESOLUTION_STRONG)[worst]
-        if worst and body_only:
-            # A body has no chordwise panels: n_chord does not change its mesh.
-            recommendations.append(
-                "Refine the body mesh (panel_body_n_rings, panel_body_n_circ) and compare. A force that "
-                "does not decrease with the body mesh comes from a blunt end or a sharp edge."
-            )
-        elif worst:
+        if worst and not body_only:
+            # A body has no chordwise panels: the force check above gives its advice.
             recommendations.append(
                 "Increase n_chord: the chordwise panel count controls most of the 3D panel mesh error. "
                 "Set panel_estimate_mesh_error=True for an error estimate of this mesh."
@@ -4209,30 +4272,27 @@ def _without_round_off(score: float) -> float:
 def _lower_rating_one_step(score, penalties, name):
     """Lower a score by one rating band and record the change in *penalties* [name].
 
-    Use the lower limit of the next band on the existing score scale [-].
-    Keep an UNRELIABLE rating (the loop does nothing below the LOW limit).
+    The step is that of :func:`_lower_band_keep_order`. The rules of two
+    solutions and of the pressure Kutta condition use it.
     """
-    level = _without_round_off(score)
-    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
-                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
-        if level >= limit:
-            penalties[name] = score - lower
-            return lower
-    return score
+    lower = _lower_band_keep_order(score)
+    if lower < score:
+        penalties[name] = score - lower
+    return lower
 
 
 def _lower_band_keep_order(score: float) -> float:
     """Return a score [-] one rating band lower that keeps the order of the scores.
 
     A HIGH score goes to the lower limit of MODERATE and a MODERATE score to
-    the lower limit of LOW, as in :func:`_lower_rating_one_step`. A lower
-    score is multiplied by the ratio of the LOW and MODERATE limits: a LOW
-    score becomes UNRELIABLE, and an UNRELIABLE score stays UNRELIABLE. The
-    step is monotone: a higher score never gives a lower result. (The lower
-    limit of the next band would give 0 to every LOW score, below the
-    UNRELIABLE scores that the step keeps or lowers.) The body incidence
-    rule uses it, so its band step does not make the score rise with the
-    incidence.
+    the lower limit of LOW. A lower score is multiplied by the ratio of the
+    LOW and MODERATE limits: a LOW score becomes UNRELIABLE, and an
+    UNRELIABLE score stays UNRELIABLE. The step is monotone: a higher score
+    never gives a lower result. (The lower limit of the next band would give
+    0 to every LOW score, below the UNRELIABLE scores that the step lowers.)
+    All rules that take one band use it, so a worse state never gets the
+    better score: a larger body incidence, or an UNRELIABLE-level flag of
+    two solutions in place of a lower-level one.
     """
     level = _without_round_off(score)
     if level >= RATING_SCORE_HIGH:
@@ -4256,6 +4316,21 @@ def _rating_from_score(score: float) -> str:
     if level >= RATING_SCORE_LOW:
         return "LOW"
     return "UNRELIABLE"
+
+
+def _later_score(trust: TrustScore, factors: Mapping[str, float]) -> tuple[float, str]:
+    """Return the score [-] and the rating of a finished trust after a later rule.
+
+    *factors* [-] are the factors of *trust* with the penalty of the rule. A
+    later rule never improves a result. The score is the lower of the old
+    score and the cap, one minus the sum of the factors without the error
+    model. The old score has the step of one rating band and the other rules
+    that this sum cannot give. A lower old rating stays, because some rules
+    set the rating without a change of the score.
+    """
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(trust.score, cap)
+    return score, min(trust.rating, _rating_from_score(score), key=TRUST_RATING_ORDER.index)
 
 
 def _grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
@@ -4305,11 +4380,10 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
     """Apply the post-stall branch cap to an existing trust score.
 
     Add the penalty :data:`POST_STALL_BRANCH_PENALTY` to the factors when it is
-    not present, and add its warning and recommendation. The new score is the
-    lower of the old error-model score and the new cap ``1 - sum(penalties)``
-    (the error model is not in the cap sum). The rating follows the score; a
-    lower existing rating is kept. A trust that already has a positive
-    ``post_stall_branch`` factor is returned unchanged.
+    not present, and add its warning and recommendation. The new score and
+    rating are those of :func:`_later_score`, never better than the old ones.
+    A trust that already has a positive ``post_stall_branch`` factor is
+    returned unchanged.
 
     Parameters
     ----------
@@ -4329,12 +4403,7 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
         return trust
     factors = dict(trust.factors)
     factors["post_stall_branch"] = POST_STALL_BRANCH_PENALTY
-    model_score = 1.0 - float(factors.get("error_model", 0.0))
-    cap_pen = min(1.0, sum(value for name, value in factors.items() if name != "error_model"))
-    score = min(model_score, max(0.0, 1.0 - cap_pen))
-    rating = _rating_from_score(score)
-    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
-        rating = trust.rating
+    score, rating = _later_score(trust, factors)
     warnings = list(trust.warnings)
     message = ("Non-unique post-stall solution branches: section slope dCl/dalpha is at or below "
                "zero and multiple solutions exist.")
@@ -4390,6 +4459,9 @@ def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict |
         factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
     else:
         factors.pop("thick_wing_ground", None)
+    # The score follows the factors again, so it rises when the thick-wing penalty goes away. A step of one
+    # rating band cannot be among the factors: the steady solve of a lattice history reads no two-solution
+    # flag of a polar, and it has no body and no pressure Kutta condition.
     warnings = []
     for text in trust.warnings:
         if text.startswith(("Strong ground effect", "Extreme ground proximity")):
@@ -4463,8 +4535,8 @@ def _apply_two_solution_trust(trust: TrustScore, comparison: dict, CL: float, CD
 def _pressure_kutta_note_score(score, penalties):
     """Lower the rating one band for reverse flow from a panel solve.
 
-    Use the lower limit of the next band on the existing score scale [-].
-    Keep an UNRELIABLE rating. Count the warning once per condition.
+    The step keeps the order of the scores [-] and keeps an UNRELIABLE
+    rating. Count the warning once per condition.
     """
     return _lower_rating_one_step(score, penalties, "pressure_kutta_reverse_flow")
 
@@ -4607,15 +4679,46 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
 
 
+def _cap_ground_flap_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Cap the trust of a vortex-lattice coupling with deflected flaps and ground polars at MODERATE.
+
+    The section relation of the coupling leaves out a part of the 2D ground
+    effect of a flapped section, so the lift has an error above 1 % (see
+    :mod:`ventorum.viscous.alpha_correction`). A HIGH score drops to the lower
+    limit of MODERATE. The factor ``ground_polar_flap`` records the change.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result.
+    CL, CDi : float
+        Lift and induced-drag coefficients [-] of the uncertainty bands.
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The capped trust, or *trust* when its rating is not HIGH.
+    """
+    if trust.rating != "HIGH":
+        return trust
+    score = min(trust.score, RATING_SCORE_MODERATE)
+    factors = {**trust.factors, "ground_polar_flap": trust.score - score}
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
+    return dataclasses.replace(trust, score=score, rating="MODERATE", factors=factors, uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+                               warnings=list(trust.warnings), recommendations=list(trust.recommendations))
+
+
 def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
     """Apply the non-convergence penalty of a steady solve to a derived result.
 
     Use this function when a later iteration, for example a step of a time
     history, does not converge. The function adds
     :data:`NONCONVERGENCE_PENALTY` to the ``numerical`` factor, as
-    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The cap
-    is one minus the sum of the envelope factors; the error-model factor is
-    not in the sum. The score is the lower of the old score and this cap.
+    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The score
+    and the rating are never better than the old ones (:func:`_later_score`).
     A trust that already has the non-convergence warning does not change,
     so the penalty applies once.
 
@@ -4637,12 +4740,7 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
         return trust
     factors = dict(trust.factors)
     factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
-    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
-    score = min(trust.score, cap)
-    rating = _rating_from_score(score)
-    # Keep a lower rating that a rule set without a change of score.
-    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
-        rating = trust.rating
+    score, rating = _later_score(trust, factors)
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
@@ -5364,7 +5462,8 @@ def _evaluate_aerodynamic_trust_case(
             if len(sw.alpha_eff) > 0:
                 # degrees(max |a|) equals max |degrees(a)|: the scaling is monotonic.
                 max_alpha_eff_deg = max(max_alpha_eff_deg, float(np.degrees(np.abs(sw.alpha_eff).max())))
-    if max_local_cl == 0.0 and abs(CL) > 0:
+    # The total lift of a body alone is not the load of a wing section.
+    if max_local_cl == 0.0 and abs(CL) > 0 and not body_only:
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
     stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
@@ -5630,8 +5729,12 @@ def _evaluate_aerodynamic_trust_case(
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
     if solver in ("panel3d", "3dp"):
         if body_only:
+            from ventorum.aero.system import has_rates
+
+            # The pressure force of a turning body is physical: the check gets no force.
+            turning = condition is not None and has_rates(condition)
             p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(
-                mesh_stats, CDi, CD_nearfield, None, error_model=True,
+                mesh_stats, CDi, CDi if turning else CD_nearfield, None, error_model=True,
             )
         else:
             p3_pen, p3_warn, p3_rec = panel3d_mesh_checks(mesh_stats, CDi, CD_nearfield, n_chord, error_model=True)
@@ -5670,10 +5773,6 @@ def _evaluate_aerodynamic_trust_case(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    # The same cap without the UNRELIABLE-level two-solution penalty: the cap of a
-    # lower-level flag on the same strips (see the composite score below).
-    cap_score_two_soft = max(0.0, 1.0 - min(1.0, sum(
-        value for key, value in penalties.items() if key != "polar_two_solution")))
     model = None if body_only else (_error_model_outcome(
         solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
@@ -5698,27 +5797,15 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
-    soft_score = score  # the score without the UNRELIABLE-level penalty
     if two is not None and (int(two.get("flagged_reads", two.get("soft_reads", 0))) > 0
                             or float(two.get("hard_span", 0.0)) > 0.0
                             or float(two.get("hard_lift", 0.0)) > 0.0):
         # Any strip that reads a flagged interval lowers the rating one band. The
-        # UNRELIABLE-level penalty can take a LOW score below the LOW limit, where
-        # the one-band drop keeps it, while a lower-level flag on the same strips
-        # drops to 0. Drop the score with and without that penalty and keep the
-        # smaller result, so that a worse flag never gives a higher score (and
-        # never narrower uncertainty bands). The reverse-flow drop below has the
-        # same effect, so it also runs on both scores. The field records the
-        # score change.
-        soft_score = _lower_rating_one_step(min(model_score, cap_score_two_soft), {}, "two_solution_rating")
-        lowered = min(_lower_rating_one_step(score, {}, "two_solution_rating"), soft_score)
-        if lowered < score:
-            penalties["two_solution_rating"] = score - lowered
-        score = lowered
+        # step keeps the order of the scores, so the penalty of an UNRELIABLE-level
+        # flag never gives a higher score than a lower-level flag on the same strips.
+        score = _lower_rating_one_step(score, penalties, "two_solution_rating")
     if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
         score = _pressure_kutta_note_score(score, penalties)
-        soft_score = _pressure_kutta_note_score(soft_score, {})
-    score = min(score, soft_score)
     # Body incidence (owner rule; no viscous cross-flow force, Allen and Perkins 1951).
     incidences = _body_incidences(mesh_stats, condition) if solver in ("panel3d", "3dp") else []
     inclined = []
