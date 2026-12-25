@@ -1348,7 +1348,11 @@ a minor version can change a public interface.
   each lattice with a chordwise control that ends at a joint of two surfaces. At
   zero deflection the strips of the other surface get the hinge row: the lift
   changes by less than 0.001 % with one hinge fraction at the joint, and by less
-  than 0.03 % with two. One control that goes on across a joint keeps its results.
+  than 0.03 % with two. With a cambered section on one side of the joint and a
+  symmetric section on the other, `CL` changes by up to 1 % when there are 4 to 6
+  chordwise panels, and `CDi` stays. The near-field force at such an edge depends
+  on the chordwise nodes, also inside one surface. One control that goes on across
+  a joint keeps its results.
 - At a joint of three or more surfaces the slit of a deflected control stays. The
   trust score now has the penalty `joint_slit` for it, also in the viscous
   coupling and for a control that moves in a time history. The penalty follows the
