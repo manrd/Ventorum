@@ -124,10 +124,20 @@ def _dot(a, b):
     return (a * b).sum(-1)
 
 
-def _span_flow(U, chord_dir, dl):
-    """Return ``(U . e) / (dl . e)`` of each strip, shape (..., n): the flow along its bound vortex in lengths of ``dl``."""
+def span_part(chord_dir, dl):
+    """Return the part of ``dl`` normal to the chord direction [m], shape (n, 3), and its square [m^2], shape (n,).
+
+    They depend only on the lattice, so a caller with many onsets can keep
+    them for :func:`section_speed_ratio`.
+    """
     across = dl - (dl * chord_dir).sum(-1)[:, None] * chord_dir
-    return _dot(U, across) / _dot(across, across)
+    return across, _dot(across, across)
+
+
+def _span_flow(U, span):
+    """Return ``(U . e) / (dl . e)`` of each strip, shape (..., n): the flow along its bound vortex in lengths of ``dl``."""
+    across, square = span
+    return _dot(U, across) / square
 
 
 def section_onset(U, chord_dir, dl):
@@ -147,17 +157,18 @@ def section_onset(U, chord_dir, dl):
     chord_dir, dl : (n, 3) arrays
         Unit chord direction [-] and bound vortex [m] of each strip.
     """
-    return U - dl * _span_flow(U, chord_dir, dl)[..., None]
+    return U - dl * _span_flow(U, span_part(chord_dir, dl))[..., None]
 
 
-def section_speed_ratio(U, chord_dir, dl, xp):
+def section_speed_ratio(U, chord_dir, dl, xp, span=None):
     """Return ``|U_s| / |U|`` of each strip [-], shape (..., n): see :func:`section_onset`.
 
     It is 1 to the last bit on a strip without flow along its span axis. A
     strip with its onset along the bound vortex has no flow in its section
     plane. The lower limit 1e-9 keeps a quotient with this ratio finite.
+    *span* is the result of :func:`span_part`, when the caller has it.
     """
-    flow = _span_flow(U, chord_dir, dl)
+    flow = _span_flow(U, span_part(chord_dir, dl) if span is None else span)
     # The components of U and of section_onset(U), one by one: no array of the size (K, n, 3).
     squares = [v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
                for v in ([U[..., c] - dl[:, c] * flow for c in range(3)], [U[..., c] for c in range(3)])]

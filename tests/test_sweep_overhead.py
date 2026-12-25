@@ -217,7 +217,7 @@ def test_the_loads_find_the_angle_of_the_free_stream_with_the_bits_of_pytorch(gp
 
 def test_the_section_speed_has_the_bits_of_the_sums_of_numpy():
     """The form of the dot product without an array of the products has the bits of numpy.sum."""
-    from ventorum.aero.section_speed import _dot, section_onset, section_speed_ratio
+    from ventorum.aero.section_speed import _dot, section_onset, section_speed_ratio, span_part
 
     rng = np.random.default_rng(5)
     for n, K in ((1, 1), (7, 3), (160, 33), (301, 5)):
@@ -230,6 +230,7 @@ def test_the_section_speed_has_the_bits_of_the_sums_of_numpy():
             squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2] for v in (plane, onset)]
             expected = np.sqrt(np.clip(squares[0] / squares[1], 1e-18, None))
             assert np.array_equal(section_speed_ratio(onset, chord_dir, dl, np), expected)
+            assert np.array_equal(section_speed_ratio(onset, chord_dir, dl, np, span_part(chord_dir, dl)), expected)
 
 
 # ----------------------------------------------------------------------------- one choice per solve
@@ -387,21 +388,24 @@ def test_the_host_limit_is_read_again_outside_a_solve(monkeypatch):
 
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
-    """The chord axes of the section relation belong to the lattice, so the next solve does not make them again."""
+    """The axes and the span part of the section relation belong to the lattice: the next solve does not make them."""
     from ventorum.aero import loads
     from ventorum.geometry import lattice_cache
 
     lattice_cache.clear()
     calls = []
-    real = loads.section_axis
-    monkeypatch.setattr(loads, "section_axis", lambda *a: calls.append(1) or real(*a))
+    axis, part = loads.section_axis, loads.span_part
+    monkeypatch.setattr(loads, "section_axis", lambda *a: calls.append("axis") or axis(*a))
+    monkeypatch.setattr(loads, "span_part", lambda *a: calls.append("part") or part(*a))
     first = _sweep(solver)
     second = _sweep(solver)
-    assert len(calls) == 1
+    assert sorted(calls) == ["axis", "part"]
     _same_results(first, second)
     lattice = first[0].details["lattice"]
-    axes = loads._section_axes(lattice)
-    assert np.array_equal(axes, real(lattice.chord_dir, lattice.dl)) and not axes.flags.writeable
+    axes, span = loads._section_axes(lattice)
+    expected = axis(lattice.chord_dir, lattice.dl), *part(lattice.chord_dir, lattice.dl)
+    for kept, value in zip((axes, *span), expected):
+        assert np.array_equal(kept, value) and not kept.flags.writeable
 
 
 # ----------------------------------------------------------------------------- kernels and terms of the CPU sweeps
