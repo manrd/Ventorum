@@ -419,12 +419,16 @@ line gives the larger increment.
 :end-before: <!-- lifting-line-ground:end -->
 :::
 
-For sections without camber, both solvers agree with the vortex lattice. The
-verification case [V7](../verification_report.md) also shows this for the linear
-solver. The ground images decrease the streamwise speed at the bound vortex. The
-lattice includes this decrease in the circulation and in the force. The section
-relation of the lifting lines, equation {eq}`eq-llt-nonlinear`, includes it in the
-section lift, also in the part of the camber.
+For sections without camber, both solvers agree with the vortex lattice with the
+section point at the three-quarter chord (the default). The verification case
+[V7](../verification_report.md) also shows this for the linear solver. At the
+quarter chord, the ground images give no upwash at the section point, and this
+agreement does not hold.
+
+The ground images decrease the streamwise speed at the bound vortex. The lattice
+includes this decrease in the circulation and in the force. The section relation of
+the lifting lines, equation {eq}`eq-llt-nonlinear`, includes it in the section lift,
+also in the part of the camber.
 
 With camber, both solvers agree with a lattice whose normal is turned by the
 zero-lift angle. The difference from a lattice on the mean line of the section can be

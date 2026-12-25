@@ -147,10 +147,13 @@ LLT_GE_WARN_H_OVER_C = 2.0
 
 #: Largest difference of the ground lift increment of the lifting lines from
 #: the vortex lattice [% of the free-air CL]. The values hold for sections
-#: without camber. The ground images lower the speed along the chord, and both
-#: solvers include this in the section lift. With camber, one vortex per strip
-#: puts the lift of the camber at the quarter chord, and both differences can
-#: be larger. validation/lifting_line_ground.py measures and checks the values.
+#: without camber and the section point at the three-quarter chord. At the
+#: quarter chord the ground images give no upwash at the section point, and the
+#: difference is several percent. The ground images lower the speed along the
+#: chord, and both solvers include this in the section lift. With camber, one
+#: vortex per strip puts the lift of the camber at the quarter chord, and both
+#: differences can be larger. validation/lifting_line_ground.py measures and
+#: checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
@@ -159,14 +162,16 @@ _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 LARGE_ROTATION_FRACTION = 0.1
 
 
-def _lifting_line_ground_note(solver: str, clearance: float) -> str:
+def _lifting_line_ground_note(solver: str, clearance: float, quarter_chord: bool = False) -> str:
     """Return the ground effect note of a numerical lifting line.
 
     *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
-    clearance over the largest physical chord [-].
+    clearance over the largest physical chord [-]. *quarter_chord* is True when
+    a strip has its section point at the quarter chord. The note then states no
+    agreement with the VLM.
     """
     claim = ""
-    if solver in _LLT_GE_LIFT_DIFFERENCE_PERCENT:
+    if solver in _LLT_GE_LIFT_DIFFERENCE_PERCENT and not quarter_chord:
         claim = (f" The inviscid lift increment of the {solver} solver agreed with the VLM within "
                  f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT[solver]:g} % of CL on unswept wings without camber "
                  "(AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2). With camber, the difference can be larger.")
@@ -1143,7 +1148,7 @@ class LatticeSolver(BaseSolver):
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
         if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
-            notes.append(_lifting_line_ground_note(self.name, hc))
+            notes.append(_lifting_line_ground_note(self.name, hc, not np.all(_llt_weissinger_mask(lattice))))
         # Without body rates there is no rotation velocity: do not stack the points.
         w_rot = rotation_velocity(condition, lattice.all_points(), ref_point) if has_rates(condition) else None
         if w_rot is not None:
