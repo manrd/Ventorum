@@ -1056,7 +1056,7 @@ class LatticeSolver(BaseSolver):
         if self.collocation == "vlm":
             # Keep the note with this case and its actual wake direction.
             # The CPU and GPU share this setup. Other cases share only the lattice.
-            if wd[1] != 0.0 and _may_have_inflow_edge(lattice, wd):
+            if _may_have_inflow_edge(lattice, wd):
                 try:
                     vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd, lattice.normal)
                 except ValidityError:

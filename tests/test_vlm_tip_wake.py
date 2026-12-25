@@ -255,6 +255,25 @@ def test_a_winglet_is_not_a_fold_for_either_sign_of_sideslip(cant, alpha, fin):
     assert left.trust.score == pytest.approx(right.trust.score, abs=1e-12)
 
 
+@pytest.mark.parametrize("alpha", [6.0, 10.0])
+def test_the_fold_note_does_not_depend_on_a_zero_sideslip(alpha):
+    """The stream enters the rounded tip of a winglet below the wing also without sideslip."""
+    from ventorum.core.trust import _WAKE_FOLD_NOTE
+
+    angle = np.linspace(0.0, np.pi / 2, 17)
+    chord = np.maximum(np.cos(angle), 0.03)
+    winglet = vt.LiftingSurface("Winglet", semi_span=0.6, dihedral=np.radians(-90.0), is_symmetric=False,
+                                position=np.array([0.0, 2.0, 0.0]), sections=[
+        vt.WingSection(float(eta), float(c), x_le=float(0.5 * (1.0 - c))) for eta, c in zip(np.sin(angle), chord, strict=True)])
+    wing = vt.LiftingSurface("Wing", semi_span=2.0, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    aircraft = vt.Aircraft(surfaces=[wing, winglet, winglet.mirrored()])
+    settings = VLMSettings(n_panels=16, n_chord=4)
+    results = [vt.analyze(aircraft, vt.FlightCondition(
+        V_inf=30.0, alpha=np.radians(alpha), beta=np.radians(beta)), settings) for beta in (0.0, 0.01)]
+    assert all(_WAKE_FOLD_NOTE in r.details["notes"] for r in results)
+    assert [r.totals.trust.rating for r in results] == ["MODERATE", "MODERATE"]
+
+
 def test_wake_fold_caps_the_rating_at_moderate():
     """A rigid wake that crosses the planform cannot give a HIGH rating."""
     from ventorum.core.trust import _WAKE_FOLD_NOTE, evaluate_aerodynamic_trust

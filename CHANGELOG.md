@@ -1326,6 +1326,10 @@ a minor version can change a public interface.
   only. The check used the plan view, where a vertical strip has no width. It now
   uses the surface of each strip, so the two signs of the sideslip give the same
   rating. The loads do not change.
+- The vortex lattice did not check for a wake that turns back over the wing
+  without sideslip. A winglet below the wing with a rounded tip then had no note
+  and could have the rating HIGH, but MODERATE at 0.01 deg of sideslip. The
+  check now runs for each case. The loads do not change.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

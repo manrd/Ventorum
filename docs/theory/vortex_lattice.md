@@ -871,6 +871,8 @@ The case keeps the note in `details["notes"]`. The solve proceeds with
 the selected wake. The rigid free-stream wake then crosses the planform.
 This is a limit of the model, so the VLM rating is at most MODERATE,
 also when the circulation is sound.
+The check applies with and without sideslip. A winglet below the wing
+with a rounded tip can fold without sideslip.
 Use the body-axis wake or a relaxed wake for such a case. The
 [condition and strip checks](trust_score.md) can set the rating to
 UNRELIABLE independently of the fold.
