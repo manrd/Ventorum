@@ -317,7 +317,7 @@ def _add_viscous_notes(
     """
     from ventorum.core.trust import NOT_CONVERGED_PENALTY, RATING_SCORE_MODERATE, _compressibility_penalty, _rated_bands
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
-    from ventorum.viscous.alpha_correction import _GROUND_CAMBER_NOTE
+    from ventorum.viscous.alpha_correction import _GROUND_FLAP_NOTE
 
     for note in notes:
         if note not in trust_notes:
@@ -327,9 +327,9 @@ def _add_viscous_notes(
     if trust is None:
         return
     changed = False
-    if _GROUND_CAMBER_NOTE in notes and trust.rating == "HIGH":
-        # At most MODERATE, as the steady coupling (ventorum.core.trust.cap_ground_camber_trust).
-        trust.factors["ground_polar_camber"] = trust.score - RATING_SCORE_MODERATE
+    if _GROUND_FLAP_NOTE in notes and trust.rating == "HIGH":
+        # At most MODERATE, as the steady coupling (ventorum.core.trust.cap_ground_flap_trust).
+        trust.factors["ground_polar_flap"] = trust.score - RATING_SCORE_MODERATE
         changed = True
     if any(note.startswith(LOCAL_MACH_NOTE) for note in notes):
         # Use the larger value, as the steady rule does for the local Mach number.

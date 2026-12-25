@@ -1275,12 +1275,27 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- The viscous coupling of the vortex lattice gives a warning near the ground
-  when sections with camber or a deflected flap have ground polars, and the
-  rating is at most MODERATE. The coupling counts the loss of camber lift near
-  the ground twice, so the lift is too low with positive camber or a flap
-  down. Before, such a result could have the rating HIGH. The rule applies above an estimated error of 1 % of
-  the lift, also to unsteady runs with these polars. The lift does not change.
+- The viscous coupling of the vortex lattice counts the loss of camber lift
+  near the ground once. The ground images lower the speed along the chord. The
+  lattice and a section polar of a ground height both hold this loss, and the
+  section relation did not take it out, so the lift was too small with positive
+  camber. At 4 deg with a zero-lift angle of -4 deg, the lift of a long wing
+  was 1.4 % below its own ground polar at h/c 1.2 and 4.6 % below at h/c 0.3
+  (now 0.14 %). At aspect ratio 8, `CL` was 0.8 % and 3.2 % below the lattice
+  without polars (now less than 0.4 % above). The change applies to sections
+  with camber (a zero-lift angle or a mean line) and ground polars, also in
+  unsteady runs. It also applies to a deflected flap on a lattice with one
+  chordwise row of panels, with or without camber: the normal of the strip holds
+  the flap there, as it holds a zero-lift angle. A long flat wing with a flap of
+  10 deg was then 1.9 % (h/c 1.2) to 5.9 % (h/c 0.3) below its ground polar (now
+  within 0.13 %). Free air, free-air polars, all other sections without camber
+  and the lifting line keep every digit.
+- The same coupling gives a warning when a deflected flap has ground polars, and
+  the rating is at most MODERATE. The section relation does not take out the
+  loss of flap lift near the ground, so the lift is too small with the flap
+  down. Before, such a result could have the rating HIGH. The rule applies
+  above an estimated error of 1 % of the lift, also in unsteady runs. The lift
+  does not change.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

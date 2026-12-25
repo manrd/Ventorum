@@ -4605,13 +4605,13 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
 
 
-def cap_ground_camber_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
-    """Cap the trust of a vortex-lattice coupling with camber or flaps and ground polars at MODERATE.
+def cap_ground_flap_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Cap the trust of a vortex-lattice coupling with deflected flaps and ground polars at MODERATE.
 
     The section relation of the coupling leaves out a part of the 2D ground
-    effect of such a section, so the lift has an error above 1 % (see
+    effect of a flapped section, so the lift has an error above 1 % (see
     :mod:`ventorum.viscous.alpha_correction`). A HIGH score drops to the lower
-    limit of MODERATE. The factor ``ground_polar_camber`` records the change.
+    limit of MODERATE. The factor ``ground_polar_flap`` records the change.
 
     Parameters
     ----------
@@ -4630,7 +4630,7 @@ def cap_ground_camber_trust(trust: TrustScore, CL: float, CDi: float, CD_total: 
     if trust.rating != "HIGH":
         return trust
     score = min(trust.score, RATING_SCORE_MODERATE)
-    factors = {**trust.factors, "ground_polar_camber": trust.score - score}
+    factors = {**trust.factors, "ground_polar_flap": trust.score - score}
     unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating="MODERATE", factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,

@@ -914,6 +914,24 @@ def _v1_line_ground_polar() -> str:
     )
 
 
+def _v1_ground_camber() -> str:
+    """Return the lift differences of the lattice coupling with ideal ground polars of thin sections (Markdown)."""
+    from validation import v1_ground_camber as measurement
+
+    long_wing, wing = measurement.measure()
+    worst = max(abs(value) for row in long_wing.values() for value in row.values())
+    if worst > measurement.LONG_WING_LIMIT:
+        raise RuntimeError(f"A long wing does not have the lift of its ground polar: {worst:.2f} %.")
+    return (
+        f"The middle strip of a rectangular wing of aspect ratio {measurement.LONG_WING[0]:g} at {measurement.ALPHA_DEG:g} deg has "
+        f"the lift of its polar within {worst:.2f} %. The rest is the small-angle form of the relation. The first table gives "
+        f"the difference in per cent.\n\n{measurement.summary_table(long_wing)}\n\n"
+        f"The second table compares the coupled `CL` of a wing of aspect ratio {measurement.WING[0]:g} with the lattice "
+        f"without polars, in per cent. The flap has {100.0 * (1.0 - measurement.HINGE):g} % of the chord. The lattice has "
+        f"{measurement.N_CHORD} chordwise panels.\n\n{measurement.summary_table(wing)}"
+    )
+
+
 def _lifting_line_irodov() -> str:
     """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
 
@@ -962,6 +980,7 @@ def measurements() -> dict[str, str]:
         "tenuon-mixed-solve": _tenuon_mixed_solve(),
         "float32-difference": _float32_difference(),
         "v1-line-ground-polar": _v1_line_ground_polar(),
+        "v1-ground-camber": _v1_ground_camber(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),

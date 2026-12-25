@@ -193,6 +193,26 @@ For a tapered wing with a tail, the float32 results of the GPU and the float64 r
 The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
 <!-- v1-line-ground-polar:end -->
 
+<!-- v1-ground-camber:start -->
+The middle strip of a rectangular wing of aspect ratio 150 at 4 deg has the lift of its polar within 0.14 %. The rest is the small-angle form of the relation. The first table gives the difference in per cent.
+
+| Section | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: |
+| no camber | -0.07 | -0.07 | -0.06 |
+| zero-lift angle -4 deg | -0.14 | -0.14 | -0.14 |
+| NACA 4402 mean line | -0.14 | -0.14 | -0.13 |
+
+The second table compares the coupled `CL` of a wing of aspect ratio 8 with the lattice without polars, in per cent. The flap has 25 % of the chord. The lattice has 8 chordwise panels.
+
+| Section | free air | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: | ---: |
+| no camber | -0.04 | +0.13 | +0.18 | +0.17 |
+| zero-lift angle -4 deg | +0.03 | +0.27 | +0.36 | +0.35 |
+| NACA 4402 mean line | -0.45 | +0.24 | +0.36 | +0.38 |
+| no camber, flap 5 deg down | -0.31 | -0.89 | -1.44 | -2.16 |
+| no camber, flap 10 deg down | -0.59 | -1.92 | -3.02 | -4.32 |
+<!-- v1-ground-camber:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
