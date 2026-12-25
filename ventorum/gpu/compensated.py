@@ -80,9 +80,20 @@ def fma64(a: wp.float64, b: wp.float64, c: wp.float64) -> wp.float64:
     ...
 
 
-@wp.func_native("return __dmul_rn(a, b);")
+@wp.func_native("""
+#ifdef __CUDACC__
+    return __dmul_rn(a, b);
+#else
+    return a * b;
+#endif
+""")
 def mul64(a: wp.float64, b: wp.float64) -> wp.float64:
-    """Return ``fl(a b)`` that the compiler never contracts into a fused multiply-add (CUDA ``__dmul_rn``)."""
+    """Return ``fl(a b)`` that the compiler never contracts into a fused multiply-add (CUDA ``__dmul_rn``).
+
+    Only the CUDA compiler has this function. The build of a kernel module for
+    the CPU device takes the plain product. The solves run these kernels on
+    the GPU only.
+    """
     ...
 
 
