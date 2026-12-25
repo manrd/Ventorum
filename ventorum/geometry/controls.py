@@ -18,11 +18,13 @@ University Press, 2001.
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import numpy as np
 
 from ventorum.core.datatypes import (
     AirfoilType,
+    ControlSurface,
     LiftingSurface,
     LinearAirfoil,
     TabulatedAirfoil,
@@ -37,6 +39,7 @@ __all__ = [
     "CONTROL_JOIN",
     "MAX_CONTROL_DEFLECTION_DEG",
     "ControlJoinField",
+    "JoinEnd",
 ]
 
 #: Spanwise width of the join of a chordwise control at its side edge, as a
@@ -368,6 +371,27 @@ def validate_controls(surface: LiftingSurface) -> None:
                 )
 
 
+@dataclasses.dataclass(frozen=True)
+class JoinEnd:
+    """What a join meets past one end of a surface, at a joint with another surface.
+
+    Attributes
+    ----------
+    control : ControlSurface or None
+        The control that the other surface has at the joint, or None.
+    sign : float
+        Factor of its deflection in the axes of this surface [-]: the side
+        sign, times -1 when the span directions of the two surfaces are
+        opposite.
+    room : float
+        Length that a join can take on the other surface [m].
+    """
+
+    control: ControlSurface | None
+    sign: float
+    room: float
+
+
 class ControlJoinField:
     """Spanwise deflection field of the chordwise controls of one surface.
 
@@ -389,6 +413,11 @@ class ControlJoinField:
     under an antisymmetric control (from -delta on the left to +delta on the
     right). The deflection is linear in the control deflections, so its
     derivative is a fixed coefficient per control.
+
+    A join continues across a joint of two surfaces (*ends*). Each surface
+    has its half of the join, so the two edges at the joint have one
+    deflection, the mean of the two sides. A wing in two parts then has the
+    deflected surface of the same wing as one surface.
 
     At a shared mesh edge between two controls, the lattice uses the
     mean of their effective hinge fractions. A single gap strip uses
@@ -413,11 +442,15 @@ class ControlJoinField:
         Length of the reference line [m] per unit span parameter.
     width : float
         Join length over the local chord [-].
+    ends : tuple
+        The :class:`JoinEnd` past the left and past the right end of the
+        surface, or None where no join continues.
     """
 
     _TOL = 1e-9
 
-    def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN) -> None:
+    def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN,
+                 ends: tuple = (None, None)) -> None:
         self._chord_of = chord_of
         self._rate_of = rate_of
         self._width = width
@@ -437,9 +470,18 @@ class ControlJoinField:
         for b in cuts:
             if not merged or b - merged[-1] > tol:
                 merged.append(b)
+        self._cuts = list(merged)
+        # An end where a join continues on another surface is an edge as the others.
+        beyond = [None if end is None or end.control is None else (0.0, math.inf, end.control, end.sign) for end in ends]
+        if ends[0] is not None:
+            merged.insert(0, self.lo)
+        if ends[1] is not None:
+            merged.append(self.hi)
         joins = []
         for i, b in enumerate(merged):
-            left, right = self.piece(b - 10.0 * tol), self.piece(b + 10.0 * tol)
+            at_lo, at_hi = ends[0] is not None and i == 0, ends[1] is not None and i == len(merged) - 1
+            left = beyond[0] if at_lo else self.piece(b - 10.0 * tol)
+            right = beyond[1] if at_hi else self.piece(b + 10.0 * tol)
             if (left is None and right is None) or (
                     left is not None and right is not None and left[2] is right[2] and left[3] == right[3]):
                 continue
@@ -453,11 +495,62 @@ class ControlJoinField:
             # another edge is shared with the join of that edge.
             prev = merged[i - 1] if i > 0 else None
             nxt = merged[i + 1] if i + 1 < len(merged) else None
-            half = min(half, (b - self.lo) if prev is None else 0.5 * (b - prev))
-            half = min(half, (self.hi - b) if nxt is None else 0.5 * (nxt - b))
+            if at_lo or at_hi:
+                half = min(half, ends[1 if at_hi else 0].room / max(float(rate_of(abs(b))), 1e-300))
+            if not at_lo:
+                half = min(half, (b - self.lo) if prev is None else 0.5 * (b - prev))
+            if not at_hi:
+                half = min(half, (self.hi - b) if nxt is None else 0.5 * (nxt - b))
             if half > tol:
                 joins.append((b, half, left, right))
         self.joins = joins
+
+    def end_piece(self, side: int):
+        """Return the piece of :meth:`piece` at the left (0) or the right (1) end of the surface, or None."""
+        return self.piece(self.hi if side else self.lo)
+
+    def end_room(self, side: int, other_end: bool) -> float:
+        """Return the length [m] that a join at the left (0) or the right (1) end can take on this surface.
+
+        The limits are those of the joins inside a surface. *other_end* is
+        True when a join also continues across the other end.
+        """
+        end, far = (self.hi, self.lo) if side else (self.lo, self.hi)
+        if self._cuts:
+            room = 0.5 * abs(end - (self._cuts[-1] if side else self._cuts[0]))
+        else:
+            room = abs(end - far) * (0.5 if other_end else 1.0)
+        piece = self.end_piece(side)
+        if piece is not None:
+            room = min(room, 0.5 * (piece[1] - piece[0]))
+        return room * float(self._rate_of(abs(end)))
+
+    def crosses(self, eta: float) -> bool:
+        """Return True when the signed span parameter *eta* is in a join that continues across a joint."""
+        return any(b - half < eta < b + half for b, half, _, _ in self.joins if b in (self.lo, self.hi))
+
+    def seal_ends(self, eta: np.ndarray, edge_hinge: np.ndarray) -> list[tuple[str, str]]:
+        """Give the nodes of a join across a joint one hinge fraction [-] when the two controls have different ones.
+
+        As at an edge between two controls inside a surface, the nodes of the
+        join use the mean of the two fractions. The method changes
+        *edge_hinge* in place, shape (n_strips, 2), and returns the names of
+        the controls at each such end. *eta* are the signed span nodes [-].
+        """
+        pairs = []
+        for b, half, left, right in self.joins:
+            if b not in (self.lo, self.hi) or left is None or right is None:
+                continue
+            first, second = float(left[2].hinge_x_c), float(right[2].hinge_x_c)
+            if first == second:
+                continue
+            for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
+                if j > 0:
+                    edge_hinge[j - 1, 1] = 0.5 * (first + second)
+                if j < edge_hinge.shape[0]:
+                    edge_hinge[j, 0] = 0.5 * (first + second)
+            pairs.append((left[2].name, right[2].name))
+        return pairs
 
     def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):
         """Blend hinge fractions [-] and angle terms at shared mesh edges.

@@ -9,6 +9,8 @@ import ventorum as vt
 from ventorum.geometry.lattice import build_lattice
 from ventorum.unsteady import derivatives, flight, response
 
+pytestmark = pytest.mark.usefixtures("open_slit")
+
 
 def _aircraft(*, slit=True):
     controls = [vt.ControlSurface(

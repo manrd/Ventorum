@@ -290,8 +290,12 @@ def test_no_slit_note_on_sealed_edges(controls):
     assert not _slit_notes(t.trust.warnings), t.trust.warnings
 
 
-def test_slit_note_at_a_surface_joint():
-    """A deflected flap at the end of a surface joined to a clean surface gives a slit note."""
+@pytest.mark.parametrize("third", [False, True])
+def test_slit_note_at_a_surface_joint(third):
+    """A deflected flap at the end of a surface joined to a clean surface gives a slit note with a third surface there.
+
+    With two surfaces the join of the flap continues on the clean surface, so there is no slit.
+    """
     def surface(name, controls, symmetric):
         return vt.LiftingSurface(
             name=name, semi_span=2.0, is_symmetric=symmetric,
@@ -301,14 +305,22 @@ def test_slit_note_at_a_surface_joint():
     inner = surface("in", [vt.ControlSurface("flap", 0.5, 1.0, 0.75, np.radians(10.0))], True)
     outer = surface("out", [], False)
     outer.position = np.array([0.0, 2.0, 0.0])
+    surfaces = [inner, outer, outer.mirrored()]
+    if third:
+        fence = surface("fence", [], False)
+        fence.position, fence.dihedral, fence.semi_span = np.array([0.0, 2.0, 0.0]), 0.5 * np.pi, 0.5
+        surfaces += [fence, fence.mirrored()]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         t = vt.VortexLatticeSolver().solve(
-            vt.Aircraft(surfaces=[inner, outer, outer.mirrored()]),
+            vt.Aircraft(surfaces=surfaces),
             vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0)),
             vt.SolverSettings(n_panels=10, n_chord=8, spacing="uniform"),
         ).totals
     notes = _slit_notes(t.trust.warnings)
+    if not third:
+        assert not notes, notes
+        return
     assert notes and all("surface joint" in n for n in notes), t.trust.warnings
     assert any("'flap'" in n for n in notes)
 

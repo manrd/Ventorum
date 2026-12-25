@@ -8,9 +8,12 @@ did not cancel. With 0.5 deg of flap the lift was up to two times the right
 value, with the rating HIGH. The legs now act on each other as one vortex
 (:mod:`ventorum.aero.joint_legs`).
 
-The deflected control also opens a slit between the trailing edges of the two
-surfaces. This is an error of the circulation. It grows with the gap over the
-strip width. The trust score has a penalty for it.
+A deflected control can also open a slit between the trailing edges at a joint.
+This is an error of the circulation. It grows with the gap over the strip
+width. The trust score has a penalty for it. The join of the control closes the
+edge at a joint of two surfaces (see test_join_across_joint.py). The tests of the
+penalty switch this join off (the fixture ``open_slit``), so that they can use
+the wing as one surface as the reference.
 
 The checks:
 
@@ -216,6 +219,7 @@ def test_the_unsteady_solvers(index, name):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("open_slit")
 @pytest.mark.parametrize("backend", ["warp", "torch"])
 def test_the_gpu_gives_the_loads_of_the_cpu(backend):
     if not gpu.available():
@@ -251,6 +255,7 @@ def _error(parts, one, parts_0, one_0):
                abs((a.Cm - y.Cm) - (b.Cm - x.Cm)) / abs(b.CL))
 
 
+@pytest.mark.usefixtures("open_slit")
 @pytest.mark.parametrize("options", [{}, {"n_panels": 30}, {"hinge": 0.6}, {"strips": (8, 20)}, {"taper": 0.5}, {"offset": 1e-4}])
 def test_the_penalty_covers_the_error_of_the_slit(options):
     """At 5 deg the induced drag is 10 to 30 % too large. The results had the rating HIGH or MODERATE."""
@@ -268,6 +273,7 @@ def test_the_penalty_covers_the_error_of_the_slit(options):
         assert "joint_slit" not in one.totals.trust.factors
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_the_warning_and_the_note():
     result = _solve(_wing(2, 5.0, offset=1e-4))
     texts = result.totals.trust.warnings
@@ -304,6 +310,7 @@ def test_a_control_that_ends_before_the_joint_has_no_slit():
         assert 0.95 < (lift[0] - lift[2]) / (lift[1] - lift[3]) < 0.98
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_the_viscous_coupling_has_the_penalty():
     from ventorum.viscous.alpha_correction import solve_viscous
 
@@ -316,6 +323,7 @@ def test_the_viscous_coupling_has_the_penalty():
     assert result.totals.trust.factors["joint_slit"] > 0.2
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_a_sweep_has_the_penalty_of_each_case():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -324,6 +332,7 @@ def test_a_sweep_has_the_penalty_of_each_case():
     assert sweep[1].totals.trust.factors["joint_slit"] == pytest.approx(single.totals.trust.factors["joint_slit"], rel=1e-9)
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_a_moving_flap_has_the_penalty_of_its_largest_deflection():
     """With a ramp to 10 deg the lift of the march is 3 % below that of one surface. The rating was HIGH."""
     condition, settings = vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=4)
@@ -342,6 +351,7 @@ def test_a_moving_flap_has_the_penalty_of_its_largest_deflection():
     assert "joint_slit" not in still.trust.factors and "joint_slit" not in one.trust.factors
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_the_slits_of_moved_trailing_edges():
     lattice = _solve(_wing(2, 5.0)).details["lattice"]
     slits = joint_slits(lattice, lattice.te_left, lattice.te_right)
@@ -354,6 +364,7 @@ def test_the_slits_of_moved_trailing_edges():
     assert joint_slits(_solve(_wing(1, 5.0)).details["lattice"], lattice.te_left, lattice.te_right) == []
 
 
+@pytest.mark.usefixtures("open_slit")
 def test_the_history_check_leaves_out_the_strips_at_all_slits():
     lattice = _solve(_wing(2, 5.0, offset=1e-4)).details["lattice"]
     np.testing.assert_array_equal(derivatives._history_slit_strips(lattice), [0, 23, 24, 47])

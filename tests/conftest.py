@@ -352,3 +352,19 @@ def former_sharp_edge(monkeypatch):
     monkeypatch.setattr(solver, "full_rhs", former_rhs)
     monkeypatch.setattr(vii.CaseSetup, "_sharp_wake", lambda self: None)
     monkeypatch.setattr(vii, "_sharp_branch_reason", lambda setup, state, ue: None)
+
+
+@pytest.fixture
+def open_slit(monkeypatch):
+    """Stop the join of a control at a joint of two surfaces, so that a deflected control opens a slit there.
+
+    The join normally continues on the other surface. A slit stays only at
+    a joint of three or more surfaces. The tests of the rules for a slit use
+    this fixture with a simple wing in two parts.
+    """
+    from ventorum.geometry import lattice, lattice_cache
+
+    monkeypatch.setattr(lattice, "_joins_across_joints", lambda surfaces, *args: ([(None, None)] * len(surfaces), {}))
+    lattice_cache.clear()
+    yield
+    lattice_cache.clear()

@@ -341,9 +341,14 @@ def _joint_slits() -> str:
     """Compare a wing with a flap that ends at a joint with the wing as one surface [%].
 
     The wing has the chord 1 m and the semi-span 4 m. The flap is on the inner
-    half, with the hinge at 0.75 of the chord.
+    half, with the hinge at 0.75 of the chord. The slit is open when the join
+    of the flap does not continue across the joint.
     """
+    from unittest import mock
+
     from ventorum.core.trust import error_band, joint_slit_error
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
 
     def solve(parts: int, deflection: float, count: int) -> vt.SolverResult:
         ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
@@ -358,19 +363,30 @@ def _joint_slits() -> str:
             return vt.analyze(vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0), vt.FlightCondition(alpha=math.radians(4.0)),
                               vt.SolverSettings(solver_type="vlm", n_panels=count * (3 - parts), n_chord=4))
 
-    rows = ["| flap | strips on each part | gap over strip width | $C_L$ | $C_{Di}$ | change of $C_L$ with the flap "
-            "| predicted error of $C_L$ | band |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    def no_joins(surfaces: list, *args: object) -> tuple[list, dict]:
+        return [(None, None)] * len(surfaces), {}
+
+    def percent(value: float, reference: float) -> str:
+        text = f"{100.0 * (value / reference - 1.0):+.1f} %"
+        return "0.0 %" if text[1:] == "0.0 %" else text
+
+    rows = ["| flap | strips on each part | gap over strip width | $C_L$, slit | $C_{Di}$, slit | change of $C_L$ with the flap, slit "
+            "| predicted error of $C_L$, slit | band | $C_L$, join | $C_{Di}$, join |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for deflection in (1.0, 5.0, 15.0):
         for count in (12, 24, 48):
-            parts, one, rest, rest_one = (solve(k, d, count) for d in (deflection, 0.0) for k in (2, 1))
+            one, rest_one, closed = solve(1, deflection, count), solve(1, 0.0, count), solve(2, deflection, count)
+            with mock.patch.object(lattice_module, "_joins_across_joints", no_joins):
+                lattice_cache.clear()
+                parts, rest = solve(2, deflection, count), solve(2, 0.0, count)
+            lattice_cache.clear()
             mesh = parts.details["lattice"]
             gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
             error = joint_slit_error(mesh, parts.details["gamma"])
-            a, b = parts.totals, one.totals
-            change = (a.CL - rest.totals.CL) / (b.CL - rest_one.totals.CL)
-            rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {100.0 * (a.CL / b.CL - 1.0):+.1f} % | "
-                        f"{100.0 * (a.CDi / b.CDi - 1.0):+.1f} % | {100.0 * (change - 1.0):+.1f} % | {100.0 * error:.1f} % | "
-                        f"{error_band(error)} |")
+            a, b, c = parts.totals, one.totals, closed.totals
+            rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {percent(a.CL, b.CL)} | {percent(a.CDi, b.CDi)} | "
+                        f"{percent(a.CL - rest.totals.CL, b.CL - rest_one.totals.CL)} | {100.0 * error:.1f} % | "
+                        f"{error_band(error)} | {percent(c.CL, b.CL)} | {percent(c.CDi, b.CDi)} |")
     return "\n".join(rows)
 
 

@@ -2167,6 +2167,11 @@ def mean_line_strip_jump(lattice: VortexLattice | None, spanwise_list: Sequence 
         lo = float(info.get("eta_start_eff", 0.0)) - 0.05
         hi = float(info.get("eta_end_eff", 1.0)) + 0.05
         control[idx[(eta[idx] >= lo) & (eta[idx] <= hi)]] = True
+    field = getattr(lattice, "geom_cache", {}).get("flap_field", {})
+    if "crossing" in field:
+        # The join of a control of another surface turns these strips.
+        turned = field["crossing"] & np.any(field["angle"] != 0.0, axis=1)
+        control |= turned | np.r_[turned[1:], False] | np.r_[False, turned[:-1]]
     jump = 0.0
     for sf, sw in zip(lattice.surfaces, spanwise_list):
         cl = np.asarray(getattr(sw, "Cl", []), dtype=float)

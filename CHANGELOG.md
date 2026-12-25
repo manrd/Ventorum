@@ -1332,20 +1332,28 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- A control that ends at a joint of two surfaces gives the right loads at small
-  deflections, and it has an honest rating at large ones. The strip of the control
-  has a hinge node on its legs and the strip of the other surface has none, so the
-  forces of these legs on each other did not cancel. A rectangular wing with a flap
-  up to the joint had a `CL` of 0.59 in place of 0.33 at 0.5 deg of flap, and the
-  gradient gave a `dCL/ddelta` of 44 per rad in place of 1.44, with the rating
-  HIGH. The rule for the legs at a joint removes this error in all solvers. The
-  open slit between the two trailing edges stays. It makes the lift too low and the
-  induced drag too high, and more strips make it worse. The trust score now has the
-  penalty `joint_slit` for it. It follows the error against the same wing as one
-  surface, also for a joint that is slightly off, in the viscous coupling and for a
-  control that moves in a time history. Before, a result with 12 % too much induced
-  drag could have the rating HIGH. The theory manual gives the reason, a table and
-  two ways to close the edge.
+- A control that ends at a joint of two surfaces gives the loads of the same wing
+  as one surface. There were two errors. The strip of the control has a hinge node
+  on its legs and the strip of the other surface had none, so the forces of these
+  legs on each other did not cancel. A rectangular wing with a flap up to the
+  joint had a `CL` of 0.59 in place of 0.33 at 0.5 deg of flap, and the gradient
+  gave a `dCL/ddelta` of 44 per rad in place of 1.44, with the rating HIGH. The
+  rule for the legs at a joint removes this error in all solvers. The deflected
+  control also opened a slit between the two trailing edges. At 15 deg of flap the
+  lift was up to 10 % too low and the induced drag up to 24 % too high, and more
+  strips made it worse. The sealed edge of a control, a join of 0.2 chord, now
+  continues across the joint, as at an edge inside one surface. With the same
+  strips a wing in parts and one surface agree to round-off: loads, hinge moments,
+  gradients, viscous coupling, march and harmonic solver. The results change for
+  each lattice with a chordwise control that ends at a joint of two surfaces. At
+  zero deflection the strips of the other surface get the hinge row: the lift
+  changes by less than 0.001 % with one hinge fraction at the joint, and by less
+  than 0.03 % with two. One control that goes on across a joint keeps its results.
+- At a joint of three or more surfaces the slit of a deflected control stays. The
+  trust score now has the penalty `joint_slit` for it, also in the viscous
+  coupling and for a control that moves in a time history. The penalty follows the
+  error that such a slit makes on a wing in two parts. The theory manual gives the
+  reason, a table and a way to close the edge.
 - The vortex lattice gives the right load for two surfaces with a joint that is
   slightly off, for example with joint coordinates of three decimals. The
   chordwise legs of the strips at a joint are one vortex, so the forces between
