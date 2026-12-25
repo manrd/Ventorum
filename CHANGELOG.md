@@ -1309,8 +1309,8 @@ a minor version can change a public interface.
   h/c 0.4 to 2, `CL` agrees with the table within 1.2 % from h/c 0.3 to 3. The
   effects of the thickness and of the viscosity stay those of the height of the
   polar, and such a result has a note. All couplings with such a polar change,
-  also unsteady runs: the lift is lower, by about 3 % with a polar of h/c 1 and
-  15 % with one of h/c 0.4.
+  also unsteady runs: with thin sections the lift is lower, by about 3 % with a
+  polar of h/c 1 and 15 % with one of h/c 0.4.
 - The gradient of the viscous coupling with respect to `h` holds the whole change
   of the inviscid lift when a polar table with one height entry gives the section
   data. The images of the section relation moved with the strip, but the polar

@@ -29,6 +29,7 @@ from ventorum.viscous.alpha_correction import (
     _chord_position,
     _clean_section_points,
     _GROUND_LIFT_NOTE,
+    _POLAR_HEIGHT_NOTE,
     _StripPolars,
 )
 
@@ -512,8 +513,10 @@ class _StripCoupling:
             if march.step == 0:
                 march.viscous_height = data["uses_height"]
             self.has_cm = bool(data["has_cm"].all())
-            notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note(),
-                     self.resolver.height_note()]
+            notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
+            if not any(note.startswith(_POLAR_HEIGHT_NOTE) for note in self.notes):
+                # The note names the heights of the strips, which change at each step of a motion. Keep the first one.
+                notes.append(self.resolver.height_note())
             if np.any(np.isfinite(self.resolver.last_image_height) & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
             if isinstance(self.model, ShengGalbraithCoton):
