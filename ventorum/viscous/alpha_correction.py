@@ -208,6 +208,7 @@ from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.trust import (
     FLOAT32_RESIDUAL_WARNING,
     REFINEMENT_RESIDUAL_UNRELIABLE,
+    _INFLOW_EDGE_NOTE,
     _SAW_TOOTH_RUN,
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
@@ -218,6 +219,7 @@ from ventorum.core.trust import (
     _llt_sweep_notes,
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
+    inflow_wake_load,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -3781,6 +3783,9 @@ def _solve_condition(
                                      "hard_lift": coverage.get("two_lift", 0.0),
                                      "flagged_reads": int(two_flags.sum()),
                                      "note": two_note}
+        inflow = inflow_wake_load(lattice, loads.spanwise, wd)
+        if inflow is not None and inflow["rating"] == "LOW":
+            res_notes.append(_INFLOW_EDGE_NOTE)
         trust_inputs = dict(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
@@ -3812,9 +3817,11 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these four inputs. The height flags
+        # The public trust entry does not take these five inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
+        if inflow is not None:
+            private_inputs["inflow_wake"] = inflow
         if "short_table" in sol:
             private_inputs["short_table"] = True
         if spike_strips:

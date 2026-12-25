@@ -712,6 +712,17 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The trust score has a rule for a free-stream wake that lies over the surface that
+  sheds it. On a rounded tip and on a strongly swept trailing edge, a wing in
+  sideslip can let the stream in through the trailing edge. The flow equations do
+  not determine the circulation of these strips. At some angles that depend on the
+  mesh, the loads have no bound, for example a lift of the wrong sign with the
+  rating LOW. The rule (factor `inflow_wake`) measures the solved circulation and
+  the wake lift of these strips. Past a limit the rating is UNRELIABLE, and near it
+  or with a long inflow edge at most LOW. It applies to the vortex lattice, the
+  lifting lines and their viscous coupling, on the CPU and the GPU. The loads do
+  not change. The manual explains the cause and gives a table for a circular wing
+  (Vortex-lattice method, Wake outflow in sideslip).
 - The pressure force check of a body alone in the 3D panel method has one
   level for each body profile, on q times the largest section area. Before, all
   bodies had a warning level of 0.07 and a strong level of 0.21.

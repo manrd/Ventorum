@@ -167,6 +167,36 @@ _STRIP_SPIKE_PENALTY = _SAW_TOOTH_PENALTY
 #: better score when the coupling refuses it. A code setting, not calibrated.
 _SHORT_TABLE_PENALTY = 0.35
 
+#: Limits of the rule for a wake over the surface that sheds it
+#: (:func:`inflow_wake_load`). An inflow strip lets the stream in through its
+#: trailing edge, so its free-stream wake lies over the surface. The flow
+#: equations do not determine the circulation of such strips
+#: (docs/theory/vortex_lattice.md, "Wake outflow in sideslip"). The limit of
+#: their largest circulation, as a fraction of the largest one of the outflow
+#: strips [-], is at least the first value. It is the second value times the
+#: elliptic loading at the inner end of the inflow strips where that is more:
+#: with a large part of the span on the inflow edge, a high circulation is
+#: normal there. It is at most the third value. The fourth value is the limit of
+#: the wake lift of the inflow strips as a fraction of that of the outflow
+#: strips [-]. Past a limit the rating is UNRELIABLE. The limits come from a
+#: comparison with lattices without these wakes: they separate errors above
+#: 15 % from errors below 5 %. Code settings, not from a source.
+_INFLOW_CIRCULATION_LIMIT = 0.75
+_INFLOW_ELLIPTIC_LIMIT = 1.8
+_INFLOW_CIRCULATION_MAX = 1.3
+_INFLOW_LIFT_LIMIT = 0.15
+#: The rating is at most LOW above this fraction of the circulation limit [-],
+#: and when the inflow strips have more than this share of the span [-] (a
+#: straight, strongly swept part of the trailing edge is an inflow edge).
+_INFLOW_LOW_FRACTION = 2.0 / 3.0
+_INFLOW_SPAN_LIMIT = 0.25
+#: Largest circulation [-] of a sheet, as a fraction of the largest one of the
+#: case, below which the rule does not act: a surface without load.
+_INFLOW_LOAD_FLOOR = 0.05
+#: Cap penalty [-] of a result past the limits. The score is at most 0.35, so the
+#: rating is UNRELIABLE. A code setting, not calibrated.
+_INFLOW_WAKE_PENALTY = 0.65
+
 #: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
@@ -1550,6 +1580,14 @@ _WAKE_FOLD_NOTE = (
     "Use wake_alignment='body' or a relaxed wake. The VLM rating is at most MODERATE."
 )
 
+#: Trust note of a wake over the surface that sheds it, within the limits of
+#: :func:`inflow_wake_load`. With this note a HIGH or MODERATE rating becomes LOW.
+_INFLOW_EDGE_NOTE = (
+    "The stream enters a lifting surface through its trailing edge, and the free-stream wake of these strips "
+    "lies over the surface. The strips are a long part of the edge or have a large circulation, so the loads "
+    "can change with the mesh. The rating is at most LOW."
+)
+
 
 def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
     """Select possible target rows and keep the squared strip radii [m^2].
@@ -2011,6 +2049,123 @@ def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane |
         )
     chord = np.maximum(np.asarray(lattice.chord, dtype=float), 1e-300)
     return float(np.min(np.minimum(h_l, h_r) / chord))
+
+
+def _may_have_inflow_edge(lattice: VortexLattice, direction: np.ndarray) -> bool:
+    """Return False when the wake leaves the surface through the trailing edge of each strip.
+
+    This is a fast bound for the cases of a sweep. Let ``v = t x n`` be the
+    outward vector of the trailing edge of a strip in its own surface [m]. The
+    width ``d . v`` of its wake (:func:`ventorum.aero.vortex._wake_outflow_width`)
+    is positive on each strip when ``dx > max|vy / vx| |dy| + max|vz / vx| |dz|``.
+    The two slopes [-] depend only on the lattice (``lattice.geom_cache``).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the case.
+    direction : numpy.ndarray
+        Unit wake direction *d* of the case [-], shape (3,).
+
+    Returns
+    -------
+    bool
+        False when no strip has an inflow edge. After True, measure the widths.
+    """
+    edges = lattice.te_left, lattice.te_right, lattice.normal
+    known = lattice.geom_cache.get("te_outflow_slopes")
+    # A copy of the lattice can have new arrays and the old cache.
+    if known is None or any(old is not new for old, new in zip(known[0], edges, strict=True)):
+        out = np.cross(edges[1] - edges[0], edges[2])
+        slopes = (math.inf, math.inf)
+        if np.all(out[:, 0] > 0.0):
+            slopes = tuple((np.abs(out[:, 1:]) / out[:, :1]).max(axis=0).tolist())
+        known = lattice.geom_cache["te_outflow_slopes"] = edges, slopes
+    dx, dy, dz = direction.tolist()
+    # The factor covers the round-off of a width. Infinity times 0 is not a number, and the result is then True.
+    return not known[1][0] * abs(dy) + known[1][1] * abs(dz) < (1.0 - 1e-9) * dx
+
+
+def inflow_wake_load(
+    lattice: VortexLattice, spanwise_list: Sequence[SpanwiseResult], direction: np.ndarray,
+) -> dict | None:
+    """Measure the load of the strips whose trailing edge lets the stream in.
+
+    The free-stream wake of such an inflow strip lies over its own surface.
+    There, a change of the circulation of the strip and an equal change of the
+    circulation of the panels behind it along the stream cancel, so the flow
+    equations do not determine the circulation. The discrete system then has an
+    eigenvalue near zero of either sign, and the circulation of the inflow
+    strips can take any size (docs/theory/vortex_lattice.md, "Wake outflow in
+    sideslip"). In a sound solution it falls from the inner end of the inflow
+    strips to the tip. So a large value shows a wrong solution.
+
+    Each core group (one vortex sheet) is measured alone. The elliptic loading
+    at the inner end of the inflow strips is ``sqrt(1 - (1 - 2 p)^2)`` of its
+    largest value, with *p* the span share of these strips [-].
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the case.
+    spanwise_list : sequence of SpanwiseResult
+        Spanwise results of the case, one per surface of the lattice.
+    direction : numpy.ndarray
+        Unit wake direction of the case [-], shape (3,).
+
+    Returns
+    -------
+    dict or None
+        None without a loaded inflow strip, or when the case needs no limit.
+        Else the values of the worst sheet: ``surface`` (name), ``strips``
+        (number of inflow strips), ``span`` (their span share), ``ratio``
+        (their largest circulation over that of the outflow strips), ``limit``
+        (its limit), ``lift`` (their wake lift over that of the outflow
+        strips), all [-], and ``rating`` (the best rating of the result,
+        ``"LOW"`` or ``"UNRELIABLE"``).
+    """
+    if not _may_have_inflow_edge(lattice, direction):
+        return None
+    from ventorum.aero.vortex import _wake_outflow_width
+
+    left, right = lattice.te_left, lattice.te_right
+    width = _wake_outflow_width(left, right, direction, lattice.normal)
+    # The round-off of the ends must not make an inflow strip of an edge parallel to the stream.
+    inflow = width < -1e-9 * np.abs(right - left).sum(axis=1)
+    if not inflow.any():
+        return None
+    gamma = np.zeros(lattice.n_strips)
+    for surf, sw in zip(lattice.surfaces, spanwise_list):
+        gamma[surf.strips] = np.abs(sw.gamma)
+    if not np.isfinite(gamma).all():
+        return None  # Another rule names a value that is not finite.
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    worst = None
+    for group in np.unique(groups[inflow]):
+        sheet = groups == group
+        entry, rest = sheet & inflow, sheet & ~inflow
+        if gamma[sheet].max() <= _INFLOW_LOAD_FLOOR * gamma.max():
+            continue
+        span = float(lattice.width[entry].sum() / lattice.width[sheet].sum())
+        elliptic = math.sqrt(1.0 - (1.0 - 2.0 * min(span, 0.5)) ** 2)
+        limit = min(max(_INFLOW_CIRCULATION_LIMIT, _INFLOW_ELLIPTIC_LIMIT * elliptic), _INFLOW_CIRCULATION_MAX)
+        top = float(gamma[rest].max(initial=0.0))
+        outflow = float((gamma[rest] * width[rest]).sum())
+        ratio = float(gamma[entry].max()) / top if top > 0.0 else math.inf
+        lift = float((gamma[entry] * -width[entry]).sum()) / outflow if outflow > 0.0 else math.inf
+        past = ratio > limit or lift > _INFLOW_LIFT_LIMIT
+        if not past and ratio <= _INFLOW_LOW_FRACTION * limit and span <= _INFLOW_SPAN_LIMIT:
+            continue
+        severity = past, max(ratio / limit, lift / _INFLOW_LIFT_LIMIT)
+        if worst is None or severity > worst[0]:
+            index = int(lattice.strip_surface[np.flatnonzero(entry)[0]])
+            worst = severity, {
+                "surface": lattice.surfaces[index].name, "strips": int(entry.sum()), "span": span, "ratio": ratio,
+                "limit": limit, "lift": lift, "rating": "UNRELIABLE" if past else "LOW",
+            }
+    return None if worst is None else worst[1]
 
 
 def mean_line_lattice(lattice: VortexLattice | None) -> bool:
@@ -4476,6 +4631,8 @@ def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict |
     # The rules of the lattice that leave the score unchanged.
     if any("The VLM rating is UNRELIABLE" in text for text in warnings):
         rating = "UNRELIABLE"
+    elif rating in ("HIGH", "MODERATE") and _INFLOW_EDGE_NOTE in warnings:
+        rating = "LOW"
     elif rating == "HIGH" and any(note in warnings for note in (_WAKE_FOLD_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE)):
         rating = "MODERATE"
     effect = 0.0 if thick is None else thick[2]
@@ -5344,11 +5501,12 @@ def _evaluate_aerodynamic_trust_case(
     uses_height: Sequence[bool] | None = None,
     thick_wing: dict | None = None,
     short_table: bool = False,
+    inflow_wake: dict | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The solvers give four inputs that the public entry does not take. The
+    The solvers give five inputs that the public entry does not take. The
     viscous coupling gives *strip_spike_strips* (the strip indices of a strip
     spike) and *uses_height* (one flag [-] per strip: the section polar or the
     boundary layer is at the height of the strip). The second one selects only
@@ -5356,7 +5514,8 @@ def _evaluate_aerodynamic_trust_case(
     :func:`ventorum.core._thick_wing.case` for a thick main wing near the
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose held tip strips need a correction of 90 deg
-    or more, because the polar table is too short.
+    or more, because the polar table is too short. *inflow_wake* is the result of
+    :func:`inflow_wake_load` for a lattice with a wake over one of its surfaces.
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5709,6 +5868,23 @@ def _evaluate_aerodynamic_trust_case(
             "UNRELIABLE regardless of the condition number. Check the loads on a second mesh."
         )
 
+    # 6b2. A free-stream wake over the surface that sheds it ---------------------------------
+    if inflow_wake is not None and inflow_wake["rating"] == "UNRELIABLE":
+        penalties["inflow_wake"] = _INFLOW_WAKE_PENALTY
+        warnings.append(
+            f"Wake over the surface: the stream enters {inflow_wake['surface']!r} through the trailing edge of "
+            f"{inflow_wake['strips']} strips ({100 * inflow_wake['span']:.3g} % of the span), and their free-stream "
+            f"wake lies over the surface. The largest circulation of these strips is {inflow_wake['ratio']:.2f} of the "
+            f"largest one of the other strips (limit {inflow_wake['limit']:.2f}), and their wake has "
+            f"{inflow_wake['lift']:.2f} of the lift of the other strips (limit {_INFLOW_LIFT_LIMIT:.2f}). The flow "
+            "equations do not determine the circulation of such strips. All loads can be wrong by any amount, and "
+            "the rating is UNRELIABLE."
+        )
+        recommendations.append(
+            "In free air, compare with wake_alignment='body'. This wake does not lie over the surface, but it gives "
+            "an unswept wing too much rolling moment in sideslip. Also compare with the 3D panel method."
+        )
+
     # 6c. Float64 residual of the float32 GPU solve (a warning only, no penalty) ----------------
     warnings.extend(float32_residual_warnings(float32_residuals))
 
@@ -5831,6 +6007,8 @@ def _evaluate_aerodynamic_trust_case(
     ):
         # These model limits leave the score and factors unchanged.
         rating = "MODERATE"
+    if rating in ("HIGH", "MODERATE") and notes and _INFLOW_EDGE_NOTE in notes:
+        rating = "LOW"
 
     # Heuristic bands (not calibrated against data).
     lift_effect = 0.0 if thick is None else thick[2]

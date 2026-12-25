@@ -33,6 +33,7 @@ from ventorum.core.axes import rotation_body_to_stability
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.panel2d.viscous import solve_viscous
+from ventorum.reference.analytic import circular_wing_cl_alpha
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.solvers.relaxed_wake import FACE_LEAKAGE_LIMIT, relax_wake
@@ -235,6 +236,32 @@ def _joint_widths() -> str:
             values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
             rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
                         + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in values) + " |")
+    return "\n".join(rows)
+
+
+def _inflow_wake() -> str:
+    """Compare the lift [-] of a flat circular wing in sideslip with the exact value, and give the rating.
+
+    Sideslip only turns the loads of a circle, so the exact lift is that of the
+    angle of attack in the plane of the stream.
+    """
+    angle = np.linspace(0.0, np.pi / 2, 41)
+    chord = np.maximum(2.0 * np.cos(angle), 0.02)
+    wing = vt.LiftingSurface(semi_span=1.0, sections=[
+        vt.WingSection(eta, c, x_le=1.0 - 0.5 * c) for eta, c in zip(np.sin(angle), chord, strict=True)
+    ])
+    alpha = math.radians(4.0)
+    rows = ["| sideslip | exact $C_L$ | $C_L$, 20 strips | rating | $C_L$, 40 strips | rating | $C_L$, 40 strips, body wake |",
+            "| --- | --- | --- | --- | --- | --- | --- |"]
+    for beta in (0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 27.0):
+        condition = vt.FlightCondition(V_inf=30.0, alpha=alpha, beta=math.radians(beta))
+        exact = circular_wing_cl_alpha() * math.asin(math.sin(alpha) * math.cos(condition.beta))
+        cells = [f"{beta:g} deg", f"{exact:.3f}"]
+        for count, wake in ((20, "freestream"), (40, "freestream"), (40, "body")):
+            settings = vt.SolverSettings(solver_type="vlm", n_panels=count, n_chord=4, wake_alignment=wake)
+            totals = vt.analyze(wing, condition=condition, settings=settings).totals
+            cells += [f"{totals.CL:.3f}", totals.trust.rating][: 1 if wake == "body" else 2]
+        rows.append("| " + " | ".join(cells) + " |")
     return "\n".join(rows)
 
 
@@ -1023,6 +1050,7 @@ def measurements() -> dict[str, str]:
         "yaw-damping": _yaw_damping(),
         "span-convergence": _span_convergence(),
         "joint-widths": _joint_widths(),
+        "inflow-wake": _inflow_wake(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

@@ -75,7 +75,20 @@ in the case notes and the trust warnings. The rigid free-stream wake
 then crosses the planform, and the tip loads can change with the mesh.
 The fold has no penalty, but a HIGH VLM rating becomes MODERATE. The
 score and the factors do not change. The note recommends the body-axis
-wake or a relaxed wake. For the separate core check, let $\mathbf r$ [m] go from the
+wake or a relaxed wake.
+
+A second rule measures the load of the strips whose trailing edge lets
+the stream in ([inflow edge](vortex_lattice.md#strips-with-an-inflow-trailing-edge)).
+The flow equations do not determine the circulation of these strips, so
+the loads can be wrong by any amount without a large condition number or
+residual. Past the limits the factor `inflow_wake` is 0.65, and the
+rating is UNRELIABLE. Above two thirds of the limit of the circulation,
+or with a long inflow edge, a note limits the rating to LOW. It leaves
+the score and the factors unchanged. An inflow edge can also occur
+without sideslip, for example at the rounded tip of a winglet below the
+wing. A surface without load does not trigger the rule.
+
+For the separate core check, let $\mathbf r$ [m] go from the
 ray origin to a control point. For a unit wake direction $\mathbf d$
 the gap is $\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
 The maximum excludes the upstream extension of the ray. Compare the
@@ -132,6 +145,7 @@ still set the reported aspect ratio and the coefficient references.
 | `polar_two_solution` | viscous coupling by angle-of-attack correction | A strip reads a section polar interval whose PCHIP interpolation uses a point flagged with two converged solutions at the UNRELIABLE level (the source found two solutions at a closed sharp trailing edge and their spread is above the graded limits, see [Ventorum-2D](panel2d_viscous.md)). The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads: the strength of a gap read of `polar_range`. The read also gets `two_solution_rating` | [Viscous alpha correction](viscous_alpha_correction.md) |
 | `two_solution_rating` | viscous coupling by angle-of-attack correction | A strip reads a section polar interval whose PCHIP interpolation uses a point flagged with two converged solutions at any level. The rating is lowered one band with the [band step](#band-step). The field records the score change. An UNRELIABLE-level read gets this step and `polar_two_solution` on top. The step keeps the order of the scores, so the rating, the score and the uncertainty bands of an UNRELIABLE-level read are never better than those of a lower-level read of the same strips | [Ventorum-2D](panel2d_viscous.md) |
 | `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
+| `inflow_wake` | vortex lattice, linear and nonlinear lifting line, their viscous coupling | Cap: the stream enters a surface through the trailing edge of some strips, and their free-stream wake lies over the surface. Their circulation is above its limit, or their wake has more than 0.15 of the lift of the other strips. The penalty is 0.65, so the rating is UNRELIABLE. The factor is present only when the rule applies | [Inflow edge](vortex_lattice.md#strips-with-an-inflow-trailing-edge) |
 | `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | The cap uses minimum clearance over the largest physical chord $h_\text{min}/c_\text{max}$ (penalty 0.20 below 0.3, 0.45 below 0.1); for a body-alone 3D panel case the reference size is the largest body diameter $D$ ($h_\text{min}/D$). A body alone in ground effect (3D panel method) is at most MODERATE (owner rule): the penalty is at least the strong ground effect value, and a note gives the measured ground suction error of the default body mesh. A wing with bodies in ground effect gets that note without the cap. The 3D panel method includes section thickness. Thin-wing methods omit it. Neither ground model resolves viscous flow in the gap. Chordwise panels longer than the gap give a separate warning without a penalty. The ground term of the error model rates them for the vortex lattice. | [Ground effect](ground_effect.md) |
 | `thick_wing_ground` | vortex lattice and 3D panel method in ground effect, also in unsteady runs and with a viscous coupling | Cap: a thick main wing near the ground at low lift. The vortex lattice gives too much lift, and the 3D panel method gives too little. Each solver has its own height limits and penalties. The larger of this penalty and the `ground_proximity` penalty counts, and this factor is the rest above that penalty. The result gets a note with the direction of the error. The rule does not apply when section polars at the strip height cover the main wing | [Thick wing near the ground](#thick-wing-near-the-ground) |

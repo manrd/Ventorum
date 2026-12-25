@@ -50,15 +50,18 @@ from ventorum.core.trust import (
     _VLM_CAMBER_MIN_N_CHORD,
     _CAMBER_JOINT_NOTE,
     _CAMBER_MISMATCH_NOTE,
+    _INFLOW_EDGE_NOTE,
     _WAKE_CORE_PREFIX,
     _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
     _evaluate_aerodynamic_trust_case,
+    _may_have_inflow_edge,
     _wake_core_warning,
     body_rate_note,
     _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
+    inflow_wake_load,
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
@@ -1053,7 +1056,7 @@ class LatticeSolver(BaseSolver):
         if self.collocation == "vlm":
             # Keep the note with this case and its actual wake direction.
             # The CPU and GPU share this setup. Other cases share only the lattice.
-            if wd[1] != 0.0:
+            if wd[1] != 0.0 and _may_have_inflow_edge(lattice, wd):
                 try:
                     vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd, lattice.normal)
                 except ValidityError:
@@ -1197,6 +1200,9 @@ class LatticeSolver(BaseSolver):
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
         margin = _section_margin(lattice, condition, ground, wd, ref_point)
+        inflow = inflow_wake_load(lattice, loads.spanwise, wd)
+        if inflow is not None and inflow["rating"] == "LOW":
+            notes.append(_INFLOW_EDGE_NOTE)
         trust_inputs = dict(
             AR=lattice.geom_cache.get("main_aspect_ratio", totals.AR),
             surfaces=None,
@@ -1234,9 +1240,12 @@ class LatticeSolver(BaseSolver):
         )
         evaluate = evaluate_aerodynamic_trust
         thick = _thick_wing_input(lattice, ground, h_over_c, totals, b_ref) if self.collocation == "vlm" else None
+        # The public trust entry does not take these two inputs.
         if thick is not None:
-            # The public trust entry does not take this input.
             trust_inputs["thick_wing"] = thick
+            evaluate = _evaluate_aerodynamic_trust_case
+        if inflow is not None:
+            trust_inputs["inflow_wake"] = inflow
             evaluate = _evaluate_aerodynamic_trust_case
         if _trust_inputs is None:
             totals.trust = evaluate(**trust_inputs)
@@ -1281,7 +1290,7 @@ class LatticeSolver(BaseSolver):
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
+            if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _INFLOW_EDGE_NOTE, _WAKE_FOLD_NOTE)
                     or msg in quiet or msg.startswith((_WAKE_CORE_PREFIX, _BODY_FIELD_PREFIX))):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
