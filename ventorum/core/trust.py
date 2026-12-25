@@ -4304,6 +4304,21 @@ def _rating_from_score(score: float) -> str:
     return "UNRELIABLE"
 
 
+def _later_score(trust: TrustScore, factors: Mapping[str, float]) -> tuple[float, str]:
+    """Return the score [-] and the rating of a finished trust after a later rule.
+
+    *factors* [-] are the factors of *trust* with the penalty of the rule. A
+    later rule never improves a result. The score is the lower of the old
+    score and the cap, one minus the sum of the factors without the error
+    model. The old score has the step of one rating band and the other rules
+    that this sum cannot give. A lower old rating stays, because some rules
+    set the rating without a change of the score.
+    """
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(trust.score, cap)
+    return score, min(trust.rating, _rating_from_score(score), key=TRUST_RATING_ORDER.index)
+
+
 def _grade_two_solutions(primary: dict, other: dict, keys: tuple[str, ...],
                         absolute_limits: dict[str, float],
                         relative_limit: float = _TWO_SOLUTION_RELATIVE_LIMIT) -> dict:
@@ -4351,11 +4366,10 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
     """Apply the post-stall branch cap to an existing trust score.
 
     Add the penalty :data:`POST_STALL_BRANCH_PENALTY` to the factors when it is
-    not present, and add its warning and recommendation. The new score is the
-    lower of the old error-model score and the new cap ``1 - sum(penalties)``
-    (the error model is not in the cap sum). The rating follows the score; a
-    lower existing rating is kept. A trust that already has a positive
-    ``post_stall_branch`` factor is returned unchanged.
+    not present, and add its warning and recommendation. The new score and
+    rating are those of :func:`_later_score`, never better than the old ones.
+    A trust that already has a positive ``post_stall_branch`` factor is
+    returned unchanged.
 
     Parameters
     ----------
@@ -4375,12 +4389,7 @@ def _apply_post_stall_branch_trust(trust: TrustScore, CL: float, CDi: float, CD_
         return trust
     factors = dict(trust.factors)
     factors["post_stall_branch"] = POST_STALL_BRANCH_PENALTY
-    model_score = 1.0 - float(factors.get("error_model", 0.0))
-    cap_pen = min(1.0, sum(value for name, value in factors.items() if name != "error_model"))
-    score = min(model_score, max(0.0, 1.0 - cap_pen))
-    rating = _rating_from_score(score)
-    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
-        rating = trust.rating
+    score, rating = _later_score(trust, factors)
     warnings = list(trust.warnings)
     message = ("Non-unique post-stall solution branches: section slope dCl/dalpha is at or below "
                "zero and multiple solutions exist.")
@@ -4436,6 +4445,9 @@ def _coupled_ground_trust(trust: TrustScore, h_over_c: float, thick_wing: dict |
         factors["thick_wing_ground"] = max(0.0, thick[0] - factors["ground_proximity"])
     else:
         factors.pop("thick_wing_ground", None)
+    # The score follows the factors again, so it rises when the thick-wing penalty goes away. A step of one
+    # rating band cannot be among the factors: the steady solve of a lattice history reads no two-solution
+    # flag of a polar, and it has no body and no pressure Kutta condition.
     warnings = []
     for text in trust.warnings:
         if text.startswith(("Strong ground effect", "Extreme ground proximity")):
@@ -4659,9 +4671,8 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
     Use this function when a later iteration, for example a step of a time
     history, does not converge. The function adds
     :data:`NONCONVERGENCE_PENALTY` to the ``numerical`` factor, as
-    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The cap
-    is one minus the sum of the envelope factors; the error-model factor is
-    not in the sum. The score is the lower of the old score and this cap.
+    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The score
+    and the rating are never better than the old ones (:func:`_later_score`).
     A trust that already has the non-convergence warning does not change,
     so the penalty applies once.
 
@@ -4683,16 +4694,11 @@ def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total:
         return trust
     factors = dict(trust.factors)
     factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
-    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
-    score = min(trust.score, cap)
-    rating = _rating_from_score(score)
-    # Keep a lower rating that a rule set without a change of score.
-    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
-        rating = trust.rating
+    score, rating = _later_score(trust, factors)
     recommendations = list(trust.recommendations)
     if NONCONVERGENCE_RECOMMENDATION not in recommendations:
         recommendations.append(NONCONVERGENCE_RECOMMENDATION)
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, False, trust._lift_effect)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
     return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=[*trust.warnings, NONCONVERGENCE_WARNING],

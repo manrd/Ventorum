@@ -1265,6 +1265,17 @@ a minor version can change a public interface.
   the body incidence rule: a score below MODERATE is multiplied by 0.40/0.65.
   The ratings do not change; the scores and the uncertainty bands of LOW and
   UNRELIABLE results with one of the two rules do.
+- A rule that acts on a finished trust score never improves the result.
+  Three cases were wrong:
+  - After a rule of one band, a second branch from a hysteresis pass or from
+    a seeded search of the viscous coupling could give a higher score and
+    narrower uncertainty bands.
+  - The stall, Mach number and convergence rules of a time history gave an
+    ill-conditioned lattice the rating of its score, for example HIGH in
+    place of UNRELIABLE.
+  - Open separation of the strip layers on the 3D panels gave the drag a
+    narrower band at a small ground clearance, where the drag rating is
+    UNRELIABLE.
 - The stall rule of a wing no longer acts on a body alone in the 3D panel
   method. The rule read 1.25 times the total lift coefficient as the load of
   a wing section. A body close to the ground with a small reference area

@@ -193,6 +193,13 @@ LOW score becomes UNRELIABLE, and an UNRELIABLE score also falls. The step
 keeps the order of the scores: a better result never gets the lower score.
 Each factor records the change of the score.
 
+Some rules act later, on a finished score: a second branch from a hysteresis
+pass or a seeded search, the residual limit of the float32 solves, open
+separation of the strip layers, and the stall, Mach number and convergence
+rules of a time history. The new score is the lower of the old score and one
+minus the sum of the factors without the error model. A later rule thus never
+gives a higher score, a higher rating or a narrower uncertainty band.
+
 ### Ground proximity text
 
 For a wing, the penalty of `ground_proximity` is the same for all methods. The
