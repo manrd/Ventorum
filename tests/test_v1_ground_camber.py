@@ -57,6 +57,35 @@ def test_a_long_wing_has_the_lift_of_its_ground_polar(section, h):
     assert middle_lift(result) == pytest.approx(section_lift(section.line, np.radians(alpha_deg), h), rel=3e-3)
 
 
+@pytest.mark.parametrize("h", [0.3, 0.6, 1.2])
+@pytest.mark.parametrize("section", [FLAT, TURNED], ids=NAMES.get)
+def test_a_flap_on_one_chordwise_row_gives_the_lift_of_its_ground_polar(section, h):
+    """The strip normal holds the flap like a zero-lift angle. The lift was 1.9 to 8.3 % too small."""
+    flap_deg = 10.0
+    result = solve_viscous(make_wing(section, 150.0, flap_deg), _case(h), _lattice(24, n_chord=1, spacing="uniform"),
+                           ideal_polar(section, h, flap_deg), model="vlm", tol=1e-10)
+    expected = section_lift(section.line, np.radians(4.0), h, measurement.FLAP_POLAR_PANELS, np.radians(flap_deg))
+    assert middle_lift(result) == pytest.approx(expected, rel=3e-3)
+
+
+@pytest.mark.parametrize("section", [TURNED, LINE], ids=NAMES.get)
+def test_a_flap_on_a_section_with_camber_has_only_the_error_of_the_flap(section):
+    """The relation leaves out the loss of flap lift (see the warning below). The camber adds no other error.
+
+    The lift of the cambered wings was 2.9 and 3.6 % below the lattice without polars.
+    """
+    h, flap_deg = 0.6, 5.0
+
+    def difference(kind):
+        wing = make_wing(kind, 8.0, flap_deg)
+        coupled = solve_viscous(wing, _case(h), _lattice(16), ideal_polar(kind, h, flap_deg), model="vlm", tol=1e-10)
+        return coupled.totals.CL / analyze(wing, _case(h), _lattice(16)).totals.CL - 1.0
+
+    flap_error = difference(FLAT)
+    assert -0.02 < flap_error < -0.01
+    assert difference(section) == pytest.approx(flap_error, abs=6e-3)
+
+
 @pytest.mark.parametrize("h", [1.2, 2.0])
 def test_a_wing_of_aspect_ratio_8_is_between_the_lattice_and_the_coupled_line(h):
     """Compare the gain of lift near the ground. The coupled lattice was below the lattice without polars."""
