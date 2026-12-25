@@ -88,20 +88,29 @@ The graded body mesh rule gives these default spheroid meshes the penalty 0.096 
 <!-- body-mesh-penalty:end -->
 
 <!-- body-trust-rules:start -->
-The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 3.30, spheroid 1.25) times the error of the enclosed volume of the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the penalty 0.40 above 0.01 for a spheroid and above 0.4 for a linear body, and a linear body gets a note without a penalty above 0.07 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
+The body mesh settings refuse fewer than 4 axial base intervals (`panel_body_n_rings`) and fewer than 16 circumferential panels (`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the volume factor of the body profile (linear 1.75, spheroid 1.25) times the error of the enclosed volume of the body mesh. A linear body (straight lines between its stations) has in addition 0.05 times the cube of its largest convex corner over 45 deg (validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a body alone measures the pressure drag on q times the largest body section area: it gives the penalty 0.40 above 0.01 for a spheroid. The level of a linear body is 0.3 times the square of its largest convex corner over 40 deg, and at least that of a spheroid. A linear body gets a note without a penalty above 0.07 (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end gets the penalty 0.40 (factor `body_blunt_end`). A body alone in ground effect gets at least the ground penalty 0.20 and the note that the ground suction force of the default body mesh was 3 to 5 % low on the measured cases (validation/panel3d_body_mesh.py --ground); a wing with bodies in ground effect gets the note only. A body at an incidence of 10.0 deg or more gets a warning; from 15.0 deg the rating is one band lower, and from 20.0 deg it is also at most LOW. At the smallest measured wing-body gaps the body Cm changed by 6 to 10 % between two wing meshes (validation/panel3d_body_gap.py).
 <!-- body-trust-rules:end -->
 
+<!-- body-corner-model:start -->
+| Round linear bodies | Meshes | Band of the error | One band too high | More than one band too high | Too low |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 23 of the derivation | 211 | 162 | 6 | 0 | 43 |
+| 40 other bodies | 143 | 105 | 2 | 0 | 36 |
+
+On the default mesh (32 x 32) of a round linear body, the rule alone gives HIGH up to a largest corner of 25 deg, MODERATE up to 41 deg and LOW up to 63 deg.
+<!-- body-corner-model:end -->
+
 <!-- body-force-levels:start -->
-Linear bodies: 211 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 133 meshes. Of these, 31 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 78 meshes. Of these, 61 are above the note level, and 77 are below the level of the penalty.
+Linear bodies: 211 meshes of 23 round bodies with corners of 11 to 59 deg. The Munk moment error is below 5 % on 133 meshes. Of these, 31 are above the note level and 0 above the level of the penalty. The error is 5 % or more on 78 meshes. Of these, 61 are above the note level, and 78 are below the level of the penalty.
 
 The ratings of the same meshes against the error of the moment. A rating of MODERATE or HIGH says that the error is below 5 %, so it is too high for the meshes of the last column:
 
 | Largest corner | Meshes | Error of 5 % or more | Of these, rated MODERATE or HIGH |
 | --- | ---: | ---: | ---: |
-| below 45 deg | 141 | 24 | 4 |
-| 45 deg or more | 70 | 54 | 33 |
+| below 45 deg | 141 | 24 | 3 |
+| 45 deg or more | 70 | 54 | 0 |
 
-Wrong solutions of ordinary hulls: wrong sources on one half of 3 hulls with corners of up to 14 to 20 deg (24 solutions). The error of the Munk moment was 10 to 110 %, and the largest force was 0.28. 16 solutions are above the note level and 0 above the level of the penalty.
+Wrong solutions of ordinary hulls: wrong sources on one half of 3 hulls with corners of up to 14 to 20 deg (24 solutions). The error of the Munk moment was 10 to 110 %, and the largest force was 0.28. 20 solutions are above the level of the penalty.
 
 Spheroids: near the ground, the largest force of a correct solution was 0.0096. In gaps of 0.01 and 0.03 diameters to the ground or to a second spheroid it was 0.0044 on the default mesh and 0.0373 on meshes of 16 x 16 and coarser. The table gives the force of a wrong solution, when wrong sources on one half of the body change the Munk moment by 5 %:
 

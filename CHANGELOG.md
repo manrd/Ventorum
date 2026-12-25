@@ -712,6 +712,15 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The rating of a body mesh in the 3D panel method follows the largest corner
+  of a body with straight lines between its stations. The predicted error of the
+  Munk moment is 1.75 times the volume error of the mesh plus 0.05 times the
+  cube of the corner over 45 deg. Before, it was 3.3 times the volume error,
+  and the rule did not see the corners. On the default mesh, a body with a
+  steep corner goes from MODERATE to LOW, and a body with small corners only
+  goes from MODERATE to HIGH. The rule acts on a body alone and on a wing with
+  bodies. The manual gives the limits of the corner and the counts of right
+  and wrong ratings (Ventorum-3DP, body mesh).
 - The pressure force check of a body alone in the 3D panel method has one
   level for each body profile, on q times the largest section area. Before, all
   bodies had a warning level of 0.07 and a strong level of 0.21.
@@ -719,16 +728,12 @@ a minor version can change a public interface.
     nose and at the tail, so a correct solution has such a force only on a
     coarse mesh in a very small gap to the ground or to another body. Before,
     a wrong solution of a spheroid could have the rating HIGH.
-  - A body with straight lines between its stations gets the penalty 0.40 above
-    0.4, and a note without a penalty above 0.07. Its corners give a force also
-    on a correct solution. Before, a body with a steep nose could be LOW or
-    UNRELIABLE on one mesh and MODERATE on the next one.
-  - The ratings of bodies with steep corners go up, for example from LOW to
-    MODERATE. This is a known gap: the ratings of many bodies with a corner of
-    45 deg or more are now too high for the error of their moment. The graded
-    body mesh rule does not see the angle of a corner. The manual gives the
-    counts (Ventorum-3DP, Pressure force of a body alone). Compare the moment
-    of such a body with that of a finer body mesh.
+  - A body with straight lines between its stations has a corner at each
+    station. A corner gives a force also on a correct solution. The level of
+    the penalty 0.40 grows with the square of the largest corner: it is 0.3 at
+    40 deg. Below the level, a force above 0.07 gives a note without a penalty.
+    Before, a body with a steep nose could be LOW or UNRELIABLE on one mesh and
+    MODERATE on the next one.
   - With body rates, and above a ground plane that is not parallel to the
     stream, a body has a real drag. The check no longer reads it as an error.
 - The nonlinear lifting line takes the section lift at the local speed and the

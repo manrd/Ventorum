@@ -260,6 +260,42 @@ def _merge_near_stations(stations: np.ndarray, tolerance: float) -> np.ndarray:
     return np.asarray(keep, dtype=float)
 
 
+def _largest_corner_deg(body: SlenderBody) -> float:
+    """Return the largest convex corner of a body with straight lines between its stations [deg].
+
+    The corner at a station is the turn of a generator from one segment to
+    the next one, at the side, at the top and at the bottom of the body. Only
+    a turn toward the axis counts: the exact speed is infinite there. At a
+    turn away from the axis (for example at a waist) the flow is slow. A
+    spheroid has no corner. The rim of a blunt end does not count, because a
+    blunt end has its own trust rule.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body definition [m].
+
+    Returns
+    -------
+    float
+        Largest turn [deg], zero without a convex corner.
+    """
+    if body.profile == "spheroid":
+        return 0.0
+    zero, a, b = np.zeros(len(body.x)), 0.5 * body.width, 0.5 * body.height
+    centre = zero if body.centerline_z is None else body.centerline_z
+    largest = 0.0
+    # Local y and z [m] of each generator, and the y and z parts of its outward direction.
+    for y, z, outward in ((a, centre, (1.0, 0.0)), (zero, centre + b, (0.0, 1.0)), (zero, centre - b, (0.0, -1.0))):
+        direction = np.column_stack([np.diff(body.x), np.diff(y), np.diff(z)])
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        before, after = direction[:-1], direction[1:]
+        turn = np.arctan2(np.linalg.norm(np.cross(before, after), axis=1), np.sum(before * after, axis=1))
+        convex = (after - before)[:, 1:] @ np.array(outward) < 0.0
+        largest = max(largest, float(np.max(turn[convex], initial=0.0)))
+    return float(np.degrees(largest))
+
+
 def _pointed_ends(body: SlenderBody) -> tuple[bool, bool]:
     """Return True for each end (nose, tail) whose end section is a point.
 

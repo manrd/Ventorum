@@ -1839,17 +1839,18 @@ class SolverSettings:
         :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
         the default count of 32 intervals; the count must be at least 4.
         The trust factor ``body_resolution`` grades each body mesh from the
-        error of its enclosed volume. A body mesh above the 2000-panel body
-        cap is refused; the message gives a setting that fits. The other
-        solvers ignore it.
+        error of its enclosed volume, and a body with straight lines
+        between its stations also from its largest corner. A body mesh above
+        the 2000-panel body cap is refused; the message gives a setting that
+        fits. The other solvers ignore it.
     panel_body_n_circ : int or None
         Circumferential panels of a full body ring [-] of the 3D panel
         solver (the ``n_circ`` argument of
         :func:`ventorum.panel3d.body_mesh.mesh_body`). None (default) keeps
         the default count of 32 panels; the count must be at least 16. A
         half body mesh needs an even count. The trust factor
-        ``body_resolution`` grades each body mesh from the error of its
-        enclosed volume. The other solvers ignore it.
+        ``body_resolution`` grades each body mesh as for
+        ``panel_body_n_rings``. The other solvers ignore it.
     panel_estimate_mesh_error : bool
         If True, the 3D panel solver runs a mesh convergence study for each
         condition and adds the error estimate of the given mesh to the

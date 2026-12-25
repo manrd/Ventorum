@@ -559,25 +559,50 @@ The trust factor `body_resolution` grades each body mesh. The solver
 computes the enclosed volume of each body mesh (the half mesh holds half
 the volume) and its relative error against the exact volume of the body
 (`SlenderBody.volume`). The flat panels lie inside the curved surface, so
-the error is negative. The predicted Munk moment error of the mesh is the
-volume factor of the body profile times the absolute volume error, and the
-penalty is one minus the trust score of that predicted error, so the rating
-follows the error bands of the [trust score](trust_score.md). A predicted
-error of 2 % or more also gives the warning `Body mesh error` and the body
-mesh advice. `validation/panel3d_body_mesh.py --volume-table` measures the
-volume error and the Munk moment error of three spheroids (exact Lamb
-value) and of three linear bodies (a double cone, a cone-cylinder-cone hull
-and a pointed body with elliptic sections; Richardson value of the 40, 56
-and 80 meshes) from the minimum counts to 40 x 40. Each factor is the 90th
-percentile of the ratio of the two errors of its profile, the percentile of
-the factors of the calibrated error model, rounded up to 0.05; the script
-checks the constants of the trust rule. On a spheroid the volume error
-tracks the Munk moment error closely. A linear body has straight lines
-between its stations, so its mesh has the exact axial shape at any axial
-count: the volume error sees only the circumferential count, while the Munk
-moment error also falls with the axial count (most at a cylinder part with
-few rings). Its factor is therefore larger and conservative for a mesh with
-balanced counts. The tests in `tests/test_panel3d_body_mesh.py` check a
+the error is negative. The predicted Munk moment error of the mesh is
+
+$$
+e = k\,\left|\frac{\Delta\mathcal V}{\mathcal V}\right|
++ c\left(\frac{\delta}{45^\circ}\right)^3,
+$$
+
+with the volume factor $k$ [-] of the body profile and the volume error
+$\Delta\mathcal V/\mathcal V$ [-]. The second part acts on a linear body only
+(straight lines between the stations): $\delta$ [deg] is its largest convex
+corner, the turn of a generator toward the axis at a station. The penalty is
+one minus the trust score of the predicted error, so the rating follows the
+error bands of the [trust score](trust_score.md). A predicted error of 2 % or
+more also gives the warning `Body mesh error` and the body mesh advice.
+
+* Spheroid. The volume error tracks the Munk moment error closely.
+  `validation/panel3d_body_mesh.py --volume-table` measures the two errors of
+  three spheroids (exact Lamb value) from the minimum counts to 40 x 40. The
+  factor is the 90th percentile of the ratio of the two errors, the percentile
+  of the factors of the calibrated error model, rounded up to 0.05.
+* Linear body. The mesh has the exact axial shape at any axial count, so the
+  volume error sees only the circumferential count. The moment has a second
+  error: at a convex corner the exact speed is infinite (see
+  [Pressure force of a body alone](#pressure-force-of-a-body-alone)), and this
+  error falls only slowly with a finer mesh. The part $c$ for the corner does
+  not change with the counts. To make it smaller, give more stations with a
+  smaller corner at each, if the real body is round there.
+  `validation/panel3d_body_mesh.py --corner-table` measures the moment error of
+  round bodies with corners against an independent Munk moment and derives $k$
+  and $c$ together. They put the largest number of meshes in the band of
+  their error, minus the number of meshes in a better band. So the predicted
+  error is not a bound on each mesh. With a wing, the force at a corner is also
+  in the comparison of the near-field and the far-field drag
+  (`mesh_resolution`). Then the penalty for the corner and the penalty of this
+  comparison do not add: the larger one counts. The same option then rates
+  other bodies with random dimensions:
+
+:::{include} ../_measured.inc
+:start-after: <!-- body-corner-model:start -->
+:end-before: <!-- body-corner-model:end -->
+:::
+
+The script checks the constants of the trust rule. The tests in
+`tests/test_panel3d_body_mesh.py` check a
 spheroid of fineness 8: the default mesh keeps its Munk moment within 1 %
 of the exact Lamb value and its enclosed volume within 2 %, and the volume
 error falls over three meshes. `validation/panel3d_body_mesh.py` measures
@@ -649,13 +674,17 @@ depends on the profile of the body.
   $\delta$ [rad] the exact speed grows like $d^{-\delta/(\pi+\delta)}$ with the
   distance $d$ to the corner. The panels resolve this suction only slowly, so
   a correct solution has a corner force. The force changes its sign with the
-  mesh and is larger at a larger turn. The level of the penalty is the largest
-  force of a mesh with a Munk moment error below 5 %, rounded up. A smaller
-  force above the note level gives a note without a penalty: the solution can
-  be correct, but most measured meshes with such a force had a larger moment
-  error. Compare the moment with that of a finer body mesh.
+  mesh. Its largest value grows with about the square of the largest corner,
+  and the level of the penalty grows in the same way. The level at a corner of
+  40 deg is the largest force of a mesh with a Munk moment error below 5 %,
+  scaled to this corner and rounded up. A smaller force above the note level
+  gives a note without a penalty: the solution can be correct, but most
+  measured meshes with such a force had a larger moment error. Compare the
+  moment with that of a finer body mesh.
 
-Several bodies get the levels of a linear body when one of them is linear.
+The forces of several bodies can add, so the levels of several linear bodies
+add too, each on its own section area. The level is never below that of a
+spheroid.
 `validation/panel3d_body_mesh.py --force-table` measures the forces and checks
 the levels. The Munk moment of the round linear bodies has an independent
 reference, the boundary solution of `validation/open_end.py`:
@@ -670,16 +699,10 @@ The check has these limits:
 * An error that is the same at the nose and at the tail of a symmetric body
   changes the moment without a force, so the check cannot see it. For example,
   a wrong scale of all sources gives such an error.
-* On a linear body the penalty sees gross errors only. It does not act on
-  ordinary hulls: the wrong solutions of the three hulls above are all below its
-  level.
-* On a linear body no rule sees each mesh with a large moment error. Most of
-  these meshes are below the level of the penalty. The graded body mesh rule
-  (`body_resolution`) reads the volume of the mesh and not the angle of a
-  corner. It rates many meshes of bodies with a corner of 45 deg or more too
-  high, as the table above shows. This is a known gap. Compare the moment of
-  such a body with that of a finer body mesh, also when the rating is MODERATE
-  or HIGH.
+* At a steep corner the level is high, so the check sees gross errors only.
+* The error of the mesh at a corner gives a force below the level. The check
+  does not see this error. The graded body mesh rule (`body_resolution`) rates
+  it from the angle of the corner, as the table above shows.
 
 The check does not act with body rates. In a steady turn the momentum of the
 fluid about the body turns too, and its change is a real force on the body

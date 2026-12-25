@@ -34,6 +34,7 @@ from ventorum.core.trust import (
     _PANEL3D_BODY_FORCE_NOTE_LEVEL,
     PANEL3D_BODY_PANEL_CAP,
     PANEL3D_DRAG_ABSOLUTE_FLOOR,
+    _body_force_level,
     panel3d_mesh_checks,
 )
 from ventorum.panel3d.images import ground_plane_parameters
@@ -417,11 +418,19 @@ def test_body_resolution_recommendation_names_the_settings_and_respects_the_cap(
     assert "2000" in advice
 
 
-def _graded_body_penalty(volume_error: float, profile: str) -> float:
-    """Return the graded body mesh penalty [-] of a volume error [-] and a body profile."""
-    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR, error_score
+def _predicted_body_error(volume_error: float, profile: str, corner_deg: float = 0.0) -> float:
+    """Return the predicted Munk moment error [-] of a volume error [-], a body profile and its largest corner [deg]."""
+    from ventorum.core.trust import _PANEL3D_BODY_CORNER_DEG, _PANEL3D_BODY_CORNER_ERROR, _PANEL3D_BODY_VOLUME_FACTOR
 
-    return 1.0 - error_score(_PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error))
+    corner = _PANEL3D_BODY_CORNER_ERROR * (corner_deg / _PANEL3D_BODY_CORNER_DEG) ** 3
+    return _PANEL3D_BODY_VOLUME_FACTOR[profile] * abs(volume_error) + corner
+
+
+def _graded_body_penalty(volume_error: float, profile: str, corner_deg: float = 0.0) -> float:
+    """Return the graded body mesh penalty [-] of the same input."""
+    from ventorum.core.trust import error_score
+
+    return 1.0 - error_score(_predicted_body_error(volume_error, profile, corner_deg))
 
 
 def test_body_mesh_penalty_is_graded_from_the_volume_error():
@@ -455,6 +464,89 @@ def test_body_mesh_penalty_is_graded_from_the_volume_error():
     penalties, _, _ = panel3d_mesh_checks({"body_meshes": [coarse["body_meshes"][0], linear]})
     worst = max(_PANEL3D_BODY_VOLUME_FACTOR["spheroid"] * 0.035, _PANEL3D_BODY_VOLUME_FACTOR["linear"] * 0.0114)
     assert penalties["body_resolution"] == pytest.approx(1.0 - error_score(worst), abs=1e-15)
+
+
+def test_body_mesh_penalty_of_a_linear_body_grows_with_its_largest_corner():
+    """The predicted error of a linear body has a part for its largest corner, and the warning names the corner.
+
+    Regression: the rule read the volume error only, so a body with a
+    corner of 59 deg had the rating of a body without corners.
+    """
+    def check(corner_deg: float, volume_error: float = -0.0064):
+        info = {"name": "Hull", "n_rings": 32, "n_circ": 32, "profile": "linear", "volume_error": volume_error,
+                "corner_deg": corner_deg}
+        penalties, messages, advice = panel3d_mesh_checks({"body_meshes": [info]})
+        return penalties["body_resolution"], [msg for msg in messages if msg.startswith("Body mesh error")], advice
+
+    from ventorum.core.trust import _rating_from_score
+
+    ratings = {}
+    for corner in (0.0, 10.0, 20.0, 30.0, 45.0, 59.0, 80.0):
+        penalty, messages, advice = check(corner)
+        assert penalty == pytest.approx(_graded_body_penalty(-0.0064, "linear", corner), abs=1e-15)
+        ratings[corner] = _rating_from_score(1.0 - penalty)
+        assert len(messages) == int(ratings[corner] != "HIGH")
+        for text in messages:
+            assert f"largest corner {corner:.0f} deg" in text and "--corner-table" in text
+        # A finer mesh does not make the corner smaller: the advice says what does.
+        assert any("give more stations" in text for text in advice) == (corner >= 30.0)
+    assert list(ratings.values()) == ["HIGH", "HIGH", "HIGH", "MODERATE", "LOW", "LOW", "UNRELIABLE"]
+    # Without a corner the text and the advice do not name one.
+    _, messages, advice = check(0.0, -0.0255)
+    assert len(messages) == 1 and "corner" not in messages[0] and not any("corner" in text for text in advice)
+
+
+def test_the_corner_of_a_body_with_a_wing_counts_once():
+    """The force at a corner is in the drag comparison of a wing with a body too: the larger penalty counts.
+
+    A body alone has the force check, which allows for the corner. There the
+    two penalties add.
+    """
+    def check(corner_deg: float, near: float, **stats):
+        info = {"name": "Hull", "profile": "linear", "volume_error": -0.0064, "corner_deg": corner_deg}
+        found = panel3d_mesh_checks({"body_meshes": [info], **stats}, 0.01, near, None, error_model=True)[0]
+        return found["mesh_resolution"], found["body_resolution"]
+
+    volume = _graded_body_penalty(-0.0064, "linear")
+    for corner in (0.0, 20.0, 40.0, 59.0, 80.0):
+        corner_part = _graded_body_penalty(-0.0064, "linear", corner) - volume
+        assert check(corner, 0.01) == (0.0, pytest.approx(volume + corner_part, abs=1e-12))
+        drag, body = check(corner, 0.02)
+        assert drag == pytest.approx(0.40)
+        assert drag + body == pytest.approx(volume + max(0.40, corner_part), abs=1e-12)
+        drag, body = check(corner, 0.71, body_only=True)
+        assert (drag, body) == (pytest.approx(0.40 if corner < 60.0 else 0.0), pytest.approx(volume + corner_part, abs=1e-12))
+
+
+@pytest.mark.parametrize("changes, corner_deg", [
+    # A round nose cone of 45 deg and a tail cone of atan(0.5 / 2.5).
+    (dict(x=[0.0, 0.5, 3.5, 6.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0]), 45.0),
+    # A double cone: the turn is the sum of the two half angles.
+    (dict(x=[0.0, 1.0, 3.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0]),
+     math.degrees(math.atan(0.5) + math.atan(0.25))),
+    # Elliptic sections: the larger of the side and of the top.
+    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 0.4, 0.4, 0.0], height=[0.0, 1.2, 1.2, 0.0]), math.degrees(math.atan(0.6))),
+    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 1.2, 1.2, 0.0], height=[0.0, 0.4, 0.4, 0.0]), math.degrees(math.atan(0.6))),
+    # A bend of the axis turns the top and the bottom. The upper side of a drooped nose has the larger corner.
+    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0], centerline_z=[-0.3, 0.0, 0.0, 0.0]),
+     math.degrees(math.atan(0.8))),
+    # The corner at a waist is concave: only the convex corners beside it count.
+    (dict(x=[0.0, 2.0, 2.5, 3.0, 5.0], width=[0.0, 1.0, 0.4, 1.0, 0.0], height=[0.0, 1.0, 0.4, 1.0, 0.0]),
+     math.degrees(math.atan(0.25) + math.atan(0.6))),
+    # The rim of a blunt end does not count.
+    (dict(x=[0.0, 2.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0]), math.degrees(math.atan(0.25))),
+    (dict(x=[0.0, 6.0], width=[1.0, 1.0], height=[1.0, 1.0]), 0.0),
+    (dict(x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0], profile="spheroid"), 0.0),
+])
+def test_the_largest_corner_of_a_body(changes, corner_deg):
+    """The corner is the largest turn of a generator toward the axis, at any size, position and attitude."""
+    from ventorum.panel3d.body_mesh import _largest_corner_deg
+
+    body = SlenderBody(name="Corner", **changes)
+    assert _largest_corner_deg(body) == pytest.approx(corner_deg, abs=1e-9)
+    moved = dataclasses.replace(body, x=3.0 + 10.0 * body.x, width=10.0 * body.width, height=10.0 * body.height, position=[1.0, 2.0, 3.0],
+                    centerline_z=None if body.centerline_z is None else 10.0 * body.centerline_z, pitch=0.1, yaw=0.2, mirror_y=True)
+    assert _largest_corner_deg(moved) == pytest.approx(corner_deg, abs=1e-9)
 
 
 @pytest.mark.parametrize(("rings", "circ", "rating"), [(32, 32, "HIGH"), (16, 16, "MODERATE"), (4, 16, "LOW")])
@@ -504,7 +596,7 @@ def test_body_trust_constants_match_the_measurements():
     from ventorum.core import trust
 
     rows = panel3d_body_mesh.measure_volume_table()
-    assert panel3d_body_mesh.derive_volume_factors(rows) == dict(trust._PANEL3D_BODY_VOLUME_FACTOR)
+    assert panel3d_body_mesh.derive_volume_factors(rows)["spheroid"] == trust._PANEL3D_BODY_VOLUME_FACTOR["spheroid"]
     ground = panel3d_body_mesh.measure_ground_bias()
     assert all(row["error"] < 0.0 for row in ground)
     assert panel3d_body_mesh.derive_ground_range(ground) == tuple(trust._PANEL3D_BODY_GROUND_BIAS_PERCENT)
@@ -535,14 +627,38 @@ def test_force_level_script_derives_the_levels_from_the_rows():
     from validation import panel3d_body_mesh as script
 
     few = [{"force": 0.021}, {"force": -0.0654}]
-    corners = [{"error": -0.049, "force": -0.31}, {"error": 0.012, "force": 0.08}, {"error": -0.051, "force": 0.55},
-               {"error": 0.2, "force": -0.02}]
+    # The forces of the meshes with a small moment error are 0.31 and 0.32 at a corner of 40 deg.
+    corners = [{"turn_deg": 20.0, "error": -0.049, "force": -0.0775}, {"turn_deg": 50.0, "error": 0.012, "force": 0.5},
+               {"turn_deg": 40.0, "error": -0.051, "force": 0.55}, {"turn_deg": 40.0, "error": 0.2, "force": -0.02}]
     ground = [{"force": -0.0096}, {"force": 0.004}]
     assert script.derive_force_levels(few, corners, ground) == {"note": 0.07, "linear": 0.4, "spheroid": 0.01}
     # A force of exactly a multiple of the step is not rounded up.
-    assert script.derive_force_levels([{"force": 0.07}], [{"error": 0.0, "force": 0.4}], ground)["linear"] == 0.4
+    assert script.derive_force_levels([{"force": 0.07}], [{"turn_deg": 40.0, "error": 0.0, "force": 0.4}], ground)["linear"] == 0.4
+    # The trust level is 0.30 at 40 deg, so 0.075 at 20 deg and 0.469 at 50 deg.
     assert script.count_force_levels(corners) == {
-        "right": 2, "right_above_note": 2, "right_above_level": 0, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
+        "right": 2, "right_above_note": 2, "right_above_level": 2, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
+
+
+def test_corner_table_script_derives_the_constants_from_the_rows():
+    """The two constants of a linear body put the most rows in the band of their error and the fewest in a better one."""
+    from ventorum.core import trust
+
+    from validation import panel3d_body_mesh as script
+
+    rows = []
+    for volume in (0.0064, 0.0114, 0.0255):
+        for turn in (5.0, 20.0, 30.0, 40.0, 50.0, 60.0):
+            # Errors just below the prediction of the factor 2.25 and the corner part 0.08.
+            error = 0.999 * (2.25 * volume + 0.08 * (turn / trust._PANEL3D_BODY_CORNER_DEG) ** 3)
+            rows.append({"turn_deg": turn, "volume_error": -volume, "error": -error, "rating": "MODERATE"})
+    model = script.derive_corner_model(rows)
+    predicted = [model["volume_factor"] * abs(row["volume_error"])
+                 + model["corner_error"] * (row["turn_deg"] / trust._PANEL3D_BODY_CORNER_DEG) ** 3 for row in rows]
+    assert [trust.error_band(p) for p in predicted] == [trust.error_band(abs(row["error"])) for row in rows]
+    # The ratings against the errors: right, one band too high, more than one too high, and too low.
+    rated = [{"error": error, "rating": rating} for error, rating in [
+        (0.01, "HIGH"), (-0.03, "MODERATE"), (-0.03, "HIGH"), (0.06, "HIGH"), (0.2, "HIGH"), (0.2, "LOW"), (0.06, "UNRELIABLE")]]
+    assert script.count_ratings(rated) == {"right": 2, "high": 2, "higher": 2, "low": 1}
 
 
 def test_corner_table_counts_the_ratings_that_miss_the_moment_error():
@@ -574,22 +690,41 @@ def test_body_force_levels_match_the_measurement():
     # meshes with the note have a moment error of 5 % or more, as the note says.
     counts = script.count_force_levels(corners)
     assert counts["right"] > 100 and counts["wrong"] > 50
-    assert counts["right_above_level"] == 0 < counts["wrong_above_level"]
+    assert counts["right_above_level"] == 0
     assert counts["wrong_above_note"] > counts["right_above_note"]
-    # The limits that the manual names: a wrong solution of an ordinary hull stays below the level, and a correct
-    # solution of a spheroid in a very small gap is above its level on a coarse mesh only.
+    # Most wrong solutions of ordinary hulls are above the level of their corner. A correct solution of a
+    # spheroid in a very small gap is above its level on a coarse mesh only.
     hulls = script.measure_wrong_hulls()
     assert min(abs(row["error"]) for row in hulls) > 0.05 and max(row["turn_deg"] for row in hulls) < 25.0
-    assert max(abs(row["force"]) for row in hulls) < levels["linear"]
+    assert sum(abs(row["force"]) > _body_force_level([{"corner_deg": row["turn_deg"]}]) for row in hulls) > 0.75 * len(hulls)
     small = script.measure_small_gaps()
     for to in ("ground", "body"):
         forces = {default: max(abs(row["force"]) for row in small if row["to"] == to and (row["n_circ"] == 32) == default)
                   for default in (True, False)}
         assert forces[True] < levels["spheroid"] < forces[False]
-    # The known gap: most meshes with a steep corner and a wrong moment have a rating of MODERATE or HIGH.
+    # A mesh with a wrong moment has the rating LOW or UNRELIABLE. Regression: most meshes with a steep corner
+    # had MODERATE or HIGH.
     ratings = script.count_corner_ratings(corners)
     assert ratings["ordinary"]["missed"] < 0.25 * ratings["ordinary"]["wrong"]
-    assert ratings["steep"]["missed"] > 0.5 * ratings["steep"]["wrong"]
+    assert ratings["steep"]["wrong"] > 50 and ratings["steep"]["missed"] == 0
+
+
+@pytest.mark.slow
+def test_corner_constants_match_the_measurement():
+    """The corner table gives the two constants of a linear body, and they also rate bodies that are not in the table."""
+    from ventorum.core import trust
+
+    from validation import panel3d_body_mesh as script
+
+    corners = script.measure_corner_table()
+    assert script.derive_corner_model(corners) == {"volume_factor": trust._PANEL3D_BODY_VOLUME_FACTOR["linear"],
+                                                   "corner_error": trust._PANEL3D_BODY_CORNER_ERROR}
+    other = script._check_bodies()
+    assert len(other) == script.CHECK_BODIES
+    for rows in (corners, script.measure_corner_table(script.CHECK_COUNTS, other)):
+        counts = script.count_ratings(rows)
+        assert counts["right"] > 0.65 * len(rows)
+        assert counts["high"] < 0.05 * len(rows) and counts["higher"] == 0
 
 
 def test_panel_budget_warning_at_8000_and_no_warning_below():
@@ -1517,8 +1652,8 @@ def test_body_alone_blunt_base_warns_with_the_pressure_force_check():
         ac, condition=_condition(), settings=SolverSettings(solver_type="panel3d"),
     )
     trust = result.totals.trust
-    assert _PANEL3D_BODY_FORCE_NOTE_LEVEL < abs(result.totals.CDi_nearfield) < _PANEL3D_BODY_FORCE_LEVELS["linear"]
-    # The rule of the blunt end sets the penalty. The force gives a note.
+    # The rule of the blunt end sets the penalty. The rim of the base explains the force, so the force gives a note.
+    assert _PANEL3D_BODY_FORCE_NOTE_LEVEL < abs(result.totals.CDi_nearfield) < 1.0
     assert trust.factors["body_blunt_end"] == pytest.approx(0.40)
     assert trust.score == pytest.approx(max(0.0, 1.0 - sum(trust.factors.values())), abs=1e-12)
     assert trust.score <= 0.60 + 1e-12
@@ -1545,21 +1680,22 @@ def test_body_alone_pressure_force_check_gives_body_advice_not_wing_advice():
     assert any("Increase n_chord" in msg for msg in wing_advice)
 
 
-def _force_check(force: float, profiles=("linear",), s_ref: float = 0.5, area: float = 0.5):
+def _force_check(force: float, profiles=("linear",), s_ref: float = 0.5, area: float = 0.5, corner_deg: float = 40.0):
     """Return the penalty, the messages and the advice for a force [-] on q times the largest section area.
 
-    The bodies have the *profiles* and the largest section *area* [m^2]. The
-    coefficient is on the reference area *s_ref* [m^2].
+    The bodies have the *profiles* and the largest section *area* [m^2]. A
+    linear body has the largest corner *corner_deg* [deg]. The coefficient is
+    on the reference area *s_ref* [m^2].
     """
-    entries = [{"name": f"Body {k}", "n_rings": 32, "n_circ": 32, "largest_section_area": area, "profile": profile}
-               for k, profile in enumerate(profiles)]
+    entries = [{"name": f"Body {k}", "n_rings": 32, "n_circ": 32, "largest_section_area": area, "profile": profile,
+                "corner_deg": corner_deg if profile == "linear" else 0.0} for k, profile in enumerate(profiles)]
     penalties, messages, advice = panel3d_mesh_checks(
         {"body_only": True, "S_ref": s_ref, "body_meshes": entries}, 0.0, force * area / s_ref, None, error_model=True)
     return penalties["mesh_resolution"], _force_messages(messages), advice
 
 
 def test_body_pressure_force_check_has_one_level_for_each_profile():
-    """A linear body gets a note from 0.07 and a penalty from its level. A spheroid has a much smaller level.
+    """A linear body gets a note from 0.07 and a penalty from the level of its corner. A spheroid has a small level.
 
     A correct solution of a spheroid has no force, but the corners of a
     linear body give one. Regression: both profiles had the levels 0.07 and
@@ -1578,7 +1714,7 @@ def test_body_pressure_force_check_has_one_level_for_each_profile():
         penalty, messages, _ = _force_check(sign * 1.01 * linear)
         assert penalty == pytest.approx(0.40) and len(messages) == 1
         assert messages[0].startswith("Body pressure force check")
-        assert "error below 5 % had a smaller force" in messages[0]
+        assert "error below 5 % had a force below this level" in messages[0]
         assert _force_check(sign * 0.99 * smooth, ["spheroid"]) == (0.0, [], [])
         penalty, messages, advice = _force_check(sign * 1.01 * smooth, ["spheroid"])
         assert penalty == pytest.approx(0.40) and len(messages) == 1
@@ -1586,9 +1722,30 @@ def test_body_pressure_force_check_has_one_level_for_each_profile():
         # A correct solution can have this force too, and the text says when.
         assert "only on a coarse body mesh very close to the ground or to another body" in messages[0]
         assert "panel_backend" in " ".join(advice)
-    # With several bodies the force can come from the corners of one of them.
-    assert _force_check(0.99 * note, ["spheroid", "linear"])[0] == 0.0
     assert _force_check(1.01 * smooth, ["spheroid", "spheroid"])[0] == pytest.approx(0.40)
+
+
+@pytest.mark.parametrize("corner_deg, level", [(60.0, 0.675), (40.0, 0.30), (20.0, 0.075), (12.0, 0.027), (7.0, 0.01), (0.0, 0.01)])
+def test_the_force_level_of_a_linear_body_follows_its_largest_corner(corner_deg, level):
+    """The level grows with the square of the corner, as the corner force of a correct solution. The least is 0.01.
+
+    Regression: with one level of 0.4 the check saw no wrong solution of a
+    hull with corners of 14 to 20 deg.
+    """
+    assert _force_check(0.99 * level, corner_deg=corner_deg)[0] == 0.0
+    penalty, messages, _ = _force_check(1.01 * level, corner_deg=corner_deg)
+    assert penalty == pytest.approx(0.40) and messages[0].startswith("Body pressure force check")
+    assert f"above the level {level:.3g} " in messages[0]
+    # The forces of several bodies can add, each on its own section area. A spheroid adds nothing.
+    entry = {"profile": "linear", "corner_deg": corner_deg, "largest_section_area": 2.0}
+    least = _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+    corner_level = 0.30 * (corner_deg / 40.0) ** 2
+    for entries, expected in (([entry], corner_level), ([entry, entry], 2.0 * corner_level),
+                              ([entry, {**entry, "largest_section_area": 0.5}], 1.25 * corner_level),
+                              ([entry, {"profile": "spheroid", "corner_deg": 0.0, "largest_section_area": 4.0}], 0.5 * corner_level)):
+        assert _body_force_level(entries) == pytest.approx(max(expected, least), rel=1e-12)
+    # The rim of a blunt end is a corner of 90 deg. Its force has the penalty of the blunt end rule.
+    assert _body_force_level([{**entry, "blunt_ends": ["tail"]}]) == pytest.approx(0.30 * (90.0 / 40.0) ** 2)
 
 
 def test_body_pressure_force_check_uses_q_times_the_largest_section_area():
@@ -1817,8 +1974,8 @@ def test_body_pressure_force_check_does_not_flip_the_hull_rating_with_the_mesh()
         trust = result.totals.trust
         info = result.details["mesh_stats"]["body_meshes"][0]
         assert trust.factors.get("mesh_resolution", 0.0) == pytest.approx(0.0), count
-        assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "linear"), abs=1e-12)
-        assert trust.rating in ("LOW", "MODERATE"), (count, trust.score)
+        assert trust.score == pytest.approx(1.0 - _graded_body_penalty(info["volume_error"], "linear", info["corner_deg"]), abs=1e-12)
+        assert trust.rating in ("MODERATE", "HIGH"), (count, trust.score)
         scores.append(trust.score)
     assert scores == sorted(scores)
 
@@ -1849,9 +2006,13 @@ def test_blunt_end_rule_warns_and_keeps_the_rating_at_low_or_below():
     assert "about -0.1 for small bodies" in blunt[0] and "Hoerner" in blunt[0]
     assert "at most LOW" in blunt[0] and "base-separation model" in blunt[0]
     assert any("pointed or rounded end" in msg for msg in recommendations)
-    # The pressure force check reads the same base force: the two penalties do not add.
+    # The rim of the base is a corner of 90 deg for the pressure force check, so its force gives a note only.
     stats_force = dict(stats, body_only=True)
-    penalties, _, _ = panel3d_mesh_checks(stats_force, 0.0, -0.9, None, error_model=True)
+    penalties, messages, _ = panel3d_mesh_checks(stats_force, 0.0, -0.9, None, error_model=True)
+    assert penalties["mesh_resolution"] == 0.0 and _force_messages(messages)[0].startswith("Body pressure force note")
+    assert penalties["body_blunt_end"] == pytest.approx(_PANEL3D_PENALTY_BODY_BLUNT_END)
+    # A larger force has the penalty of the check, which reads the same base force: the two penalties do not add.
+    penalties, _, _ = panel3d_mesh_checks(stats_force, 0.0, -1.6, None, error_model=True)
     assert penalties["mesh_resolution"] == pytest.approx(0.40)
     assert penalties["body_blunt_end"] == pytest.approx(max(0.0, _PANEL3D_PENALTY_BODY_BLUNT_END - 0.40))
     # A pointed body has no blunt end rule.
@@ -2049,12 +2210,11 @@ def test_body_mesh_resolution_setting_solves_the_refused_cases(case):
     assert info["n_rings"] == 24 and info["n_circ"] == 24
     assert info["n_panels"] <= PANEL3D_BODY_PANEL_CAP
     trust = result.totals.trust
-    from ventorum.core.trust import _PANEL3D_BODY_VOLUME_FACTOR
-
     assert info["profile"] == body.profile
+    assert (info["corner_deg"] > 0.0) == (body.profile == "linear")
     assert trust.factors["body_resolution"] == pytest.approx(
-        _graded_body_penalty(info["volume_error"], body.profile), abs=1e-12)
-    predicted = _PANEL3D_BODY_VOLUME_FACTOR[body.profile] * abs(info["volume_error"])
+        _graded_body_penalty(info["volume_error"], body.profile, info["corner_deg"]), abs=1e-12)
+    predicted = _predicted_body_error(info["volume_error"], body.profile, info["corner_deg"])
     warned = any(msg.startswith("Body mesh error") for msg in trust.warnings)
     assert warned == (predicted >= 0.02)
     # The reference area is the largest section area, so the pressure drag coefficient is the

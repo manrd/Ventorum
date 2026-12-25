@@ -126,7 +126,9 @@ counts to solve a body whose default mesh is refused above the 2000-panel
 body cap: the refusal message names the setting and gives an example count
 with the full panel count it gives. Counts below a minimum are refused with
 `InputError`. The trust factor `body_resolution` grades each body mesh from
-the error of its enclosed volume against the exact body volume (see below).
+the error of its enclosed volume against the exact body volume, and a body
+with straight lines between its stations also from its largest corner (see
+below).
 The tests in `tests/test_panel3d_body_mesh.py` check a spheroid of
 fineness 8: the default mesh keeps its Munk moment within 1 % of the exact
 Lamb value and its enclosed volume within 2 %, and the volume error falls
@@ -266,11 +268,14 @@ body, a sideslip or an antisymmetric control uses the full mesh.
 * The trust factor `body_resolution` grades each body mesh: the predicted
   Munk moment error is the volume factor of the body profile times the
   error of the enclosed volume of the mesh, and the penalty follows the
-  error bands of the trust score. A predicted error of 2 % or more gives
-  the trust warning `Body mesh error` and the advice to raise the counts.
-  `validation/panel3d_body_mesh.py --volume-table` measures the factors. The
-  volume of a linear body (straight lines between stations) does not change
-  with the axial count, so its factor is larger.
+  error bands of the trust score. A linear body (straight lines between
+  stations) has a second part, which grows with the cube of its largest
+  convex corner. A predicted error of 2 % or more gives
+  the trust warning `Body mesh error` and the advice to raise the counts. A
+  finer mesh does not change the part of the corner: if the real body is round
+  there, give more stations with a smaller corner at each.
+  `validation/panel3d_body_mesh.py --volume-table` and `--corner-table` measure
+  the constants.
 * A blunt end (a flat nose or base disk) is closed by a base disk with
   rings clustered at the rim. The panel solve gives attached potential flow
   there. At a base: no base drag and no base lift, while a real base
@@ -304,9 +309,9 @@ body, a sideslip or an antisymmetric control uses the full mesh.
   body section area, so the check does not depend on `S_ref`. On a spheroid
   a small force already shows a probable error, and the result is at most
   LOW. A linear body has corners at its stations, and a correct solution has
-  a corner force there. Such a body gets a note without a penalty first:
-  compare its moment with that of a finer body mesh. Do this for each body
-  with a corner of 45 deg or more, because its rating can be too high. With
+  a corner force there. The level of such a body grows with its largest
+  corner. Below the level it can get a note without a penalty: compare its
+  moment with that of a finer body mesh. With
   body rates the force is physical, and the check does not act. See
   [Pressure force of a body alone](../theory/panel3d.md#pressure-force-of-a-body-alone).
   The rating comes from the body rules: the body mesh

@@ -617,11 +617,14 @@ def _body_trust_rules() -> str:
         f"(`panel_body_n_rings`) and fewer than {BODY_MIN_N_CIRC} circumferential panels "
         "(`panel_body_n_circ`). The graded body mesh rule predicts the Munk moment error as the "
         f"volume factor of the body profile ({factors}) times the error of the enclosed volume of "
-        "the body mesh (validation/panel3d_body_mesh.py --volume-table). The pressure force check of a "
+        f"the body mesh. A linear body (straight lines between its stations) has in addition {trust._PANEL3D_BODY_CORNER_ERROR:g} "
+        f"times the cube of its largest convex corner over {trust._PANEL3D_BODY_CORNER_DEG:g} deg "
+        "(validation/panel3d_body_mesh.py --volume-table and --corner-table). The pressure force check of a "
         "body alone measures the pressure drag on q times the largest body section area: it gives the "
-        f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid and above "
-        f"{force['linear']:g} for a linear body, and a linear body gets a note without a penalty above "
-        f"{trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
+        f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid. The level of a "
+        f"linear body is {force['linear']:g} times the square of its largest convex corner over "
+        f"{trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg, and at least that of a spheroid. A linear body gets a note without a "
+        f"penalty above {trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
         f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
         f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
         f"and the note that the ground suction force of the default body mesh was {ground_lo} to "
@@ -634,12 +637,40 @@ def _body_trust_rules() -> str:
     )
 
 
-def _body_force_levels() -> str:
-    """Return what the pressure force check of a body alone sees and misses, from the measured forces [-]."""
+def _body_corner_model(corners: list[dict]) -> str:
+    """Return how the rating of linear bodies follows the error of the moment [-], on two sets of bodies.
+
+    *corners* are the rows of the corner table. The other bodies are not in it.
+    """
     from validation import panel3d_body_mesh as measurement
     from ventorum.core import trust
 
-    corners = measurement.measure_corner_table()
+    other = measurement.measure_corner_table(measurement.CHECK_COUNTS, measurement._check_bodies())
+    lines = ["| Round linear bodies | Meshes | Band of the error | One band too high | More than one band too high | Too low |",
+             "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for label, rows in (("of the derivation", corners), ("other bodies", other)):
+        counts = measurement.count_ratings(rows)
+        lines.append(f"| {len({row['body'] for row in rows})} {label} | {len(rows)} | {counts['right']} | {counts['high']} | "
+                     f"{counts['higher']} | {counts['low']} |")
+    # A round section is a regular polygon on the mesh. Its area error is the volume error of a linear body.
+    n = measurement.BODY_N_CIRC
+    volume = trust._PANEL3D_BODY_VOLUME_FACTOR["linear"] * (1.0 - n / (2.0 * math.pi) * math.sin(2.0 * math.pi / n))
+    high, moderate, low = (
+        trust._PANEL3D_BODY_CORNER_DEG * ((band - volume) / trust._PANEL3D_BODY_CORNER_ERROR) ** (1.0 / 3.0)
+        for band in (measurement.ERROR_BAND_HIGH, measurement.ERROR_BAND_MODERATE, measurement.ERROR_BAND_LOW))
+    return "\n".join(lines) + (
+        f"\n\nOn the default mesh ({measurement.BODY_N_RINGS} x {n}) of a round linear body, the rule alone gives HIGH up to a "
+        f"largest corner of {high:.0f} deg, MODERATE up to {moderate:.0f} deg and LOW up to {low:.0f} deg.")
+
+
+def _body_force_levels(corners: list[dict]) -> str:
+    """Return what the pressure force check of a body alone sees and misses, from the measured forces [-].
+
+    *corners* are the rows of the corner table of ``validation/panel3d_body_mesh.py``.
+    """
+    from validation import panel3d_body_mesh as measurement
+    from ventorum.core import trust
+
     counts = measurement.count_force_levels(corners)
     turns = [row["turn_deg"] for row in corners]
     limit = f"{100.0 * measurement.ERROR_BAND_MODERATE:g} %"
@@ -677,9 +708,8 @@ def _body_force_levels() -> str:
         f"Wrong solutions of ordinary hulls: wrong sources on one half of {len({row['body'] for row in hulls})} hulls with "
         f"corners of up to {min(hull_turns):.0f} to {max(hull_turns):.0f} deg ({len(hulls)} solutions). The error of the Munk "
         f"moment was {min(hull_errors):.0f} to {max(hull_errors):.0f} %, and the largest force was {max(hull_forces):.2f}. "
-        f"{sum(force > trust._PANEL3D_BODY_FORCE_NOTE_LEVEL for force in hull_forces)} solutions are above the note level and "
-        f"{sum(force > trust._PANEL3D_BODY_FORCE_LEVELS['linear'] for force in hull_forces)} above the level of the "
-        "penalty.\n\n"
+        f"{sum(abs(row['force']) > trust._body_force_level([{'corner_deg': row['turn_deg']}]) for row in hulls)} solutions "
+        "are above the level of the penalty.\n\n"
         f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. In gaps of "
         f"{' and '.join(f'{gap:g}' for gap in measurement.SMALL_GAPS)} diameters to the ground or to a second spheroid it was "
         f"{fine:.4f} on the default mesh and {coarse:.4f} on meshes of {coarse_counts[0]} x {coarse_counts[1]} and coarser. "
@@ -964,6 +994,10 @@ def _lifting_line_irodov() -> str:
 
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
+    from validation.panel3d_body_mesh import measure_corner_table
+
+    # Two sections read this table.
+    corners = measure_corner_table()
     return {
         **_flight_examples(),
         "tip-lift": _tip_lift(),
@@ -976,7 +1010,8 @@ def measurements() -> dict[str, str]:
         "body-gap-threshold": _body_gap_threshold(),
         **_body_mesh_sections(),
         "body-trust-rules": _body_trust_rules(),
-        "body-force-levels": _body_force_levels(),
+        "body-corner-model": _body_corner_model(corners),
+        "body-force-levels": _body_force_levels(corners),
         "body-length-factor": _body_length_factor(),
         "body-section-factor": _body_section_factor(),
         "body-open-end": _body_open_end(),
