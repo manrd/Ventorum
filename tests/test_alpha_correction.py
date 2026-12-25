@@ -513,7 +513,9 @@ def test_flap_reference_section_and_ground_factor():
     np.testing.assert_allclose(free_polar.details["alpha0_thin_airfoil"], -tau * phi, rtol=1e-12)
     kappa = in_ground.details["alpha0_thin_airfoil"] / (-tau * phi)
     gl = in_ground.details["lattice"]
-    expected = np.array([shift(gl, s, HINGE, in_ground.details["ground"]) / free for s in range(gl.n_strips)])
+    # The factor belongs to the deflection: the images also act along the chord of the turned panels.
+    expected = np.array([shift(gl, s, HINGE, in_ground.details["ground"], flap_angle=-phi) / free
+                         for s in range(gl.n_strips)])
     np.testing.assert_allclose(kappa, expected, rtol=1e-9)
     assert np.all(np.abs(kappa - 1.0) > 1e-3)
 

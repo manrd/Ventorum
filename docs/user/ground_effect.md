@@ -146,12 +146,6 @@ free-air polar, the wing model gives the ground effect alone. For the equations
 and the measured lift increments, see
 [Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
 
-The vortex-lattice coupling has one exception today: a deflected flap. It counts
-the loss of flap lift near the ground twice, so the lift is too small with the
-flap down. When the estimated error is above 1 % of the lift, the result has a
-warning and at most the rating MODERATE. The measured errors are in
-[the theory manual](../theory/viscous_alpha_correction.md#section-relation-of-a-lattice-strip-and-the-effective-angle).
-
 Use polars of a ground height with a coupling, and give it the polar table with
 the height axis, or a source with ground support. The coupling reads them at the
 height of each strip.

@@ -31,7 +31,8 @@ Cases
   ground.
 * Wing of aspect ratio 8: the lift against the lattice without polars. The last
   rows use one polar of the section without a flap at the height of the wing
-  (``PolarTable.at``). The coupling adds the flap to this polar.
+  (``PolarTable.at``). The coupling adds the flap to this polar and reads it at a
+  larger angle.
 * One polar at all heights: the lift of the same wing with one polar of a fixed
   height against the lift with a polar of its own height. The polar of the thin
   section is the ideal one. The NACA 0012 polar comes from the 2D panel method of

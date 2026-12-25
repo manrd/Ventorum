@@ -186,6 +186,8 @@ def test_flap_and_images_use_the_clean_section_at_the_strip_height():
         influence = 1 / (x[:, None] - q[:, 0]) - dx / (dx**2 + image[:, 2]**2)
         normal = lat.normal_bc[lat.panel_strip == s]
         flap = np.arctan2(normal[:, 0], normal[:, 2])
+        # The images lower the speed along the chord, and the flap panels turn it into a normal velocity.
+        influence += flap[:, None] * -image[:, 2] / (dx**2 + image[:, 2]**2)
         rhs = np.column_stack((np.ones_like(control), flap, control - 0.5))
         gamma = np.linalg.solve(influence / (2 * np.pi), rhs)
         unit, turned, second = gamma.sum(axis=0)

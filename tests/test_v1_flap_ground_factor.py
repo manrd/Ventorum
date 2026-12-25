@@ -45,11 +45,11 @@ def _strip(hinge, height, n_chord=8, spacing="uniform", angle_deg=0.0, flap_deg=
     return ac, lattice, ground
 
 
-def _factor(lattice, ground, hinge, panels=GROUND_FLAP_REFERENCE_PANELS):
-    """Return the ratio [-] of section shifts at one panel count."""
+def _factor(lattice, ground, hinge, panels=GROUND_FLAP_REFERENCE_PANELS, flap_deg=0.0):
+    """Return the ratio [-] of section shifts at one panel count, for a small flap or for the angle *flap_deg*."""
     with blas_single_thread():
         free = _section_flap_shift(lattice, 0, hinge, None, panels)
-        return _section_flap_shift(lattice, 0, hinge, ground, panels) / free
+        return _section_flap_shift(lattice, 0, hinge, ground, panels, flap_angle=-np.radians(flap_deg)) / free
 
 
 @pytest.mark.parametrize("hinge", [0.60, 0.75, 0.90])
@@ -80,14 +80,14 @@ def test_reference_and_lattice_refinement(hinge, spacing):
         ac, lattice, ground = _strip(hinge, 0.2, n, spacing, angle_deg=4.0, flap_deg=5.0)
         strips = np.array([0])
         use = np.array([True])
-        _, zero, clean = _vlm_section_lines(lattice, strips, ground, use)
+        slope, zero, clean = _vlm_section_lines(lattice, strips, ground, use)
         _, free, clean_free = _vlm_section_lines(lattice, strips, None, use)
         cuts.append(float((zero - clean)[0] / (free - clean_free)[0]))
-        ref = _thin_airfoil_zero_lift(lattice, ac, strips, zero, clean, ground, use)
+        ref = _thin_airfoil_zero_lift(lattice, ac, strips, slope, zero, clean, ground, use)[0]
         factors.append(float((clean - ref)[0] / (np.radians(5.0) * flap_effectiveness(hinge))))
-    fine = _factor(lattice, ground, hinge, 1024)
+    fine = _factor(lattice, ground, hinge, 1024, 5.0)
     print("grid", hinge, spacing, factors, cuts, fine)
-    np.testing.assert_allclose(factors, _factor(lattice, ground, hinge), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(factors, _factor(lattice, ground, hinge, flap_deg=5.0), rtol=1e-12, atol=1e-14)
     assert abs(factors[0] - fine) < 0.0005
     assert abs(cuts[-1] - fine) < abs(cuts[0] - fine)
     assert abs(cuts[-1] - fine) < 0.003

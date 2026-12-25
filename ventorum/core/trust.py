@@ -4605,38 +4605,6 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
 
 
-def _cap_ground_flap_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
-    """Cap the trust of a vortex-lattice coupling with deflected flaps and ground polars at MODERATE.
-
-    The section relation of the coupling leaves out a part of the 2D ground
-    effect of a flapped section, so the lift has an error above 1 % (see
-    :mod:`ventorum.viscous.alpha_correction`). A HIGH score drops to the lower
-    limit of MODERATE. The factor ``ground_polar_flap`` records the change.
-
-    Parameters
-    ----------
-    trust : TrustScore
-        Trust of the result.
-    CL, CDi : float
-        Lift and induced-drag coefficients [-] of the uncertainty bands.
-    CD_total : float or None
-        Total drag coefficient [-], or None.
-
-    Returns
-    -------
-    TrustScore
-        The capped trust, or *trust* when its rating is not HIGH.
-    """
-    if trust.rating != "HIGH":
-        return trust
-    score = min(trust.score, RATING_SCORE_MODERATE)
-    factors = {**trust.factors, "ground_polar_flap": trust.score - score}
-    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited, trust._lift_effect)
-    return dataclasses.replace(trust, score=score, rating="MODERATE", factors=factors, uncertainty_CL=unc_cl,
-                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
-                               warnings=list(trust.warnings), recommendations=list(trust.recommendations))
-
-
 def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
     """Apply the non-convergence penalty of a steady solve to a derived result.
 

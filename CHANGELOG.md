@@ -1290,12 +1290,13 @@ a minor version can change a public interface.
   10 deg was then 1.9 % (h/c 1.2) to 5.9 % (h/c 0.3) below its ground polar (now
   within 0.13 %). Free air, free-air polars, all other sections without camber
   and the lifting line keep every digit.
-- The same coupling gives a warning when a deflected flap has ground polars, and
-  the rating is at most MODERATE. The section relation does not take out the
-  loss of flap lift near the ground, so the lift is too small with the flap
-  down. Before, such a result could have the rating HIGH. The rule applies
-  above an estimated error of 1 % of the lift, also in unsteady runs. The lift
-  does not change.
+- The same coupling counts the loss of flap lift near the ground once, also in
+  unsteady runs. `CL` of a wing of aspect ratio 8 without camber at 4 deg was
+  2.2 % too small with a flap of 5 deg at h/c 0.3, and 4.3 % with 10 deg. It now
+  agrees with the lattice without polars within 0.4 % (5 and 10 deg, h/c 0.3 to
+  1.2). The ground factor of the flap shift now belongs to the deflection. When
+  the coupling adds the flap to one polar of a ground height, it takes out the
+  ground effect of the section at the angle at which it reads the polar.
 - The viscous coupling counts the 2D ground effect of one section polar of a
   ground height once. Such a polar (`PolarTable.at(..., h_over_c=...)`, with the
   field `h_over_c`) was read as a polar of free air. A wing of aspect ratio 8

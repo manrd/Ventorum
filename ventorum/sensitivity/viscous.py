@@ -1063,7 +1063,7 @@ class _SectionDifference:
             _thin_airfoil_zero_lift,
             _vlm_section_lines,
         )
-        from ventorum.geometry.controls import flap_effectiveness, flap_moment_derivative
+        from ventorum.geometry.controls import flap_moment_derivative
 
         strips = self.strips
         model = "vlm" if prep["canonical"] == "vlm" else "llt"
@@ -1081,16 +1081,15 @@ class _SectionDifference:
                 a_sec, alpha0, alpha0_clean = _vlm_section_lines(
                     lattice, strips, ground, self.uses_height, polar_lines=lines)
                 if lattice.n_chord > 1:
-                    alpha0_ta = _thin_airfoil_zero_lift(
-                        lattice, ac, strips, alpha0, alpha0_clean, ground, self.uses_height, lines, self.flap_factor)
+                    alpha0_ta, turn = _thin_airfoil_zero_lift(
+                        lattice, ac, strips, a_sec, alpha0, alpha0_clean, ground, self.uses_height, lines, self.flap_factor)
                     # The loads take the thin-airfoil flap moment out of the polar moment. A flapped table of
                     # one height has the ground factor of the flap shift at the attitude of the strip.
                     cm_flap = np.zeros(len(strips))
                     for i, s in enumerate(strips):
-                        flap_deg, hinge = _strip_control(lattice, ac, int(s))
-                        tau = flap_effectiveness(hinge) if flap_deg != 0.0 and hinge is not None else 0.0
-                        if tau != 0.0:
-                            cm_flap[i] = -flap_moment_derivative(hinge) * (alpha0_clean[i] - alpha0_ta[i]) / tau
+                        _, hinge = _strip_control(lattice, ac, int(s))
+                        if hinge is not None:
+                            cm_flap[i] = -flap_moment_derivative(hinge) * turn[i]
                 else:
                     alpha0_ta = alpha0.copy()
                     cm_flap = np.zeros(len(strips))

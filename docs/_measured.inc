@@ -209,10 +209,10 @@ The second table compares the coupled `CL` of a wing of aspect ratio 8 with the 
 | no camber | -0.04 | +0.13 | +0.18 | +0.17 |
 | zero-lift angle -4 deg | +0.03 | +0.27 | +0.36 | +0.35 |
 | NACA 4402 mean line | -0.45 | +0.24 | +0.36 | +0.38 |
-| no camber, flap 5 deg down | -0.31 | -0.89 | -1.44 | -2.16 |
-| no camber, flap 10 deg down | -0.59 | -1.92 | -3.02 | -4.32 |
-| no camber, flap 5 deg down, one clean polar | -0.13 | -0.69 | -1.10 | -1.29 |
-| no camber, flap 10 deg down, one clean polar | -0.26 | -1.54 | -2.36 | -2.55 |
+| no camber, flap 5 deg down | -0.31 | -0.07 | +0.04 | +0.19 |
+| no camber, flap 10 deg down | -0.59 | -0.33 | -0.19 | +0.08 |
+| no camber, flap 5 deg down, one clean polar | -0.13 | +0.15 | +0.21 | +0.11 |
+| no camber, flap 10 deg down, one clean polar | -0.26 | +0.13 | +0.21 | +0.02 |
 
 The third table has one polar at all heights. It gives the difference of the `CL` of the same wing from its `CL` with a polar of its own height, in per cent. The thin section has a zero-lift angle of -4 deg and ideal polars. The NACA 0012 polars are inviscid and have the effect of the thickness.
 

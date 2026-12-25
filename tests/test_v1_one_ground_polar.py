@@ -27,11 +27,9 @@ from ventorum.aero.polar_table import PolarTable
 from ventorum.aero.system import ground_plane_from_condition
 from ventorum.core.datatypes import FlightCondition, SolverSettings
 from ventorum.core.errors import InputError
-from ventorum.geometry.controls import flap_effectiveness
 from ventorum.solvers.factory import make_solver
 from ventorum.viscous import _strip_reads
 from ventorum.viscous.alpha_correction import (
-    _GROUND_FLAP_NOTE,
     _GROUND_LIFT_NOTE,
     _POLAR_HEIGHT_NOTE,
     _level_flap_factor,
@@ -312,37 +310,45 @@ def test_the_level_flap_factor_is_that_of_the_strip_section(h):
 
 
 @pytest.mark.parametrize("h", [0.3, 0.6, 1.2])
-def test_a_flap_on_one_ground_polar_has_the_error_and_the_warning_of_the_table(h):
+@pytest.mark.parametrize("section", [FLAT, TURNED, LINE], ids=NAMES.get)
+def test_a_flap_on_one_ground_polar_gives_the_lift_of_the_lattice(section, h):
     """The coupling adds the flap to the ideal polar of the clean section and reads it at a larger angle.
 
-    Before, the lift was 28 % too large at h/c 0.3 and 7 % at 0.6. The section of the shifted polar has the pitch of the
-    larger angle. It holds most of the loss of flap lift, and the section relation does not hold it. The lift is
-    therefore too small, as with a flapped ground table.
+    The polar then holds the ground effect of the clean section at that angle, and the coupling takes this out.
     """
+    wing, settings = make_wing(section, 8.0, 10.0), dataclasses.replace(SETTINGS["vlm"], n_panels=16)
+    result, _ = _solve(wing, _case(h), one_polar(section, h), settings=settings, tol=1e-10)
+    assert result.totals.CL == pytest.approx(vt.analyze(wing, _case(h), settings).totals.CL, rel=4e-3)
+
+
+@pytest.mark.parametrize("h", [0.5, 1.5, None])
+def test_a_flap_on_one_polar_of_another_height_gives_the_lift_of_the_lattice(h):
+    wing = make_wing(TURNED, 8.0, 10.0)
+    result, _ = _solve(wing, _case(h), one_polar(TURNED, 0.7), tol=1e-10)
+    assert result.totals.CL == pytest.approx(vt.analyze(wing, _case(h), SETTINGS["vlm"]).totals.CL, rel=1.2e-2)
+
+
+@pytest.mark.parametrize("h", [0.3, 0.6])
+def test_an_ideal_polar_with_a_flap_gives_no_correction(h):
+    """A long wing reads its ideal polar at its own angle. The rest is the small-angle form of the relation."""
+    settings = dataclasses.replace(SETTINGS["vlm"], n_panels=24, spacing="uniform")
+    result, _ = _solve(make_wing(FLAT, 150.0, 10.0), _case(h), one_polar(FLAT, h), settings=settings, tol=1e-10)
+    middle = np.argmin(np.abs(result.spanwise[0].y))
+    assert abs(result.details["delta"][middle]) < math.radians(0.06)
+
+
+@pytest.mark.parametrize("h", [0.4, 1.0, None])
+def test_the_flap_moment_of_one_polar_counts_once(h):
+    """The clean polar has no moment. The coupling adds the moment of the flap to it, and the loads take the same out."""
     wing = make_wing(FLAT, 8.0, 10.0)
-    result, texts = _solve(wing, _case(h), one_polar(FLAT, h), tol=1e-10)
-    plain = vt.analyze(wing, _case(h), SETTINGS["vlm"])
-    assert -0.03 < result.totals.CL / plain.totals.CL - 1.0 < -0.012
-    assert _GROUND_FLAP_NOTE in texts
-    assert result.totals.trust.rating != "HIGH"
+    result, _ = _solve(wing, _case(h), one_polar(FLAT, h), tol=1e-10)
+    assert result.totals.Cm == pytest.approx(vt.analyze(wing, _case(h), SETTINGS["vlm"]).totals.Cm, abs=1e-3)
 
 
-def test_the_shift_of_the_polar_and_its_reference_have_the_same_ground_factor():
-    """The factor is that of a level section at the height of the polar, whatever the attitude of the strip."""
-    h, flap_deg = 0.4, 10.0
-    result, _ = _solve(make_wing(FLAT, 8.0, flap_deg), _case(h, 8.0), one_polar(FLAT, h))
-    shift = flap_effectiveness(HINGE) * math.radians(flap_deg) * _level_flap_factor(HINGE, h)
-    np.testing.assert_allclose(result.details["alpha0_thin_airfoil"], -shift, rtol=1e-12)
-
-
-def test_the_flap_warning_uses_the_height_of_the_polar():
-    """The error comes from the polar. A wing high above the ground has it too when the polar was made at h/c 0.3."""
-    wing, settings = make_wing(FLAT, 8.0, 5.0), SolverSettings(solver_type="vlm", n_panels=16, n_chord=32)
-    for made, warned in ((0.3, True), (3.0, False)):
-        result, texts = _solve(wing, _case(3.0), one_polar(FLAT, made), settings=settings)
-        assert (_GROUND_FLAP_NOTE in texts) == warned
-        assert ("ground_polar_flap" in result.totals.trust.factors) == warned
-        assert result.totals.trust.rating == ("MODERATE" if warned else "HIGH")
+def test_a_flap_that_puts_the_polar_section_below_its_ground_is_refused():
+    """The strip is above the line at 6 deg. The polar is read at a larger angle, and its section is not."""
+    with pytest.raises(ValueError, match="reads its polar with the section at"):
+        _solve(make_wing(FLAT, 8.0, 20.0), _case(None, 6.0), one_polar(FLAT, 0.15))
 
 
 # ── Unsteady run and gradients ───────────────────────────────────────────────

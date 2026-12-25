@@ -14,7 +14,7 @@ import numpy as np
 
 from ventorum.aero.system import GroundPlane
 from ventorum.core.datatypes import FlightCondition, LinearAirfoil
-from ventorum.geometry.controls import flap_effectiveness, flap_moment_derivative
+from ventorum.geometry.controls import flap_moment_derivative
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.viscous.alpha_correction import (
     _polar_ground_lines,
@@ -129,14 +129,12 @@ def resolve_strips(
     slope, zero, clean = _vlm_section_lines(lattice, strips, ground, uses_height, flap_cm, shift, moment, lines)
     thin, offset = zero.copy(), np.zeros(n)
     if lattice.n_chord > 1:
-        thin = _thin_airfoil_zero_lift(lattice, resolver.aircraft, strips, zero, clean, ground, uses_height, lines,
-                                       resolver.last_flap_factor)
+        thin, turn = _thin_airfoil_zero_lift(lattice, resolver.aircraft, strips, slope, zero, clean, ground, uses_height,
+                                             lines, resolver.last_flap_factor)
         for i in strips:
             _, hinge = _strip_control(lattice, resolver.aircraft, i)
             if hinge is not None:
-                tau = flap_effectiveness(hinge)
-                angle = (clean[i] - thin[i]) / tau if tau else 0.0
-                offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * angle
+                offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * turn[i]
     data.update(
         a_sec=slope, alpha0=zero, alpha0_ta=thin, cl_offset=slope * (zero - thin),
         cm_offset=offset, mode2_shift=shift, section_moment=moment, uses_height=uses_height,
