@@ -20,7 +20,8 @@ The checks:
 * the loads are continuous at a zero offset and at the 1 % limit of equal
   strips,
 * the sweeps, the viscous coupling, the march in time, the harmonic solver,
-  the GPU and the gradients use the rule.
+  the GPU and the gradients use the rule,
+* a lattice without a joint stores nothing for the rule.
 """
 
 from __future__ import annotations
@@ -195,6 +196,14 @@ def test_joints_without_an_offset_keep_every_bit(name, monkeypatch):
         assert result.details["loads"].strip_force.tobytes() == expected.details["loads"].strip_force.tobytes()
         for key in COEFFICIENTS:
             assert getattr(result.totals, key) == getattr(expected.totals, key), key
+
+
+def test_a_lattice_without_a_joint_stores_nothing_for_the_rule():
+    """Two empty arrays in the cache changed the arrays of every stored result."""
+    lattice = _solve(vt.Aircraft(surfaces=[vt.LiftingSurface("wing", semi_span=4.0)])).details["lattice"]
+    assert joint_legs.joint_legs(lattice) is None
+    assert len(joint_legs.open_pairs(lattice, joint_legs.lattice_leg_lines(lattice))) == 0
+    assert not [key for key in lattice.geom_cache if isinstance(key, tuple) and key[0] == "joint_legs"]
 
 
 @pytest.mark.parametrize("name", WINGS)
