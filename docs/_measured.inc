@@ -35,7 +35,7 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 <!-- joint-widths:start -->
 | spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice | $C_{Di}/C_L^2$, lattice | $C_L$, lifting line | $C_{Di}/C_L^2$, lifting line |
 | --- | --- | --- | --- | --- | --- | --- |
-| `half-cosine` | 8 | 10.2 | -0.580 % | +1.484 % | -0.663 % | +1.550 % |
+| `half-cosine` | 8 | 10.2 | -0.580 % | +1.483 % | -0.663 % | +1.550 % |
 | `half-cosine` | 16 | 20.4 | -0.286 % | +0.699 % | -0.328 % | +0.752 % |
 | `half-cosine` | 32 | 40.7 | -0.142 % | +0.325 % | -0.163 % | +0.369 % |
 | `half-cosine` | 80 | 101.9 | -0.057 % | +0.106 % | -0.064 % | +0.146 % |
