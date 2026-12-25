@@ -1332,10 +1332,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- The vortex lattice gives the right load for two surfaces with a joint that is
-  slightly off, for example with joint coordinates of three decimals. The
-  chordwise legs of the strips at a joint are one vortex, so the forces between
-  them cancel. The code took these forces with different cores and at different
+- The vortex lattice gives the right total load for two surfaces with a joint
+  that is slightly off, for example with joint coordinates of three decimals.
+  The chordwise legs of the strips at a joint are one vortex, so the forces
+  between them cancel. The code took these forces with different cores and at different
   points. An offset of a fraction of a millimetre then gave a large false lift,
   with the rating HIGH and without a note. Cases of the last release: a wing in
   two parts with a dihedral of 2 deg and strips of 50 mm and 100 mm had a `CL` of
@@ -1350,7 +1350,12 @@ a minor version can change a public interface.
   surface keep their loads bit for bit. The derivatives of the loads with respect
   to the nodes of a flat joint change, because the false force had a slope there.
   A gap at a joint still costs lift: calculate the coordinates of a joint with
-  full precision.
+  full precision. The rule has a limit: it covers the legs at the joint only.
+  Near narrow strips the next leg lines still see the two legs of an open joint.
+  So the strip loads at such a joint can be far off while the total loads are
+  nearly right. With very narrow strips at the end of a flap at a joint, the
+  total lift can also be off by some percent. The theory manual gives the
+  reason.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever
