@@ -74,6 +74,18 @@ def mul32(a: wp.float32, b: wp.float32) -> wp.float32:
     ...
 
 
+@wp.func_native("return fma(a, b, c);")
+def fma64(a: wp.float64, b: wp.float64, c: wp.float64) -> wp.float64:
+    """Return ``a b + c`` with one rounding (CUDA ``fma``)."""
+    ...
+
+
+@wp.func_native("return __dmul_rn(a, b);")
+def mul64(a: wp.float64, b: wp.float64) -> wp.float64:
+    """Return ``fl(a b)`` that the compiler never contracts into a fused multiply-add (CUDA ``__dmul_rn``)."""
+    ...
+
+
 @wp.func
 def two_sum(a: wp.float32, b: wp.float32):
     """Return ``(s, e)`` with ``s = fl(a + b)`` and the exact error e (``a + b = s + e``): TwoSum."""

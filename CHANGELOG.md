@@ -10,6 +10,10 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Make the two projections of the velocity tensor of the nonlinear lifting
+  line on the GPU in one kernel, not in two products of cuBLAS, which is
+  slow for such thin matrices. The kernel uses the order of the operations
+  of cuBLAS, so the results are bit-identical.
 - Without a machine profile, the device choice no longer imports PyTorch
   on a machine that has no CUDA or ROCm driver library: a first solve
   there takes about 2 s and 100 MiB instead of about 5.5 s and 440 MiB.

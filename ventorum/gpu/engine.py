@@ -1523,6 +1523,81 @@ def _project(Vt: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     return torch.einsum("kjic,ic->kji", Vt, direction.to(Vt.dtype)).contiguous()
 
 
+# Smallest velocity tensor [entries, K n^2] whose two projections use the
+# kernel nl_project. PyTorch gives a projection (:func:`_project`) to cuBLAS
+# as n products of a (K n, 3) and a (3, 1) matrix. cuBLAS is slow for such thin
+# products: on a large tensor each one takes several times the time that the
+# reads and the writes need. The kernel makes both projections with one read of
+# the tensor. The search of the order (:func:`_projection_order`) costs the host
+# about as much as the kernel gains on a smaller tensor.
+PROJECTION_KERNEL_ENTRIES = 2 ** 18
+
+# The orders of the three products of an entry that cuBLAS uses, as the
+# arguments *second* and *fused* of the kernel nl_project. The first two are
+# those of the projections on the GPUs seen so far, the others those of other
+# thin products.
+_PROJECTION_ORDERS = ((1, 1), (2, 1), (1, 3), (2, 3), (1, 0), (2, 0))
+_projection_orders: dict[tuple, tuple[int, int] | None] = {}
+
+
+def _launch_projections(k, Vt: torch.Tensor, w_normal, w_axis, order: tuple[int, int], An: torch.Tensor,
+                        As: torch.Tensor) -> None:
+    """Launch the kernel nl_project on *Vt* (K, n, n, 3) with the views of the directions (n,); fill *An* and *As*."""
+    fold = fold_cases(Vt.shape[1], elem_bytes(Vt, k.vec))
+    launch(k.fold.nl_project if fold else k.nl_project, tuple(An.shape), [
+        view_fold(Vt, k.vec, fold), w_normal, w_axis, *order, view_fold(An, k.T, fold), view_fold(As, k.T, fold)])
+
+
+def _projection_order(dl: DeviceLattice, K: int, n: int) -> tuple[int, int] | None:
+    """Return the order of the operations with which the kernel nl_project gives the bits of :func:`_project`.
+
+    A sum of three products has other last bits in another order, and the
+    Newton steps use these bits. cuBLAS selects its order from the size of
+    the product, the precision and the GPU, and it does not document the
+    rule. The first use of a size therefore finds the order with a tensor of
+    random numbers, and the process keeps it. The caller asks for it before
+    it makes its velocity tensor, which then takes the same memory.
+
+    Returns
+    -------
+    tuple of int or None
+        The arguments *second* and *fused* of the kernel. None gives the
+        projections to PyTorch: a small tensor
+        (:data:`PROJECTION_KERNEL_ENTRIES`), the PyTorch kernels, or an
+        order that is not in the list.
+    """
+    k = dl.k
+    if K * n * n < PROJECTION_KERNEL_ENTRIES or getattr(k, "backend", "warp") == "torch":
+        return None
+    key = (DEVICE, dl.precision, K, n)
+    if key not in _projection_orders:
+        random = torch.Generator(_dev()).manual_seed(0)   # its own state: the generators of the user do not change
+        Vt = torch.rand((K, n, n, 3), dtype=dl.T, device=_dev(), generator=random)
+        direction = torch.rand((n, 3), dtype=_F64, device=_dev(), generator=random)
+        expected, out = _project(Vt, direction), torch.empty((K, n, n), dtype=dl.T, device=_dev())
+        w_direction = view(direction, wp.vec3d)
+
+        def same(order: tuple[int, int]) -> bool:
+            _launch_projections(k, Vt, w_direction, w_direction, order, out, out)
+            return torch.equal(out, expected)
+
+        _projection_orders[key] = next(filter(same, _PROJECTION_ORDERS), None)
+    return _projection_orders[key]
+
+
+def _projections(dl: DeviceLattice, md: dict, Vt: torch.Tensor, order: tuple[int, int] | None) -> tuple:
+    """Return the components of the velocity tensor along the normal and the axis of each strip (K, n, n), contiguous.
+
+    *order* is the result of :func:`_projection_order`. The two ways give
+    the same bits.
+    """
+    if order is None:
+        return _project(Vt, md["normal"]), _project(Vt, md["axis"])
+    An, As = (torch.empty(Vt.shape[:3], dtype=Vt.dtype, device=Vt.device) for _ in range(2))
+    _launch_projections(dl.k, Vt, cview(md, "normal", wp.vec3d), cview(md, "axis", wp.vec3d), order, An, As)
+    return An, As
+
+
 def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
     """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``)."""
     from ventorum.core.trust import _llt_weissinger_mask
@@ -1550,6 +1625,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     """
     K, n = cs.K, md["n"]
     k = dl.k
+    order = _projection_order(dl, K, n)
     Vt, Az = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     strips = md["strip_np"]
     images = _polar_images(md, cs, lattice)
@@ -1565,7 +1641,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     g_lin = batched_solve(Az, rhs, diag64=diag, kern=k)
     # Free the matrix of the start before the two projections.
     del Az
-    An, As = _project(Vt, md["normal"]), _project(Vt, md["axis"])
+    An, As = _projections(dl, md, Vt, order)
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
             "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
 

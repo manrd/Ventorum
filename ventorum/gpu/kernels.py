@@ -83,7 +83,7 @@ from types import SimpleNamespace
 
 import warp as wp
 
-from ventorum.gpu.compensated import pair_cross3, pair_sub3
+from ventorum.gpu.compensated import fma32, fma64, mul32, mul64, pair_cross3, pair_sub3
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _INV_2PI = 1.0 / (2.0 * math.pi)
@@ -1242,6 +1242,50 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
 
     nl_jacobian = make_jacobian()
 
+    fma, mul = (fma64, mul64) if is64 else (fma32, mul32)
+
+    @wp.func(module=module)
+    def ordered_dot(v: vec, d: vec, second: int, fused: int):
+        # v . d with a given order of the operations: the x product, then the
+        # product of the component *second* (1 is y, 2 is z), then the last
+        # one. Bit 0 (bit 1) of *fused*: the first (second) addition and its
+        # product are one fused multiply-add.
+        third = 3 - second
+        s = mul(v[0], d[0])
+        if (fused & 1) != 0:
+            s = fma(v[second], d[second], s)
+        else:
+            s = s + mul(v[second], d[second])
+        if (fused & 2) != 0:
+            return fma(v[third], d[third], s)
+        return s + mul(v[third], d[third])
+
+    def make_project(fold: bool = False):
+        M = wp.array2d if fold else wp.array3d
+
+        def nl_project(VtT: M(dtype=vec), nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d),
+                       second: int, fused: int, AnT: M(dtype=T), AsT: M(dtype=T)):
+            # The components of the velocity tensor along the normal and the
+            # axis of its strip i, with one read of the tensor. *second* and
+            # *fused* give the order of the operations (see ordered_dot and
+            # ventorum.gpu.engine._projection_order). With *fold* the arrays
+            # are 2-D (K n, n), row k n + j (see make_tensor).
+            k, j, i = wp.tid()
+            if wp.static(fold):
+                r = k * AnT.shape[1] + j
+                v = VtT[r, i]
+                AnT[r, i] = ordered_dot(v, tvec(nrm[i]), second, fused)
+                AsT[r, i] = ordered_dot(v, tvec(axis[i]), second, fused)
+            else:
+                v = VtT[k, j, i]
+                AnT[k, j, i] = ordered_dot(v, tvec(nrm[i]), second, fused)
+                AsT[k, j, i] = ordered_dot(v, tvec(axis[i]), second, fused)
+
+        name = f"nl_project_{precision}{'_fold' if fold else ''}"
+        return wp.kernel(nl_project, name=name, module=module)
+
+    nl_project = make_project()
+
     @wp.func(module=module)
     def geometric_angle(U: wp.vec3d, nv: wp.vec3d, av: wp.vec3d, dlv: wp.vec3d, has_ae: int):
         # Section angle of the onset U. With has_ae 2 (the angles of a
@@ -1891,12 +1935,13 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     # (see make_tensor). The results are the same as the 3-D variants.
     fold = SimpleNamespace(tensors={2: make_tensor(2, fold=True)}, contract=make_contract(True),
                            contract2=make_contract2(True), nl_jacobian=make_jacobian(True),
-                           residual=make_residual(True), normals={2: make_normal(2, fold=True)},
+                           nl_project=make_project(True), residual=make_residual(True), normals={2: make_normal(2, fold=True)},
                            wake_table=make_wake_table(True), normal_from_table=make_normal_from_table(True, True))
     ns = SimpleNamespace(T=T, vec=vec, precision=precision, Sources=Sources, Points=Points, Cases=Cases,
                          tensors=tensors, normals=normals, induced=induced, contract=contract, residual=residual,
                          fixed_points=fixed_points, induced_wakes=induced_wakes, induced_img_fixed=induced_img_fixed,
                          Polars=Polars, nl_state=nl_state, nl_trials=nl_trials, nl_jacobian=nl_jacobian,
+                         nl_project=nl_project,
                          nl_reduce=nl_reduce, nl_update=nl_update, contract2=contract2, nl_merit=nl_merit,
                          wake_table=wake_table, normal_from_table=normal_from_table, fold=fold,
                          loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
