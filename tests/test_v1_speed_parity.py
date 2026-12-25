@@ -82,9 +82,11 @@ PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
 #: notes change (32 to 33, 44 to 39, 293 to 285), the decambering detail
 #: changes by 2.2 %, the outputs that are zero by symmetry change sign, the
 #: fin loads change size (up to 5.7 times their own summary), and the nonzero
-#: loads stay inside the bounds derived below. The values of
-#: llt_flapped_fin_stall at 14 deg are from the former section relation of the
-#: lifting line. The workload has 15 deg now, where its spread is smaller.
+#: loads stay inside the bounds derived below. At the angles of
+#: llt_flapped_fin_stall (11.5 and 15 deg) the largest relative change of a
+#: load is 6.3e-8 (core type Nehalem). The bounds were measured again at 1, 2
+#: and 4 threads with the core types Sandybridge, Nehalem and Prescott after a
+#: change of this workload. An AMD Zen 2 processor gives the pinned bits.
 SENSITIVE = frozenset({"vlm_polar_dict", "llt_flapped_fin_stall", "llt_post_stall_sweep"})
 
 #: Relative tolerance of a load number at a near- or post-stall angle of a
@@ -102,70 +104,55 @@ STALL_LOAD_RTOL = 1e-2
 
 #: Absolute floor of the totals at a near- or post-stall angle on another
 #: platform [-]. The lateral totals are zero by symmetry. Their largest
-#: measured change on the emulated host is 7.905e-6 (``totals.CY`` of
-#: ``llt_flapped_fin_stall`` at 14 deg); the CI runners measured at most
-#: 2.2e-5 (Linux and Windows runners). The wider CI spread sets the bound:
-#: 3 times 2.2e-5 is 6.6e-5 and 5 times 2.2e-5 is 1.1e-4. The floor 9.0e-5
-#: is 4.09 times the CI spread (11.4 times the emulated spread), inside the
-#: 3 to 5 times margin, and stays below the old totals floor of 1e-4. See
-#: the derivation in ``test_stall_bounds_come_from_the_measured_spread``.
-STALL_TOTALS_ATOL = 9.0e-5
+#: measured change on the emulated hosts is 2.934e-8 (``totals.CY`` of
+#: ``vlm_polar_dict`` at 9 deg). The floor is 4.1 times this value. A state
+#: with an asymmetric stall is outside this floor (the CI runners measured
+#: 2.2e-5 in such a state, at 14 deg of an earlier ``llt_flapped_fin_stall``).
+#: See ``test_stall_bounds_come_from_the_measured_spread``.
+STALL_TOTALS_ATOL = 1.2e-7
 
 #: Absolute floors of the load array summaries at a near- or post-stall angle
-#: on another platform, by record field name [-]. A fin load in a stalled
-#: asymmetric state is near zero relative to its own scale and changes sign
-#: or size, so the relative bound alone does not hold. Each floor comes from
-#: the largest measured absolute change of the array summary entries on the
-#: emulated host. ``_compare`` accepts ``2 * (rtol * scale + atol)`` for an
-#: array record:
-#:
-#: * ``local_lift``: measured 0.5556 (``spanwise[1]`` of
-#:   ``llt_flapped_fin_stall`` at 14 deg); floor 1.0 accepts 2.0, a margin of
-#:   3.6 times;
-#: * ``gamma``: measured 0.01512 (same angle); floor 0.03 accepts 0.06, a
-#:   margin of 4.0 times;
-#: * ``alpha_eff`` and ``alpha_i``: measured 3.445e-3 (``spanwise[1]`` of
-#:   ``vlm_polar_dict`` at 9 deg); floor 0.007 accepts 0.014, a margin of
-#:   4.1 times;
-#: * ``Cl`` and ``Cl_freestream``: measured 1.549e-3
-#:   (``llt_flapped_fin_stall`` at 14 deg); floor 0.003 accepts 0.006, a
-#:   margin of 3.9 times;
-#: * ``Cd_i``: measured 7.562e-8 (``llt_flapped_fin_stall`` at 14 deg);
-#:   floor 1.5e-7 accepts 3.0e-7, a margin of 4.0 times.
+#: on another platform, by record field name [-]. A fin load in a symmetric
+#: condition is near zero relative to its own scale and changes sign or size,
+#: so the relative bound alone does not hold. Each floor comes from the
+#: largest measured absolute change of the array summary entries on the
+#: emulated hosts, which is in ``spanwise[1]`` (the fin) of
+#: ``vlm_polar_dict`` at 9 deg. ``_compare`` accepts
+#: ``2 * (rtol * scale + atol)`` for an array record, so twice the floor is
+#: 3.9 to 4.1 times the measured value.
 #:
 #: Other array fields use ``PORTABLE_ATOL`` (the round-off of a zero array).
 STALL_ARRAY_FLOORS = {
-    "local_lift": 1.0,
-    "gamma": 0.03,
+    "local_lift": 0.075,
+    "gamma": 0.002,
     "alpha_eff": 0.007,
     "alpha_i": 0.007,
-    "Cl": 0.003,
-    "Cl_freestream": 0.003,
-    "Cd_i": 1.5e-7,
+    "Cl": 2.7e-4,
+    "Cl_freestream": 2.7e-4,
+    "Cd_i": 1.15e-7,
 }
 
-#: Measured largest changes on the emulated older host at 1, 2, 4 and 12 BLAS
-#: threads against the pinned record (the four thread counts gave the same
-#: records). The relative changes are the largest absolute difference of the
-#: summary entries of a record divided by the sum of absolute values of the
-#: expected array, or by the expected scalar; the absolute changes are in the
-#: units of the record entries. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the
-#: exception: it is the largest change of the lateral totals on the CI runners,
-#: which is larger than the change on the emulated host (7.905e-6, ``totals.CY``
-#: of ``llt_flapped_fin_stall`` at 14 deg).
+#: Measured largest changes on the emulated older hosts (OpenBLAS core types
+#: Sandybridge, Nehalem and Prescott, Numba for a generic CPU) at 1, 2 and 4
+#: BLAS threads against the pinned record. The thread counts gave the same
+#: records, and Sandybridge gave the largest changes. The relative changes
+#: are the largest absolute difference of the summary entries of a record
+#: divided by the sum of absolute values of the expected array, or by the
+#: expected scalar; the absolute changes are in the units of the record
+#: entries. All values are from ``vlm_polar_dict`` at 9 deg.
 #: ``test_stall_bounds_come_from_the_measured_spread`` checks that each bound
 #: keeps a margin of 3 to 5 times these values.
-_MEASURED_TOTAL_SPREAD = 2.118e-3      # totals.CDp, vlm_polar_dict at 9 deg
-_MEASURED_ARRAY_SPREAD = 4.535e-3      # spanwise[0].Cd_profile, vlm_polar_dict at 9 deg
-_MEASURED_TOTAL_ATOL_SPREAD = 2.2e-5  # lateral totals, CI runners; emulated host 7.905e-6
-_MEASURED_ARRAY_FLOOR_SPREAD = {
-    "local_lift": 0.5556,       # spanwise[1], llt_flapped_fin_stall at 14 deg
-    "gamma": 0.01512,           # spanwise[1], llt_flapped_fin_stall at 14 deg
-    "alpha_eff": 3.445e-3,      # spanwise[1], vlm_polar_dict at 9 deg
-    "alpha_i": 3.445e-3,        # spanwise[1], vlm_polar_dict at 9 deg
-    "Cl": 1.549e-3,             # spanwise[1], llt_flapped_fin_stall at 14 deg
-    "Cl_freestream": 1.549e-3,  # spanwise[1], llt_flapped_fin_stall at 14 deg
-    "Cd_i": 7.562e-8,           # spanwise[1], llt_flapped_fin_stall at 14 deg
+_MEASURED_TOTAL_SPREAD = 2.118e-3      # totals.CDp
+_MEASURED_ARRAY_SPREAD = 4.535e-3      # spanwise[0].Cd_profile
+_MEASURED_TOTAL_ATOL_SPREAD = 2.934e-8  # totals.CY
+_MEASURED_ARRAY_FLOOR_SPREAD = {       # spanwise[1]
+    "local_lift": 0.03739,
+    "gamma": 1.017e-3,
+    "alpha_eff": 3.445e-3,
+    "alpha_i": 3.445e-3,
+    "Cl": 1.354e-4,
+    "Cl_freestream": 1.354e-4,
+    "Cd_i": 5.741e-8,
 }
 
 #: Prefix of the record keys that hold the totals of a result.
@@ -749,31 +736,31 @@ def test_stall_limits_accept_the_measured_spread_and_refuse_a_real_change(monkey
     """On another platform, a near-stall angle accepts the measured spread and refuses a real change.
 
     The spread sample changes the total CDp by 0.21 %, the lateral total CY
-    to the CI value 2.2e-5, a wing load array by 0.44 %, a fin local lift by
-    the measured 0.56 of its summary, the fin circulation sign, the residual
+    by its measured spread, a wing load array by 0.44 %, a fin local lift by
+    the measured 0.037 of its summary, the fin circulation sign, the residual
     history length, the iteration count, the digits of the note and the
-    decambering detail. All must pass. A change above a bound (1.6 % on a
-    total, 2.6 % on a wing array, a fin local lift above its floor), a
+    decambering detail. All must pass. A change above a bound (1.1 % on a
+    total, 2.6 % on a wing array, a fin local lift above its floor, the
+    lateral total of an asymmetric stall), a
     changed behaviour flag, a changed trust rating, a changed key, a missing
     result, a changed note wording and an array that became a scalar must
     fail.
     """
     monkeypatch.setattr("test_v1_speed_parity._RECORDED_PLATFORM", {"platform": "other"})
     pinned = _sensitive_record()
-    spread = _sensitive_record(cdp=0.01773395110356609, cy=2.2e-5, fin_gamma=-3.5688e-04,
-                               wing_cdp=0.30 + 0.001, fin_lift=0.003 + 0.37, history=34,
+    spread = _sensitive_record(cdp=0.01773395110356609, cy=_MEASURED_TOTAL_ATOL_SPREAD, fin_gamma=-3.5688e-04,
+                               wing_cdp=0.30 + 0.001, fin_lift=0.003 + 0.0249, history=34,
                                delta=0.4 * 1.022, iterations=33,
                                note="converged in 44 iterations across all passes")
     _compare_workload(spread, pinned, "vlm_polar_dict")
     with pytest.raises(AssertionError):    # the attached limits refuse that spread
         _compare_workload(spread, pinned, "vlm_linear_single")
-    # Load changes above the measured bounds fail (1.6 % is above the 1 % relative bound plus
-    # the 9e-5 absolute floor of the totals).
-    for change in (_sensitive_record(cdp=0.01769647152673619 * 1.016),
+    # Load changes above the measured bounds fail.
+    for change in (_sensitive_record(cdp=0.01769647152673619 * 1.011),
                    _sensitive_record(cdp=0.01769647152673619 * 1.05),
-                   _sensitive_record(cy=1e-3),
+                   _sensitive_record(cy=2.2e-5),
                    _sensitive_record(wing_cdp=0.30 + 0.006),
-                   _sensitive_record(fin_lift=0.003 + 2.0)):
+                   _sensitive_record(fin_lift=0.003 + 0.11)):
         with pytest.raises(AssertionError):
             _compare_workload(change, pinned, "vlm_polar_dict")
     # A changed converged flag, branch or post-stall flag, or trust rating fails.
@@ -805,26 +792,11 @@ def test_stall_limits_accept_the_measured_spread_and_refuse_a_real_change(monkey
 def test_stall_bounds_come_from_the_measured_spread():
     """Each near- or post-stall bound keeps a margin of 3 to 5 times the measured spread.
 
-    The measured values ``_MEASURED_TOTAL_SPREAD``, ``_MEASURED_ARRAY_SPREAD``
-    and ``_MEASURED_ARRAY_FLOOR_SPREAD`` come from the emulated older host at
-    1, 2, 4 and 12 BLAS threads. ``_MEASURED_TOTAL_ATOL_SPREAD`` is the CI
-    spread of the lateral totals.
-    For the absolute floor of the totals the old bound recorded a larger CI
-    spread of 2.2e-5 for the same lateral totals (Linux and Windows runners;
-    the emulated host measured 7.905e-6). The larger spread sets the bound:
-    3 times 2.2e-5 is 6.6e-5 and 5 times 2.2e-5 is 1.1e-4. The floor
-    ``STALL_TOTALS_ATOL`` = 9.0e-5 gives 9.0e-5 / 2.2e-5 = 4.09 times the
-    CI spread and 9.0e-5 / 7.905e-6 = 11.4 times the emulated spread, so
-    the margin over the measured spread is inside the 3 to 5 times band.
-    ``_compare`` accepts ``rtol * scale + atol`` for a scalar and
-    ``2 * (rtol * scale + atol)`` for an array record. The CI runners should
-    confirm these bounds.
+    The measured values ``_MEASURED_TOTAL_SPREAD``, ``_MEASURED_ARRAY_SPREAD``,
+    ``_MEASURED_TOTAL_ATOL_SPREAD`` and ``_MEASURED_ARRAY_FLOOR_SPREAD`` come
+    from the emulated older hosts. ``_compare`` accepts ``rtol * scale + atol``
+    for a scalar and ``2 * (rtol * scale + atol)`` for an array record.
     """
-    ci_totals_spread = 2.2e-5
-    emulated_totals_spread = 7.905e-6
-    assert _MEASURED_TOTAL_ATOL_SPREAD == ci_totals_spread
-    assert 3.0 <= STALL_TOTALS_ATOL / ci_totals_spread <= 5.0
-    assert 3.0 <= STALL_TOTALS_ATOL / emulated_totals_spread
     assert 3.0 <= STALL_LOAD_RTOL / _MEASURED_TOTAL_SPREAD <= 5.0
     assert 3.0 <= 2.0 * STALL_LOAD_RTOL / _MEASURED_ARRAY_SPREAD <= 5.0
     assert 3.0 <= STALL_TOTALS_ATOL / _MEASURED_TOTAL_ATOL_SPREAD <= 5.0
