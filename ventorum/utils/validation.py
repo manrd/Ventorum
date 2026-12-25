@@ -76,6 +76,8 @@ def _is_finite_number(value: object) -> bool:
 
 def _finite_value(label: str, value: float) -> float:
     """Return ``float(value)``; raise ``InputError`` naming *label* when it is not finite."""
+    if type(value) is float and math.isfinite(value):
+        return value   # the usual case
     _reject_boolean_numbers(value, label)
     if not _is_finite_number(value):
         raise InputError(f"{label}: value={value!r} is not a finite number.")
@@ -94,6 +96,8 @@ def _check_length(label: str, value: float) -> float:
 
 def _check_angle(label: str, value: float) -> float:
     """Return ``float(value)`` [rad]; refuse non-finite and absurd angles, naming *label*."""
+    if type(value) is float and abs(value) <= ANGLE_LIMIT_RAD:
+        return value   # the usual case (a NaN does not pass the comparison)
     number = _finite_value(label + " [rad]", value)
     if abs(number) > ANGLE_LIMIT_RAD:
         raise InputError(

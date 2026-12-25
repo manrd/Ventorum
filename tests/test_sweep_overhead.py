@@ -402,3 +402,21 @@ def test_the_loads_find_the_section_axes_of_a_lattice_once(monkeypatch, solver):
     lattice = first[0].details["lattice"]
     axes = loads._section_axes(lattice)
     assert np.array_equal(axes, real(lattice.chord_dir, lattice.dl)) and not axes.flags.writeable
+
+
+# ----------------------------------------------------------------------------- rules of the rating
+def test_the_number_checks_keep_their_refusals():
+    """The short way of the checks is for a float in its range. Every other value gets the full check."""
+    from ventorum.core.errors import InputError
+    from ventorum.utils.validation import _check_angle, _finite_value
+
+    for value in (0.1, -3.0, np.float64(0.2), 1, np.float32(0.5)):
+        assert type(_check_angle("a", value)) is float and _check_angle("a", value) == float(value)
+        assert type(_finite_value("a", value)) is float and _finite_value("a", value) == float(value)
+    assert _finite_value("a", 1.0e300) == 1.0e300
+    for value in (True, np.bool_(False), float("nan"), float("inf"), "0.1", None, 3.2, -3.2, np.float64("nan")):
+        with pytest.raises(InputError):
+            _check_angle("a", value)
+    for value in (True, float("nan"), float("-inf"), "0.1", None):
+        with pytest.raises(InputError):
+            _finite_value("a", value)
