@@ -1811,6 +1811,8 @@ def _adjoint_pass(
     """
     import torch
 
+    from ventorum.gpu import linalg
+
     model: TorchReference = prep["model"]
     base = prep["base"]
     device, precision = prep["device"], prep["precision"]
@@ -1826,7 +1828,7 @@ def _adjoint_pass(
             n_it = 1 if model.b.get("solver") != "nonlinear" else _BRANCH_NEWTON_STEPS
             for _ in range(n_it):
                 _, A0, rhs0 = model.forward(t, g0)
-                g_new = torch.linalg.solve(A0, rhs0)
+                g_new = linalg.solve(A0, rhs0)
                 step = float(torch.max(torch.abs(g_new - g0)))
                 g0 = g_new
                 if step <= 1e-14 * max(float(torch.max(torch.abs(g0))), 1e-300):
@@ -1860,7 +1862,7 @@ def _adjoint_pass(
         grads_fx.append(parts[1:1 + len(leaves)])
         grads_ex.append(parts[1 + len(leaves):])
     B = torch.stack(grads_g, dim=1)
-    Lambda = torch.linalg.solve(A_det.T, B)
+    Lambda = linalg.solve(A_det.T, B)
     residual = A @ g_star - rhs
     jacobian: dict = {}
     values = {k: prod[k] for k in names if k in prod}

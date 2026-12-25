@@ -72,7 +72,7 @@ MAX_PAIRS = 1 << 23
 # Fraction of the free device memory that the temporaries of one chunk can use.
 MEMORY_FRACTION = 0.25
 # Largest float64 copy of a matrix block in the residual and contraction
-# kernels [bytes].
+# kernels [bytes]. A block gets smaller when it does not fit (_in_blocks).
 BLOCK_BYTES = 256 * 1024 ** 2
 
 _lock = threading.Lock()
@@ -112,6 +112,32 @@ def pair_budget(device: torch.device | None = None) -> int:
     except (RuntimeError, AssertionError):  # no device information
         return MIN_PAIRS * 16
     return int(min(MAX_PAIRS, max(MIN_PAIRS, MEMORY_FRACTION * free / PAIR_BYTES)))
+
+
+#: Out-of-memory error of the PyTorch GPU allocator (an older PyTorch has it in ``torch.cuda`` only).
+_OUT_OF_MEMORY = getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+
+
+def _in_blocks(cases: int, block: int, work) -> None:
+    """Call ``work(k0, k1)`` for blocks of at most *block* consecutive cases that cover ``0 .. cases``.
+
+    A kernel that copies matrices makes one large allocation per block. When
+    the free memory has no part of this size, PyTorch raises its
+    out-of-memory error (after it gave the unused memory of its pool back).
+    The same cases then run again in blocks of half the size, down to one
+    case. With enough memory the blocks do not change.
+    """
+    k0 = 0
+    while k0 < cases:
+        k1 = min(cases, k0 + block)
+        try:
+            work(k0, k1)
+        except _OUT_OF_MEMORY:
+            if k1 - k0 == 1:
+                raise
+            block = (k1 - k0) // 2
+            continue   # The next try is after the except block, so the tensors of this one are free.
+        k0 = k1
 
 
 def _torch_kernel(fn):
@@ -722,16 +748,22 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def nl_trials(dim, W0, U1, U2, g, d1, d2, lam, sel, chord, nrm, axis, scale, pol, rr):
         # Squared scaled residual of strip i at the trial point l of case k.
+        # The polar tables are copied for each trial point and strip.
         K, L, n = int(dim[0]), int(dim[1]), int(dim[2])
-        with torch.no_grad():
-            t = lam[None, :, None]
-            s0 = (sel.long() == 0)[None, :, None]
-            Wt = W0[:, None] + t[..., None] * torch.where(s0[..., None], U1[:, None], U2[:, None])
-            gt = g[:, None] + t * torch.where(s0, d1[:, None], d2[:, None])
-            idx = torch.arange(n, device=W0.device)[None, None, :].expand(K, L, n)
-            sc = scale[:, None, :]
+        t = lam[None, :, None]
+        s0 = (sel.long() == 0)[None, :, None]
+
+        def block(k0, k1):
+            c = slice(k0, k1)
+            Wt = W0[c, None] + t[..., None] * torch.where(s0[..., None], U1[c, None], U2[c, None])
+            gt = g[c, None] + t * torch.where(s0, d1[c, None], d2[c, None])
+            idx = torch.arange(n, device=W0.device)[None, None, :].expand(k1 - k0, L, n)
+            sc = scale[c, None, :]
             r = nl_residual(Wt, gt, chord[None, None], nrm[None, None], axis[None, None], pol, idx) / sc
-            rr.copy_(r * r)
+            rr[c].copy_(r * r)
+
+        with torch.no_grad():
+            _in_blocks(K, K, block)
 
     @_torch_kernel
     def nl_merit(dim, rr, merit):
@@ -750,14 +782,15 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             AnT = AnT.reshape(-1, n, n)
             AsT = AsT.reshape(-1, n, n)
             JT = JT.reshape(-1, n, n)
+
+        def block(c0, c1):
+            ks = cases[c0:c1].long()
+            v = -(c_n[ks].to(T)[:, None, :] * AnT[ks] + c_s[ks].to(T)[:, None, :] * AsT[ks])
+            v.diagonal(dim1=1, dim2=2).add_(2.0)
+            JT[c0:c1] = v
+
         with torch.no_grad():
-            per = max(1, BLOCK_BYTES // max(1, n * n * 3 * AnT.element_size()))
-            for c0 in range(0, m, per):
-                c1 = min(m, c0 + per)
-                ks = cases[c0:c1].long()
-                v = -(c_n[ks].to(T)[:, None, :] * AnT[ks] + c_s[ks].to(T)[:, None, :] * AsT[ks])
-                v.diagonal(dim1=1, dim2=2).add_(2.0)
-                JT[c0:c1] = v
+            _in_blocks(m, max(1, BLOCK_BYTES // max(1, n * n * 3 * AnT.element_size())), block)
 
     # ----------------------------------------------------------------------- loads
     def _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
@@ -980,15 +1013,16 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         K, n = int(dim[0]), int(dim[1])
         if MT.dim() == 2:
             MT = MT.reshape(K, n, n)
+
+        def block(k0, k1):
+            acc = torch.einsum("kji,kj->ki", MT[k0:k1].to(_F64), x[k0:k1])
+            if int(mode) == 0:
+                out[k0:k1] = b[k0:k1] - acc
+            else:
+                out[k0:k1] = b[k0:k1] - (diag[k0:k1] * x[k0:k1] - acc)
+
         with torch.no_grad():
-            per = max(1, BLOCK_BYTES // max(1, n * n * 8))
-            for k0 in range(0, K, per):
-                k1 = min(K, k0 + per)
-                acc = torch.einsum("kji,kj->ki", MT[k0:k1].to(_F64), x[k0:k1])
-                if int(mode) == 0:
-                    out[k0:k1] = b[k0:k1] - acc
-                else:
-                    out[k0:k1] = b[k0:k1] - (diag[k0:k1] * x[k0:k1] - acc)
+            _in_blocks(K, max(1, BLOCK_BYTES // max(1, n * n * 8)), block)
 
     @_torch_kernel
     def contract(dim, VtT, g, out):
@@ -997,11 +1031,12 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         K, n = int(dim[0]), int(dim[1])
         if VtT.dim() == 3:
             VtT = VtT.reshape(K, n, n, 3)
+
+        def block(k0, k1):
+            out[k0:k1] = torch.einsum("kjic,kj->kic", VtT[k0:k1].to(_F64), g[k0:k1])
+
         with torch.no_grad():
-            per = max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8))
-            for k0 in range(0, K, per):
-                k1 = min(K, k0 + per)
-                out[k0:k1] = torch.einsum("kjic,kj->kic", VtT[k0:k1].to(_F64), g[k0:k1])
+            _in_blocks(K, max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8)), block)
 
     @_torch_kernel
     def contract2(dim, VtT, g1, g2, out1, out2):
@@ -1009,13 +1044,14 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         K, n = int(dim[0]), int(dim[1])
         if VtT.dim() == 3:
             VtT = VtT.reshape(K, n, n, 3)
+
+        def block(k0, k1):
+            V64 = VtT[k0:k1].to(_F64)
+            out1[k0:k1] = torch.einsum("kjic,kj->kic", V64, g1[k0:k1])
+            out2[k0:k1] = torch.einsum("kjic,kj->kic", V64, g2[k0:k1])
+
         with torch.no_grad():
-            per = max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8))
-            for k0 in range(0, K, per):
-                k1 = min(K, k0 + per)
-                V64 = VtT[k0:k1].to(_F64)
-                out1[k0:k1] = torch.einsum("kjic,kj->kic", V64, g1[k0:k1])
-                out2[k0:k1] = torch.einsum("kjic,kj->kic", V64, g2[k0:k1])
+            _in_blocks(K, max(1, BLOCK_BYTES // max(1, VtT.shape[1] * n * 3 * 8)), block)
 
     # ----------------------------------------------------------------------- Trefftz plane
     @_torch_kernel

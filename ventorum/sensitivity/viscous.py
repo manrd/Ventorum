@@ -603,6 +603,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     """Run the coupled adjoint for every output; return (jacobian, notes)."""
     import torch
 
+    from ventorum.gpu import linalg
     from ventorum.viscous.alpha_correction import _MomentLookup
 
     model = prep["model"]
@@ -757,12 +758,12 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
                                 allow_unused=True)
         fg = _zeros(gf[0], g_var)
         fd = _zeros(gf[1], delta_var)
-        lam2 = torch.linalg.solve(jac_t, fd + fg @ G)
+        lam2 = linalg.solve(jac_t, fd + fg @ G)
         gr2 = torch.autograd.grad((lam2 * R2).sum(), [g_var, *extra, *leaves],
                                  retain_graph=True, allow_unused=True)
         pending.append({"name": name, "gf": gf, "gr2": gr2,
                         "rhs1": fg - _zeros(gr2[0], g_var)})
-    lam_all = torch.linalg.solve(A_det.T, torch.stack([p["rhs1"] for p in pending], dim=1))
+    lam_all = linalg.solve(A_det.T, torch.stack([p["rhs1"] for p in pending], dim=1))
     section_diff = _SectionDifference(prep, state, (prod_col, model_col, n_model))
     for j, item in enumerate(pending):
         gf, gr2 = item["gf"], item["gr2"]

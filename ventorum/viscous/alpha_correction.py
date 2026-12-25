@@ -2068,14 +2068,20 @@ class _Factorization:
 
 
 def _device_response(lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable,
-                     n_cases, in_ground):
-    """Select the device for this batch and prepare the current lattice system."""
+                     n_cases, in_ground, cpu_reason=None):
+    """Select the device for this batch and prepare the current lattice system.
+
+    With *cpu_reason* the CPU solves the case, and the dispatch record gives
+    this reason (see :func:`_solve_with_memory_fallback`).
+    """
+    n = lattice.n_panels
+    if cpu_reason is not None:
+        return None, _cpu_dispatch(n, 1, cpu_reason, solver.name)
     from ventorum import gpu
     from ventorum.gpu import pipeline
     from ventorum.hardware.profile import active_profile
     from ventorum.utils.parallel import _local
 
-    n = lattice.n_panels
     if gpu.get_device() == "auto" and getattr(_local, "worker_threads", None) is not None:
         use, reason = False, "called inside a CPU worker thread"
     else:
@@ -2106,8 +2112,37 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
     return None, _cpu_dispatch(n, 1, reason, solver.name)
 
 
+def _solve_with_memory_fallback(solver, model, aircraft, condition, settings, resolver, fact, *args) -> SolverResult:
+    """Solve one condition (:func:`_solve_condition`), on the CPU after an out-of-memory error of the GPU.
+
+    A device memory that is short at its check sends the case to the CPU
+    before the first allocation (:func:`_device_response`). The GPU can also
+    run out of memory later, for example when another process takes memory.
+    The condition then runs again on the CPU, with one warning and the note
+    of the lattice fallback (:func:`_memory_fallback_note`). The result is
+    the one of a CPU solve with the same start. The parameters are those of
+    :func:`_solve_condition`.
+    """
+    count = fact.count
+    try:
+        return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args)
+    except (RuntimeError, MemoryError) as exc:
+        from ventorum.gpu.pipeline import is_out_of_memory
+
+        if not is_out_of_memory(exc):
+            raise
+        # Drop the traceback: its frames hold device tensors.
+        error = exc.with_traceback(None)
+    from ventorum.gpu import memory as gpu_memory
+
+    fact.count, fact.device_matrix, fact.device_lu = count, None, None
+    gpu_memory.trim()
+    reason = gpu_memory.warn_out_of_memory_fallback(error, "The viscous lattice solve")
+    return _solve_condition(solver, model, aircraft, condition, settings, resolver, fact, *args, cpu_reason=reason)
+
+
 def _memory_fallback_note(result, reason) -> None:
-    """Add the note of a GPU memory fallback (see :func:`_device_response`) to a CPU *result*.
+    """Add the note of a GPU memory fallback (see :func:`_solve_with_memory_fallback`) to a CPU *result*.
 
     The note gives the device reason (owner decision), in the notes and the
     trust warnings. Other CPU reasons add no note.
@@ -3260,12 +3295,14 @@ def _solve_condition(
     neighbour: SolverResult | None = None,
     fixed_lift: bool = False,
     state: dict | None = None,
+    cpu_reason: str | None = None,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling.
 
     When *state* is a dict, the function fills it with the converged coupling
     state (see :func:`_fill_state`) after the solve. The solve path is the
-    same, so the result is bit-identical.
+    same, so the result is bit-identical. *cpu_reason* sends the condition to
+    the CPU (see :func:`_solve_with_memory_fallback`).
     """
     t0 = time.perf_counter()
     S_ref, b_ref, c_ref = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
@@ -3283,6 +3320,7 @@ def _solve_condition(
     with solve_threads(lattice.n_panels):
         response, dispatch = _device_response(
             lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable, n_cases, in_ground,
+            cpu_reason,
         )
         if response is not None:
             umap = response.umap
@@ -4672,7 +4710,7 @@ def solve_viscous(
         if index not in seed_cache:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                seed_cache[index] = _solve_condition(
+                seed_cache[index] = _solve_with_memory_fallback(
                     solver, model_str, aircraft_obj, cond_list[index], sym_settings, resolver,
                     _Factorization(), rp, main_surface, None, int(max_iter), float(tol),
                     float(relaxation), set(), decambering == "two_variable", len(cond_list),
@@ -4700,7 +4738,7 @@ def solve_viscous(
                 base = np.zeros(n) if delta is None else np.asarray(delta, dtype=float).copy()
                 base[:seed_n] += seed_rad * seed_sign
                 case_delta = base
-            res = _solve_condition(
+            res = _solve_with_memory_fallback(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, case_delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,

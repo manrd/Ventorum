@@ -437,14 +437,36 @@ def test_out_of_memory_once_releases_and_solves_again_on_the_gpu(on_gpu, monkeyp
 
 
 @pytest.mark.gpu
-def test_out_of_memory_twice_solves_on_the_cpu_with_one_warning(on_gpu, monkeypatch):
+def test_out_of_memory_twice_solves_a_sweep_in_parts_on_the_gpu(on_gpu, monkeypatch):
+    """After two errors, a sweep runs on the GPU in parts of half the size: no warning, no note and the same results."""
+    from ventorum.gpu import pipeline
+
+    gpu.set_precision("float64")
+    ref = _gpu_sweep()
+    times = [2]
+    monkeypatch.setattr(pipeline, "_solve_group", _raise_oom(times))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res = _gpu_sweep()
+    assert times == [0]
+    for r, ref_r in zip(res, ref, strict=True):
+        assert r.details["dispatch"]["device"] == "gpu"
+        assert r.details["dispatch"]["reason"].endswith("; solved in 3 parts for the free device memory")   # 2, 2 and 1
+        assert not any(memory.is_memory_note(note) for note in r.details["notes"])
+        np.testing.assert_allclose(r.details["gamma"], ref_r.details["gamma"], rtol=1e-11)
+
+
+@pytest.mark.gpu
+def test_out_of_memory_of_one_case_solves_on_the_cpu_with_one_warning(on_gpu, monkeypatch):
+    """The CPU solves a sweep when the GPU runs out of memory for all cases twice, and then for a part of one case."""
     from ventorum.gpu import pipeline
 
     gpu.set_device("cpu")
     ref_res = vt.analyze_sweep(_wing(), ALPHAS, solver="vlm", n_panels=20, n_jobs=1)
     ref = _bits(ref_res)
     gpu.set_device("gpu")
-    times = [2]
+    # All cases two times, then parts of half the size down to one case.
+    times = [2 + int(np.log2(len(ALPHAS)))]
     monkeypatch.setattr(pipeline, "_solve_group", _raise_oom(times))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

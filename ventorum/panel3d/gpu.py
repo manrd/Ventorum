@@ -929,11 +929,11 @@ def lu_factor_device(mat_a):
         factorization.
     """
     import torch
-    from ventorum.gpu import linalg_tenuon
+    from ventorum.gpu import linalg, linalg_tenuon
 
     if linalg_tenuon.ready(mat_a, "panel3d"):
         return linalg_tenuon.factorize(mat_a, stream=torch.cuda.current_stream(mat_a.device))
-    return torch.linalg.lu_factor(mat_a)
+    return linalg.lu_factor(mat_a)
 
 
 def lu_solve_device(lu_info, rhs):
@@ -953,12 +953,12 @@ def lu_solve_device(lu_info, rhs):
         columns.
     """
     import torch
-    from ventorum.gpu import linalg_tenuon
+    from ventorum.gpu import linalg, linalg_tenuon
 
     if linalg_tenuon.is_factor(lu_info):
         return linalg_tenuon.solve(lu_info, rhs, stream=torch.cuda.current_stream(lu_info.device))
     lu, piv = lu_info
-    return torch.linalg.lu_solve(lu, piv, rhs)
+    return linalg.lu_solve(lu, piv, rhs)
 
 
 def factorize_solve(mat_a, rhs):

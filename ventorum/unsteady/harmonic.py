@@ -1043,7 +1043,7 @@ class _HarmonicRingSystem:
     def _assemble_system_matrices_gpu(self) -> None:
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
         from ventorum.gpu import ring_kernels as RK
 
         rings = self.rings
@@ -1083,8 +1083,8 @@ class _HarmonicRingSystem:
         rows = _ring_slope_rows(self.lattice)
         A_steady_g = _ring_system(A_steady_g, rows, self.ground)
         A_bb_g = _ring_system(A_bb_g, rows, self.ground)
-        lu_Abb_g, piv_Abb_g = torch.linalg.lu_factor(A_bb_g)
-        lu_Asteady_g, piv_Asteady_g = torch.linalg.lu_factor(A_steady_g)
+        lu_Abb_g, piv_Abb_g = linalg.lu_factor(A_bb_g)
+        lu_Asteady_g, piv_Asteady_g = linalg.lu_factor(A_steady_g)
 
         n_rows = self.n_wake_rows
         A_bw_g = torch.empty((n_p, n_rows, n_s), dtype=t_dtype, device=dev)
@@ -1181,15 +1181,13 @@ class _HarmonicRingSystem:
         return v_out_g.cpu().numpy()
 
     def _solve_mean_state_gpu(self) -> None:
-        import torch
-
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
 
         st = self._gpu_state.tensors
         umap = make_unknown_map(self.lattice, False)
         rhs_0 = _vlm_rhs(self.lattice, umap, self.condition, self.ref_point)
         rhs_0_g = engine._f64(rhs_0)
-        Gamma_0_g = torch.linalg.lu_solve(
+        Gamma_0_g = linalg.lu_solve(
             st["lu_Asteady"], st["piv_Asteady"], rhs_0_g.unsqueeze(-1),
         ).squeeze(-1)
         st["Gamma_0"] = Gamma_0_g
@@ -1846,9 +1844,7 @@ class _HarmonicRingSystem:
 
     def _compute_k0_limits_gpu(self) -> tuple[_SteadyLoads, _SteadyLoads, _SteadyLoads, dict[str, _SteadyLoads]]:
         """Compute exact real ``k -> 0`` limits using the GPU LU of ``A_steady``."""
-        import torch
-
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
 
         rings = self.rings
         n_bc = rings.normal_bc
@@ -1867,7 +1863,7 @@ class _HarmonicRingSystem:
 
         st = self._gpu_state.tensors
         rhs_mat_g = engine._f64(np.column_stack(rhs_cols))
-        G_0s = torch.linalg.lu_solve(st["lu_Asteady"], st["piv_Asteady"], rhs_mat_g).cpu().numpy()
+        G_0s = linalg.lu_solve(st["lu_Asteady"], st["piv_Asteady"], rhs_mat_g).cpu().numpy()
         G_h0, G_p0, G_q0 = G_0s[:, 0], G_0s[:, 1], G_0s[:, 2]
 
         zero_v = np.zeros_like(self.P_load)
@@ -1912,7 +1908,7 @@ class _HarmonicRingSystem:
         """Return active GPU tensors for solves, re-uploading from host if ``gpu.release()`` cleared them."""
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
 
         if self._gpu_state is None:
             self._gpu_state = _HarmonicGPUState(self.precision)
@@ -1926,7 +1922,7 @@ class _HarmonicRingSystem:
             dev = engine._dev()
             t_dtype = engine.torch_dtype(self.precision)
             A_bb_g = engine._f64(self.A_bb)
-            lu_Abb_g, piv_Abb_g = torch.linalg.lu_factor(A_bb_g)
+            lu_Abb_g, piv_Abb_g = linalg.lu_factor(A_bb_g)
             st["A_bb"] = A_bb_g
             st["lu_Abb"] = lu_Abb_g
             st["piv_Abb"] = piv_Abb_g
@@ -2004,7 +2000,7 @@ class _HarmonicRingSystem:
         """Solve batched ``(A_bb + W[ik] E_te^T) Gamma[ik] = rhs[ik]`` on GPU in complex128."""
         import torch
 
-        from ventorum.gpu import engine
+        from ventorum.gpu import engine, linalg
 
         st = self._ensure_gpu_solve_state()
         dev = engine._dev()
@@ -2036,7 +2032,7 @@ class _HarmonicRingSystem:
                     ],
                     dim=1,
                 ).contiguous()
-                sol = torch.linalg.lu_solve(lu_Abb, piv_Abb, B)
+                sol = linalg.lu_solve(lu_Abb, piv_Abb, B)
                 Z = torch.complex(
                     sol[:, :kw].reshape(n_p, nc, n_s).permute(1, 0, 2),
                     sol[:, kw : 2 * kw].reshape(n_p, nc, n_s).permute(1, 0, 2),
@@ -2046,7 +2042,7 @@ class _HarmonicRingSystem:
                     sol[:, 2 * kw + kr :].reshape(n_p, nc, n_r).permute(1, 0, 2),
                 )
                 C_cap = eye_s + Z[:, te_idx_g, :]
-                c_sol = torch.linalg.solve(C_cap, Y[:, te_idx_g, :])
+                c_sol = linalg.solve(C_cap, Y[:, te_idx_g, :])
                 out[k0:k1] = Y - torch.bmm(Z, c_sol)
             return out
 
@@ -2060,7 +2056,7 @@ class _HarmonicRingSystem:
                 nc = k1 - k0
                 A_sys = A_bb_c.unsqueeze(0).expand(nc, n_p, n_p).clone()
                 A_sys[:, :, te_idx_g] += W_batch[k0:k1]
-                out[k0:k1] = torch.linalg.solve(A_sys, rhs_batch[k0:k1])
+                out[k0:k1] = linalg.solve(A_sys, rhs_batch[k0:k1])
             return out
 
         raise InputError(f"solve_method must be 'woodbury' or 'direct', got {solve_method!r}.")

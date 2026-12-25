@@ -1060,13 +1060,22 @@ a minor version can change a public interface.
   to the CPU at once. A forced GPU follows the same rule. Before, only an
   out-of-memory error of the GPU started this fallback. The results are
   those of a CPU solve.
-- The device memory estimate of the GPU lifting line comes from measured
-  device peaks with a margin of 5 % (`validation/gpu_memory_peaks.py`). It
-  has a value for each solver, precision, kernel backend and kind of section
-  points. It counts the data that stay on the GPU between two solves, the
-  section polar tables, and each case that a batch holds together. A large
-  sweep that does not fit goes to the CPU as a whole, and its results say
-  so. The estimates of the CPU solves do not change.
+- The device memory estimate of the GPU lattice solvers (the lifting lines
+  and the vortex lattice) comes from measured device peaks with a margin of
+  5 % (`validation/gpu_memory_peaks.py`). It has a value for each solver,
+  precision, kernel backend and kind of solve. It counts the data that stay
+  on the GPU between two solves, the section polar tables, and each case
+  that a batch holds together. For the vortex lattice it also counts the
+  velocities at the load points. A vortex lattice that does not fit now goes
+  to the CPU before the GPU allocates; before, the GPU ran out of memory
+  twice first. The estimates of the CPU solves do not change.
+- A GPU sweep or batch of a lattice solver that does not fit in the free
+  device memory runs on the GPU in parts, each with as many cases as fit. A
+  nonlinear sweep starts each part from the last case of the part before it.
+  A part that runs out of memory twice is halved. Before, the CPU solved the
+  whole batch; now it does so only when one case alone does not fit. The
+  dispatch reason gives the number of parts. A batch that fits is not
+  divided, so its results do not change.
 - The tuner adds the one-time PyTorch import to the time of the PyTorch LU
   of the 3D panel solver when the import has no other use: on a machine
   without a GPU driver and in a `--no-gpu` run. It measures the import in a
@@ -1350,6 +1359,31 @@ a minor version can change a public interface.
   down. Before, such a result could have the rating HIGH. The rule applies
   above an estimated error of 1 % of the lift, also in unsteady runs. The lift
   does not change.
+- Solver instances that use the GPU from parallel threads
+  (`run_parallel_instances`, or your own threads) give the results of serial
+  runs. Before, a sweep of a small lattice (a few tens of unknowns), or another
+  solve at the same time, could have a wrong lift without a warning: the
+  batched LU factorisation of PyTorch gives wrong pivots now and then when
+  several threads call it together. A height sweep near the ground could
+  also give NaN or a very large lift: the GPU had not yet read the data of a
+  large float64 batch when the next thread changed them. On Linux, instances
+  could also stop with
+  "lazy wrapper should be called at most once", because the first dense GPU
+  solve of a process is not safe for threads in PyTorch. All dense GPU solves
+  now go through `ventorum.gpu.linalg`, which lets one thread at a time call
+  PyTorch. Runs without parallel GPU threads keep their bits.
+- The viscous coupling with the vortex lattice or the linear lifting line
+  (`solve_viscous`, models `"vlm"` and `"llt"`) goes to the CPU when the GPU
+  runs out of memory during a condition. It gives one warning, and the result
+  has the note and the dispatch reason of the other memory fallbacks. Before,
+  the error stopped the call, also in a sweep. The 3D panel model had this
+  fallback already.
+- A GPU batch with the PyTorch kernels no longer runs out of memory, and then
+  goes to the CPU, when the device memory check has just passed (seen on a GPU
+  with more memory than the one of the measurement). These kernels copy the
+  matrices of several cases to float64 in one block. A block that does not fit
+  in one free part of the memory now runs with half the number of cases.
+  Batches with enough memory keep their bits.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

@@ -432,6 +432,7 @@ def _joint_angles_torch(geom: PlanformGeometry, params: dict) -> dict:
     import torch
 
     from ventorum.geometry.discretization import _end_strip_fraction, _end_strip_slopes
+    from ventorum.gpu import linalg
 
     state = geom.joints
     if state is None or not state.groups:
@@ -473,7 +474,7 @@ def _joint_angles_torch(geom: PlanformGeometry, params: dict) -> dict:
                     matrix[row, free.index(key)] += sign * state.rates[i, e] * slope
         residual.append(rate(end) * fraction(end) - rate(narrow) * fraction(narrow))
     residual = torch.stack(residual)
-    step = -torch.linalg.solve(residual.new_tensor(matrix), residual)
+    step = -linalg.solve(residual.new_tensor(matrix), residual)
     step = step - step.detach()
     out = {}
     for i in {i for i, _ in free}:

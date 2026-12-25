@@ -273,6 +273,56 @@ def test_torch_kernels_do_not_depend_on_the_chunk_size(torch_kernels, monkeypatc
     _assert_close(big, small, 1e-12 if precision == "float64" else 1e-6)
 
 
+def test_blocks_are_halved_only_when_the_memory_is_short():
+    """A block that does not fit runs again in halves, down to one case; the error of one case goes to the caller."""
+    from ventorum.gpu import kernels_torch as KT
+
+    def run(cases, block, fits):
+        done, tries = [], []
+
+        def work(k0, k1):
+            tries.append(k1 - k0)
+            if k1 - k0 > fits:
+                raise KT._OUT_OF_MEMORY("CUDA out of memory. Tried to allocate 206.00 MiB.")
+            done.append((k0, k1))
+
+        KT._in_blocks(cases, block, work)
+        return done, tries
+
+    assert run(7, 3, fits=9) == ([(0, 3), (3, 6), (6, 7)], [3, 3, 1])
+    assert run(9, 9, fits=2) == ([(0, 2), (2, 4), (4, 6), (6, 8), (8, 9)], [9, 4, 2, 2, 2, 2, 1])
+    assert run(0, 4, fits=1) == ([], [])
+    with pytest.raises(KT._OUT_OF_MEMORY, match="206.00 MiB"):
+        run(4, 4, fits=0)
+    with pytest.raises(ValueError, match="other"):
+        KT._in_blocks(4, 4, lambda k0, k1: (_ for _ in ()).throw(ValueError("other")))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("solver_type", ["linear", "nonlinear"])
+def test_a_short_memory_changes_only_the_blocks_of_the_kernels(torch_kernels, monkeypatch, precision, solver_type):
+    """When only one case fits in each copy of the kernels, a sweep still runs on the GPU with the same results."""
+    from ventorum.gpu import kernels_torch as KT
+
+    ac = _wing(True)
+    whole = _sweep(solver_type, ac, 1.5, 0.05, "gpu", precision)
+    real, short = KT._in_blocks, []
+
+    def one_case_fits(cases, block, work):
+        def limited(k0, k1):
+            if k1 - k0 > 1:
+                short.append(k1 - k0)
+                raise KT._OUT_OF_MEMORY("CUDA out of memory. Tried to allocate 206.00 MiB.")
+            work(k0, k1)
+        real(cases, block, limited)
+
+    monkeypatch.setattr(KT, "_in_blocks", one_case_fits)
+    small = _sweep(solver_type, ac, 1.5, 0.05, "gpu", precision)
+    assert short and all(r.details["dispatch"]["device"] == "gpu" for r in small)
+    _assert_close(whole, small, 1e-12 if precision == "float64" else 1e-6)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("solver_type", ["vlm", "linear", "nonlinear"])
