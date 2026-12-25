@@ -273,9 +273,10 @@ a minor version can change a public interface.
     circulation lift of the polar. The ground images of the wing then give the 2D
     ground effect once, at the height of each strip. With the section point at
     the quarter chord, the upwash of this effect stays that of the height of the
-    polar. This changes its lift near the ground with such polars only: single solves, sweeps, batches, GPU solves,
-    a slender body, a relaxed wake and the gradients. The same script measures it,
-    also with camber and with one polar at other heights.
+    polar. This changes its lift near the ground with such polars only: single
+    solves, sweeps, batches, GPU solves, a slender body, a relaxed wake and the
+    gradients. The same script measures it, also with camber and with one polar
+    at other heights.
   - The vortex lattice counts it twice, as before. So does the linear lifting line
     with a polar without circulation lift.
   - The vortex lattice and the nonlinear lifting line give a warning in ground
