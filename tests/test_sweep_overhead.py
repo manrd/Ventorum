@@ -233,6 +233,77 @@ def test_the_section_speed_has_the_bits_of_the_sums_of_numpy():
             assert np.array_equal(section_speed_ratio(onset, chord_dir, dl, np, span_part(chord_dir, dl)), expected)
 
 
+# ----------------------------------------------------------------------------- gradients with a section polar
+def _reference_section_speed_ratio(U, chord_dir, dl, xp, span=None):
+    """Return the section speed of PyTorch with the operations in the order that the gradients keep their bits.
+
+    This is the plain form of the equations of
+    :func:`ventorum.aero.section_speed.section_speed_ratio`. The backward pass
+    of PyTorch adds the gradients in the order of the operations, so another
+    order gives other last bits.
+    """
+    along = (dl * chord_dir).sum(-1)[:, None]
+    across = dl - along * chord_dir
+    plane = U - dl * ((U * across).sum(-1) / (across * across).sum(-1))[..., None]
+    squares = [v[..., 0] * v[..., 0] + v[..., 1] * v[..., 1] + v[..., 2] * v[..., 2] for v in (plane, U)]
+    return xp.sqrt(xp.clip(squares[0] / squares[1], 1e-18, None))
+
+
+def _polar_wing():
+    """Return a swept wing with dihedral and twist and a tabulated section polar."""
+    alpha = np.radians(np.linspace(-12.0, 16.0, 29))
+    table = vt.TabulatedAirfoil(name="T", alpha=alpha, Cl_data=6.0 * (alpha + 0.03), Cd_data=0.008 + 0.3 * alpha ** 2,
+                                Cm_data=-0.05 + 0.1 * alpha, Re=1e6)
+    return vt.LiftingSurface(name="wing", semi_span=4.0, sweep_le=0.2, dihedral=0.05,
+                             sections=[vt.WingSection(0.0, 1.1, airfoil=table),
+                                       vt.WingSection(1.0, 0.7, twist=-0.04, airfoil=table)])
+
+
+def _bits(value, path=""):
+    """Yield (path, bytes) of each number in *value*, a number, an array or a nest of dicts."""
+    if isinstance(value, dict):
+        for key in value:
+            yield from _bits(value[key], f"{path}/{key}")
+    else:
+        yield path, np.asarray(value, dtype=np.float64).tobytes()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_the_gradients_of_a_section_polar_keep_their_bits(monkeypatch, request, precision, device):
+    """The gradients, the gradient product and the input error bars of the linear lifting line with a polar.
+
+    The expected values come from the plain form of the section speed, which
+    this test computes itself, so that they hold on each processor.
+    """
+    from ventorum.sensitivity import reference
+
+    if device == "gpu":
+        request.getfixturevalue("gpu_device")
+    monkeypatch.setattr(gpu, "_precision", precision)
+    settings = vt.SolverSettings(solver_type="linear", n_panels=9)
+    conditions = [vt.FlightCondition(alpha=alpha, beta=beta) for alpha in (0.03, 0.12) for beta in (0.05, 0.15)]
+
+    def differentiate():
+        values = {}
+        for k, condition in enumerate(conditions):
+            res = vt.gradients(_polar_wing(), condition, settings, outputs=("CL", "CD", "Cl", "Cm", "Cn"),
+                               wrt=("alpha", "beta", "nodes"))
+            values.update(_bits(res.jacobian, f"gradients{k}"))
+            values.update(_bits(vt.gradient_vjp(_polar_wing(), condition, settings, seeds={"CD": 1.0, "Cm": 2.0},
+                                                wrt=("alpha", "beta", "nodes")), f"vjp{k}"))
+        bars = vt.input_error_bars(_polar_wing(), conditions[1], settings, uncertainties={"beta": 0.01})
+        for name, bar in bars.bars.items():
+            values.update(_bits({"low": bar.interval_low, "high": bar.interval_high}, f"bars/{name}"))
+        return values
+
+    new = differentiate()
+    monkeypatch.setattr(reference, "section_speed_ratio", _reference_section_speed_ratio)
+    old = differentiate()
+    assert new.keys() == old.keys()
+    assert [key for key in old if new[key] != old[key]] == []
+
+
 # ----------------------------------------------------------------------------- one choice per solve
 def _sweep(solver, angles=(0.0, 2.0, 4.0, 6.0), panels=12):
     return vt.analyze_sweep(_wing(), np.array(angles), settings=vt.SolverSettings(solver_type=solver, n_panels=panels))
