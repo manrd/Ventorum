@@ -17,6 +17,7 @@ from ventorum.core.datatypes import FlightCondition, LinearAirfoil
 from ventorum.geometry.controls import flap_effectiveness, flap_moment_derivative
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.viscous.alpha_correction import (
+    _polar_ground_lines,
     _polar_lift_table,
     _strip_control,
     _StripPolars,
@@ -86,6 +87,7 @@ def resolve_strips(
     ground: GroundPlane | None,
     speed: np.ndarray | None = None,
     *,
+    direction: np.ndarray,
     references: list | None = None,
 ) -> dict[str, np.ndarray]:
     """Resolve the V1 data for all strips at the current pose.
@@ -102,6 +104,9 @@ def resolve_strips(
         Ground in lattice axes, or None for free air.
     speed : numpy.ndarray or None
         Local onset speeds [m/s]. None selects the reference speed.
+    direction : numpy.ndarray
+        Unit onset of each strip in lattice axes [-], shape (n_strips, 3).
+        It sets the ground line of a polar of one ground height.
     references : list or None
         If supplied, store the resolved airfoils for the history trust check.
 
@@ -119,11 +124,13 @@ def resolve_strips(
     data = _pack(polars, resolver.last_components)
     if references is not None:
         references[:] = polars
+    lines = _polar_ground_lines(lattice, "vlm", direction, strips, resolver.last_polar_height)
     flap_cm, shift, moment = np.empty(n), np.empty(n), np.empty((n, 3))
-    slope, zero, clean = _vlm_section_lines(lattice, strips, ground, uses_height, flap_cm, shift, moment)
+    slope, zero, clean = _vlm_section_lines(lattice, strips, ground, uses_height, flap_cm, shift, moment, lines)
     thin, offset = zero.copy(), np.zeros(n)
     if lattice.n_chord > 1:
-        thin = _thin_airfoil_zero_lift(lattice, resolver.aircraft, strips, zero, clean, ground, uses_height)
+        thin = _thin_airfoil_zero_lift(lattice, resolver.aircraft, strips, zero, clean, ground, uses_height, lines,
+                                       resolver.last_flap_factor)
         for i in strips:
             _, hinge = _strip_control(lattice, resolver.aircraft, i)
             if hinge is not None:

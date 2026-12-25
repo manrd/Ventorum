@@ -441,9 +441,9 @@ def test_polygon_cache_reuse_and_invalidation(monkeypatch):
     captured = {}
     original = alpha_correction._PanelCoupling.references
 
-    def record(self, ground, uses_height, curves):
+    def record(self, curves):
         captured["coupling"] = self
-        return original(self, ground, uses_height, curves)
+        return original(self, curves)
 
     monkeypatch.setattr(alpha_correction._PanelCoupling, "references", record)
     solve_viscous(_wing(), _condition(), _panel_settings(), _linear_polar(), model="panel3d", tol=1e-8)
@@ -455,9 +455,8 @@ def test_polygon_cache_reuse_and_invalidation(monkeypatch):
     cache = coupling._polygon_cache
     entries = len(cache)
     assert entries
-    uses_height = np.zeros(len(coupling.strips), dtype=bool)
-    first = coupling.references(None, uses_height, coupling.curves)
-    second = coupling.references(None, uses_height, coupling.curves)
+    first = coupling.references(coupling.curves)
+    second = coupling.references(coupling.curves)
     assert len(cache) == entries  # the repeated call hits the cache
     assert all(a is b for a, b in zip(first, second))
     # Edit one input in place: the content key changes and the result follows.
@@ -465,10 +464,10 @@ def test_polygon_cache_reuse_and_invalidation(monkeypatch):
     saved = coupling.lattice.le_left[strip].copy()
     coupling.lattice.le_left[strip] += np.array([0.01, 0.0, 0.0])
     try:
-        edited = coupling.references(None, uses_height, coupling.curves)
+        edited = coupling.references(coupling.curves)
         assert len(cache) > entries
         assert any(not np.array_equal(a.polygon, b.polygon) for a, b in zip(edited, second))
     finally:
         coupling.lattice.le_left[strip] = saved
-    coupling.references(None, uses_height, coupling.curves)
+    coupling.references(coupling.curves)
     assert len(cache) == entries + 1

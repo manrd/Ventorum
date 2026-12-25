@@ -484,8 +484,8 @@ class _StripCoupling:
         cp = _clean_section_points(lattice)[2]
         self.shape = _chord_position(lattice, panels, cp, at_control=True) - 0.5
 
-    def _data(self, march, velocity, rotation, reference, store, upload):
-        """Update the section reads only when the polar inputs change."""
+    def _data(self, march, velocity, body, rotation, reference, store, upload):
+        """Update the section reads only when the polar inputs change. *body* is the strip onset in lattice axes [m/s]."""
         lattice = march.lattice
         ground = march.ground
         if ground is not None:
@@ -495,10 +495,13 @@ class _StripCoupling:
         dd = march.prev_dd
         if dd is None and march.ctrl_rig is not None:
             dd = march.ctrl_rig.dd_edges[0]
+        direction = body / np.maximum(np.linalg.norm(body, axis=1), 1e-12)[:, None]
         key = (
             None if dd is None else dd[:, 2].tobytes(),
             None if ground is None else (ground.normal.tobytes(), ground.offset),
             velocity.tobytes() if self.use_speed else None,
+            # The ground line of a polar of one height follows the onset.
+            direction.tobytes() if np.any(np.isfinite(self.resolver.last_polar_height)) else None,
         )
         if self.key != key or "polar_data" not in store:
             if dd is not None:
@@ -506,17 +509,19 @@ class _StripCoupling:
                 moved = dict(field, strip_angle=field["strip_angle"] + dd[:, 2])
                 lattice = replace(lattice, normal_bc=march.normal_bc_b, geom_cache=dict(lattice.geom_cache, flap_field=moved))
             data = resolve_strips(
-                self.resolver, lattice, march.condition, ground, velocity,
+                self.resolver, lattice, march.condition, ground, velocity, direction=direction,
                 references=march.viscous_airfoils if march.step == 0 else None,
             )
             if march.step == 0:
                 march.viscous_height = data["uses_height"]
             self.has_cm = bool(data["has_cm"].all())
-            notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
-            if np.any(data["uses_height"] & ~data["use_circ"]):
+            notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note(),
+                     self.resolver.height_note()]
+            image_height = self.resolver.last_image_height
+            if np.any(np.isfinite(image_height) & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
-            if _ground_flap_effect(lattice, self.resolver.aircraft, np.arange(lattice.n_strips), ground,
-                                   data["uses_height"], lattice.area) > _GROUND_FLAP_LIMIT:
+            if _ground_flap_effect(lattice, self.resolver.aircraft, np.arange(lattice.n_strips), image_height,
+                                   lattice.area) > _GROUND_FLAP_LIMIT:
                 notes.append(_GROUND_FLAP_NOTE)
             if isinstance(self.model, ShengGalbraithCoton):
                 notes.append(_late_onset_note(data, self.model))
@@ -568,11 +573,11 @@ class _StripCoupling:
             def upload(array):
                 return torch.as_tensor(array, device=gamma.device)
 
-        data = self._data(march, speed, rotation, reference, store, upload)
+        body = onset if rotation is None else onset @ rotation
+        data = self._data(march, speed, body, rotation, reference, store, upload)
         basis = self._response(march, lu, store, upload, xp)
         n = march.n_strips
         size = basis.shape[1] // 2
-        body = onset if rotation is None else onset @ rotation
         chordwise = np.sum(body * march.lattice.chord_dir, axis=1)
         normal = np.sum(body * march.lattice.normal, axis=1)
         components = upload(np.tile(np.stack((chordwise, normal)), (1, size // n)))

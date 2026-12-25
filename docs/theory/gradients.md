@@ -258,7 +258,12 @@ number of independent strips, or twice it with two variables). The matrix
 state gives it directly. The lattice part of the derivative is the differentiable reference copy
 of the lattice; the section relation and the correction column `B` are
 differentiated by central differences of the production functions on the
-perturbed lattice (a few lattice builds, no extra coupling solve). With body
+perturbed lattice (a few lattice builds, no extra coupling solve). With a polar of
+one ground height, the section relation has its images in the ground line of the
+polar, which is parallel to the onset of the strip. `alpha` and `beta` then have a
+term of the section relation too, and with body rates also `V_inf` and the
+reference point. The height has no such term: the lift changes with the height
+through the images of the lattice. With body
 rates the correction column uses the local onset of each strip,
 `U(x_qc) = V_inf d(alpha, beta) - Omega x (x_qc - x_ref)` at its quarter-chord
 point `x_qc` (`Omega = (-p, q, -r)` and `x_ref` as in "Body rates" above), so its

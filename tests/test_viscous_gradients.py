@@ -2448,7 +2448,8 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
         "aircraft": Aircraft(name="SingleWing", surfaces=[wing]),
     }
     section_difference = _SectionDifference(prep, state, None)
-    da, da0, da0ta, _db = section_difference.terms(("h",))[("h", None)]
+    da, da0, da0ta, dcm_flap, _db = section_difference.terms(("h",))[("h", None)]
+    assert not np.any(dcm_flap)  # The strip moment has no term of the section relation without a flap.
     assert np.max(np.abs(da)) > 1e-2
     assert np.max(np.abs(da0)) > 1e-6
     assert np.max(np.abs(da0ta)) > 1e-6
@@ -2467,10 +2468,10 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
                     "part_a0ta": float(np.dot(part_a0ta, da0ta))}[label]
         assert abs(expected) > 1e-8, label
         entry: dict = {}
-        _add_section_terms(entry, section_difference, ("h",), pa, pa0, pa0ta, empty_b)
+        _add_section_terms(entry, section_difference, ("h",), pa, pa0, pa0ta, zero, empty_b)
         assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15), label
     entry = {}
-    _add_section_terms(entry, section_difference, ("h",), part_a, part_a0, part_a0ta, empty_b)
+    _add_section_terms(entry, section_difference, ("h",), part_a, part_a0, part_a0ta, zero, empty_b)
     expected = (float(np.dot(part_a, da)) + float(np.dot(part_a0, da0))
                 + float(np.dot(part_a0ta, da0ta)))
     assert entry["h"] == pytest.approx(expected, rel=1e-12, abs=1e-15)

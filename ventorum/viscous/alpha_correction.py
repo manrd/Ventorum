@@ -72,7 +72,7 @@ without a deflected control and the lifting line (whose strip airfoil
 already has the Glauert shift) have ``alpha0_TA,j = alpha0_j``: no change.
 
 Ground effect. When the polar of a strip has the ground height (a table
-with a height axis, or a source with ground support), the 2D section of
+with a height axis or a source with ground support), the 2D section of
 the vortex-lattice or lifting-line strip also has its images in the
 ground, so the 2D ground effect is not counted twice. The section of the
 lifting line is its bound vortex with one image, and the section point of
@@ -90,6 +90,12 @@ the free-air section relation. A strip steeper than
 free-air section data (a source runs without the height) and a section
 relation without images, with a trust note. A ground table has no
 free-air data, so a steep strip with a ground table is refused.
+
+One polar with ``h_over_c``, or a table with one height entry, holds the
+images of that height only, and not their change with the height. Its
+section relation has the images at the height of the polar, also in free air
+and on a steep strip (:func:`_polar_ground_lines`). The images of the wing
+then give the change of the lift from this height to that of the strip.
 
 Lift definitions. The lift ``cl_inv`` of a lattice strip
 is its circulation lift ``2 Gamma / (V c)``, and the section relation and
@@ -166,6 +172,7 @@ References
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import math
 import re
@@ -255,7 +262,7 @@ from ventorum.solvers.lattice_base import (
     quarter_chord_sweep_deg,
 )
 from ventorum.utils.parallel import blas_single_thread, solve_threads
-from ventorum.utils.validation import validate_aircraft
+from ventorum.utils.validation import check_polar_height, validate_aircraft
 from ventorum.viscous.coverage import extend_sources, extension_note, new_knots, run_source_jobs, strip_coverage
 
 __all__ = [
@@ -344,6 +351,13 @@ _GROUND_FLAP_NOTE = (
     "vortex lattice without polars or with model='llt'. The VLM rating is at most MODERATE."
 )
 
+#: Relative difference of the height of a strip and of its one ground polar [-] above which the result has a
+#: note. A code setting.
+_POLAR_HEIGHT_TOLERANCE = 0.01
+
+#: Start of the note about section polars of another ground height (:meth:`_StripPolars.height_note`).
+_POLAR_HEIGHT_NOTE = "Section polar of another ground height:"
+
 _SECTION_COMPRESSIBILITY_NOTE = (
     "The viscous coupling has no section compressibility rule: the section relation "
     "has no Prandtl-Glauert factor at nonzero Mach. The effective angle and polar "
@@ -351,7 +365,7 @@ _SECTION_COMPRESSIBILITY_NOTE = (
 )
 
 #: Notes that warn once per call of :func:`solve_viscous`.
-_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE, _GROUND_FLAP_NOTE})
+_ONCE_PER_CALL_NOTES = frozenset({_THICK_GROUND_FLAP_NOTE, _GROUND_LIFT_NOTE, _GROUND_FLAP_NOTE, _POLAR_HEIGHT_NOTE})
 
 _NACA_NAME = re.compile(r"^\s*(?:naca)?\s*(\d{4,5})\s*$", re.IGNORECASE)
 
@@ -620,6 +634,10 @@ class _StripPolars:
         self._keys_checked = False
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
+        self.last_polar_height = np.zeros(0)
+        self.last_image_height = np.zeros(0)
+        self.last_flap_factor = np.zeros(0)
+        self._height_note: str | None = None
         self.last_components: list[list[Any]] = []
         self.last_surface_names: list[str] = []
 
@@ -741,6 +759,50 @@ class _StripPolars:
             f"{count} of {len(self.last_steep)} strips are steeper than {STEEP_STRIP_LIMIT_DEG:g} deg "
             "to the ground plane; they use free-air section data (no 2D ground effect in their polar "
             "or in their section relation)."
+        )
+
+    def height_note(self) -> str | None:
+        """Return the trust note of the strips of the last resolve whose one ground polar has another height, or None."""
+        return self._height_note
+
+    def _compare_heights(
+        self, uses_height: np.ndarray, strip_height: np.ndarray, steep: np.ndarray, free_air: bool
+    ) -> None:
+        """Set the flag of the strips at the height of their one-height polar [chord]. Write the note about the others."""
+        polar_height = self.last_polar_height
+        one = np.isfinite(polar_height)
+        self._height_note = None
+        if not np.any(one):
+            return
+        if not free_air:
+            # A steep strip is not a section above a parallel ground: it has no such height.
+            near = np.abs(strip_height[one] / polar_height[one] - 1.0) <= _POLAR_HEIGHT_TOLERANCE
+            uses_height[one] = near & ~steep[one]
+        other = one & ~uses_height
+        if not np.any(other):
+            return
+
+        def listed(values: np.ndarray) -> str:
+            low, high = f"{values.min():.3g}", f"{values.max():.3g}"
+            return f"h/c {low}" if low == high else f"h/c {low} to {high}"
+
+        places, better = [], []
+        level = other & ~steep
+        if free_air:
+            places.append("in free air")
+            better.append("a free-air polar")
+        elif np.any(level):
+            places.append(f"at {listed(strip_height[level])}")
+            better.append("a polar table with a height axis")
+        if np.any(other & steep):
+            places.append(f"steeper than {STEEP_STRIP_LIMIT_DEG:g} deg to the ground plane")
+            better.append("a free-air polar for the steep strips")
+        self._height_note = (
+            f"{_POLAR_HEIGHT_NOTE} {int(other.sum())} of {one.size} strips are {' or '.join(places)}, but each reads one "
+            f"polar that was made at {listed(polar_height[other])}. The wing solver gives the change of the inviscid lift "
+            "from this height to the strip, the vortex lattice and the lifting line without the thickness of the section. "
+            "The other effects of the ground stay those of the height of the polar. They can be large when one of the two "
+            f"heights is below one chord. Use {' and '.join(better)}."
         )
 
     def gap_flags(self, alpha_v: np.ndarray) -> np.ndarray:
@@ -914,7 +976,7 @@ class _StripPolars:
         require_cm: bool = False,
         preserve_missing_cm: bool = False,
     ) -> tuple[list[Any], np.ndarray, np.ndarray]:
-        """Return the polar of each strip, the flags "polar uses the height" and the strip h/c [-].
+        """Return the polar of each strip, the flags "polar of the strip height" and the strip h/c [-].
 
         The Reynolds number of a strip uses the speed ``condition.V_inf``
         [m/s], or ``speed[i]`` [m/s] of strip ``strips[i]`` when *speed* is
@@ -930,11 +992,24 @@ class _StripPolars:
         ``last_steep`` flags the strip (see :meth:`steep_note`). A free-air
         polar is read as for any strip.
 
+        One polar of a ground height (:attr:`TabulatedAirfoil.h_over_c`) and a
+        polar table with one height entry hold the ground effect of that
+        height only. ``last_polar_height`` gives it [chord], NaN for the other
+        strips (see :func:`_polar_ground_lines`). The flag of such a strip is
+        True only at that height (see :meth:`height_note`).
+        ``last_image_height`` is the height [chord] of the 2D ground images
+        that the polar of each strip holds, NaN for a free-air polar. The
+        coupling adds the flap to one polar. ``last_flap_factor`` is then the
+        ground factor of its flap shift at the height of the polar
+        (:func:`_level_flap_factor`), NaN for the other strips.
+
         Raises
         ------
         ValueError
             If a steep strip has a polar table with a height axis: the table
             has no free-air data. The message names the surface and its angle.
+        InputError
+            If the ground height of a polar is not positive and finite.
         """
         self.check_keys(lattice)
         n = len(strips)
@@ -959,6 +1034,8 @@ class _StripPolars:
         out: list[Any] = [None] * n
         uses_height = np.zeros(n, dtype=bool)
         h_over_c = np.full(n, np.nan)
+        polar_height = self.last_polar_height = np.full(n, np.nan)
+        self.last_flap_factor = np.full(n, np.nan)
         jobs: dict[Any, tuple[Any, Any, float, tuple | None, float | None]] = {}
         mapped: dict[int, tuple[Any, str]] = {}
         pending: list[tuple[int, list[tuple[Any, float]]]] = []
@@ -989,6 +1066,8 @@ class _StripPolars:
                         f"this surface in the polar dict (strips steeper than {STEEP_STRIP_LIMIT_DEG:g} deg "
                         "do not read ground tables)."
                     )
+                if cand.h_over_c is not None and cand.h_over_c.size == 1:
+                    polar_height[i] = cand.h_over_c[0]
                 # Keep exact inputs. A free-air table does not read height.
                 height = None if cand.h_over_c is None else float(h_read[i])
                 key = (id(cand), re_s, flap_deg, hinge, height, ground is None)
@@ -1006,9 +1085,16 @@ class _StripPolars:
                 cand = self._force_polar(i, cand)
                 if require_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
                     raise ValueError(f"Two-variable decambering needs Cm data on strip {s}.")
+                one_height = getattr(cand, "h_over_c", None)
+                if one_height is not None:
+                    check_polar_height(one_height, f"tabulated airfoil {cand.name!r}")
+                    polar_height[i] = one_height
                 if flap_deg == 0.0:
                     out[i] = cand
                 else:
+                    if one_height is not None and 0.0 < float(hinge) < 1.0:
+                        self.last_flap_factor[i] = _level_flap_factor(float(hinge), float(one_height))
+                        flap_deg *= self.last_flap_factor[i]
                     key = (id(cand), flap_deg, hinge, preserve_missing_cm)
                     if key not in self._deflected_memo:
                         # A blended section can be temporary. Keep it alive
@@ -1053,6 +1139,8 @@ class _StripPolars:
                     "Each strip polar must be a PolarTable, a SectionPolarSource, a TabulatedAirfoil "
                     f"or a LinearAirfoil; got {type(cand).__name__}."
                 )
+        self._compare_heights(uses_height, h_read, steep, ground is None)
+        self.last_image_height = np.where(np.isfinite(polar_height), polar_height, np.where(uses_height, h_over_c, np.nan))
         self._run_jobs(jobs)
         for i, keys in pending:
             # The polars that the strip reads (before a blend): their gap masks give the trust note.
@@ -1200,6 +1288,87 @@ def _section_images(ground: GroundPlane, pts: np.ndarray, cdir: np.ndarray, nrm:
     return pts - 2.0 * (ground.height(pts) / ns2)[..., None] * ground.normal
 
 
+def _polar_ground_lines(
+    lattice: VortexLattice, model: str, direction: np.ndarray, strips: np.ndarray, polar_height: np.ndarray
+) -> np.ndarray:
+    """Return the ground line of one polar of a ground height in the section plane of each strip.
+
+    A strip of the wing has the images of its own height. A polar that was
+    made at one height ``h_p`` holds the 2D images of that height, and it
+    does not hold their change with the height. The section relation takes
+    out what the polar already holds: the images at ``h_p``. The difference
+    between the images of the strip and those of the polar stays in the
+    effective angle, and the lattice gives it. The lift thus follows the
+    height of the strip, and a polar of a very large height is read as a
+    polar of free air. In ground effect, the nonlinear lifting line uses the
+    same rule (:func:`ventorum.solvers.core.polar_image_velocity`).
+
+    The section of the polar had its onset parallel to its ground. The line
+    is therefore parallel to the onset in the section plane of the strip, at
+    the distance ``h_p c`` below the quarter chord. It needs no ground plane:
+    the rule also holds in free air and for a strip of any slope.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    model : str
+        ``"llt"`` takes out the onset along the bound vortex
+        (:func:`ventorum.aero.section_speed.section_onset`).
+    direction : numpy.ndarray
+        Unit direction of the onset [-], shape (3,), or that of each strip,
+        shape (n_strips, 3).
+    strips : numpy.ndarray
+        Strip indices.
+    polar_height : numpy.ndarray
+        Height of the polar of each strip [chord], NaN for the other strips.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Unit normal of the line along the chord and along the normal of the
+        strip [-], and height of the quarter chord above the line [chord],
+        shape (n_strips, 3). NaN for the other strips. None without a polar
+        of one ground height.
+
+    Raises
+    ------
+    ValueError
+        If an edge of a section at the attitude of its strip is at or below
+        this line.
+    """
+    on = np.flatnonzero(np.isfinite(polar_height))
+    if not on.size:
+        return None
+    lines = np.full((len(strips), 3), np.nan)
+    s = np.asarray(strips)[on]
+    onset = np.broadcast_to(np.asarray(direction, dtype=float), (len(strips), 3))[on]
+    if model == "llt":
+        onset = section_onset(onset, lattice.chord_dir[s], lattice.dl[s])
+    angle = np.arctan2(np.sum(onset * lattice.normal[s], axis=1), np.sum(onset * lattice.chord_dir[s], axis=1))
+    lines[on] = np.column_stack((-np.sin(angle), np.cos(angle), np.asarray(polar_height, dtype=float)[on]))
+    low = np.flatnonzero(lines[on, 2] + np.minimum(0.75 * lines[on, 0], -0.25 * lines[on, 0]) <= 0.0)
+    if low.size:
+        k = int(low[0])
+        raise ValueError(
+            f"Strip {int(s[k])} is at {math.degrees(angle[k]):.1f} deg to the onset, and its polar was made at "
+            f"h/c {lines[on[k], 2]:.3g}. An edge of this section is below the ground of the polar. Give a polar "
+            "of a larger height or a polar table with a height axis."
+        )
+    return lines
+
+
+def _polar_images(line: np.ndarray, chord: float, x: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the images [m] of the section points *x* and *z* [m] in the ground line of the polar of a strip.
+
+    *line* is a row of :func:`_polar_ground_lines`. *x* starts at the leading
+    edge, and *z* is normal to the chord.
+    """
+    gx, gz, height = line
+    distance = height * chord + (x - 0.25 * chord) * gx + z * gz
+    return x - 2.0 * distance * gx, z - 2.0 * distance * gz
+
+
 def _polar_read_heights(
     lattice: VortexLattice, strips: np.ndarray, ground: GroundPlane, h_over_c: np.ndarray
 ) -> np.ndarray:
@@ -1291,6 +1460,7 @@ def _vlm_section_lines(
     flap_cm: np.ndarray | None = None,
     mode2_shift: np.ndarray | None = None,
     section_moment: np.ndarray | None = None,
+    polar_lines: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
@@ -1304,6 +1474,8 @@ def _vlm_section_lines(
     ``a = 2 sum(Gamma_alpha) / c`` and the zero-lift angle is
     ``alpha0 = -sum(Gamma_theta) / sum(Gamma_alpha)``. With
     ``with_images`` the section has its image vortices in the ground plane.
+    A strip with a row in ``polar_lines`` has them in the ground line of its
+    polar instead, also in free air (:func:`_polar_ground_lines`).
     With camber, the section then takes the velocity along the chord too, as
     the boundary condition of the lattice does (see :func:`_camber_slopes`).
     If supplied, fill ``flap_cm`` with the change in the quarter-chord
@@ -1344,11 +1516,12 @@ def _vlm_section_lines(
     if ground is not None:
         images[:] = [bool(with_images[i]) for i in range(n)]
     outputs = (flap_cm is not None, second_mode, section_moment is not None)
-    key = _section_line_key(lattice, strips, ground, images, outputs, (pa, pb, pc, le, chord_at_cp, slope))
+    key = _section_line_key(lattice, strips, ground, images, polar_lines, outputs, (pa, pb, pc, le, chord_at_cp, slope))
     store = None if key is None else lattice.geom_cache.setdefault("vlm_section_lines", {})
     values = None if store is None else store.get(key)
     if values is None:
-        values = _section_line_values(lattice, strips, ground, images, outputs, pa, pb, pc, le, chord_at_cp, slope)
+        values = _section_line_values(lattice, strips, ground, images, polar_lines, outputs, pa, pb, pc, le, chord_at_cp,
+                                      slope)
         if store is not None:
             store[key] = values
             for old in list(store)[:-_SECTION_LINE_ENTRIES]:
@@ -1369,6 +1542,7 @@ def _section_line_key(
     strips: np.ndarray,
     ground: GroundPlane | None,
     images: np.ndarray,
+    polar_lines: np.ndarray | None,
     outputs: tuple[bool, bool, bool],
     arrays: tuple[np.ndarray, ...],
 ) -> bytes | None:
@@ -1376,9 +1550,10 @@ def _section_line_key(
 
     The digest holds the contents, shapes and types of the lattice arrays
     that :func:`_section_line_values` reads, the clean section points and
-    control chords (*arrays*), the strips, the image flags, the ground plane
-    and the requested outputs. A changed array, an array edited in place, a
-    copy with other points or another ground plane thus gives another key.
+    control chords (*arrays*), the strips, the image flags, the ground plane,
+    the ground lines of the polars and the requested outputs. A changed array,
+    an array edited in place, a copy with other points or another ground plane
+    thus gives another key.
     A subclass of :class:`GroundPlane` can change the image rule, so it
     gives None (no cache).
     """
@@ -1396,6 +1571,7 @@ def _section_line_key(
 
     add(np.asarray(strips, dtype=np.int64))
     add(images)
+    add(polar_lines)
     add(np.array(outputs, dtype=bool))
     for name in ("panel_strip", "cp_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
                  "qc_mid", "normal_bc_clean", "geometric_camber"):
@@ -1461,6 +1637,7 @@ def _section_line_values(
     strips: np.ndarray,
     ground: GroundPlane | None,
     images: np.ndarray,
+    polar_lines: np.ndarray | None,
     outputs: tuple[bool, bool, bool],
     pa: np.ndarray,
     pb: np.ndarray,
@@ -1514,7 +1691,9 @@ def _section_line_values(
         xq *= scale
         xp *= scale
         xi = zi = None
-        if ground is not None and images[i]:
+        if polar_lines is not None and np.isfinite(polar_lines[i, 2]):
+            xi, zi = _polar_images(polar_lines[i], chord, xq, zq)
+        elif ground is not None and images[i]:
             origin = lattice.qc_mid[s] - 0.25 * chord * cdir
             q = origin + xq[:, None] * cdir + zq[:, None] * nrm
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
@@ -1591,8 +1770,7 @@ def _ground_flap_effect(
     lattice: VortexLattice,
     aircraft: Aircraft,
     strips: np.ndarray,
-    ground: GroundPlane | None,
-    with_images: np.ndarray,
+    image_height: np.ndarray,
     weight: np.ndarray,
 ) -> float:
     """Estimate the relative lift error [-] of the ground section relation with a deflected flap.
@@ -1615,10 +1793,9 @@ def _ground_flap_effect(
         The geometry (controls of the strips).
     strips : numpy.ndarray
         Strip indices.
-    ground : GroundPlane or None
-        Ground plane, or None in free air.
-    with_images : numpy.ndarray
-        True for the strips whose polar holds the ground height.
+    image_height : numpy.ndarray
+        Height ``H`` of the images that the polar of each strip holds
+        [chord], NaN for a free-air polar.
     weight : numpy.ndarray
         Weight of each strip in the mean, for example its lift.
 
@@ -1629,17 +1806,52 @@ def _ground_flap_effect(
     """
     weight = np.abs(weight)
     total = float(weight.sum())
-    if ground is None or lattice.n_chord == 1 or total <= 0.0:
+    if lattice.n_chord == 1 or total <= 0.0:
         return 0.0
     effect = 0.0
-    for i in np.flatnonzero(with_images):
-        s = int(strips[i])
-        flap_deg, hinge = _strip_control(lattice, aircraft, s)
+    for i in np.flatnonzero(np.isfinite(image_height)):
+        flap_deg, hinge = _strip_control(lattice, aircraft, int(strips[i]))
         if flap_deg != 0.0 and hinge is not None:
             shift = flap_effectiveness(hinge) * abs(math.radians(flap_deg))
-            height = float(ground.height(lattice.qc_mid[s])) / float(lattice.chord[s])
-            effect += shift / (4.0 * height) * float(weight[i])
+            effect += shift / (4.0 * float(image_height[i])) * float(weight[i])
     return effect / total
+
+
+def _flap_panels(x_hinge: float, n_panels: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the start and the length of each panel [chord] of a section with a panel edge at the hinge [-]."""
+    n1 = int(np.clip(round(n_panels * x_hinge), 1, n_panels - 1))
+    edges = np.concatenate([np.linspace(0.0, x_hinge, n1 + 1), np.linspace(x_hinge, 1.0, n_panels - n1 + 1)[1:]])
+    return edges[:-1], np.diff(edges)
+
+
+@functools.lru_cache(maxsize=256)
+def _level_flap_factor(x_hinge: float, height: float) -> float:
+    """Return the ground factor of the flap shift of a level section at one height [-].
+
+    The section is the one of :func:`_section_flap_shift` with its chord
+    parallel to the ground. One polar of a ground height has no flap: the
+    coupling adds the Glauert shift, and this factor gives the shift near the
+    ground. It belongs to the height of the polar, so the polar does not
+    change with the attitude and the height of the strip.
+
+    Parameters
+    ----------
+    x_hinge : float
+        Hinge position [chord], in (0, 1).
+    height : float
+        Height of the section above the ground [chord].
+    """
+    x0, dx = _flap_panels(x_hinge, GROUND_FLAP_REFERENCE_PANELS)
+    rx = (x0 + 0.75 * dx)[:, None] - (x0 + 0.25 * dx)[None, :]
+    free = -1.0 / (2.0 * np.pi * rx)
+    rhs = np.column_stack([-np.ones(rx.shape[0]), x0 >= x_hinge - 1e-12])
+    shift = []
+    # BLAS on one thread: a threaded solve of this size is much slower.
+    with blas_single_thread():
+        for matrix in (free + rx / (2.0 * np.pi * (rx * rx + 4.0 * height * height)), free):
+            g = np.linalg.solve(matrix, rhs).sum(axis=0)
+            shift.append(g[1] / g[0])
+    return float(shift[0] / shift[1])
 
 
 def _section_flap_shift(
@@ -1648,6 +1860,7 @@ def _section_flap_shift(
     x_hinge: float,
     ground: GroundPlane | None,
     n_panels: int = GROUND_FLAP_REFERENCE_PANELS,
+    polar_line: np.ndarray | None = None,
 ) -> float:
     """Return the zero-lift shift per unit flap angle of a converged 2D strip section.
 
@@ -1676,6 +1889,10 @@ def _section_flap_shift(
         Ground plane for the images, or None for free air.
     n_panels : int
         Chordwise panel count of the section [-].
+    polar_line : numpy.ndarray, optional
+        Ground line of the polar of the strip, a row of
+        :func:`_polar_ground_lines`. The images are then in this line, and
+        *ground* has no effect.
 
     Returns
     -------
@@ -1689,9 +1906,7 @@ def _section_flap_shift(
         deflected trailing edge of strip *s* is at or below the ground
         plane (height <= 0).
     """
-    n1 = int(np.clip(round(n_panels * x_hinge), 1, n_panels - 1))
-    edges = np.concatenate([np.linspace(0.0, x_hinge, n1 + 1), np.linspace(x_hinge, 1.0, n_panels - n1 + 1)[1:]])
-    x0, dx = edges[:-1], np.diff(edges)
+    x0, dx = _flap_panels(x_hinge, n_panels)
     cdir = lattice.chord_dir[s]
     nrm = lattice.normal[s]
     le = lattice.qc_mid[s] - 0.25 * float(lattice.chord[s]) * cdir
@@ -1699,7 +1914,7 @@ def _section_flap_shift(
     # the chord of the strip before the flap turn. The flap is only in the
     # panel angles, as in the lattice section of _vlm_section_lines.
     te = le + float(lattice.chord[s]) * cdir
-    if ground is not None:
+    if ground is not None and polar_line is None:
         # The trailing edge of the section and the deflected trailing edge
         # of the strip must be above the ground.
         te_flap = 0.5 * (lattice.te_left[s] + lattice.te_right[s])
@@ -1716,8 +1931,11 @@ def _section_flap_shift(
     rx = xp[:, None] - xq[None, :]
     rz = zp[:, None] - zq[None, :]
     M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
-    if ground is not None:
-        xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), le, cdir, nrm)
+    if ground is not None or polar_line is not None:
+        if polar_line is not None:
+            xi, zi = _polar_images(polar_line, float(lattice.chord[s]), xq, zq)
+        else:
+            xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), le, cdir, nrm)
         rxi = xp[:, None] - xi[None, :]
         rzi = zp[:, None] - zi[None, :]
         M = M + rxi / (2.0 * np.pi * (rxi * rxi + rzi * rzi))
@@ -1734,6 +1952,8 @@ def _thin_airfoil_zero_lift(
     alpha0_clean: np.ndarray,
     ground: GroundPlane | None,
     with_images: np.ndarray,
+    polar_lines: np.ndarray | None = None,
+    flap_factor: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the zero-lift angle [rad] of the thin-airfoil model of each VLM strip.
 
@@ -1745,7 +1965,9 @@ def _thin_airfoil_zero_lift(
     free air (or with a free-air polar) ``kappa`` is 1. With a polar that
     holds the ground height, ``kappa`` is the ratio of the flap shifts of
     the converged 2D section with and without images
-    (:func:`_section_flap_shift`).
+    (:func:`_section_flap_shift`). The images are those that the polar holds,
+    as in :func:`_vlm_section_lines`. A flap that the coupling added to one
+    polar has the factor of this step.
 
     Parameters
     ----------
@@ -1763,6 +1985,11 @@ def _thin_airfoil_zero_lift(
         Ground plane of the case.
     with_images : numpy.ndarray
         True for the strips whose polar holds the ground height.
+    polar_lines : numpy.ndarray, optional
+        Ground lines of the polars of one ground height (:func:`_polar_ground_lines`).
+    flap_factor : numpy.ndarray, optional
+        Ground factor of the flap shift that the coupling added to the polar
+        of each strip [-], NaN for the other strips.
 
     Returns
     -------
@@ -1776,20 +2003,24 @@ def _thin_airfoil_zero_lift(
         if flap_deg == 0.0 or hinge is None:
             continue
         kappa = 1.0
-        if ground is not None and with_images[i] and 0.0 < float(hinge) < 1.0:
+        line = None if polar_lines is None or not np.isfinite(polar_lines[i, 2]) else polar_lines[i]
+        if flap_factor is not None and np.isfinite(flap_factor[i]):
+            kappa = float(flap_factor[i])
+        elif (line is not None or (ground is not None and with_images[i])) and 0.0 < float(hinge) < 1.0:
             key = round(float(hinge), 12)
             # BLAS on one thread: a threaded solve of this size is much slower.
             with blas_single_thread():
                 if key not in free_shift:
                     free_shift[key] = _section_flap_shift(lattice, s, float(hinge), None)
-                kappa = _section_flap_shift(lattice, s, float(hinge), ground) / free_shift[key]
+                kappa = _section_flap_shift(lattice, s, float(hinge), ground, polar_line=line) / free_shift[key]
         tau = flap_effectiveness(float(hinge))
         out[i] = float(alpha0_clean[i]) - tau * np.radians(flap_deg) * kappa
     return out
 
 
 def _llt_section_slopes(
-    lattice: VortexLattice, strips: np.ndarray, ground: GroundPlane | None, with_images: np.ndarray
+    lattice: VortexLattice, strips: np.ndarray, ground: GroundPlane | None, with_images: np.ndarray,
+    polar_lines: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the lift slope [1/rad] of each lifting-line strip section.
 
@@ -1818,6 +2049,10 @@ def _llt_section_slopes(
         Ground plane of the case.
     with_images : numpy.ndarray
         True for the strips whose polar holds the ground height.
+    polar_lines : numpy.ndarray, optional
+        Ground lines of the polars of one ground height
+        (:func:`_polar_ground_lines`). Such a strip has its image in this
+        line, also in free air.
 
     Returns
     -------
@@ -1825,17 +2060,27 @@ def _llt_section_slopes(
         Lift slopes of the strip sections [1/rad].
     """
     a_sec = np.maximum(lattice.a0[strips], 1e-6)
-    on = np.flatnonzero(with_images)
-    if ground is None or not on.size:
-        return a_sec
-    s = np.asarray(strips)[on]
-    chord, chord_dir, normal = lattice.chord[s], lattice.chord_dir[s], lattice.normal[s]
-    # Distance of the bound vortex from the ground line in the section plane [m].
-    distance = ground.height(lattice.qc_mid[s]) / np.hypot(chord_dir @ ground.normal, normal @ ground.normal)
-    image = image_velocity(chord_dir, normal, ground.normal, 0.5 * chord * _llt_weissinger_mask(lattice)[s],
-                           distance, np)
-    direction = zero_lift_direction(normal, section_axis(chord_dir, lattice.dl[s]), lattice.alpha_L0[s])
-    a_sec[on] /= 1.0 - 0.5 * a_sec[on] * chord * np.sum(image * direction, axis=1)
+    lined = np.zeros(len(strips), dtype=bool) if polar_lines is None else np.isfinite(polar_lines[:, 2])
+
+    def add_image(on: np.ndarray, ground_normal: np.ndarray, distance: np.ndarray) -> None:
+        # *distance* [m] is that of the bound vortex from the ground line in the section plane.
+        s = np.asarray(strips)[on]
+        chord, chord_dir, normal = lattice.chord[s], lattice.chord_dir[s], lattice.normal[s]
+        image = image_velocity(chord_dir, normal, ground_normal, 0.5 * chord * _llt_weissinger_mask(lattice)[s],
+                               distance, np)
+        direction = zero_lift_direction(normal, section_axis(chord_dir, lattice.dl[s]), lattice.alpha_L0[s])
+        a_sec[on] /= 1.0 - 0.5 * a_sec[on] * chord * np.sum(image * direction, axis=1)
+
+    on = np.flatnonzero(np.asarray(with_images, dtype=bool) & ~lined)
+    if ground is not None and on.size:
+        s = np.asarray(strips)[on]
+        in_plane = np.hypot(lattice.chord_dir[s] @ ground.normal, lattice.normal[s] @ ground.normal)
+        add_image(on, ground.normal, ground.height(lattice.qc_mid[s]) / in_plane)
+    on = np.flatnonzero(lined)
+    if on.size:
+        s = np.asarray(strips)[on]
+        gx, gz, height = polar_lines[on].T
+        add_image(on, gx[:, None] * lattice.chord_dir[s] + gz[:, None] * lattice.normal[s], height * lattice.chord[s])
     return a_sec
 
 
@@ -3348,14 +3593,12 @@ def _solve_condition(
     # Circulation with circulation: a polar with circulation lift is read
     # with it, in free air and in ground effect (see the module notes).
     use_circ = _uses_circulation_lift(polars)
-    if np.any(uses_height & ~use_circ) and _GROUND_LIFT_NOTE not in notes:
+    if np.any(np.isfinite(resolver.last_image_height) & ~use_circ) and _GROUND_LIFT_NOTE not in notes:
         notes.append(_GROUND_LIFT_NOTE)
     fallback = resolver.fallback_note(lattice, strips)
     if fallback is not None:
         notes = [*notes, fallback]
-    steep_note = resolver.steep_note()
-    if steep_note is not None:
-        notes = [*notes, steep_note]
+    notes = [*notes, *(note for note in (resolver.steep_note(), resolver.height_note()) if note is not None)]
     if ground is not None and model in ("vlm", "llt"):
         h_vals = h_over_c[np.isfinite(h_over_c)]
         if h_vals.size > 0 and float(np.min(h_vals)) < 0.30:
@@ -3367,12 +3610,13 @@ def _solve_condition(
                         if _THICK_GROUND_FLAP_NOTE not in notes:
                             notes.append(_THICK_GROUND_FLAP_NOTE)
                         break
+    polar_lines = _polar_ground_lines(lattice, model, direction, strips, resolver.last_polar_height)
     if model == "vlm":
         flap_cm = np.empty(n_ind) if two_variable else None
         mode2_shift = np.empty(n_ind) if two_variable else None
         section_moment = np.empty((n_ind, 3)) if two_variable else None
         a_sec, alpha0, alpha0_clean = _vlm_section_lines(
-            lattice, strips, ground, uses_height, flap_cm, mode2_shift, section_moment,
+            lattice, strips, ground, uses_height, flap_cm, mode2_shift, section_moment, polar_lines,
         )
         if two_variable:
             # Keep the actual 3D response for reporting on every branch.
@@ -3382,9 +3626,10 @@ def _solve_condition(
             # Section mode already includes the Glauert shift in its normal.
             alpha0_ta = alpha0.copy()
         else:
-            alpha0_ta = _thin_airfoil_zero_lift(lattice, aircraft, strips, alpha0, alpha0_clean, ground, uses_height)
+            alpha0_ta = _thin_airfoil_zero_lift(lattice, aircraft, strips, alpha0, alpha0_clean, ground, uses_height,
+                                                polar_lines, resolver.last_flap_factor)
     else:
-        a_sec = _llt_section_slopes(lattice, strips, ground, uses_height)
+        a_sec = _llt_section_slopes(lattice, strips, ground, uses_height, polar_lines)
         alpha0 = lattice.alpha_L0[strips].astype(float)
         # The strip airfoil of the lifting line already has the Glauert flap shift.
         alpha0_ta = alpha0.copy()
@@ -3609,7 +3854,7 @@ def _solve_condition(
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
     if model == "vlm":
         lift = _strip_sums(primary_loads[1], unk_strip, strips) * lattice.width[strips]
-        if _ground_flap_effect(lattice, aircraft, strips, ground, uses_height, lift) > _GROUND_FLAP_LIMIT:
+        if _ground_flap_effect(lattice, aircraft, strips, resolver.last_image_height, lift) > _GROUND_FLAP_LIMIT:
             notes = [*notes, _GROUND_FLAP_NOTE]
     branches: list[tuple[dict, Any]] = []
     if "alternative" in primary:
@@ -3871,7 +4116,8 @@ def _solve_condition(
                 cm_flap_offset=full(cm_offset), cm_viscous=full(sol["cm_target"]),
             )
         if fixed_lift:
-            _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full)
+            _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full,
+                                None if polar_lines is None else np.column_stack([full(v) for v in polar_lines.T]))
         if response is None:
             _memory_fallback_note(res, dispatch.get("reason"))
         return res
@@ -3892,6 +4138,7 @@ def _solve_condition(
             gap=resolver.gap_flags(primary["alpha_v"]), extended=extended,
             non_unique=non_unique, branches=branches, full=full,
             B=B, lu=fact.lu, lu_matrix=fact.matrix, uses_height=uses_height,
+            polar_height=resolver.last_polar_height, flap_factor=resolver.last_flap_factor,
             assembly_lattice=assembly_lattice,
         )
     if not primary["converged"]:
@@ -3904,10 +4151,12 @@ def _solve_condition(
     for msg in notes:
         if msg in mesh:
             continue  # Issued by build_lattice or by the lattice cache.
-        if warned is not None and (msg in _ONCE_PER_CALL_NOTES or (fixed_lift and msg == _SECTION_COMPRESSIBILITY_NOTE)):
-            if msg in warned:
+        # The heights in this note change along a sweep.
+        kind = _POLAR_HEIGHT_NOTE if msg.startswith(_POLAR_HEIGHT_NOTE) else msg
+        if warned is not None and (kind in _ONCE_PER_CALL_NOTES or (fixed_lift and msg == _SECTION_COMPRESSIBILITY_NOTE)):
+            if kind in warned:
                 continue
-            warned.add(msg)
+            warned.add(kind)
         warnings.warn(msg, RuntimeWarning, stacklevel=3)
     return result
 
@@ -3950,6 +4199,8 @@ def _fill_state(
     lu: Any,
     lu_matrix: np.ndarray | None,
     uses_height: np.ndarray,
+    polar_height: np.ndarray,
+    flap_factor: np.ndarray,
     assembly_lattice: Any,
 ) -> None:
     """Fill *state* with the converged coupling state (private).
@@ -4018,6 +4269,8 @@ def _fill_state(
         "lu": lu,
         "lu_matrix": None if lu_matrix is None else np.array(lu_matrix, dtype=float),
         "uses_height": full(uses_height, dtype=bool),
+        "polar_height": full(polar_height),
+        "flap_factor": full(flap_factor),
         "assembly_lattice": assembly_lattice,
     })
     if two_variable:
@@ -4214,7 +4467,7 @@ def _record_fixed_lift(result, angles, flags, change):
             warnings.warn(note, RuntimeWarning, stacklevel=4)
 
 
-def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips, resolver, full):
+def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips, resolver, full, polar_lines):
     """Correct the quarter-chord couple at the one-variable circulation lift [-].
 
     Use the strip read of Sivells and Neely (1947, Eqs. 18 and 19).
@@ -4237,7 +4490,8 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
     section_cl = cl
     if model == "vlm":
         section = np.empty((len(cl), 3))
-        _vlm_section_lines(lattice, np.arange(len(cl)), d["ground"], height, section_moment=section)
+        _vlm_section_lines(lattice, np.arange(len(cl)), d["ground"], height, section_moment=section,
+                           polar_lines=polar_lines)
         inv += section[:, 0] + section[:, 1] * cl
     else:
         # The lift of the polar is on the onset speed in the section plane.
@@ -4311,7 +4565,9 @@ def solve_viscous(
         when it supports ground effect, the strip height; the strip section
         comes from ``WingSection.shape`` or a NACA airfoil name (no default
         section). A single airfoil is used on every strip, with the Glauert
-        flap shift on a deflected strip. A dict maps a strip index, a
+        flap shift on a deflected strip. A single polar with
+        ``h_over_c`` (a polar of one ground height) is read as a table with
+        this height, and strips at another height give a note. A dict maps a strip index, a
         surface name, an airfoil name or ``"default"`` to one of these.
         A key that matches none of them raises ``ValueError``. Strips
         without an entry use their section airfoil, with a trust note.
@@ -5225,11 +5481,11 @@ class _PanelCoupling:
         solver._set_viscous_strips(self.maps, lateral=self.lateral)
         solver._viscous_evaluator = self.evaluate
 
-    def references(self, ground, uses_height, curves):
+    def references(self, curves):
         """Return the converged inviscid 2D reference curve of each strip.
 
         A strip with images has the pitch curve of its converged cut section
-        at the quarter-chord height of its same-mesh pitch curve [chord];
+        at the quarter-chord height of its same-mesh pitch curve in *curves* [chord];
         the other strips have the free-air curve. Equal sections share one
         curve for all conditions of the coupling.
         """
@@ -5238,8 +5494,8 @@ class _PanelCoupling:
         polygons = _panel_section_polygons(self.reference_mesh, self.reference_maps, self.lattice, self.strips,
                                            cache=self._polygon_cache)
         out = []
-        for (coords, _), curve, images in zip(polygons, curves, uses_height):
-            height = getattr(curve, "height", None) if (ground is not None and images) else None
+        for (coords, _), curve in zip(polygons, curves):
+            height = getattr(curve, "height", None)
             key = (np.round(coords, 12).tobytes(), None if height is None else round(float(height), 12))
             if key not in self.reference_memo:
                 self.reference_memo[key] = _ConvergedSectionCurve(coords, height)
@@ -5256,14 +5512,19 @@ class _PanelCoupling:
             result[left] = result[self.lattice.strip_mirror[left]]
         return result
 
-    def _section_curves(self, ground, uses_height):
-        """Return the strip lift curves and moment quadratics with the polar ground model."""
+    def _section_curves(self, ground, uses_height, direction):
+        """Return the strip lift curves and moment quadratics with the polar ground model.
+
+        *direction* is the unit onset [-], or that of each strip.
+        """
         from ventorum.solvers.panel3d import _panel_section_lines
 
-        if np.any(uses_height):
+        polar_lines = _polar_ground_lines(self.lattice, "panel3d", direction, self.strips,
+                                          self.resolver.last_polar_height)
+        if np.any(uses_height) or polar_lines is not None:
             return _panel_section_lines(
                 self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
-                cache=self._polygon_cache,
+                cache=self._polygon_cache, polar_lines=polar_lines,
             )
         return self.slope, self.zero, self.moment, self.curves
 
@@ -5374,12 +5635,14 @@ class _PanelCoupling:
             self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
         )
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
-                                      self.resolver.steep_note()) if note is not None]
-        slope, zero, moment, curves = self._section_curves(ground, uses_height)
+                                      self.resolver.steep_note(), self.resolver.height_note()) if note is not None]
+        direction = freestream_direction(condition.alpha, condition.beta) if strip_onset is None else (
+            strip_onset / strip_speed[:, None])
+        slope, zero, moment, curves = self._section_curves(ground, uses_height, direction)
         # Every strip has the flapped cut section as its converged and
         # same-mesh reference: the flap offset is zero (see prepare).
         offset = np.zeros_like(slope)
-        references = self.references(ground, uses_height, curves)
+        references = self.references(curves)
         # Cp stays on q_inf. Strip Cl uses the local onset dynamic pressure,
         # as in the public panel strip result and the lattice coupling.
         residual_area = self.area if strip_speed is None else self.area * (strip_speed / speed)**2
@@ -5557,7 +5820,8 @@ class _PanelCoupling:
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
                             branches.append(other)
-        self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback, uses_height)
+        self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback,
+                                      uses_height)
         for state in [primary, *branches]:
             if self.fixed_lift:
                 # A sweep can resolve another set of polars before finish_result.
@@ -5589,15 +5853,17 @@ class _PanelCoupling:
         ground = _ground_of(condition, None, solver.ref_point)
         speed = None
         q_ratio = 1.0
+        direction = freestream_direction(condition.alpha, condition.beta)
         if has_rates(condition):
             onset = solver._condition_velocity(condition, self.lattice.qc_mid)
             speeds = np.linalg.norm(onset, axis=1)
             speed = speeds[self.strips]
+            direction = onset[self.strips] / speed[:, None]
             q_ratio = (speeds / condition.V_inf)**2
         polars, uses_height, heights = self.resolver.resolve(
             self.lattice, self.strips, condition, ground, speed=speed, preserve_missing_cm=True,
         )
-        slope, zero, moment, curves = self._section_curves(ground, uses_height)
+        slope, zero, moment, curves = self._section_curves(ground, uses_height, direction)
         cl = np.concatenate([sw.Cl for sw in result.spanwise])
         alpha = zero + cl[self.strips] / slope
         outside_curve = np.zeros(len(alpha), dtype=bool)
@@ -5655,7 +5921,8 @@ class _PanelCoupling:
             "Moment-only correction. The pressure loads are inviscid. "
             "The trust score does not assess the polar moment. Profile drag is absent."
         )
-        notes = [self.resolver.fallback_note(self.lattice, self.strips), self.resolver.steep_note()]
+        notes = [self.resolver.fallback_note(self.lattice, self.strips), self.resolver.steep_note(),
+                 self.resolver.height_note()]
         if not np.all(applied):
             reasons = ", ".join(np.unique(flags[~applied]))
             notes.append(f"Kept the pressure moment on {np.count_nonzero(~self.full(applied))} "

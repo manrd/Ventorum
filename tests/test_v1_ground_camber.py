@@ -254,7 +254,10 @@ def test_an_unsteady_run_with_ground_polars_has_the_same_warning_and_cap():
 
 def test_the_table_of_the_manual_is_inside_its_limit():
     """The script gives the numbers of the theory manual."""
-    long_wing, wing = measurement.measure()
+    long_wing, wing, one = measurement.measure()
+    # One polar at all heights: small differences for the thin section, and the thickness of the NACA 0012 stays in its polar.
+    assert max(abs(v) for name, values in one.items() if name.startswith("thin") for v in values.values()) < 1.6
+    assert max(abs(v) for name, values in one.items() if name.startswith("NACA") for v in values.values()) > 10.0
     assert max(abs(v) for row in long_wing.values() for v in row.values()) < measurement.LONG_WING_LIMIT
     # The two errors that the manual names: a mean line in free air and a flap near the ground.
     assert -0.6 < wing["NACA 4402 mean line"][None] < -0.3

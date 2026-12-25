@@ -918,7 +918,7 @@ def _v1_ground_camber() -> str:
     """Return the lift differences of the lattice coupling with ideal ground polars of thin sections (Markdown)."""
     from validation import v1_ground_camber as measurement
 
-    long_wing, wing = measurement.measure()
+    long_wing, wing, one = measurement.measure()
     worst = max(abs(value) for row in long_wing.values() for value in row.values())
     if worst > measurement.LONG_WING_LIMIT:
         raise RuntimeError(f"A long wing does not have the lift of its ground polar: {worst:.2f} %.")
@@ -928,7 +928,12 @@ def _v1_ground_camber() -> str:
         f"the difference in per cent.\n\n{measurement.summary_table(long_wing)}\n\n"
         f"The second table compares the coupled `CL` of a wing of aspect ratio {measurement.WING[0]:g} with the lattice "
         f"without polars, in per cent. The flap has {100.0 * (1.0 - measurement.HINGE):g} % of the chord. The lattice has "
-        f"{measurement.N_CHORD} chordwise panels.\n\n{measurement.summary_table(wing)}"
+        f"{measurement.N_CHORD} chordwise panels. In the last rows, the coupling gets one polar of the section without the "
+        f"flap at the height of the wing, and it adds the flap.\n\n{measurement.summary_table(wing)}\n\n"
+        f"The third table has one polar at all heights. It gives the difference of the `CL` of the same wing from its `CL` "
+        f"with a polar of its own height, in per cent. The thin section has a zero-lift angle of "
+        f"{measurement.SECTIONS['zero-lift angle -4 deg'].alpha_l0_deg:g} deg and ideal polars. The NACA 0012 polars are "
+        f"inviscid and have the effect of the thickness.\n\n{measurement.summary_table(one)}"
     )
 
 

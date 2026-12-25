@@ -1296,6 +1296,28 @@ a minor version can change a public interface.
   down. Before, such a result could have the rating HIGH. The rule applies
   above an estimated error of 1 % of the lift, also in unsteady runs. The lift
   does not change.
+- The viscous coupling counts the 2D ground effect of one section polar of a
+  ground height once. Such a polar (`PolarTable.at(..., h_over_c=...)`, with the
+  field `h_over_c`) was read as a polar of free air. A wing of aspect ratio 8
+  with flat-plate polars at 4 deg and h_min/c 1 then had a lift gain of 13.65 %
+  (vortex lattice) and 13.97 % (lifting line). With the polar table the gain is
+  10.30 % and 10.28 %, and one polar now gives the same. The coupling takes the
+  2D ground effect of the section at the height of the polar out of it, and the
+  images of the wing give that of each strip. One polar thus also works at other
+  heights, in free air, and on a fin or a winglet. With ideal polars made at
+  h/c 0.4 to 2, `CL` agrees with the table within 1.2 % from h/c 0.3 to 3. The
+  effects of the thickness and of the viscosity stay those of the height of the
+  polar, and such a result has a note. All couplings with such a polar change,
+  also unsteady runs: the lift is lower, by about 3 % with a polar of h/c 1 and
+  15 % with one of h/c 0.4.
+- The gradient of the viscous coupling with respect to `h` holds the whole change
+  of the inviscid lift when a polar table with one height entry gives the section
+  data. The images of the section relation moved with the strip, but the polar
+  did not. `dCL/dh` had no 2D part, and at aspect ratio 20 and h/c 0.4 it had the
+  wrong sign. `alpha` and the reference point are now available with such a
+  table too.
+- The viscous coupling refuses a section polar with a ground height that is not
+  positive and finite.
 - The trust of an unsteady run with ground polars adds its penalties in the
   order of the steady rating. Before, the sum could differ in the last bit in
   Python 3.11, and a reported uncertainty could change by one unit in its

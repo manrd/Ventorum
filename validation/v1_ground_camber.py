@@ -29,7 +29,13 @@ Cases
   height of the wing. This is the exact condition of the coupling. The images
   cancel the downwash of the tips, so the aspect ratio has no effect near the
   ground.
-* Wing of aspect ratio 8: the lift against the lattice without polars.
+* Wing of aspect ratio 8: the lift against the lattice without polars. The last
+  rows use one polar of the section without a flap at the height of the wing
+  (``PolarTable.at``). The coupling adds the flap to this polar.
+* One polar at all heights: the lift of the same wing with one polar of a fixed
+  height against the lift with a polar of its own height. The polar of the thin
+  section is the ideal one. The NACA 0012 polar comes from the 2D panel method of
+  the package (inviscid, with thickness).
 * Device: the CPU. The script restores the device setting.
 
 The exit code is 1 if the lift of a long wing without a flap differs from its
@@ -48,6 +54,8 @@ import numpy as np
 
 import ventorum as vt
 from ventorum.aero.polar_table import PolarTable
+from ventorum.airfoil import naca
+from ventorum.panel2d.solver import solve_inviscid
 from ventorum.viscous.alpha_correction import solve_viscous
 
 #: Largest difference of a long wing from its own ground polar [%].
@@ -189,6 +197,21 @@ def ideal_polar(section: Section, height: float | None, flap_deg: float = 0.0) -
                       Cl_circulation=lift, source_info={"section": "thin section, inviscid"})
 
 
+def one_polar(section: Section, height: float | None) -> vt.TabulatedAirfoil:
+    """Return the ideal polar of a section at one height [chord], or that of free air (None)."""
+    at = {} if height is None else {"h_over_c": height}
+    return ideal_polar(section, height).at(Re=1.0e6, flap_deg=0.0, **at)
+
+
+@functools.cache
+def thick_polar(name: str, height: float | None) -> vt.TabulatedAirfoil:
+    """Return the inviscid polar of a NACA section with its thickness at one height [chord] (None: free air)."""
+    result = solve_inviscid(naca(name), POLAR_ANGLES_DEG, height=height)
+    return vt.TabulatedAirfoil(name=f"NACA {name}, inviscid", alpha=np.radians(POLAR_ANGLES_DEG), Cl_data=result.Cl,
+                               Cd_data=np.zeros(POLAR_ANGLES_DEG.size), Cm_data=result.Cm,
+                               Cl_circulation_data=result.Cl_circulation, h_over_c=height)
+
+
 def make_wing(section: Section, aspect_ratio: float, flap_deg: float = 0.0) -> vt.Aircraft:
     """Return a rectangular wing with a chord of 1 m and the reference point at its quarter chord.
 
@@ -209,22 +232,37 @@ def middle_lift(result: vt.SolverResult) -> float:
     return float(span.Cl[np.argmin(np.abs(span.y))])
 
 
-def _solve(section: Section, wing: tuple[float, int], height: float | None, flap_deg: float = 0.0, coupled: bool = True):
-    """Return the result of one wing with its ideal polar, or of the lattice without polars."""
+def _solve(section: Section, wing: tuple[float, int], height: float | None, flap_deg: float = 0.0, coupled: bool = True,
+           polar: vt.TabulatedAirfoil | None = None):
+    """Return the result of one wing with *polar* or its ideal polar, or of the lattice without polars."""
     aircraft = make_wing(section, wing[0], flap_deg)
     # The chord is 1 m, so the height in m is the height over the chord.
     condition = vt.FlightCondition(V_inf=V_INF, alpha=math.radians(ALPHA_DEG), h=height)
     settings = vt.SolverSettings(solver_type="vlm", n_panels=wing[1], n_chord=N_CHORD, spacing="uniform")
     if not coupled:
         return vt.analyze(aircraft, condition, settings)
-    result = solve_viscous(aircraft, condition, settings, ideal_polar(section, height, flap_deg), model="vlm",
+    result = solve_viscous(aircraft, condition, settings, polar or ideal_polar(section, height, flap_deg), model="vlm",
                            tol=1.0e-10)
     if not result.converged:
         raise RuntimeError(f"The coupling did not converge: {section[1:]}, height {height}, flap {flap_deg} deg.")
     return result
 
 
-def measure() -> tuple[dict[str, dict], dict[str, dict]]:
+def _one_polar_at_all_heights() -> dict[str, dict]:
+    """Return the differences [%] of the lift with one polar from the lift with a polar of the height of the wing."""
+    thin, flat = SECTIONS["zero-lift angle -4 deg"], SECTIONS["no camber"]
+    rows = {}
+    for name, section, polar in (("thin section", thin, functools.partial(one_polar, thin)),
+                                 ("NACA 0012", flat, functools.partial(thick_polar, "0012"))):
+        lift = {made: {h: _solve(section, WING, h, polar=polar(made)).totals.CL for h in (None, *HEIGHTS)}
+                for made in (None, *HEIGHTS)}
+        for made in HEIGHTS:
+            rows[f"{name}, polar of h/c = {made:g}"] = {h: 100.0 * (value / lift[h][h] - 1.0)
+                                                        for h, value in lift[made].items()}
+    return rows
+
+
+def measure() -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
     """Return the lift differences [%] of the long wing and of the wing of aspect ratio 8.
 
     Returns
@@ -233,7 +271,8 @@ def measure() -> tuple[dict[str, dict], dict[str, dict]]:
         Each row name holds the difference [%] for each height over the chord
         [-]. The first dict compares the middle strip of the long wing with the
         polar. The second one compares CL with the lattice without polars. It
-        also has free air (the key None) and the flaps.
+        also has free air (the key None) and the flaps. The third one compares
+        CL with one polar at all heights and CL with a polar of each height.
     """
     previous = vt.gpu.get_device()
     vt.gpu.set_device("cpu")
@@ -245,14 +284,16 @@ def measure() -> tuple[dict[str, dict], dict[str, dict]]:
             long_wing = {name: {h: 100.0 * (middle_lift(_solve(section, LONG_WING, h))
                                             / section_lift(section.line, alpha, h) - 1.0)
                                 for h in HEIGHTS} for name, section in SECTIONS.items()}
-            rows = [(name, section, 0.0) for name, section in SECTIONS.items()]
-            rows += [(f"no camber, flap {flap:g} deg down", SECTIONS["no camber"], flap) for flap in FLAPS_DEG]
-            wing = {name: {h: 100.0 * (_solve(section, WING, h, flap).totals.CL
+            rows = [(name, section, 0.0, False) for name, section in SECTIONS.items()]
+            rows += [(f"no camber, flap {flap:g} deg down{', one clean polar' if clean else ''}", SECTIONS["no camber"],
+                      flap, clean) for clean in (False, True) for flap in FLAPS_DEG]
+            wing = {name: {h: 100.0 * (_solve(section, WING, h, flap, polar=one_polar(section, h) if clean else None).totals.CL
                                        / _solve(section, WING, h, flap, coupled=False).totals.CL - 1.0)
-                           for h in (None, *HEIGHTS)} for name, section, flap in rows}
+                           for h in (None, *HEIGHTS)} for name, section, flap, clean in rows}
+            one = _one_polar_at_all_heights()
     finally:
         vt.gpu.set_device(previous)
-    return long_wing, wing
+    return long_wing, wing, one
 
 
 def summary_table(rows: dict[str, dict]) -> str:
@@ -265,13 +306,14 @@ def summary_table(rows: dict[str, dict]) -> str:
 
 
 def main() -> int:
-    """Print both tables. Return 1 if a long wing does not have the lift of its polar."""
+    """Print the tables. Return 1 if a long wing does not have the lift of its polar."""
     print("ventorum:", vt.__file__)
-    long_wing, wing = measure()
+    long_wing, wing, one = measure()
     print(f"\nMiddle strip of a wing of aspect ratio {LONG_WING[0]:g} at {ALPHA_DEG:g} deg against its polar [%]\n")
     print(summary_table(long_wing))
     print(f"\nCL of a wing of aspect ratio {WING[0]:g} at {ALPHA_DEG:g} deg against the lattice without polars [%]\n")
     print(summary_table(wing))
+    print(f"\nCL of the same wing with one polar at all heights against a polar of each height [%]\n\n{summary_table(one)}")
     worst = max(abs(value) for values in long_wing.values() for value in values.values())
     print(f"\nLargest difference of the long wing: {worst:.2f} % (limit {LONG_WING_LIMIT:g} %)")
     return int(worst > LONG_WING_LIMIT)
