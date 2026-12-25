@@ -772,6 +772,9 @@ a minor version can change a public interface.
     the profile drag is within 0.5 % of it (check `section_angle` of the script).
     The strip `Cl` stays on the speed of the whole onset.
   - Past the maximum lift, the coupling can find another solution than before.
+- The nonlinear lifting line on the GPU projects the influence matrix in another
+  order. Its results on the GPU change at round-off. Its results on the CPU do not
+  change.
 - The Newton solve of the nonlinear lifting line needs less host memory on the
   default path. The estimate is 6 dense matrices (48 bytes per unknown squared,
   before: 88).
