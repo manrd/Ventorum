@@ -315,8 +315,14 @@ def _add_viscous_notes(
     ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
     the penalty of the steady local-Mach envelope rule.
     """
-    from ventorum.core.trust import NOT_CONVERGED_PENALTY, _compressibility_penalty, _rated_bands
+    from ventorum.core.trust import (
+        NOT_CONVERGED_PENALTY,
+        _cap_ground_flap_trust,
+        _compressibility_penalty,
+        _rated_bands,
+    )
     from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
+    from ventorum.viscous.alpha_correction import _GROUND_FLAP_NOTE
 
     for note in notes:
         if note not in trust_notes:
@@ -326,6 +332,10 @@ def _add_viscous_notes(
     if trust is None:
         return
     changed = False
+    if _GROUND_FLAP_NOTE in notes:
+        # At most MODERATE, as the steady coupling. The factor lowers the score below.
+        trust.factors.update(_cap_ground_flap_trust(trust, 0.0, 0.0, None).factors)
+        changed = "ground_polar_flap" in trust.factors
     if any(note.startswith(LOCAL_MACH_NOTE) for note in notes):
         # Use the larger value, as the steady rule does for the local Mach number.
         penalty = _compressibility_penalty(float(peak_local_mach))
