@@ -1003,7 +1003,7 @@ def deferred_direct_checks(pending: list):
 
 def any_deferred_bad(pending: list) -> bool:
     """Return True when a mask of :func:`deferred_direct_checks` marks a bad case."""
-    return any(bool(m.any()) for m in pending)
+    return any(bool(m.cpu().any()) for m in pending)
 
 
 # Largest batch of one batched LU call with ROCm (HIP). The batched LU of

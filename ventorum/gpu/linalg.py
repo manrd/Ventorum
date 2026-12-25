@@ -70,7 +70,7 @@ def solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     if not A.is_cuda:
         return torch.linalg.solve(A, B)
     X, info = _call("solve_ex", A, B)
-    if bool(info.any()):
+    if info.cpu().any():  # The copy to the host costs less than a reduction on the GPU.
         return _call("solve", A, B)  # It raises the error of PyTorch for the singular system.
     return X
 
