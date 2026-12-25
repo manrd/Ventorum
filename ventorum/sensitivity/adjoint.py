@@ -1950,14 +1950,22 @@ _FLOAT64_ADVICE = (
 # The nonlinear lifting line stops at its section Cl tolerance: its limit is
 # also at least this factor times the tolerance of the settings.
 _RESIDUAL_TOL_NONLINEAR_FACTOR = 100.0
+# Floor of the scale of a row [-], relative to the largest row scale of the
+# system. The elimination with partial pivoting bounds the residual of a row by
+# the largest row scale, not by the scale of this row (see _backward_error).
+# So a surface without load beside a loaded one (a wing at zero lift with a fin
+# in sideslip) has a residual above its own scale in a correct state.
+_ROW_SCALE_FLOOR = 1e-4
 
 
 def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_terms: Any = None) -> float:
-    """Return the componentwise backward error of *g* in ``A g = rhs`` (Oettli and Prager 1964).
+    """Return the backward error of *g* in ``A g = rhs`` (Oettli and Prager 1964), with a floor of the row scale.
 
-    ``omega = max_i |A g - rhs|_i / (E |g| + f)_i`` [-], in the dtype of
-    the tensors. A row with a zero denominator gives 0 when its residual
-    is 0, else infinity.
+    ``omega = max_i |A g - rhs|_i / (s_i + phi max_k s_k)`` [-], in the
+    dtype of the tensors, with the scale ``s = E |g| + f`` of the rows and
+    ``phi = _ROW_SCALE_FLOOR``. When all scales are zero, the value is 0 for
+    a residual of 0, else infinity. A value that is not a number gives a
+    result that is not finite.
 
     The tolerance matrix *E* is ``|A|`` when *matrix_terms* is None, else
     *matrix_terms*: the magnitude of the terms of each entry before they
@@ -1985,6 +1993,39 @@ def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_term
     a correct state. When the terms do not cancel, ``sum_k |t_ik|`` is of
     the order of ``|rhs_i|``, and the check stays as strict as before
     (within the ratio ``sum_k |t_ik| / |rhs_i|`` of the row).
+
+    Why the row scale has a floor: the LU factorisation with partial
+    pivoting is stable for the system, not for each row. The computed state
+    solves ``(A + dA) g = rhs`` with ``|dA| <= 2 u |L| |U|`` (without the
+    factor of the dimension; Bornemann 2005, equation 5.1). The multipliers
+    have ``|l_ik| <= 1``, so row ``i`` of ``|L| |U| |g|`` contains terms of
+    all pivot rows. The residual of a row is therefore bounded by
+    ``c u max_k s_k`` and not by ``c u s_i``: the bound of the componentwise
+    backward error has the factor ``max_k s_k / min_k s_k`` (Skeel 1979,
+    theorem 4.4; Bornemann 2005, equations 6.1 and 6.2). On a wing at zero
+    lift beside a small loaded fin this factor can be 1e7 and more. With the
+    floor, *omega* is the backward error for the tolerance matrix
+    ``E + phi (max_k s_k / sum_j |g_j|)``: each entry can also have an equal
+    absolute error. A correct state has at most ``e + c u / phi``, with the
+    relative error *e* of the terms of the data.
+
+    A float32 factorisation with two refinements (float64 residuals) solves
+    each row of its float32 matrix to about the float64 round-off (Bornemann
+    2005, section 7), so this solve needs no higher floor. But the entries of
+    a row with a small scale have float32 errors that are not relative to
+    this scale. The influence of a far vortex is the small difference between
+    the velocities of its legs, and each leg has its own float32 error. This
+    error is small relative to the largest row scale, so the same floor
+    covers it.
+
+    In a row with a scale below ``phi max_k s_k``, the check sees an error of
+    the reference copy only above the limit times ``phi max_k s_k``.
+
+    References
+    ----------
+    R. D. Skeel, "Scaling for numerical stability in Gaussian elimination",
+    Journal of the ACM 26(3), 1979, pp. 494-526. F. Bornemann, "A model for
+    understanding numerical stability", 2005, arXiv:math/0503100.
     """
     import torch
 
@@ -1994,10 +2035,14 @@ def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_term
         if rhs_terms is not None and tuple(rhs_terms.shape) == tuple(f.shape):
             f = torch.maximum(f, torch.abs(rhs_terms).to(dtype=f.dtype, device=f.device))
         denom = (torch.abs(A) if matrix_terms is None else matrix_terms) @ torch.abs(g) + f
+        if not denom.numel():
+            return 0.0
+        denom = denom + _ROW_SCALE_FLOOR * torch.max(denom)
         tiny = torch.finfo(r.dtype).tiny
+        # A residual or a scale that is not a number is not equal to 0: it gives infinity.
         ratio = torch.where(denom > tiny, r / torch.clamp(denom, min=tiny),
-                            torch.where(r > 0.0, torch.full_like(r, float("inf")), torch.zeros_like(r)))
-        return float(torch.max(ratio)) if ratio.numel() else 0.0
+                            torch.where(r == 0.0, torch.zeros_like(r), torch.full_like(r, float("inf"))))
+        return float(torch.max(ratio))
 
 
 def _matrix_terms(model: TorchReference, t: dict, A: Any, g: Any) -> Any:
@@ -2081,16 +2126,16 @@ def _state_backward_error(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any, 
 def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None) -> float:
     """Check that the production circulation solves the system of the reference copy.
 
-    The check computes the componentwise backward error (Oettli and
-    Prager 1964) of the production state *g* in the system ``A g = rhs``
-    of the reference copy::
+    The check computes the backward error (Oettli and Prager 1964) of the
+    production state *g* in the system ``A g = rhs`` of the reference copy::
 
-        omega = max_i |A g - rhs|_i / (E |g| + f)_i
+        omega = max_i |A g - rhs|_i / (s_i + 1e-4 max_k s_k),   s = E |g| + f
 
     with ``E`` the magnitude of the wing part and of the image part of each
     matrix entry (``|A|`` in free air; see :func:`_matrix_terms`) and
     ``f = max(|rhs|, rhs_terms)``, the magnitude of the terms of each
-    right-hand-side row before they cancel (see :func:`_backward_error`).
+    right-hand-side row before they cancel. The scale of a row has a floor
+    relative to the largest scale (see :func:`_backward_error`).
     At an exact cancellation of the onset terms (an untwisted cambered
     wing at ``alpha = alpha_L0``) ``|rhs|`` alone is at the round-off and
     gives a false failure.

@@ -185,16 +185,19 @@ def _coupling_backward_errors(model: Any, t: dict, A: Any, rhs: Any, g: Any, B: 
     of Oettli and Prager (see :func:`ventorum.sensitivity.adjoint._backward_error`)
     of the state is
 
-        omega = max_i |A g - rhs - B delta|_i / (E |g| + f)_i
+        omega = max_i |A g - rhs - B delta|_i / (s_i + 1e-4 max_k s_k)
 
-    with ``f_i = max(|rhs + B delta|_i, t_i + (|B| |delta|)_i)``, where
+    with the row scale ``s = E |g| + f`` and
+    ``f_i = max(|rhs + B delta|_i, t_i + (|B| |delta|)_i)``, where
     ``t_i`` is the magnitude of the onset terms of row ``i`` before they
     cancel (``model.b["_rhs_terms"]`` of the last forward pass) and
     ``|B| |delta|`` the magnitude of the correction terms. ``E`` is the
     magnitude of the wing part plus that of the ground-image part of each
     matrix entry (:func:`ventorum.sensitivity.adjoint._matrix_terms`; ``|A|``
     in free air). Very near the ground the two parts almost cancel, and a
-    correct float32 state has a round-off of the size of the parts.
+    correct float32 state has a round-off of the size of the parts. The part
+    of the largest scale covers the round-off of a surface almost without
+    load beside a loaded one.
 
     The values with the scale ``|A|`` are upper limits of these values. When
     both are not above *enough*, or in free air, the function returns them.

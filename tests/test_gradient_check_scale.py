@@ -7,6 +7,10 @@ near the ground the two parts almost cancel. The float32 error of an entry has
 the size of the parts, so the scale of a check is the sum of the magnitudes of
 the parts. A wrong reference copy is still refused.
 
+A surface without load beside a loaded one has rows with a very small scale.
+The elimination with partial pivoting is stable for the system, not for each
+row, so the scale of a row has a floor relative to the largest scale.
+
 The CPU tests make a float32 production state: they round both parts of the
 matrix as a float32 solve does, and solve this system in float64.
 """
@@ -401,6 +405,169 @@ def test_assembly_of_the_parts_does_not_change_the_gradient(name: str, coupling:
         assert plain.jacobian == other.jacobian
 
 
+# --------------------------------------------------------------------------- floor of the row scale
+def wing_and_fin() -> Aircraft:
+    """Return an unswept wing with a semi-span of 10 m and a small fin of 0.4 m x 0.5 m, 10 m behind its nose."""
+    tapered = LiftingSurface(name="Wing", semi_span=10.0, sections=[
+        WingSection(y_frac=0.0, chord=1.0), WingSection(y_frac=1.0, chord=0.5)])
+    fin = LiftingSurface(name="Fin", semi_span=0.4, n_panels=10, is_symmetric=False, dihedral=float(np.pi / 2.0),
+                         position=np.array([10.0, 0.0, 0.0]),
+                         sections=[WingSection(y_frac=0.0, chord=0.5), WingSection(y_frac=1.0, chord=0.5)])
+    return Aircraft(name="WingFin", surfaces=[tapered, fin])
+
+
+#: Solvers of the wing without load: (settings, coupling).
+UNLOADED = {
+    "lattice": (SolverSettings(solver_type="vlm", n_panels=20, n_chord=4), None),
+    "lattice, V1": (SolverSettings(solver_type="vlm", n_panels=20, n_chord=4), "v1"),
+    "linear lifting line": (SolverSettings(solver_type="linear", n_panels=20), None),
+    "linear lifting line, V1": (SolverSettings(solver_type="linear", n_panels=20), "v1"),
+}
+#: Sideslip angles of these states [deg]. The round-off of the elimination is different for each angle.
+SIDESLIPS = (2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+
+
+def unloaded_gradient(name: str, beta_deg: float) -> vt.GradientResult:
+    """Return the sideslip gradient of the wing at zero lift with the loaded fin."""
+    settings, coupling = UNLOADED[name]
+    options = {} if coupling is None else {"coupling": coupling, "polars": polar()}
+    return vt.gradients(wing_and_fin(), flight(0.0, None, beta_deg), settings, outputs=("CY", "Cn"), wrt=("beta",),
+                        **options)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("name", list(UNLOADED))
+def test_wing_without_load_beside_a_loaded_fin_has_a_gradient(name: str, precision: str) -> None:
+    """Regression: the check refused correct float64 states of a wing at zero lift with a small loaded fin.
+
+    The scale of the rows of the wing is about 1e-7 of the scale of the rows
+    of the fin. The round-off of the fin rows goes into the wing rows in the
+    elimination, so the residual of a wing row is large relative to its own
+    scale, but at the round-off relative to the largest scale.
+    """
+    with device("cpu", precision):
+        results = [unloaded_gradient(name, beta) for beta in SIDESLIPS]
+    assert all(result.precision_primal == "float64" for result in results)
+    slopes = np.array([result.jacobian["CY"]["beta"] for result in results])
+    assert np.all((slopes > -0.018) & (slopes < -0.015))
+
+
+@pytest.mark.parametrize("name", ["lattice", "linear lifting line"])
+def test_gradient_of_a_wing_without_load_matches_central_differences(name: str) -> None:
+    """The gradient of the state that the check refused is the derivative of the production result."""
+    settings, _ = UNLOADED[name]
+    step = 1e-5
+    with device("cpu", "float64"):
+        result = unloaded_gradient(name, 5.0)
+        values = [vt.analyze(wing_and_fin(), dataclasses.replace(flight(0.0, None), beta=np.radians(5.0) + sign * step),
+                             settings).totals for sign in (1.0, -1.0)]
+    for output in ("CY", "Cn"):
+        difference = (getattr(values[0], output) - getattr(values[1], output)) / (2.0 * step)
+        assert result.jacobian[output]["beta"] == pytest.approx(difference, rel=1e-6)
+
+
+def test_floor_of_the_row_scale_covers_the_elimination_with_pivoting() -> None:
+    """The LU solve of two equations with very different scales is stable for the system, not for each equation.
+
+    The first equation has a scale of 1e-9 of the second one. The pivot of
+    the first column is in the second equation, so the elimination puts the
+    round-off of the second equation into the first one.
+    """
+    rng = np.random.default_rng(3)
+    own, floor = [], []
+    for _ in range(200):
+        matrix = np.array([[1.0, 1e-9 * rng.uniform(1.0, 2.0)], [rng.uniform(2.0, 4.0), rng.uniform(1.0, 2.0)]])
+        rhs = np.array([0.0, rng.uniform(1.0, 2.0)])
+        x = np.linalg.solve(matrix, rhs)
+        residual, scale = np.abs(matrix @ x - rhs), np.abs(matrix) @ np.abs(x) + np.abs(rhs)
+        assert np.max(residual) <= 1e-15 * np.max(scale)
+        own.append(np.max(residual / scale))
+        floor.append(adjoint._backward_error(*(torch.as_tensor(v) for v in (matrix, rhs, x))))
+    assert max(own) > adjoint._RESIDUAL_TOL_FLOAT64
+    assert max(floor) <= 0.1 * adjoint._RESIDUAL_TOL_FLOAT64
+
+
+def test_floor_of_the_row_scale_is_relative_to_the_largest_scale() -> None:
+    """A row of the check has its own scale plus a fixed part of the largest scale of the system."""
+    part = adjoint._ROW_SCALE_FLOOR
+    assert part == 1e-4
+    matrix = torch.diag(torch.tensor([1.0, 1e-3, 1e-12], dtype=torch.float64))
+    g, zero = torch.ones(3, dtype=torch.float64), torch.zeros(3, dtype=torch.float64)
+    for row, own in enumerate((1.0, 1e-3, 1e-12)):
+        # The state solves the system exactly, except for the residual 1e-6 of one row.
+        rhs = matrix @ g
+        rhs[row] = rhs[row] + 1e-6
+        scale = torch.maximum(rhs.abs(), matrix.abs() @ g) + matrix.abs() @ g
+        expected = 1e-6 / (float(scale[row]) + part * float(scale.max()))
+        assert adjoint._backward_error(matrix, rhs, g, matrix.abs() @ g) == pytest.approx(expected, rel=1e-9), own
+    assert adjoint._backward_error(matrix, zero, zero) == 0.0
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+@pytest.mark.parametrize("place", ["matrix", "right-hand side", "state"])
+def test_backward_error_of_a_value_that_is_not_finite_is_not_finite(place: str, value: float) -> None:
+    """A matrix, a right-hand side or a state with a value that is not finite never looks like a correct state."""
+    matrix, g = torch.eye(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)
+    rhs = matrix @ g
+    {"matrix": matrix[1], "right-hand side": rhs, "state": g}[place][1] = value
+    assert not np.isfinite(adjoint._backward_error(matrix, rhs, g))
+
+
+def scaled_block(rows: str, columns: str, factor: float) -> Callable[[pytest.MonkeyPatch, dict], None]:
+    """Return a function that multiplies the influence of one surface on another in each reference matrix."""
+    def patch(monkeypatch: pytest.MonkeyPatch, prep: dict) -> None:
+        lattice_data = prep["lattice"]
+        column = np.asarray(prep["model"].b["panel_column_full"].cpu())
+        surface = np.zeros(int(prep["model"].b["n_unknowns"]), dtype=int)
+        surface[column] = np.asarray(lattice_data.strip_surface)[np.asarray(lattice_data.panel_strip)]
+        names = np.array([s.name for s in lattice_data.surfaces])[surface]
+        change = torch.as_tensor(np.where(np.outer(names == rows, names == columns), factor, 1.0))
+        real = adjoint.TorchReference.forward
+
+        def forward(self: object, t: dict, g: object, *, system_only: bool = False) -> tuple:
+            outputs, matrix, rhs = real(self, t, g, system_only=system_only)
+            return outputs, matrix * change.to(matrix), rhs
+
+        monkeypatch.setattr(adjoint.TorchReference, "forward", forward)
+    return patch
+
+
+@pytest.mark.parametrize("rows, columns, size", [
+    ("Wing", "Wing", 1e-4), ("Wing", "Fin", 1e-3), ("Fin", "Fin", 1e-8), ("Fin", "Wing", 0.1)])
+def test_inviscid_check_refuses_a_wrong_copy_beside_a_surface_without_load(
+        rows: str, columns: str, size: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wrong influence of the wing or of the fin is refused also when the wing has no load.
+
+    The rows of the wing have a very small scale. The floor of the row scale
+    makes the check less strict in these rows only. An error in the columns
+    of the wing has the factor of its small circulation.
+    """
+    settings, _ = UNLOADED["lattice"]
+    with device("cpu", "float64"):
+        prep = adjoint._prepare_case(wing_and_fin(), flight(0.0, None, 5.0), settings, "body", ("beta",), ("CY",))
+        assert adjoint._residual_check_float64(prep) <= 0.1 * adjoint._RESIDUAL_TOL_FLOAT64
+        scaled_block(rows, columns, 1.0 + size)(monkeypatch, prep)
+        with pytest.raises(RuntimeError, match="float64 system of the reference copy"):
+            adjoint._residual_check_float64(prep)
+
+
+@pytest.mark.parametrize("rows, columns, size", [("Wing", "Wing", 1e-7), ("Wing", "Fin", 1e-3), ("Fin", "Wing", 1e-6)])
+def test_v1_response_shows_an_error_of_a_surface_without_load(rows: str, columns: str, size: float,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """The response to one equal correction loads all strips: the V1 check sees an error of the wing at zero lift.
+
+    The rows of this second system have scales of the same order, so the
+    floor of the row scale does not change its value.
+    """
+    settings, _ = UNLOADED["lattice"]
+    with device("cpu", "float64"):
+        prep, state = viscous._prepare_viscous(wing_and_fin(), flight(0.0, None, 5.0), settings, polar(), "body",
+                                               ("alpha",), ("CL",), "auto", "one_variable", 50, 1e-12, 1.0)
+        scaled_block(rows, columns, 1.0 + size)(monkeypatch, prep)
+        with pytest.raises(GradientScopeError, match="for the response"):
+            viscous._viscous_pass(prep, state, ("alpha",), ("CL",))
+
+
 # --------------------------------------------------------------------------- limits
 def test_both_checks_have_the_same_limits() -> None:
     """The inviscid check and the V1 check have one limit and one floor for each production precision."""
@@ -476,3 +643,25 @@ def test_gpu_float32_v1_state_near_the_ground_gets_no_note() -> None:
                               polars=polar())
     assert result.precision_primal == "float32"
     assert not any("above the float32 round-off floor" in note for note in result.notes)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("name", list(UNLOADED))
+def test_gpu_wing_without_load_beside_a_loaded_fin_has_a_gradient(name: str, precision: str) -> None:
+    """Regression: a wing at zero lift with a small loaded fin has a gradient for each GPU production solve.
+
+    The float32 round-off of the influence of the fin on the wing is large
+    relative to the scale of the wing rows, so the check refused all these
+    float32 states.
+    """
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    with device("gpu", precision):
+        results = [unloaded_gradient(name, beta) for beta in SIDESLIPS]
+    assert all(result.precision_primal == precision for result in results)
+    with device("cpu", "float64"):
+        exact = unloaded_gradient(name, SIDESLIPS[0])
+    for output in ("CY", "Cn"):
+        slope = exact.jacobian[output]["beta"]
+        assert results[0].jacobian[output]["beta"] == pytest.approx(slope, rel=1e-3 if precision == "float32" else 1e-8)
