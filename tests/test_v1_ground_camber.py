@@ -25,7 +25,7 @@ from ventorum.aero.system import ground_plane_from_condition
 from ventorum.core.datatypes import FlightCondition, SolverSettings
 from ventorum.solvers.factory import make_solver
 from ventorum.viscous import alpha_correction
-from ventorum.viscous.alpha_correction import _vlm_section_lines, solve_viscous
+from ventorum.viscous.alpha_correction import _thin_airfoil_zero_lift, _vlm_section_lines, solve_viscous
 
 FLAT, TURNED, LINE = measurement.SECTIONS.values()
 NEGATIVE = Section(turned_normal(4.0), 4.0)
@@ -184,6 +184,19 @@ def test_a_flap_near_the_ground_gives_the_lift_of_the_lattice(section, h, flap_d
     wing = make_wing(section, 8.0, flap_deg)
     coupled = solve_viscous(wing, _case(h), _lattice(16), ideal_polar(section, h, flap_deg), model="vlm", tol=1e-10)
     assert coupled.totals.CL == pytest.approx(analyze(wing, _case(h), _lattice(16)).totals.CL, rel=5e-3)
+
+
+def test_the_ground_factor_of_the_flap_holds_the_camber():
+    """The converged section has the camber and the flap in its panels, as a section of the lattice with many rows."""
+    h, flap_deg, strips, images = 0.3, 10.0, np.arange(1), np.array([True])
+    wing, case = make_wing(Section(turned_normal(-8.0), -8.0), 8.0, flap_deg), _case(h)
+    lattice = make_solver("vlm").build(wing, _lattice(4, n_chord=64), case, None, wing.moment_reference())
+    ground = ground_plane_from_condition(lattice, case, wing.moment_reference())
+    slope, zero, clean = _vlm_section_lines(lattice, strips, ground, images)
+    _, free, free_clean = _vlm_section_lines(lattice, strips, None, images)
+    _, turn = _thin_airfoil_zero_lift(lattice, wing, strips, slope, zero, clean, ground, images)
+    # Without the camber, the factor is 0.013 larger.
+    assert turn[0] / np.radians(flap_deg) == pytest.approx((zero - clean)[0] / (free - free_clean)[0], abs=4e-3)
 
 
 @pytest.mark.parametrize("h", [0.3, 0.6, 1.2, None])
