@@ -1,0 +1,451 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Tests of the scale of the two backward-error checks (inviscid and V1 gradients) in ground effect.
+
+In ground effect an entry of the influence matrix is the sum of the influence
+of the lattice (the wing part) and of its ground image (the image part). Very
+near the ground the two parts almost cancel. The float32 error of an entry has
+the size of the parts, so the scale of a check is the sum of the magnitudes of
+the parts. A wrong reference copy is still refused.
+
+The CPU tests make a float32 production state: they round both parts of the
+matrix as a float32 solve does, and solve this system in float64.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import re
+import warnings
+from collections.abc import Callable, Iterator
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.bodies import SlenderBody
+from ventorum.core.datatypes import (
+    Aircraft,
+    ControlSurface,
+    FlightCondition,
+    LiftingSurface,
+    LinearAirfoil,
+    SolverSettings,
+    TabulatedAirfoil,
+    WingSection,
+)
+from ventorum.sensitivity import adjoint, viscous
+from ventorum.sensitivity.errors import GradientScopeError
+from ventorum.solvers.vlm_settings import VLMSettings
+
+torch = pytest.importorskip("torch")
+
+#: Unit round-off of float32 [-].
+U = 2.0**-24
+#: Round-off floor of the check of a float32 production state [-].
+FLOOR = 32.0 * U
+
+
+@contextlib.contextmanager
+def device(name: str, precision: str) -> Iterator[None]:
+    """Select the device and the precision; restore the stored settings at the end."""
+    old = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device(name)
+        gpu.set_precision(precision)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        gpu.set_device(old[0])
+        gpu.set_precision(old[1])
+
+
+def wing(taper: float = 0.7, sweep_deg: float = 0.0, a0: float = 5.5) -> LiftingSurface:
+    """Return a wing with a semi-span of 3.5 m and a root chord of 1 m."""
+    return LiftingSurface(name="Wing", semi_span=3.5, sweep_le=float(np.radians(sweep_deg)), sections=[
+        WingSection(y_frac=y, chord=chord, airfoil=LinearAirfoil(a0=a0)) for y, chord in ((0.0, 1.0), (1.0, taper))])
+
+
+def flight(alpha_deg: float, h: float | None, beta_deg: float = 0.0) -> FlightCondition:
+    """Return a flight condition; the height *h* of the reference point is in m."""
+    return FlightCondition(V_inf=37.0, alpha=float(np.radians(alpha_deg)), beta=float(np.radians(beta_deg)), h=h)
+
+
+def lattice(n_panels: int, n_chord: int, fixed: bool = False) -> VLMSettings:
+    """Return the settings of a vortex lattice (panels per semi-span, chordwise rows)."""
+    return VLMSettings(solver_type="vlm", n_panels=n_panels, n_chord=n_chord, fixed_control_points=fixed)
+
+
+def polar() -> TabulatedAirfoil:
+    """Return an attached section polar with the slope 5.1 per rad."""
+    alpha = np.radians(np.linspace(-14.0, 14.0, 57))
+    return TabulatedAirfoil(name="Polar", alpha=alpha, Cl_data=5.1 * alpha, Cd_data=0.01 + 0.005 * alpha**2,
+                            Cm_data=-0.1 - 0.05 * alpha, Re=1e6)
+
+
+#: Correct states very near the ground: (geometry, condition, settings). The former scale |A| gives more than 32 u.
+NEAR_GROUND = {
+    "h/c 0.02, 10 x 4": (wing(), flight(1.0, 0.02), lattice(10, 4)),
+    "h/c 0.03, 6 x 2": (wing(), flight(1.0, 0.03), lattice(6, 2)),
+    "h/c 0.02, 24 x 8": (wing(), flight(1.0, 0.02), lattice(24, 8)),
+    "h/c 0.02, fixed points": (wing(1.0), flight(1.0, 0.02), lattice(6, 2, True)),
+    "h/c 0.02, sideslip": (wing(), flight(1.0, 0.02, beta_deg=2.0), lattice(8, 4)),
+}
+
+
+def float32_matrix(parts: tuple) -> object:
+    """Return the matrix that a float32 kernel makes from the wing part and the image part.
+
+    Each part gets a relative error of at most 4 u, as the kernels of the GPU
+    have, and the two parts are added in float32.
+    """
+    rng = np.random.default_rng(7)
+    out = []
+    for part in parts:
+        error = torch.as_tensor(rng.uniform(-4.0 * U, 4.0 * U, tuple(part.shape)))
+        out.append((part * (1.0 + error)).to(torch.float32))
+    return (out[0] + out[1]).to(torch.float64)
+
+
+def inviscid_case(name: str) -> tuple[dict, tuple]:
+    """Return (prepared case, (wing part, image part, right-hand side)) of an inviscid case in float64 on the CPU."""
+    geometry, condition, settings = NEAR_GROUND[name]
+    with device("cpu", "float64"):
+        prep = adjoint._prepare_case(geometry, condition, settings, "body", ("alpha",), ("CL",))
+        matrix, rhs, _ = adjoint.float64_check_system(prep)
+        free = dict(prep, condition=dataclasses.replace(prep["condition"], h=None))
+        part = adjoint.float64_check_system(free)[0]
+    return prep, (part, matrix - part, rhs)
+
+
+def float32_state(prep: dict, parts: tuple) -> dict:
+    """Return the prepared case with the state of a float32 production solve."""
+    state = torch.linalg.solve(float32_matrix(parts[:2]), parts[2])
+    return dict(prep, g_unknown=state.numpy(), precision_primal="float32")
+
+
+def v1_case(name: str, single: bool = True) -> tuple[dict, dict]:
+    """Return (prep, state) of the V1 gradient; with *single* the lattice solve has the float32 matrix."""
+    geometry, condition, settings = NEAR_GROUND[name]
+    with device("cpu", "float64"):
+        prep, state = viscous._prepare_viscous(geometry, condition, settings, polar(), "body", ("alpha",), ("CL",),
+                                               "auto", "one_variable", 50, 1e-12, 1.0)
+        if single:
+            zero = torch.zeros(int(prep["model"].b["n_unknowns"]), dtype=torch.float64)
+            with torch.no_grad():
+                _, matrix, rhs = prep["model"].forward(prep["t"], zero, system_only=True)
+            free, base = adjoint.build_reference(
+                prep["aircraft"], dataclasses.replace(prep["condition"], h=None), prep["settings"], prep["lattice"],
+                "body", "cpu", "float64", prep["symmetric"], section_rows=False)
+            with torch.no_grad():
+                _, part, _ = free.forward(adjoint.make_input_tensors(free, base, (), "cpu", "float64"), zero,
+                                          system_only=True)
+            changed = float32_matrix((part, matrix - part))
+            forcing = torch.as_tensor(np.asarray(state["B"], dtype=float))
+            state.update(gamma0=torch.linalg.solve(changed, rhs).numpy(),
+                         G=torch.linalg.solve(changed, forcing).numpy())
+            prep["precision_primal"] = "float32"
+    return prep, state
+
+
+def v1_pass(prep: dict, state: dict) -> tuple[float, list[str]]:
+    """Run the adjoint pass of a prepared V1 case; return (backward error of the note, notes).
+
+    The loads of the case come from the float64 solve, so the comparison of
+    the loads is left out.
+    """
+    with device("cpu", "float64"), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(viscous, "_forward_difference", lambda *args: 0.0)
+        _, notes = viscous._viscous_pass(prep, state, ("alpha",), ("CL",))
+    note = next(n for n in notes if n.startswith("Backward-error check"))
+    return float(re.search(r"backward error ([0-9.eE+-]+) \(limit", note).group(1)), notes
+
+
+# --------------------------------------------------------------------------- defective reference copies
+def changed_sources(change: Callable[[dict], None]) -> Callable[[pytest.MonkeyPatch], None]:
+    """Return a function that changes the vortices of the influence matrix of each reference copy."""
+    def patch(monkeypatch: pytest.MonkeyPatch) -> None:
+        real = adjoint.TorchReference._normal_matrix
+
+        def matrix(self: object, P: object, N: object, a: object, bv: object, a_te: object, b_te: object, wd: object,
+                   rc2: object, group: object, sign: object, *rest: object, **options: object) -> object:
+            data = {"rc2": rc2, "sign": sign}
+            change(data)
+            return real(self, P, N, a, bv, a_te, b_te, wd, data["rc2"], group, data["sign"], *rest, **options)
+
+        monkeypatch.setattr(adjoint.TorchReference, "_normal_matrix", matrix)
+    return patch
+
+
+def _no_image(data: dict) -> None:
+    data["sign"] = data["sign"].clamp_min(0.0)
+
+
+def _wrong_image_sign(data: dict) -> None:
+    data["sign"] = data["sign"].abs()
+
+
+def _one_image_missing(data: dict) -> None:
+    images = torch.nonzero(data["sign"] < 0.0).reshape(-1)
+    if images.numel():
+        data["sign"] = data["sign"].index_fill(0, images[images.numel() // 2], 0.0)
+
+
+def _double_core(data: dict) -> None:
+    data["rc2"] = 4.0 * data["rc2"]
+
+
+def one_entry(factor: float) -> Callable[[pytest.MonkeyPatch], None]:
+    """Return a function that multiplies the largest entry of the middle row of each reference matrix by *factor*."""
+    def patch(monkeypatch: pytest.MonkeyPatch) -> None:
+        real = adjoint.TorchReference.forward
+
+        def forward(self: object, t: dict, g: object, *, system_only: bool = False) -> tuple:
+            outputs, matrix, rhs = real(self, t, g, system_only=system_only)
+            row = matrix.shape[0] // 2
+            column = int(torch.argmax(matrix[row].abs()))
+            change = torch.zeros_like(matrix)
+            change[row, column] = (factor - 1.0) * matrix[row, column].detach()
+            return outputs, matrix + change, rhs
+
+        monkeypatch.setattr(adjoint.TorchReference, "forward", forward)
+    return patch
+
+
+DEFECTS = {
+    "no image": changed_sources(_no_image),
+    "wrong image sign": changed_sources(_wrong_image_sign),
+    "one image missing": changed_sources(_one_image_missing),
+    "double core": changed_sources(_double_core),
+    "sign of one entry": one_entry(-1.0),
+    "one entry 1 % larger": one_entry(1.01),
+}
+
+
+# --------------------------------------------------------------------------- inviscid check
+@pytest.mark.parametrize("name", list(NEAR_GROUND))
+def test_float32_state_near_the_ground_passes_the_inviscid_check(name: str) -> None:
+    """Regression: a correct float32 state very near the ground passes the float64 check at the round-off.
+
+    With the scale |A| the same state is above the round-off floor of 32 u,
+    and the check refused it.
+    """
+    prep, parts = inviscid_case(name)
+    prep = float32_state(prep, parts)
+    matrix, rhs, g, terms = adjoint.float64_check_system(prep, with_terms=True)
+    assert adjoint._backward_error(matrix, rhs, g, terms) > FLOOR
+    with device("cpu", "float64"):
+        omega = adjoint._residual_check_float64(prep)
+    assert omega <= 8.0 * U
+    prep.update(bc_backward_error=0.0, bc_backward_error_float64=omega)
+    assert not any("above the float32 round-off floor" in note for note in adjoint._bc_check_notes(prep))
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("defect", list(DEFECTS))
+@pytest.mark.parametrize("name", ["h/c 0.02, 10 x 4", "h/c 0.02, sideslip"])
+def test_inviscid_check_refuses_a_wrong_copy_near_the_ground(
+        name: str, defect: str, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A defective reference copy is refused very near the ground, for a float32 and a float64 state."""
+    prep, parts = inviscid_case(name)
+    if precision == "float32":
+        prep = float32_state(prep, parts)
+    DEFECTS[defect](monkeypatch)
+    with device("cpu", "float64"), pytest.raises(RuntimeError, match="float64 system of the reference copy"):
+        adjoint._residual_check_float64(prep)
+
+
+# --------------------------------------------------------------------------- V1 check
+@pytest.mark.parametrize("name", list(NEAR_GROUND))
+def test_float32_state_near_the_ground_passes_the_v1_check_without_a_note(name: str) -> None:
+    """Regression: a correct float32 V1 state very near the ground is at the round-off and gets no note.
+
+    With the scale |A| the state or its response is above the floor of 32 u.
+    """
+    omega, notes = v1_pass(*v1_case(name))
+    assert 0.0 < omega <= 8.0 * U
+    assert not any("above the float32 round-off floor" in note for note in notes)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("defect", list(DEFECTS))
+def test_v1_check_refuses_a_wrong_copy_near_the_ground(
+        defect: str, precision: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A defective reference copy is refused very near the ground, for a float32 and a float64 state."""
+    case = v1_case("h/c 0.02, 10 x 4", single=precision == "float32")
+    DEFECTS[defect](monkeypatch)
+    with pytest.raises(GradientScopeError, match="backward error"):
+        v1_pass(*case)
+
+
+# --------------------------------------------------------------------------- scale
+def tail_plane(body: bool = False) -> Aircraft:
+    """Return a wing with a tail 0.3 m above its plane, and with a slender body when *body* is True."""
+    tail = LiftingSurface(name="Tail", semi_span=1.2, n_panels=5, position=np.array([3.5, 0.0, 0.3]), sections=[
+        WingSection(y_frac=y, chord=c, airfoil=LinearAirfoil(a0=5.5)) for y, c in ((0.0, 0.5), (1.0, 0.35))])
+    sizes = [0.0, 0.3, 0.0]
+    bodies = [SlenderBody(x=[-2.0, 1.0, 5.0], width=sizes, height=sizes, name="Hull")] if body else []
+    return Aircraft(name="Plane", surfaces=[wing(), tail], bodies=bodies)
+
+
+def flapped_wing() -> LiftingSurface:
+    """Return a wing with a mean line and a deflected flap: its leg chains have hinge nodes."""
+    cambered = wing()
+    for section in cambered.sections:
+        section.shape = "2412"
+    cambered.controls = [ControlSurface(name="flap", eta_start=0.2, eta_end=0.6, hinge_x_c=0.7,
+                                        deflection=float(np.radians(5.0)), symmetric=True)]
+    return cambered
+
+
+#: Cases of the scale: (geometry, condition, settings).
+SCALE_CASES = {
+    "wing and tail": (tail_plane(), flight(3.0, 0.1, beta_deg=1.0), lattice(6, 2)),
+    "flap and mean line": (flapped_wing(), flight(1.0, 0.2), lattice(6, 5)),
+    "body": (tail_plane(body=True), flight(2.0, 0.4), lattice(6, 3)),
+    "linear lifting line": (tail_plane(), flight(3.0, 1.5, beta_deg=1.0),
+                            SolverSettings(solver_type="linear", n_panels=6)),
+    "nonlinear lifting line": (tail_plane(), flight(3.0, 1.5, beta_deg=1.0),
+                               SolverSettings(solver_type="nonlinear", n_panels=6, tolerance=1e-12)),
+}
+
+
+@pytest.mark.parametrize("name", list(SCALE_CASES))
+def test_scale_is_the_sum_of_the_wing_part_and_the_image_part(name: str) -> None:
+    """The scale is |wing part| + |image part|, never smaller than |A|, and the model keeps its data."""
+    with device("cpu", "float64"):
+        prep = adjoint._prepare_case(*SCALE_CASES[name], "body", ("alpha",), ("CL",))
+        model = prep["model"]
+        t = adjoint.make_input_tensors(model, prep["base"], (), "cpu", "float64", prep)
+        g = torch.as_tensor(prep["g_unknown"])
+        with torch.no_grad():
+            _, matrix, _ = model.forward(t, g, system_only=True)
+        before = dict(model.b)
+        scale = adjoint._matrix_terms(model, t, matrix, g)
+        assert model.b.keys() == before.keys()
+        assert all(model.b[key] is before[key] for key in before)
+        free = dict(prep, condition=dataclasses.replace(prep["condition"], h=None))
+        part = adjoint.float64_check_system(free)[0]
+    assert torch.all(scale >= matrix.abs() * (1.0 - 1e-14))
+    expected = part.abs() + (matrix - part).abs()
+    torch.testing.assert_close(scale, expected, rtol=1e-12, atol=1e-12 * float(expected.max()))
+    assert float((scale / matrix.abs()).max()) > 1.05
+
+
+def test_free_air_and_states_at_the_round_off_need_no_second_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The parts are assembled only in ground effect and only for a state above the round-off."""
+    def refuse(*args: object, **options: object) -> None:
+        pytest.fail("The check assembled the parts of the matrix.")
+
+    monkeypatch.setattr(adjoint, "_matrix_terms", refuse)
+    monkeypatch.setattr(viscous, "_matrix_terms", refuse)
+    options = {"outputs": ("CL",), "wrt": ("alpha",)}
+    with device("cpu", "float64"):
+        for h in (None, 0.02):
+            vt.gradients(wing(), flight(1.0, h), lattice(10, 4), **options)
+            vt.gradients(wing(), flight(1.0, h), lattice(10, 4), coupling="v1", polars=polar(), **options)
+        # A wrong state in free air: the scale is |A|, and the check refuses it at once.
+        prep = adjoint._prepare_case(wing(), flight(1.0, None), lattice(6, 2), "body", ("alpha",), ("CL",))
+        prep["g_unknown"] = 1.001 * prep["g_unknown"]
+        with pytest.raises(RuntimeError, match="float64 system"):
+            adjoint._residual_check_float64(prep)
+
+
+@pytest.mark.parametrize("name, coupling", [
+    ("h/c 0.02, 10 x 4", None), ("h/c 0.02, 10 x 4", "v1"), ("flap and mean line", None), ("body", None),
+    ("nonlinear lifting line", None), ("linear lifting line", "v1")])
+def test_assembly_of_the_parts_does_not_change_the_gradient(name: str, coupling: str | None,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gradient has the same bits with and without the assembly of the two parts of the matrix."""
+    geometry, condition, settings = {**NEAR_GROUND, **SCALE_CASES}[name]
+    options: dict = {"outputs": ("CL", "CD", "Cm"), "wrt": ("alpha", "h")}
+    if coupling is not None:
+        options.update(coupling=coupling, polars=polar())
+    calls = []
+    real = adjoint._matrix_terms, adjoint._state_backward_error, viscous._coupling_backward_errors
+
+    def count(*args: object) -> object:
+        calls.append(1)
+        return real[0](*args)
+
+    monkeypatch.setattr(adjoint, "_matrix_terms", count)
+    monkeypatch.setattr(viscous, "_matrix_terms", count)
+    for precision in ("float64", "float32"):
+        with device("cpu", precision):
+            plain = vt.gradients(geometry, condition, settings, **options)
+            assert not calls
+            with monkeypatch.context() as patch:
+                # The last argument is the level below which the parts are not necessary.
+                patch.setattr(adjoint, "_state_backward_error", lambda *args: real[1](*args[:-1], -1.0))
+                patch.setattr(viscous, "_coupling_backward_errors", lambda *args: real[2](*args[:-1], -1.0))
+                other = vt.gradients(geometry, condition, settings, **options)
+        assert calls
+        calls.clear()
+        assert plain.values == other.values
+        assert plain.jacobian == other.jacobian
+
+
+# --------------------------------------------------------------------------- limits
+def test_both_checks_have_the_same_limits() -> None:
+    """The inviscid check and the V1 check have one limit and one floor for each production precision."""
+    prep = {"precision_primal": "float32", "canonical": "vlm"}
+    assert adjoint._float64_check_limit(prep) == viscous._residual_limit("float32") == 1e-5
+    prep["precision_primal"] = "float64"
+    assert adjoint._float64_check_limit(prep) == viscous._residual_limit("float64") == 1e-9
+    assert adjoint._RESIDUAL_FLOOR_FLOAT32 == viscous._RESIDUAL_FLOOR_FLOAT32 == FLOOR
+
+
+def test_inviscid_state_above_the_floor_gets_a_note() -> None:
+    """A float32 state between the round-off floor and the limit passes, and the result has a note."""
+    prep, parts = inviscid_case("h/c 0.02, 10 x 4")
+    prep = float32_state(prep, parts)
+    prep.update(bc_backward_error=0.0, bc_backward_error_float64=2.0 * FLOOR)
+    notes = adjoint._bc_check_notes(prep)
+    assert any("above the float32 round-off floor" in note and "float64" in note for note in notes)
+    prep["bc_backward_error_float64"] = 0.5 * FLOOR
+    assert not any("above the float32 round-off floor" in note for note in adjoint._bc_check_notes(prep))
+
+
+# --------------------------------------------------------------------------- float32 production solves of the GPU
+def _gpu_case(name: str) -> tuple:
+    """Return (geometry, condition, settings) of a float32 state that the inviscid check refused."""
+    return {
+        "h/c 0.03, 10 x 4": (wing(), flight(1.0, 0.03), lattice(10, 4)),
+        "h/c 0.02, 10 x 8": (wing(), flight(1.0, 0.02), lattice(10, 8)),
+        "h/c 0.02, 24 x 8": (wing(), flight(1.0, 0.02), lattice(24, 8)),
+        "sweep 80 deg, 40 x 8": (wing(sweep_deg=80.0), flight(6.0, None), lattice(40, 8, True)),
+    }[name]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", ["h/c 0.03, 10 x 4", "h/c 0.02, 10 x 8", "h/c 0.02, 24 x 8", "sweep 80 deg, 40 x 8"])
+def test_gpu_float32_states_that_the_inviscid_check_refused_pass(name: str) -> None:
+    """Regression: valid float32 states near the ground and with a high sweep give their gradient."""
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    geometry, condition, settings = _gpu_case(name)
+    with device("gpu", "float32"):
+        result = vt.gradients(geometry, condition, settings, outputs=("CL", "Cm"), wrt=("alpha",))
+    assert result.precision_primal == "float32"
+    with device("cpu", "float64"):
+        reference = vt.gradients(geometry, condition, settings, outputs=("CL", "Cm"), wrt=("alpha",))
+    for output in ("CL", "Cm"):
+        value, exact = (float(r.jacobian[output]["alpha"]) for r in (result, reference))
+        assert abs(value - exact) <= 1e-3 * abs(exact), output
+    noted = any("above the float32 round-off floor" in note for note in result.notes)
+    assert noted == name.startswith("sweep")
+
+
+@pytest.mark.gpu
+def test_gpu_float32_v1_state_near_the_ground_gets_no_note() -> None:
+    """A correct float32 V1 state at h/c 0.02 is below the round-off floor."""
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    geometry, condition, settings = NEAR_GROUND["h/c 0.02, fixed points"]
+    with device("gpu", "float32"):
+        result = vt.gradients(geometry, condition, settings, outputs=("CL",), wrt=("alpha",), coupling="v1",
+                              polars=polar())
+    assert result.precision_primal == "float32"
+    assert not any("above the float32 round-off floor" in note for note in result.notes)

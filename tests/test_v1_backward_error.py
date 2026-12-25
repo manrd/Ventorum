@@ -48,7 +48,7 @@ def test_committed_text_has_all_groups_and_the_limits_of_the_code() -> None:
 def _records(study: object, correct: float, defect: float, coarse: float) -> list:
     """Return one float64 and one float32 record of a correct state, a coarse mesh and a defect."""
     return [study.Record(group=group, label=group, config=config, state=value, response=0.5 * value)
-            for config, scale in (("cpu-float64", 1e-9), ("gpu-float32", 1.0))
+            for config, scale in (("cpu-float64", 1e-7), ("gpu-float32", 1.0))
             for group, value in (("ground", scale * correct), ("coarse", scale * coarse), ("rows_2pi", defect))]
 
 
@@ -56,18 +56,17 @@ def test_limit_text_stops_when_a_limit_does_not_separate_the_measured_values() -
     """The text on the limits is written only when it is true."""
     from validation import v1_backward_error as study
 
-    text = study.limit_text(_records(study, 1.3e-5, 5.1e-5, 2.5e-5))
-    assert "a correct state is 1.3e-5 (ground)" in text
-    assert "a defect is 5.1e-5 (rows_2pi)" in text
-    assert "1 of 1 states are above the limit. The call refuses these states." in text
-    assert "0 of 1 states are above the limit." in study.limit_text(_records(study, 1.3e-5, 5.1e-5, 1e-5))
-    for correct, defect in ((2.1e-5, 5.1e-5), (1.3e-5, 1.9e-5)):
+    text = study.limit_text(_records(study, 2.1e-6, 4.6e-5, 1.3e-7))
+    assert "a correct state is 2.1e-6 (ground)" in text
+    assert "a defect is 4.6e-5 (rows_2pi)" in text
+    # The lattices with a coarse chordwise mesh are correct states too.
+    for correct, defect, coarse in ((1.1e-5, 4.6e-5, 1.3e-7), (2.1e-6, 9e-6, 1.3e-7), (2.1e-6, 4.6e-5, 1.1e-5)):
         with pytest.raises(RuntimeError, match="does not separate"):
-            study.limit_text(_records(study, correct, defect, 1e-5))
+            study.limit_text(_records(study, correct, defect, coarse))
     # max() and min() can pass over a value that is not a number.
     broken = study.Record(group="usual", label="broken", config="gpu-float32", state=float("nan"), response=1e-7)
     with pytest.raises(RuntimeError, match="does not separate"):
-        study.limit_text([*_records(study, 1.3e-5, 5.1e-5, 1e-5), broken])
+        study.limit_text([*_records(study, 2.1e-6, 4.6e-5, 1.3e-7), broken])
 
 
 def test_theory_page_has_no_measured_value_typed_by_hand() -> None:
@@ -136,7 +135,7 @@ def test_two_close_wings_are_correct_states_far_below_the_float64_limit() -> Non
     assert len(records) == 4
     for record in records:
         assert record.error is None, record
-        assert record.omega < 1e-3 * viscous._residual_limit("float64"), record
+        assert record.omega < 1e-2 * viscous._residual_limit("float64"), record
 
 
 def test_table_counts_only_valid_post_stall_states() -> None:

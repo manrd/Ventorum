@@ -1912,46 +1912,60 @@ _MOMENT_VECTOR = ("Cl", "Cm", "Cn")
 _FORCE_SCALE_FLOOR = 2.0 * math.pi * math.radians(1.0)
 
 
-# Limits of the componentwise backward error of the production state in the
-# system of the reference copy (see _residual_check). Measured round-off
-# (CPU and GPU; vortex lattice up to 2560 unknowns, linear lifting line up
-# to 1000 unknowns, nonlinear lifting line up to 600 unknowns): float64
-# at most 3.6e-9 (linear lifting line, 1000 unknowns; the vortex lattice
-# at most 2e-15), float32 at most 2.8e-3 (linear lifting line, 1000
-# unknowns; the vortex lattice at most 2.5e-4). An angle error of 0.01 deg
-# in the boundary condition gave 2.8e-5 or more in the same cases, so the
-# float64 limit detects it and the float32 limit does not. In float32 the
-# backward error of a correct state comes from the float32 data of A and
-# rhs (the geometry of the reference copy rounded to float32), not from the
-# arithmetic of the check: the same data in float64 arithmetic gave the same
-# omega (9e-7 at 80 vortex-lattice unknowns, 1e-4 at 1280, 2.4e-3 at 1000
-# lifting-line unknowns). The float32 check therefore detects only
-# boundary-condition errors above its limit.
-_RESIDUAL_TOL_FLOAT64 = 1e-6
+# Limits [-] of the componentwise backward error of the production state in the
+# system of the reference copy (see _residual_check). The error of a state is
+# compared with the terms of its row before they cancel: in ground effect, a
+# matrix entry has the influence of the lattice and of its ground image (see
+# _matrix_terms). validation/gradient_check_scale.py measures the values of
+# correct states and of defective reference copies, writes them into the theory
+# manual ("Limits of the backward-error checks") and stops with an error when a
+# limit does not separate them.
+#
+# A float64 production state in a float64 system (inviscid and V1 gradients).
+# Correct states are at the float64 round-off, far below this limit. The limit
+# is so low because very near the ground a small error of the image part has a
+# large effect on the gradient.
+_RESIDUAL_TOL_FLOAT64 = 1e-9
+# A float32 production state in a float64 system (inviscid and V1 gradients).
+_RESIDUAL_LIMIT_FLOAT32 = 1e-5
+# Any state in the float32 system of the reference copy. Here the backward
+# error of a correct state comes from the float32 data of A and rhs (the
+# geometry of the reference copy rounded to float32), not from the arithmetic
+# of the check. So this check detects only large errors, and the check in a
+# float64 system (_residual_check_float64) finds the smaller ones.
 _RESIDUAL_TOL_FLOAT32 = 3e-2
+# Unit round-off of float32 (2^-24) [-].
+_U_FLOAT32 = 2.0 ** -24
+# Round-off floor [-] of a correct float32 production state in a float64
+# system: 32 rounding steps of one float32 matrix entry (see
+# _float64_check_limit). A state between this floor and the limit gets a note.
+_FLOAT64_CHECK_ULPS = 32
+_RESIDUAL_FLOOR_FLOAT32 = _FLOAT64_CHECK_ULPS * _U_FLOAT32
 # The nonlinear lifting line stops at its section Cl tolerance: its limit is
 # also at least this factor times the tolerance of the settings.
 _RESIDUAL_TOL_NONLINEAR_FACTOR = 100.0
 
 
-def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None) -> float:
+def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None, matrix_terms: Any = None) -> float:
     """Return the componentwise backward error of *g* in ``A g = rhs`` (Oettli and Prager 1964).
 
-    ``omega = max_i |A g - rhs|_i / (|A| |g| + f)_i`` [-], in the dtype of
+    ``omega = max_i |A g - rhs|_i / (E |g| + f)_i`` [-], in the dtype of
     the tensors. A row with a zero denominator gives 0 when its residual
     is 0, else infinity.
 
-    The tolerance vector *f* of the right-hand side is ``|rhs|`` when
-    *rhs_terms* is None. With *rhs_terms* (the magnitude of the terms of
-    each row before they cancel, ``sum_k |t_ik|`` for
-    ``rhs_i = sum_k t_ik``, unit of *rhs*), *f* is
+    The tolerance matrix *E* is ``|A|`` when *matrix_terms* is None, else
+    *matrix_terms*: the magnitude of the terms of each entry before they
+    cancel (see :func:`_matrix_terms`, unit of *A*). The tolerance vector
+    *f* of the right-hand side is ``|rhs|`` when *rhs_terms* is None. With
+    *rhs_terms* (the magnitude of the terms of each row before they cancel,
+    ``sum_k |t_ik|`` for ``rhs_i = sum_k t_ik``, unit of *rhs*), *f* is
     ``max(|rhs|, rhs_terms)``.
 
     Why this is the correct scale: by the theorem of Oettli and Prager
     (Higham 2002, theorem 7.3), *omega* is the smallest ``eps`` for which
-    *g* solves ``(A + dA) g = rhs + drhs`` with ``|dA| <= eps |A|`` and
-    ``|drhs| <= eps f``, for any non-negative tolerance vector *f*
-    (Higham 2002, section 7.1). The right-hand side is a computed sum of
+    *g* solves ``(A + dA) g = rhs + drhs`` with ``|dA| <= eps E`` and
+    ``|drhs| <= eps f``, for any non-negative tolerance matrix *E* and
+    vector *f* (Higham 2002, section 7.1). The right-hand side is a computed sum of
     onset terms (for example ``-V (n_x d_x + n_y d_y + n_z d_z)``). The
     rounding error of a computed sum or inner product is bounded by
     ``gamma_m sum_k |t_ik|`` (Higham 2002, lemma 3.1 and section 3.1),
@@ -1973,11 +1987,89 @@ def _backward_error(A: Any, rhs: Any, g: Any, rhs_terms: Any = None) -> float:
         f = torch.abs(rhs)
         if rhs_terms is not None and tuple(rhs_terms.shape) == tuple(f.shape):
             f = torch.maximum(f, torch.abs(rhs_terms).to(dtype=f.dtype, device=f.device))
-        denom = torch.abs(A) @ torch.abs(g) + f
+        denom = (torch.abs(A) if matrix_terms is None else matrix_terms) @ torch.abs(g) + f
         tiny = torch.finfo(r.dtype).tiny
         ratio = torch.where(denom > tiny, r / torch.clamp(denom, min=tiny),
                             torch.where(r > 0.0, torch.full_like(r, float("inf")), torch.zeros_like(r)))
         return float(torch.max(ratio)) if ratio.numel() else 0.0
+
+
+def _matrix_terms(model: TorchReference, t: dict, A: Any, g: Any) -> Any:
+    """Return the magnitude of the wing part plus that of the image part of each entry of the matrix *A*.
+
+    In ground effect an entry is the sum of two terms: the influence of the
+    vortices of the lattice (the wing part) and the influence of their
+    ground images (the image part). Very near the ground the two terms have
+    almost equal magnitudes and opposite signs, so ``|A_ij|`` can be much
+    smaller than the terms. The rounding error of a computed
+    sum has the bound ``gamma_m sum_k |t_k|`` (Higham 2002, lemma 3.1), not
+    a bound relative to the sum. So a correct float32 matrix has errors of
+    the size ``u (|wing part| + |image part|)``. This sum is the tolerance
+    matrix of the backward error (see :func:`_backward_error`). It is never
+    smaller than ``|A|``, so the backward error with it is never larger than
+    the backward error with ``|A|``.
+
+    The wing part is the matrix of the same reference copy without the
+    ground plane. The image part is the difference between *A* and the wing
+    part. The Newton Jacobian of the nonlinear lifting line also depends on
+    the section flow. There the difference includes the small change of this
+    flow (the lifting lines need a clearance of one chord or more).
+
+    Parameters
+    ----------
+    model : TorchReference
+        Reference copy that gave *A*, or the copy of the same case in the
+        other precision. Its data do not change.
+    t : dict
+        Input tensors of *model* with the height ``t["h"]`` [m].
+    A : torch.Tensor
+        System matrix in ground effect.
+    g : torch.Tensor
+        Circulation per unknown [m^2/s].
+
+    Returns
+    -------
+    torch.Tensor
+        The magnitudes, with the shape, the dtype and the unit of *A*.
+
+    References
+    ----------
+    N. J. Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
+    SIAM, 2002, lemma 3.1 and theorem 7.3.
+    """
+    import torch
+
+    # The forward pass keeps some of its data in the model: use a copy.
+    free = TorchReference(dict(model.b))
+    with torch.no_grad():
+        _, wing, _ = free.forward({**t, "h": None}, g.to(dtype=model.b["dtype"]), system_only=True)
+        wing = wing.to(dtype=A.dtype, device=A.device)
+        return torch.abs(wing) + torch.abs(A - wing)
+
+
+def _state_backward_error(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any, enough: float) -> float:
+    """Return the backward error [-] of the production state with the scale of the two matrix parts.
+
+    The value with the scale ``|A|`` is an upper limit of this value (see
+    :func:`_matrix_terms`). When it is not above *enough*, or in free air,
+    the function returns it. So the matrix is assembled a second time only
+    for a state above *enough* in ground effect.
+
+    Parameters
+    ----------
+    prep : dict
+        Case of :func:`_prepare_case`.
+    A, rhs, g, rhs_terms : torch.Tensor
+        System and state, as in :func:`_backward_error`.
+    enough : float
+        Level [-] below which the check needs no smaller value.
+    """
+    omega = _backward_error(A, rhs, g, rhs_terms)
+    if not omega > enough or prep["base"]["h"] is None:
+        return omega
+    model = prep["model"]
+    t = make_input_tensors(model, prep["base"], (), prep["device"], prep["precision"], prep)
+    return _backward_error(A, rhs, g, rhs_terms, _matrix_terms(model, t, A, g))
 
 
 def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None) -> float:
@@ -1987,9 +2079,11 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
     Prager 1964) of the production state *g* in the system ``A g = rhs``
     of the reference copy::
 
-        omega = max_i |A g - rhs|_i / (|A| |g| + f)_i
+        omega = max_i |A g - rhs|_i / (E |g| + f)_i
 
-    with ``f = max(|rhs|, rhs_terms)``, the magnitude of the terms of each
+    with ``E`` the magnitude of the wing part and of the image part of each
+    matrix entry (``|A|`` in free air; see :func:`_matrix_terms`) and
+    ``f = max(|rhs|, rhs_terms)``, the magnitude of the terms of each
     right-hand-side row before they cancel (see :func:`_backward_error`).
     At an exact cancellation of the onset terms (an untwisted cambered
     wing at ``alpha = alpha_L0``) ``|rhs|`` alone is at the round-off and
@@ -2028,7 +2122,7 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
     Raises
     ------
     RuntimeError
-        When omega is above ``_RESIDUAL_TOL_FLOAT64`` (1e-6; the primal and
+        When omega is above ``_RESIDUAL_TOL_FLOAT64`` (1e-9; the primal and
         the gradient precision are both float64) or ``_RESIDUAL_TOL_FLOAT32``
         (3e-2; one of them is float32). For the nonlinear lifting line the
         limit is at least 100 times the solver tolerance.
@@ -2037,10 +2131,10 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
     -----
     In float32 this is a coarse check: it detects only large errors of a
     boundary condition (backward error above 3e-2). The backward error of a
-    correct state is then set by the float32 data of *A* and *rhs*, up to
-    2.4e-3 in the measured cases, which is more than the 2.8e-5 of a
-    0.01 deg angle error. :func:`_residual_check_float64` then checks the
-    same state against a float64 assembly of the system.
+    correct state is then set by the float32 data of *A* and *rhs*. On a
+    lifting line with many strips it is larger than the value of a small
+    defect. :func:`_residual_check_float64` then checks the same state
+    against a float64 assembly of the system.
     """
     both64 = prep["precision"] == "float64" and prep["precision_primal"] == "float64"
     tol = _RESIDUAL_TOL_FLOAT64 if both64 else _RESIDUAL_TOL_FLOAT32
@@ -2048,7 +2142,7 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
         tol = max(tol, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
     if rhs_terms is None and prep.get("model") is not None:
         rhs_terms = prep["model"].b.get("_rhs_terms")
-    omega = _backward_error(A, rhs, g, rhs_terms)
+    omega = _state_backward_error(prep, A, rhs, g, rhs_terms, tol)
     if not math.isfinite(omega) or omega > tol:
         raise RuntimeError(
             f"The production circulation does not solve the system of the reference copy: "
@@ -2058,55 +2152,52 @@ def _residual_check(prep: dict, A: Any, rhs: Any, g: Any, rhs_terms: Any = None)
     return omega
 
 
-# Unit round-off of float32 (2^-24) [-].
-_U_FLOAT32 = 2.0 ** -24
-# Limit of the float64 check for a float32 production state, in units of
-# the float32 unit round-off: the rounding steps of one float32 matrix entry
-# (see _float64_check_limit).
-_FLOAT64_CHECK_ULPS = 32
-
-
 def _float64_check_limit(prep: dict) -> float:
     """Return the limit of :func:`_residual_check_float64` [-].
 
-    The limit is the round-off floor of the backward error of a correct
-    production state in the float64 system. By the theorem of Oettli and
-    Prager (1964; Higham 2002, theorem 7.3), the componentwise backward
-    error of a state is the smallest relative perturbation of the entries
-    of A and rhs for which the state solves the system exactly. So the
-    backward error of the production state is not larger than the largest
-    componentwise relative difference between the production data and the
-    float64 data, plus the residual of the production solve:
+    By the theorem of Oettli and Prager (1964; Higham 2002, theorem 7.3),
+    the componentwise backward error of a state is the smallest relative
+    perturbation of the terms of A and rhs for which the state solves the
+    system exactly. So the backward error of the production state is not
+    larger than the largest relative difference between the terms of the
+    production data and those of the float64 data, plus the residual of the
+    production solve:
 
     * A float64 production solve (CPU, or GPU in float64): the data are
-      float64, and the limit is ``_RESIDUAL_TOL_FLOAT64`` (1e-6), the
-      limit of the float64 check of the reference copy.
+      float64, and the limit is ``_RESIDUAL_TOL_FLOAT64`` (1e-9). A correct
+      state is at the float64 round-off, far below the limit.
     * A float32 production solve (GPU pipelines in float32): the solve
       refines the solution with float64 residuals until it solves the
       float32 matrix far below its round-off (see :mod:`ventorum.gpu.engine`),
-      and the right-hand side is float64. The floor is then the relative
-      error of one float32 matrix entry. One entry is the sum of the
+      and the right-hand side is float64. The backward error is then the
+      relative error of one float32 matrix entry. One entry is the sum of the
       induced velocities of the filaments of one horseshoe or strip (with
       their mirror and ground images), each from the float64 point
       differences rounded once to float32 and about 15 float32 operations
       (cross product, squared norms, dot products, a division, a square
       root). With the standard model of floating-point arithmetic the
       relative error of k operations is at most about ``k u`` (Higham 2002,
-      lemma 3.1), ``u = 2^-24``. The limit counts 16 roundings for one
-      filament and 16 for the sum of the filaments and images of one
-      entry: ``_FLOAT64_CHECK_ULPS * u`` = 32 u = 1.9e-6.
+      lemma 3.1), ``u = 2^-24``. With 16 roundings for one filament and 16
+      for the sum of the filaments and images, this gives the round-off
+      floor ``_RESIDUAL_FLOOR_FLOAT32`` = 32 u = 1.9e-6.
+
+      One error is not in this floor. The vector from the end of a
+      chordwise leg to a control point is the float32 difference of the
+      vector from the start of the leg and the length of the leg. On narrow
+      strips with a very high sweep, a control point can be very near the
+      end of a leg. This vector is then short, and its relative error is
+      large. The limit is therefore ``_RESIDUAL_LIMIT_FLOAT32`` (1e-5), and
+      a state between the floor and the limit gets a note
+      (:func:`_bc_check_notes`).
+
+    Both limits come from measured values of correct states and of defective
+    reference copies (``validation/gradient_check_scale.py``; see "Limits of
+    the backward-error checks" in the theory manual). The V1 check
+    (:func:`ventorum.sensitivity.viscous._residual_limit`) uses the same
+    limits.
 
     For the nonlinear lifting line, the limit is at least 100 times the
     solver tolerance, as for the coarse check: the solve stops there.
-
-    The measured backward errors of correct float32 GPU states were 7e-8
-    to 2.2e-7 (1.2 to 3.6 u; vortex lattice up to 2560 unknowns, linear
-    lifting line up to 1000 and nonlinear lifting line up to 600 unknowns).
-    An angle error of 0.01 deg in one boundary condition gave 5.3e-6 or
-    more in the vortex-lattice cases; in the linear lifting line with 1000
-    unknowns it gave 1.3e-6, below the limit, so the check does not detect
-    an error of this size there (an error of 0.01 deg in alpha, in all
-    rows, gave 1.1e-5).
 
     References
     ----------
@@ -2116,10 +2207,25 @@ def _float64_check_limit(prep: dict) -> float:
     if prep["precision_primal"] == "float64":
         tol = _RESIDUAL_TOL_FLOAT64
     else:
-        tol = _FLOAT64_CHECK_ULPS * _U_FLOAT32
+        tol = _RESIDUAL_LIMIT_FLOAT32
     if prep.get("canonical") == "nonlinear":
         tol = max(tol, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
     return tol
+
+
+def _float64_check_floor(prep: dict) -> float:
+    """Return the level [-] of :func:`_residual_check_float64` below which a state gets no note.
+
+    A float32 production state has the round-off floor
+    ``_RESIDUAL_FLOOR_FLOAT32`` (see :func:`_float64_check_limit`), for the
+    nonlinear lifting line at least 100 times the solver tolerance. A
+    float64 state gets no note: the level is the limit.
+    """
+    if prep["precision_primal"] == "float64":
+        return _float64_check_limit(prep)
+    if prep.get("canonical") == "nonlinear":
+        return max(_RESIDUAL_FLOOR_FLOAT32, _RESIDUAL_TOL_NONLINEAR_FACTOR * float(prep["settings"].tolerance))
+    return _RESIDUAL_FLOOR_FLOAT32
 
 
 def float64_check_system(prep: dict, with_terms: bool = False, layout: dict | None = None) -> tuple:
@@ -2192,9 +2298,9 @@ def _residual_check_float64(prep: dict, system: tuple | None = None) -> float:
     to errors above 3e-2. This check assembles the system once in float64
     (:func:`float64_check_system`) and computes the componentwise backward
     error (Oettli and Prager 1964) of the production circulation in it. The
-    limit comes from the round-off floor of the production state
-    (:func:`_float64_check_limit`), not from the float32 data of the
-    reference copy.
+    limit follows the precision of the production state
+    (:func:`_float64_check_limit`), not the float32 data of the reference
+    copy.
 
     Parameters
     ----------
@@ -2204,7 +2310,8 @@ def _residual_check_float64(prep: dict, system: tuple | None = None) -> float:
         ``(A, rhs, g)`` or ``(A, rhs, g, rhs_terms)`` in float64; None
         assembles it with :func:`float64_check_system`. Without
         ``rhs_terms`` the tolerance of the right-hand side is ``|rhs|``
-        (see :func:`_backward_error`).
+        (see :func:`_backward_error`). The scale of the matrix comes from
+        the reference copy of *prep* (see :func:`_state_backward_error`).
 
     Returns
     -------
@@ -2221,19 +2328,36 @@ def _residual_check_float64(prep: dict, system: tuple | None = None) -> float:
     A, rhs, g = system[:3]
     rhs_terms = system[3] if len(system) > 3 else None
     tol = _float64_check_limit(prep)
-    omega = _backward_error(A, rhs, g, rhs_terms)
+    omega = _state_backward_error(prep, A, rhs, g, rhs_terms, _float64_check_floor(prep))
     if not math.isfinite(omega) or omega > tol:
         raise RuntimeError(
             f"The production circulation does not solve the float64 system of the reference copy: "
-            f"the backward error is {omega:.3g} (limit {tol:.3g}, from the round-off floor of the "
-            f"{prep['precision_primal']} production state). A term of the boundary condition of the "
-            "reference copy differs from the production solve. "
+            f"the backward error is {omega:.3g} (limit {tol:.3g} for a {prep['precision_primal']} "
+            "production state). A term of the boundary condition of the reference copy differs from "
+            "the production solve. "
             "The gradient would not be the gradient of the reported result.")
     return omega
 
 
+def _above_floor_note(omega: float, system: str) -> str:
+    """Return the note of a float32 production state above the round-off floor of its backward-error check.
+
+    Parameters
+    ----------
+    omega : float
+        Backward error of the state [-].
+    system : str
+        Name of the production system that the reference copy must equal.
+    """
+    return (f"The backward error {omega:.2e} of the float32 production state is above the float32 round-off "
+            f"floor {_RESIDUAL_FLOOR_FLOAT32:.2g}. The float32 round-off of a lattice with a very high sweep can "
+            f"reach this level, and so does a reference copy that differs from {system} by this relative amount. "
+            f"For the strict check (limit {_RESIDUAL_TOL_FLOAT64:g}), repeat in float64 "
+            "(ventorum.gpu.set_precision('float64') or the CPU).")
+
+
 def _bc_check_notes(prep: dict) -> list[str]:
-    """Return the note with the backward errors of the boundary-condition checks."""
+    """Return the notes of the boundary-condition checks: the backward errors, and a float32 state above the floor."""
     if "bc_backward_error" not in prep:
         return []
     coarse = float(prep["bc_backward_error"])
@@ -2241,10 +2365,13 @@ def _bc_check_notes(prep: dict) -> list[str]:
         return [f"Boundary-condition check: backward error {coarse:.2e} of the production state in the "
                 f"float64 system of the reference copy (limit {_RESIDUAL_TOL_FLOAT64:g})."]
     fine = float(prep["bc_backward_error_float64"])
-    return [f"Boundary-condition checks: backward error {coarse:.2e} of the production state in the "
-            f"{prep['precision']} system of the reference copy (coarse check, limit "
-            f"{_RESIDUAL_TOL_FLOAT32:g}), and {fine:.2e} in a float64 assembly of the same system "
-            f"(limit {_float64_check_limit(prep):.2e})."]
+    notes = [f"Boundary-condition checks: backward error {coarse:.2e} of the production state in the "
+             f"{prep['precision']} system of the reference copy (coarse check, limit "
+             f"{_RESIDUAL_TOL_FLOAT32:g}), and {fine:.2e} in a float64 assembly of the same system "
+             f"(limit {_float64_check_limit(prep):.2e})."]
+    if fine > _float64_check_floor(prep):
+        notes.append(_above_floor_note(fine, "the production system"))
+    return notes
 
 
 def _forward_check(prep: dict, outputs: dict, prod: dict[str, float],

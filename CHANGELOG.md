@@ -284,8 +284,8 @@ a minor version can change a public interface.
   GPU: the fixed control points without the section slope rows of the
   inviscid solve. Each V1 gradient call checks that the production state,
   and its response to one equal correction of all strips, solve the lattice
-  system of this copy (componentwise backward error). Above 1e-6 for a
-  float64 production solve, or 2e-5 for a float32 one, the call raises
+  system of this copy (componentwise backward error). Above 1e-9 for a
+  float64 production solve, or 1e-5 for a float32 one, the call raises
   `GradientScopeError`. The notes of the result give the two values.
   `validation/v1_backward_error.py` measures them.
 - Reference cases: a result can hold the loads of a part of the
@@ -1371,6 +1371,18 @@ a minor version can change a public interface.
   `PolarCache.clear` also removes the temporary files of stopped writes.
 - `load_database` ignores a `README.md` in the folder of the reference cases
   (upper or lower case). Before, this file stopped the load of all cases.
+- The backward-error check of the adjoint gradients no longer refuses a correct
+  float32 state very near the ground. A matrix entry is the sum of the influence
+  of the lattice and of its ground image, and very near the ground these two
+  parts almost cancel. The check compared the float32 round-off of an entry with
+  this small sum. The scale is now the sum of the magnitudes of the two parts, in the
+  inviscid check and in the check of the V1 coupling. The limits come from
+  measured values (`validation/gradient_check_scale.py`), and both checks now
+  have the same ones: 1e-5 for a float32 production solve (1.9e-6 before in the
+  inviscid check) and 1e-9 for a float64 one (1e-6 before). The inviscid check
+  also accepts lattices with a leading-edge sweep of about 80 deg, whose
+  float32 round-off is a little larger. A float32 state above 1.9e-6 gets a
+  note that recommends to repeat the call in float64. No gradient changes.
 - The adjoint gradients of the 3D panel solver on a half mesh give the
   right lateral derivatives where the perturbed production solve needs
   the full mesh: beta in ground effect, and the roll and yaw rates p and
