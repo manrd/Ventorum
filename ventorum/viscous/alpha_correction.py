@@ -213,7 +213,7 @@ from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_case,
     _strip_spike_note,
     _apply_post_stall_branch_trust,
-    cap_ground_flap_trust,
+    _cap_ground_flap_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
     _llt_weissinger_mask,
@@ -335,7 +335,7 @@ _GROUND_LIFT_NOTE = (
 _GROUND_FLAP_LIMIT = 0.01
 
 #: Trust and runtime warning of the vortex-lattice coupling with deflected flaps and ground polars. The
-#: rating is then at most MODERATE (:func:`ventorum.core.trust.cap_ground_flap_trust`).
+#: rating is then at most MODERATE (``ventorum.core.trust._cap_ground_flap_trust``).
 _GROUND_FLAP_NOTE = (
     "The vortex-lattice coupling counts a part of the 2D ground effect twice on strips with a deflected flap. The "
     "ground images lower the speed along the chord and thus the lift of the flap. The lattice and the section "
@@ -3793,7 +3793,7 @@ def _solve_condition(
         else:
             totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
         if _GROUND_FLAP_NOTE in res_notes:
-            totals.trust = cap_ground_flap_trust(totals.trust, totals.CL, totals.CDi, totals.CD_total)
+            totals.trust = _cap_ground_flap_trust(totals.trust, totals.CL, totals.CDi, totals.CD_total)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,

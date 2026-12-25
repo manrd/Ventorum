@@ -4605,7 +4605,7 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
 
 
-def cap_ground_flap_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+def _cap_ground_flap_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
     """Cap the trust of a vortex-lattice coupling with deflected flaps and ground polars at MODERATE.
 
     The section relation of the coupling leaves out a part of the 2D ground
