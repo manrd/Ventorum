@@ -2649,7 +2649,7 @@ def _panel_section_polygons(mesh, maps, lattice, strips, ground=None, with_image
 
 
 def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=None, curves=False,
-                         cache=None):
+                         cache=None, polar_lines=None):
     """Solve the actual midspan section polygons of reporting strips in 2D.
 
     The polygons come from :func:`_panel_section_polygons`. A strip with
@@ -2665,13 +2665,18 @@ def _panel_section_lines(mesh, maps, lattice, strips, ground=None, with_images=N
     to 12 decimals.
     The optional *cache* is the polygon cache of
     :func:`_panel_section_polygons`.
+    A strip with a row in *polar_lines* has the ground line of its polar
+    (:func:`ventorum.viscous.alpha_correction._polar_ground_lines`).
     """
     slopes, zeros, moments, pitch_curves = [], [], [], []
     memo = {}
     curve_memo = {}
     solution_memo = {}
-    for coords, section_ground in _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images,
-                                                          cache=cache):
+    polygons = _panel_section_polygons(mesh, maps, lattice, strips, ground, with_images, cache=cache)
+    for index, (coords, section_ground) in enumerate(polygons):
+        if polar_lines is not None and np.isfinite(polar_lines[index, 2]):
+            line_normal = polar_lines[index, :2].copy()
+            section_ground = line_normal, 0.25 * line_normal[0] - polar_lines[index, 2]
         # The base memo shares the slopes and the moments of sections that
         # agree to 12 decimals.
         key = (np.round(coords, 12).tobytes(), None if section_ground is None

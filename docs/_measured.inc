@@ -224,15 +224,28 @@ The middle strip of a rectangular wing of aspect ratio 150 at 4 deg has the lift
 | zero-lift angle -4 deg | -0.14 | -0.14 | -0.14 |
 | NACA 4402 mean line | -0.14 | -0.14 | -0.13 |
 
-The second table compares the coupled `CL` of a wing of aspect ratio 8 with the lattice without polars, in per cent. The flap has 25 % of the chord. The lattice has 8 chordwise panels.
+The second table compares the coupled `CL` of a wing of aspect ratio 8 with the lattice without polars, in per cent. The flap has 25 % of the chord. The lattice has 8 chordwise panels. In the last rows, the coupling gets one polar of the section without the flap at the height of the wing, and it adds the flap.
 
 | Section | free air | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
 | --- | ---: | ---: | ---: | ---: |
 | no camber | -0.04 | +0.13 | +0.18 | +0.17 |
 | zero-lift angle -4 deg | +0.03 | +0.27 | +0.36 | +0.35 |
 | NACA 4402 mean line | -0.45 | +0.24 | +0.36 | +0.38 |
-| no camber, flap 5 deg down | -0.31 | -0.89 | -1.44 | -2.16 |
-| no camber, flap 10 deg down | -0.59 | -1.92 | -3.02 | -4.32 |
+| no camber, flap 5 deg down | -0.31 | -0.07 | +0.04 | +0.19 |
+| no camber, flap 10 deg down | -0.59 | -0.33 | -0.19 | +0.08 |
+| no camber, flap 5 deg down, one clean polar | -0.13 | +0.15 | +0.21 | +0.11 |
+| no camber, flap 10 deg down, one clean polar | -0.26 | +0.13 | +0.21 | +0.02 |
+
+The third table has one polar at all heights. It gives the difference of the `CL` of the same wing from its `CL` with a polar of its own height, in per cent. The thin section has a zero-lift angle of -4 deg and ideal polars. The NACA 0012 polars are inviscid and have the effect of the thickness.
+
+| Section | free air | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: | ---: |
+| thin section, polar of h/c = 1.2 | +0.39 | +0.00 | -0.35 | -1.06 |
+| thin section, polar of h/c = 0.6 | +0.84 | +0.41 | +0.00 | -0.91 |
+| thin section, polar of h/c = 0.3 | +1.40 | +1.03 | +0.71 | +0.00 |
+| NACA 0012, polar of h/c = 1.2 | -0.34 | +0.00 | +3.90 | +19.69 |
+| NACA 0012, polar of h/c = 0.6 | -4.20 | -3.83 | +0.00 | +15.34 |
+| NACA 0012, polar of h/c = 0.3 | -18.15 | -17.64 | -14.07 | +0.00 |
 <!-- v1-ground-camber:end -->
 
 <!-- ground-spread:start -->

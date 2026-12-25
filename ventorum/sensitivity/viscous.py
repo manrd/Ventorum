@@ -368,7 +368,10 @@ def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ..
     the polar read height depends on the ground plane. The V1 adjoint freezes
     that dependence in this stage, so the gradient with respect to alpha,
     reference or (with a nonzero bank) beta would miss it. At zero bank the
-    ground normal does not depend on beta, so beta stays available.
+    ground normal does not depend on beta, so beta stays available. A polar
+    of one ground height does not read the height of the strip. The ground
+    line of its section relation turns with the onset, and
+    :class:`_SectionDifference` has this term.
     """
     if condition.h is None:
         return
@@ -378,8 +381,9 @@ def _refuse_ground_height_inputs(state: dict, condition: Any, wrt: tuple[str, ..
     if not offending:
         return
     uses_height = np.asarray(state.get("uses_height", ()), dtype=bool)
+    reads_height = uses_height & ~np.isfinite(state.get("polar_height", np.full(uses_height.size, np.nan)))
     strips = np.asarray(state.get("strips", ()), dtype=int)
-    if not uses_height.size or not bool(np.any(uses_height[strips])):
+    if not reads_height.size or not bool(np.any(reads_height[strips])):
         return
     names = ", ".join(repr(w) for w in offending)
     message = (
@@ -483,8 +487,8 @@ def _prepare_viscous(
             "The section polars change with the height (a polar table with a height axis of more "
             "than one entry, or a live polar source with ground effect). The V1 adjoint freezes "
             "the polar selection in this stage, so the gradient with respect to h would miss that "
-            "term. Request another input, use a table with one height entry, or use a source "
-            "without ground effect.")
+            "term. Request another input, use a source without ground effect, or use a table with one "
+            "height entry. The effects of the thickness and of the viscosity then do not change with h.")
     if axes not in ("body", "stability", "wind"):
         raise ValueError(f"'axes' must be one of ['body', 'stability', 'wind'], got {axes!r}.")
     if method not in METHODS:
@@ -688,6 +692,8 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
                                  device=dev).requires_grad_(True)
     B_t = torch.as_tensor(np.ascontiguousarray(B_np), dtype=dtype,
                           device=dev).requires_grad_(True)
+    cm_t = torch.zeros(n_ind, dtype=dtype, device=dev, requires_grad=True)
+    t["viscous_cm"] = cm_t[col_t]
     cl_offset = a_sec_t * (alpha0_t - alpha0_ta_t)
     m0 = torch.as_tensor(np.ascontiguousarray(m_ind), dtype=dtype, device=dev)
     delta_1 = delta_var[:n_ind]
@@ -757,14 +763,14 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     pending: list[dict] = []
     for name in outputs:
         f = outputs_t[name]
-        gf = torch.autograd.grad(f, [g_var, delta_var, *extra, *leaves], retain_graph=True,
-                                allow_unused=True)
+        *gf, f_cm = torch.autograd.grad(f, [g_var, delta_var, *extra, *leaves, cm_t], retain_graph=True,
+                                        allow_unused=True)
         fg = _zeros(gf[0], g_var)
         fd = _zeros(gf[1], delta_var)
         lam2 = linalg.solve(jac_t, fd + fg @ G)
         gr2 = torch.autograd.grad((lam2 * R2).sum(), [g_var, *extra, *leaves],
                                  retain_graph=True, allow_unused=True)
-        pending.append({"name": name, "gf": gf, "gr2": gr2,
+        pending.append({"name": name, "gf": gf, "gr2": gr2, "cm": _scalar(_zeros(f_cm, cm_t)),
                         "rhs1": fg - _zeros(gr2[0], g_var)})
     lam_all = linalg.solve(A_det.T, torch.stack([p["rhs1"] for p in pending], dim=1))
     section_diff = _SectionDifference(prep, state, (prod_col, model_col, n_model))
@@ -787,7 +793,7 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
         part_a0ta = _total(gf[4], gr2[3], gr1[2])
         part_b = _total(gf[5], gr2[4], gr1[3])
         entry = _pack_jacobian(model, t, gmap, wrt, base, bool(prep["symmetric"]))
-        _add_section_terms(entry, section_diff, wrt, part_a, part_a0, part_a0ta, part_b)
+        _add_section_terms(entry, section_diff, wrt, part_a, part_a0, part_a0ta, item["cm"], part_b)
         jacobian[item["name"]] = entry
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
     notes = _validity_notes(state, rcond, two_variable, prep["precision_primal"],
@@ -895,21 +901,24 @@ def _total(first: Any, second: Any, third: Any = None) -> np.ndarray:
 
 def _add_section_terms(entry: dict, fd: _SectionDifference, wrt: tuple[str, ...],
                        part_a: np.ndarray, part_a0: np.ndarray, part_a0ta: np.ndarray,
-                       part_b: np.ndarray) -> None:
+                       part_cm: np.ndarray, part_b: np.ndarray) -> None:
     """Add the central-difference terms of the section relation and B to *entry*.
 
     The extra term of an output is ``part_a . da_sec/dx + part_a0 . dalpha0/dx
-    + part_a0ta . dalpha0_ta/dx + part_b . dB/dx``, with the differences of
-    the production functions on the perturbed lattice.
+    + part_a0ta . dalpha0_ta/dx + part_cm . dcm_flap/dx + part_b . dB/dx``,
+    with the differences of the production functions on the perturbed lattice.
     """
     if part_a.size == 0:
         return
-    for key, (da, da0, da0ta, db) in fd.terms(wrt).items():
-        if db.size and key == ("reference", "ref_point"):
-            # db holds dB/dref_point[k] for k = 0, 1, 2.
+    for key, (da, da0, da0ta, dcm, db) in fd.terms(wrt).items():
+        if key == ("reference", "ref_point"):
+            # The first axis of each difference is the coordinate k = 0, 1, 2 of the reference point.
             target = entry["reference"]["ref_point"]
-            for k in range(db.shape[0]):
-                target[k] = float(target[k]) + float(np.dot(part_b.ravel(), db[k].ravel()))
+            for k in range(3):
+                target[k] = float(target[k]) + sum(
+                    float(np.dot(part.ravel(), change[k].ravel()))
+                    for part, change in ((part_b, db), (part_a, da), (part_a0, da0), (part_a0ta, da0ta), (part_cm, dcm))
+                    if change.size)
             continue
         value = 0.0
         if da.size:
@@ -918,6 +927,8 @@ def _add_section_terms(entry: dict, fd: _SectionDifference, wrt: tuple[str, ...]
             value += float(np.dot(part_a0, da0))
         if da0ta.size:
             value += float(np.dot(part_a0ta, da0ta))
+        if dcm.size:
+            value += float(np.dot(part_cm, dcm))
         if db.size:
             value += float(np.dot(part_b.ravel(), db.ravel()))
         _add_entry(entry, key, value)
@@ -936,7 +947,8 @@ class _SectionDifference:
     """Central differences of the section relation and B on the perturbed lattice.
 
     The quantities are ``a_sec`` [1/rad], ``alpha0`` [rad], ``alpha0_ta``
-    [rad] and the correction column ``B`` [m/s] of the independent strips.
+    [rad], the section moment that the coupling adds for a flap ``cm_flap``
+    [-] and the correction column ``B`` [m/s] of the independent strips.
     The cache holds the pair of perturbed lattices of each input parameter.
     """
 
@@ -953,9 +965,12 @@ class _SectionDifference:
         self.strips = np.asarray(state["strips"], dtype=np.int64)
         # The state holds the height flag of all strips; the section
         # functions index it by the solved strips.
-        uses_height = np.asarray(
-            state.get("uses_height", np.zeros(int(state["lattice"].n_strips))), dtype=bool)
-        self.uses_height = uses_height[self.strips]
+        n_all = int(state["lattice"].n_strips)
+        self.uses_height = np.asarray(state.get("uses_height", np.zeros(n_all)), dtype=bool)[self.strips]
+        self.polar_height = np.asarray(state.get("polar_height", np.full(n_all, np.nan)), dtype=float)[self.strips]
+        self.flap_factor = np.asarray(state.get("flap_factor", np.full(n_all, np.nan)), dtype=float)[self.strips]
+        # The ground line of a polar of one height turns with the onset of its strip.
+        self.lines = bool(np.any(np.isfinite(self.polar_height)))
         self.two_variable = bool(state["two_variable"])
         self.shape = None
         if self.two_variable:
@@ -972,25 +987,27 @@ class _SectionDifference:
         Only the quantities that depend on the parameter are evaluated:
         the section relation depends on the height, the correction column on
         the flow direction, the speed and, with body rates, the rotation
-        centre (the reference point). The density changes neither.
+        centre (the reference point). The density changes neither. With a
+        polar of one ground height, the section relation depends on the
+        direction of the onset too (:func:`_polar_ground_lines` of the coupling).
         """
-        out: dict[tuple[str, str | None], tuple] = {}
-        condition = self.prep["condition"]
-        for key in ("alpha", "beta", "V_inf"):
-            if key in wrt:
-                out[(key, None)] = self.diff((key, None), float(getattr(condition, key)),
-                                            need=("B",))
-        if "h" in wrt and condition.h is not None:
-            out[("h", None)] = self.diff(("h", None), float(condition.h), need=("section",))
         from ventorum.aero.system import has_rates
 
-        if "reference" in wrt and has_rates(condition):
+        out: dict[tuple[str, str | None], tuple] = {}
+        condition = self.prep["condition"]
+        rates = has_rates(condition)
+        need = ("section", "B") if self.lines else ("B",)
+        for key in ("alpha", "beta", "V_inf"):
+            if key in wrt:
+                # The speed changes the direction of the onset only with body rates.
+                out[(key, None)] = self.diff((key, None), float(getattr(condition, key)),
+                                            need=need if key != "V_inf" or rates else ("B",))
+        if "h" in wrt and condition.h is not None:
+            out[("h", None)] = self.diff(("h", None), float(condition.h), need=("section",))
+        if "reference" in wrt and rates:
             rp = np.asarray(self.prep["aircraft"].moment_reference(), dtype=float).reshape(3)
-            components = [self.diff(("reference", k), float(rp[k]), need=("B",))[3]
-                          for k in range(3)]
-            empty = np.empty(0)
-            out[("reference", "ref_point")] = (
-                empty, empty, empty, np.stack(components))
+            components = [self.diff(("reference", k), float(rp[k]), need=need) for k in range(3)]
+            out[("reference", "ref_point")] = tuple(np.stack(part) for part in zip(*components))
         return out
 
     def diff(self, key: tuple[str, str | None], x0: float, need: tuple[str, ...]) -> tuple:
@@ -1002,7 +1019,7 @@ class _SectionDifference:
 
     def evaluate(self, key: tuple[str, str | None], value: float,
                  need: tuple[str, ...] = ("section", "B")) -> tuple:
-        """Return (a_sec, alpha0, alpha0_ta, B) on the perturbed lattice.
+        """Return (a_sec, alpha0, alpha0_ta, cm_flap, B) on the perturbed lattice.
 
         The quantities not in *need* are returned as empty arrays.
         """
@@ -1034,43 +1051,54 @@ class _SectionDifference:
             # The coupling assembles the raw influence matrix.
             lattice = dataclasses.replace(lattice, fixed_control_points=False)
         ground, _h, _notes, _wd = self.solver._case_setup(lattice, cond, st, ac.c_ref, None, rp)
-        from ventorum.aero.system import freestream_direction
+        from ventorum.aero.system import freestream_direction, has_rates, rotation_velocity
         from ventorum.viscous.alpha_correction import (
             _llt_section_slopes,
+            _polar_ground_lines,
             _rhs_derivative,
+            _strip_control,
             _strip_onset_derivative,
             _thin_airfoil_zero_lift,
             _vlm_section_lines,
         )
+        from ventorum.geometry.controls import flap_moment_derivative
 
         strips = self.strips
         model = "vlm" if prep["canonical"] == "vlm" else "llt"
+        speed = float(cond.V_inf)
+        direction = freestream_direction(cond.alpha, cond.beta)
+        if has_rates(cond) and (key[0] == "reference" or self.lines):
+            # Body rates: the production correction column uses the local
+            # onset with the rotation about the moment reference point.
+            onset = speed * direction[None, :] + rotation_velocity(cond, lattice.qc_mid[strips], rp)
+            speed = np.linalg.norm(onset, axis=1)
+            direction = onset / speed[:, None]
         if "section" in need:
+            lines = _polar_ground_lines(lattice, model, direction, strips, self.polar_height)
             if model == "vlm":
                 a_sec, alpha0, alpha0_clean = _vlm_section_lines(
-                    lattice, strips, ground, self.uses_height)
+                    lattice, strips, ground, self.uses_height, polar_lines=lines)
                 if lattice.n_chord > 1:
-                    alpha0_ta = _thin_airfoil_zero_lift(
-                        lattice, ac, strips, alpha0, alpha0_clean, ground, self.uses_height)
+                    alpha0_ta, turn = _thin_airfoil_zero_lift(
+                        lattice, ac, strips, a_sec, alpha0, alpha0_clean, ground, self.uses_height, lines, self.flap_factor)
+                    # The loads take the thin-airfoil flap moment out of the polar moment. A flapped table of
+                    # one height has the ground factor of the flap shift at the attitude of the strip.
+                    cm_flap = np.zeros(len(strips))
+                    for i, s in enumerate(strips):
+                        _, hinge = _strip_control(lattice, ac, int(s))
+                        if hinge is not None:
+                            cm_flap[i] = -flap_moment_derivative(hinge) * turn[i]
                 else:
                     alpha0_ta = alpha0.copy()
+                    cm_flap = np.zeros(len(strips))
             else:
-                a_sec = _llt_section_slopes(lattice, strips, ground, self.uses_height)
+                a_sec = _llt_section_slopes(lattice, strips, ground, self.uses_height, lines)
                 alpha0 = np.asarray(lattice.alpha_L0[strips], dtype=float)
                 alpha0_ta = alpha0.copy()
+                cm_flap = np.zeros(len(strips))
         else:
-            a_sec = alpha0 = alpha0_ta = np.empty(0)
+            a_sec = alpha0 = alpha0_ta = cm_flap = np.empty(0)
         if "B" in need:
-            from ventorum.aero.system import has_rates, rotation_velocity
-
-            speed = float(cond.V_inf)
-            direction = freestream_direction(cond.alpha, cond.beta)
-            if key[0] == "reference" and has_rates(cond):
-                # Body rates: the production correction column uses the local
-                # onset with the rotation about the moment reference point.
-                onset = speed * direction[None, :] + rotation_velocity(cond, lattice.qc_mid[strips], rp)
-                speed = np.linalg.norm(onset, axis=1)
-                direction = onset / speed[:, None]
             u_strip = _strip_onset_derivative(lattice, model, direction, strips)
             B = _rhs_derivative(lattice, model, self.state["umap"], speed, u_strip, strips)
             if self.two_variable:
@@ -1080,7 +1108,7 @@ class _SectionDifference:
         else:
             B = np.empty((0, 0))
         out = (np.asarray(a_sec, dtype=float), np.asarray(alpha0, dtype=float),
-               np.asarray(alpha0_ta, dtype=float), np.asarray(B, dtype=float))
+               np.asarray(alpha0_ta, dtype=float), cm_flap, np.asarray(B, dtype=float))
         self.cache[cache_key] = out
         return out
 

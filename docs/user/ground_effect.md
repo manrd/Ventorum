@@ -146,17 +146,22 @@ free-air polar, the wing model gives the ground effect alone. For the equations
 and the measured lift increments, see
 [Section of the lifting line in ground effect](../theory/viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect).
 
-The vortex-lattice coupling has one exception today: a deflected flap. It counts
-the loss of flap lift near the ground twice, so the lift is too small with the
-flap down. When the estimated error is above 1 % of the lift, the result has a
-warning and at most the rating MODERATE. The measured errors are in
-[the theory manual](../theory/viscous_alpha_correction.md#section-relation-of-a-lattice-strip-and-the-effective-angle).
-
 Use polars of a ground height with a coupling, and give it the polar table with
 the height axis, or a source with ground support. The coupling reads them at the
-height of each strip. It reads one single polar (for example from
-`PolarTable.at(..., h_over_c=...)`) as a polar of free air, and then it counts
-the 2D ground effect of this polar twice.
+height of each strip.
+
+One polar with the field `h_over_c` (for example from
+`PolarTable.at(..., h_over_c=...)`) holds the 2D ground effect of this one height.
+The coupling takes the ground effect of a thin section at this height out of it,
+and the images of the wing give that of each strip. You can thus use such a polar
+at other heights, in free air, and on a fin or a winglet. The effects of the
+thickness and of the viscosity stay those of the height of the polar, and the
+result has a note. They are large for a thick section when the polar or the wing
+is lower than one chord (see the last table of
+[Viscous coupling](../theory/viscous_alpha_correction.md)). Use a table with a
+height axis there. The coupling with the 3D panel method (`model="panel3d"`) has
+the thickness in its wing model, so there only the viscous effects stay those of
+the height of the polar.
 
 A polar in a wing section has one fixed height. Without a coupling, the vortex
 lattice and the linear lifting line count the 2D ground effect of such a

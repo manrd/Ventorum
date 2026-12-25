@@ -1367,6 +1367,9 @@ class TorchReference:
         # their table moment (cm0 * lin is zero on them).
         cm0_sec = cm0 * inv_beta if mach_active else cm0
         cd_p, cm_s = self._section_drag_moment(t["Cd0"], cm0_sec, alpha_eff, shift_strip, cm_shift_strip)
+        if "viscous_cm" in t:
+            # Viscous coupling: a zero change of the strip moment [-]. Its derivative is that of the loads.
+            cm_s = cm_s + t["viscous_cm"]
         if b.get("strip_camber") is not None:
             cm_s = torch.where(b["strip_camber"], torch.zeros_like(cm_s), cm_s)
         q_inf = 0.5 * rho * V * V

@@ -290,7 +290,9 @@ class TabulatedAirfoil:
         section. None (default) is a polar of free air, or a polar that does
         not say so. :meth:`ventorum.aero.polar_table.PolarTable.at` and the
         live 2D sources set it. In ground effect, the wing solvers give a note
-        about sections with such a polar.
+        about sections with such a polar. The viscous coupling takes the 2D
+        ground effect of this height out of the polar, and the images of the
+        wing give that of each strip.
     """
 
     name: str = "Tabulated Airfoil"

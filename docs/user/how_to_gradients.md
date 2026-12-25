@@ -388,7 +388,12 @@ normal rotates with `alpha` and its offset moves with the reference point, so
 the strip section images and the polar read height of the vortex lattice
 and the lifting line change with those inputs, and that dependence is frozen in
 this stage. `"beta"` stays available at zero bank only: with a nonzero bank the
-ground normal rotates with `beta` and `"beta"` is refused too.
+ground normal rotates with `beta` and `"beta"` is refused too. One polar of a
+ground height (a `TabulatedAirfoil` with `h_over_c`, or a table with one height
+entry) does not read the height of the strip, so all these inputs stay available
+with it. The derivative with respect to `"h"` then comes from the ground images of
+the wing. The effects of the thickness and of the viscosity do not change with the
+height.
 
 The gradient functions differentiate the unseeded converged state: a nonzero
 `SolverSettings.asymmetric_seed` raises `GradientScopeError` (also for the inviscid

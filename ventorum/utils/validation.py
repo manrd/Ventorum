@@ -224,14 +224,19 @@ def validate_airfoil(airfoil: object, label: str) -> None:
         _validate_polar_data(airfoil, label, min_points=2)
 
 
+def check_polar_height(h_over_c: float, tag: str) -> None:
+    """Refuse a ground height of a section polar [chord] that is not positive and finite. *tag* names the polar."""
+    _finite_value(f"{tag}: h_over_c", h_over_c)
+    if float(h_over_c) <= 0.0:
+        raise InputError(f"{tag}: h_over_c={h_over_c!r} must be > 0, or None for free air.")
+
+
 def _validate_polar_data(airfoil: TabulatedAirfoil, label: str, *, min_points: int = 1) -> None:
     """Check source polar values; section interpolation needs two angles [rad]."""
     tag = f"{label}: tabulated airfoil {airfoil.name!r}"
     _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
     if airfoil.h_over_c is not None:
-        _finite_value(f"{tag}: h_over_c", airfoil.h_over_c)
-        if float(airfoil.h_over_c) <= 0.0:
-            raise InputError(f"{tag}: h_over_c={airfoil.h_over_c!r} must be > 0, or None for free air.")
+        check_polar_height(airfoil.h_over_c, tag)
     alpha = _check_array(f"{tag}: alpha [rad]", airfoil.alpha, (None,))
     if np.unique(alpha).size < min_points:
         raise InputError(f"{tag}: alpha [rad] needs at least {min_points} distinct data points.")
