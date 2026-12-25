@@ -1639,6 +1639,36 @@ def test_a_plane_that_is_not_parallel_to_the_stream_gives_a_physical_drag(alpha_
     assert totals.trust.factors["mesh_resolution"] == 0.0 and not _force_messages(totals.trust.warnings)
 
 
+@pytest.mark.parametrize("beta_deg, bank_deg", [(-8.0, 25.0), (8.0, -25.0), (-12.0, 40.0)])
+def test_the_force_above_a_banked_plane_in_sideslip_is_normal_to_the_plane(beta_deg, bank_deg):
+    """The side force counts in the force along the plane with its sign (y to the right).
+
+    The exact force is normal to the plane, so its part along the plane is
+    zero. A wrong sign of the side force gives a part above the level.
+    """
+    from ventorum.aero.system import freestream_direction, lift_direction, side_direction
+    from ventorum.solvers.panel3d import PanelMethodSolver, _force_along_ground
+
+    condition = _condition(alpha=math.radians(4.0), beta=math.radians(beta_deg))
+    bank = math.radians(bank_deg)
+    plane = GroundPlane(normal=np.array([0.0, math.sin(bank), math.cos(bank)]), offset=-0.55)
+    ac = _aircraft([], [_body(x=[-1.0, 0.0, 1.0])], S_ref=math.pi / 4.0, b_ref=1.0, c_ref=2.0, ref_point=np.zeros(3))
+    totals = PanelMethodSolver().solve(ac, condition, SolverSettings(solver_type="panel3d"), ground=plane).totals
+    level = _PANEL3D_BODY_FORCE_LEVELS["spheroid"]
+    stream = freestream_direction(condition.alpha, condition.beta)
+    parts = (totals.CDi_nearfield * stream, totals.CL * lift_direction(condition.alpha),
+             totals.CY * side_direction(condition.alpha, condition.beta))
+    along = stream - (stream @ plane.normal) * plane.normal
+    along /= np.linalg.norm(along)
+    drag, lift, side = (float(part @ along) for part in parts)
+    assert _force_along_ground(totals, condition, plane) == pytest.approx(drag + lift + side, abs=1e-12)
+    force = sum(parts)
+    assert np.linalg.norm(force - (force @ plane.normal) * plane.normal) < 0.4 * level
+    # The drag, and the sum with a wrong sign of the side force, are above the level.
+    assert min(abs(drag), abs(drag + lift - side)) > 1.2 * level
+    assert totals.trust.factors["mesh_resolution"] == 0.0 and not _force_messages(totals.trust.warnings)
+
+
 def test_a_spheroid_near_the_ground_or_a_second_body_passes_the_pressure_force_check():
     """The ground and a second body take the fore-aft symmetry away: a correct solution has a small force."""
     body = _body(x=[-1.0, 0.0, 1.0])
