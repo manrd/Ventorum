@@ -416,6 +416,16 @@ def test_a_start_of_the_last_solve_is_used_only_there():
     assert core._next_start(core.SolveInfo(converged=False), gamma) is None
 
 
+def test_the_last_solve_also_starts_from_the_linear_solution():
+    """A start that fails does not stop the case: the last solve then starts from the linear solution."""
+    lattice, condition, _, _, _ = _system(_ellipse(4.0), 8.0)
+    solver, settings = make_solver("nonlinear"), LLTSettings(solver_type="nonlinear")
+    bad = np.full(lattice.n_panels, np.nan)
+    results = [solver.solve_circulation(lattice, condition, settings, None, gamma0=start) for start in (None, bad)]
+    assert all(info.converged and info.onset_speed_strips.size for _, _, info in results)
+    np.testing.assert_array_equal(results[0][0], results[1][0])
+
+
 def test_a_hysteresis_sweep_follows_both_branches():
     """The up branch and the down branch of a wing with round tips are continuations, also in the last solve."""
     settings = LLTSettings(solver_type="nonlinear", n_panels=20)

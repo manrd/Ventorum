@@ -199,11 +199,11 @@ def _onset_speed_relation(strips, U, chord_dir, axis, xp):
     The chordwise speed of the relation is ``W . axis' + s'``. The strips of
     the mask *strips* have ``axis' = 0`` and ``s' = U . a``, the speed of
     their onset *U* [m/s] along the chord direction ``a``. This speed is
-    positive and does not change with the circulation, so the equation of
-    the strip always has a solution. It is the leading term of the chordwise
-    speed: the linear lifting line also takes the speed without circulation
-    (see the module text). The other strips have ``axis' = a_s`` and
-    ``s' = 0``.
+    positive and does not change with the circulation. The section angle thus
+    stays between -90 and 90 deg and has no jump, and the equation of the
+    strip has a solution. It is the leading term of the chordwise speed: the
+    linear lifting line also takes the speed without circulation (see the
+    module text). The other strips have ``axis' = a_s`` and ``s' = 0``.
 
     Returns
     -------
