@@ -3167,16 +3167,18 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
     continues the lift curve of each held strip with the slope of the last
     table interval and makes one Newton step of the strip equations from the
     final state. The step uses the matrix of the state, so it includes the
-    effect on the other strips. When the lift falls from the first point of a
-    table that starts past a stall, the curve goes straight to the zero-lift
-    angle of the section. A strip past the falling end of its table does not
-    count.
+    effect on the other strips. When the zero-lift angle of the section is
+    past the same end, the curve is not flatter than the line to this angle.
+    A table that starts past a stall falls from its first point, and it then
+    has the slope of this line. A strip past the falling end of its table
+    does not count.
 
     Parameters
     ----------
     state : dict
-        A final state of the panel coupling, with the Jacobian ``jac`` and
-        the derivatives ``dc`` of the strip lift.
+        A final state of the panel coupling, with the Jacobian ``jac``, the
+        derivatives ``dc`` of the strip lift and the slope ``local_slope``
+        [1/rad] of the 2D curve that gives the section angle of each strip.
     polars : sequence
         Polar of each solved strip.
     lift_area : np.ndarray
@@ -3186,11 +3188,12 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
     -------
     change : float
         Change of the sum of area times strip lift coefficient [m^2]. It is
-        zero when no strip is held.
+        zero when no strip is held, and NaN when the step has no solution.
     known : bool
-        False when the change does not give the right lift: the lift falls at
-        the end of a table that a strip holds, or a strip past the end that is
-        away from its zero-lift angle is stalled (``_STALLED_ANGLE``).
+        False when the change does not give the right lift: the step has no
+        solution, the lift falls at the end of a table that a strip holds, or
+        a strip past the end that is away from its zero-lift angle is stalled
+        (``_STALLED_ANGLE``).
     """
     matrix, rhs = state["jac"].copy(), np.zeros(len(state["jac"]))
     known = True
@@ -3204,18 +3207,24 @@ def _held_lift_change(state: dict, polars: Sequence[Any], lift_area: np.ndarray)
         slope = (table[1][far] - lift) / (table[0][far] - end)
         known = known and bool(slope > 0.0)
         if (angle - end) * (zero - end) > 0.0:
-            if slope <= 0.0:
-                # The table starts past a stall. The lift still goes to zero at the zero-lift angle.
-                slope = lift / (end - zero)
+            slope = max(slope, lift / (end - zero))
         elif abs(angle - zero) > _STALLED_ANGLE:
             known = False
         if slope > 0.0:
-            matrix[j] -= slope / state["section_slope"][j] * state["dc"][j]
-            matrix[j, j] -= slope
+            # The derivative of the section angle. The angle of a strip past the end of its 2D curve does not follow its lift.
+            turn = np.zeros(len(rhs))
+            if state["local_slope"][j] != 0.0:
+                turn += state["dc"][j] / state["local_slope"][j]
+            turn[j] += 1.0
+            matrix[j] -= slope * turn
             rhs[j] = slope * (angle - end)
     if not np.any(rhs):
         return 0.0, known
-    return float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs))), known
+    try:
+        change = float(lift_area @ (state["dc"][:len(polars)] @ np.linalg.solve(matrix, rhs)))
+    except np.linalg.LinAlgError:
+        change = math.nan
+    return change, known and math.isfinite(change)
 
 
 def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, delta: np.ndarray, CL: float,
@@ -3255,6 +3264,7 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
         return None
     change, known = _held_lift_change(state, polars, lift_area)
     after = CL + per_area * change
+    # A change that is not a number is not below the limit.
     if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
         return None
     if polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]:
@@ -5178,7 +5188,7 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
         jac = np.vstack([jac, jump_rows])
         dc = np.vstack([dc, jump_rows])
     return dict(r=residual, jac=jac, dc=dc, cl=cl, alpha_e=alpha_e, alpha_v=alpha_v, m=m,
-                cp=cp, velocity=velocity, jump=jump, curve_outside=outside, cl_polar=clv,
+                cp=cp, velocity=velocity, jump=jump, curve_outside=outside, local_slope=local_slope, cl_polar=clv,
                 cl_mesh=cl_mesh, cl_conv=cl_conv)
 
 

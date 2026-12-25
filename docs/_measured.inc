@@ -239,11 +239,11 @@ The second table compares the coupled `CL` of a wing of aspect ratio 8 with the 
 | Aspect ratio | Strips per semi-span | Angle of attack [deg] | Table [deg] | Largest correction [deg] | Error of CL [%] | Estimate [%] | Error of CDi [%] |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 16 | 6 | 4 | 3 to 20 | 0.1 | +1.4 | +1.4 | +5 |
-| 8 | 4 | 4 | 3 to 20 | 0.7 | +6.6 | +6.5 | +18 |
+| 8 | 4 | 4 | 3 to 20 | 0.7 | +6.6 | +6.6 | +18 |
 | 8 | 4 | 8 | -20 to 6 | 2.6 | -8.8 | -8.9 | -13 |
 | 5 | 8 | 8 | -20 to 5 | 4.0 | -13.9 | -14.0 | -22 |
 | 16 | 24 | 8 | 4 to 20 | 4.5 | +1.4 | +1.4 | +9 |
-| 5 | 6 | 4 | 3 to 20 | 6.5 | +20.9 | +20.8 | +85 |
+| 5 | 6 | 4 | 3 to 20 | 6.5 | +20.9 | +20.9 | +85 |
 | 5 | 12 | 8 | 3 to 20 | 6.6 | +3.8 | +3.8 | +13 |
 | 8 | 16 | 12 | 5 to 20 | 9.1 | +2.5 | +2.5 | +11 |
 | 16 | 24 | 4 | 3 to 20 | 9.6 | +5.5 | +5.5 | +54 |

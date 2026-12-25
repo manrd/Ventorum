@@ -288,6 +288,29 @@ def test_the_side_force_of_a_fin_is_not_lift():
     assert abs(short.totals.CY) > 1.9 * abs(complete.totals.CY) and _names_the_unchecked_values(short)
 
 
+def _flat_start(polar, slope=0.1):
+    """Return the points of *polar* with a first interval of the lift slope *slope* [1/rad]."""
+    alpha, lift, drag, moment = polar.tables()
+    lift = np.r_[lift[1] - slope * (alpha[1] - alpha[0]), lift[1:]]
+    return vt.TabulatedAirfoil(name="flat start", alpha=alpha, Cl_data=lift, Cd_data=drag, Cm_data=moment)
+
+
+def test_a_flat_first_interval_does_not_hide_the_error():
+    """The first two points of a table can have nearly the same lift. The lift still goes to zero below them.
+
+    Regression: the estimate used the slope of this interval only. It gave 1 % for an error of more than 10 %.
+    """
+    polar = _flat_start(SHORT)
+    alpha, lift, drag, moment = COMPLETE.tables()
+    below = alpha < SHORT.alpha[0] - 1e-9
+    complete = vt.TabulatedAirfoil(name="complete", alpha=np.r_[alpha[below], polar.alpha], Cl_data=np.r_[lift[below], polar.Cl_data],
+                                   Cd_data=np.r_[drag[below], polar.Cd_data], Cm_data=np.r_[moment[below], polar.Cm_data])
+    short, reference = (_panel(_wing(), _condition(), GRID, p) for p in (polar, complete))
+    assert short.converged and reference.converged and short.details["outside_table_strips"].any()
+    assert short.totals.CL / reference.totals.CL > 1.1
+    assert _estimated_lift(short) == pytest.approx(reference.totals.CL, rel=0.05)
+
+
 @pytest.mark.parametrize(("shape", "semi_span", "alpha_deg", "mesh", "polar", "right"), [
     ("0012", 4.0, 8.0, dict(n_panels=8, n_chord=16), study.section_polar(15.0, 22.0), 0.588),
     ("0012", 4.0, 8.0, dict(n_panels=8, n_chord=16, panel_kutta="pressure"), study.section_polar(15.0, 22.0), 0.591),
@@ -346,7 +369,7 @@ def _affine_state(slopes, ends):
     matrix = dc - active[:, None] * (dc / section[:, None] + np.eye(2))
     x = np.linalg.solve(matrix, held + active * c0 / section - c0)
     lift = c0 + dc @ x
-    state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "section_slope": section,
+    state = {"jac": matrix, "dc": dc, "cl": lift, "alpha_v": lift / section + x, "local_slope": section,
              "section_zero": np.zeros(2), "m": active}
     angles = np.linspace(ends, ends + 0.4, 9)
     polars = [vt.TabulatedAirfoil(name=str(k), alpha=angles if k == 0 else np.linspace(-0.4, 0.4, 9),
@@ -355,9 +378,15 @@ def _affine_state(slopes, ends):
     return state, polars, c0 + dc @ full
 
 
-def test_the_estimate_is_exact_for_linear_polars():
-    """One Newton step solves the linear strip equations with the longer table. The state does not change."""
+@pytest.mark.parametrize("zero", [0.0, -0.05], ids=["same zero lift", "flatter line to zero lift"])
+def test_the_estimate_is_exact_for_linear_polars(zero):
+    """One Newton step solves the linear strip equations with the longer table. The state does not change.
+
+    The zero-lift angle of the inviscid section can differ from that of the polar. The line to this angle is then
+    flatter than the table, and the estimate keeps the slope of the table.
+    """
     state, polars, exact = _affine_state((5.5, 5.2), 0.2)
+    state["section_zero"][:] = zero
     assert state["alpha_v"][0] < 0.2 and state["alpha_v"][1] > -0.4
     before = {key: value.copy() for key, value in state.items()}
     area = np.array([0.3, 1.7])
@@ -365,6 +394,17 @@ def test_the_estimate_is_exact_for_linear_polars():
     assert change == pytest.approx(area @ (exact - state["cl"]), rel=1e-12) and abs(change) > 0.05 and known is True
     for key, value in before.items():
         np.testing.assert_array_equal(state[key], value)
+
+
+def test_the_angle_of_a_strip_past_its_2d_curve_does_not_follow_its_lift():
+    """The inverse of the 2D curve holds its end angle, so only the correction turns this strip."""
+    state, polars, _ = _affine_state((5.5, 5.2), 0.2)
+    state["local_slope"] = np.array([0.0, 6.1])
+    change, known = alpha_correction._held_lift_change(state, polars, np.array([1.0, 0.0]))
+    slope = polars[0].tables()[1][0] / 0.2
+    matrix = state["jac"] - np.array([[slope, 0.0], [0.0, 0.0]])
+    step = np.linalg.solve(matrix, [slope * (state["alpha_v"][0] - 0.2), 0.0])
+    assert known and change == pytest.approx(state["dc"][0] @ step, rel=1e-12) and abs(change) > 0.01
 
 
 def test_a_peak_below_the_angle_of_a_strip_leaves_the_lift_unknown():
@@ -383,6 +423,36 @@ def test_a_peak_below_the_angle_of_a_strip_leaves_the_lift_unknown():
     assert found() == {"largest": 0.3, "strips": 1, "of": 2, "CL": None}
 
 
+def test_a_singular_matrix_keeps_the_result():
+    """The continued lift curve can make the strip equations singular. The state then has no estimate, and its lift is not usable.
+
+    Regression: the error of the linear solve ended a coupling that had converged.
+    """
+    polar = vt.TabulatedAirfoil(name="line", alpha=np.array([0.5, 0.75, 1.0]), Cl_data=np.array([1.0, 1.5, 2.0]),
+                                Cd_data=np.full(3, 0.01))
+    # The slope 2 per rad takes 2 / 8 of the response and 2 on the diagonal: the first row becomes zero.
+    state = {"jac": np.array([[1.0, 0.0], [0.0, -4.0]]), "dc": np.diag([-4.0, -4.0]), "cl": np.array([1.0, 1.4]),
+             "alpha_v": np.array([0.25, 0.7]), "m": np.array([0.0, 2.0]), "local_slope": np.full(2, 8.0),
+             "section_zero": np.zeros(2)}
+    change, known = alpha_correction._held_lift_change(state, [polar, polar], np.ones(2))
+    assert math.isnan(change) and known is False
+    found = alpha_correction._wrong_held_lift(state, [polar, polar], np.ones(2), np.array([0.1, 0.0]), 1.2, 1.0, np.asarray)
+    assert found == {"largest": 0.1, "strips": 1, "of": 2, "CL": None}
+
+
+@pytest.mark.parametrize(("zero", "known"), [(-0.45, True), (-0.6, False)])
+def test_a_strip_far_past_the_other_end_leaves_the_lift_unknown(zero, known):
+    """No section is attached 30 deg from its zero-lift angle. The table of the strip ends before its stall."""
+    state, polars, _ = _affine_state((5.5, 5.2), 0.2)
+    angles = np.linspace(-0.8, -0.1, 8)
+    polars[0] = vt.TabulatedAirfoil(name="short", alpha=angles, Cl_data=5.5 * (angles - zero), Cd_data=np.full(8, 0.01))
+    state["section_zero"][0] = zero
+    turned = math.degrees(state["alpha_v"][0] - zero)
+    assert state["alpha_v"][0] > -0.1 and 20.0 < turned < 40.0 and bool(turned < 30.0) is known
+    change, found = alpha_correction._held_lift_change(state, polars, np.ones(2))
+    assert found is known and change != 0.0
+
+
 def test_an_end_past_a_stall_has_no_longer_curve():
     """A strip past the falling end of its table, a strip inside its table and a polar without a table give no change."""
     state, polars, _ = _affine_state((5.5, 5.2), 0.2)
@@ -396,21 +466,25 @@ def test_an_end_past_a_stall_has_no_longer_curve():
     assert alpha_correction._held_lift_change(state, [vt.LinearAirfoil(), polars[1]], area) == (0.0, True)
 
 
+@pytest.mark.parametrize("fall", [0.2, -0.05], ids=["falling", "nearly flat"])
 @pytest.mark.parametrize("sign", [1.0, -1.0])
-def test_a_table_that_starts_past_a_stall_goes_to_zero_lift(sign):
-    """The lift of such a table falls from its first point. The curve then goes straight to the zero-lift angle."""
+def test_a_table_that_starts_past_a_stall_goes_to_zero_lift(sign, fall):
+    """The lift of such a table falls from its first point, or it has nearly the same value at the first two points.
+
+    The curve then goes straight to the zero-lift angle.
+    """
     state, polars, exact = _affine_state((5.5, 5.2), 0.2)
     first = polars[0].tables()[1][0]
     for key in ("cl", "alpha_v"):
         state[key] *= sign
     angles = np.sort(sign * np.linspace(0.2, 0.6, 9))
-    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=sign * (first + 0.2 - np.abs(angles)),
+    falling = vt.TabulatedAirfoil(name="falling", alpha=angles, Cl_data=sign * (first + fall * (0.2 - np.abs(angles)) / 0.2),
                                   Cd_data=np.full(9, 0.01))
     area = np.array([0.3, 1.7])
     # The line from the first point to zero lift at zero angle is the linear polar of the exact solution.
     change, known = alpha_correction._held_lift_change(state, [falling, polars[1]], area)
     assert change == pytest.approx(area @ (sign * exact - state["cl"]), rel=1e-12) and abs(change) > 0.05
-    assert known is False
+    assert known is (fall < 0.0)
 
 
 def test_a_table_past_the_maximum_lift_is_too_short():
@@ -442,29 +516,31 @@ def test_other_rules_rate_a_state_without_an_estimate(case, converged):
     assert "Extend the section polars over the range of alpha_eff." in trust.recommendations
 
 
-def test_each_branch_has_its_own_estimate(monkeypatch):
-    """The rule reads the primary state and each branch."""
-    deg = np.arange(-180.0, 181.0, 2.0)
-    attached = 1.0 / (1.0 + np.exp(np.abs(deg) - 14.0))
-    lift = attached * 6.0 * np.radians(deg) + (1.0 - attached) * 1.05 * np.sin(2.0 * np.radians(deg))
-    plate = vt.TabulatedAirfoil(name="plate", alpha=np.radians(deg), Cl_data=lift, Cd_data=np.full(deg.size, 0.01))
-    changes = iter((0.0, 10.0, 0.0, 0.0))
-    monkeypatch.setattr(alpha_correction, "_held_lift_change", lambda *args: (next(changes), True))
-    monkeypatch.setattr(alpha_correction, "polar_stats", lambda *args: {"n_past_stall": 0})
-    monkeypatch.setattr(alpha_correction, "_strip_stall_state", lambda polars, alpha_v, m: (np.asarray(m) <= 0.0, np.asarray(m) <= 1e9))
-    captured = []
-    original = alpha_correction._PanelCoupling.evaluate
+def test_each_branch_has_its_own_estimate():
+    """The rule reads each branch alone.
 
-    def evaluate(self, solver, cfg, condition):
-        panel = original(self, solver, cfg, condition)
-        primary, branches = self.states[id(condition)][:2]
-        captured.extend(["short_table" in state for state in (primary, *branches)])
-        return panel
+    The section loses 65 % of its lift at once past 11 deg, so the wing has more than one solution. On the first
+    one, inner strips are past the stall and the estimate has no meaning. On another one, all inner strips are
+    attached and the tip strips hold the first value of the table: only this lift can be estimated.
+    """
+    def polar(first_deg):
+        deg = np.arange(first_deg, 22.5)
+        lift = 5.9 * np.radians(np.where(deg <= 11.0, deg, 0.35 * 11.0))
+        return vt.TabulatedAirfoil(name="sharp stall", alpha=np.radians(deg), Cl_data=lift, Cd_data=np.full(deg.size, 0.01))
 
-    monkeypatch.setattr(alpha_correction._PanelCoupling, "evaluate", evaluate)
-    monkeypatch.setattr(alpha_correction._PanelCoupling, "finish_result", lambda *args, **kwargs: None)
-    _panel(_wing(4.0), _condition(20.0), dict(n_panels=4, n_chord=10, spacing="uniform"), plate)
-    assert captured[:2] == [False, True]
+    result, complete = (_panel(_wing(), _condition(7.0), dict(n_panels=4, n_chord=10, spacing="uniform"), polar(first))
+                        for first in (5.0, -10.0))
+    branches = result.details["branches"]
+    assert result.converged and len(branches) > 1 and not _notes(result) and not _notes(branches[0])
+    noted = [branch for branch in branches if _notes(branch)]
+    assert noted and all(branch.totals.CL == pytest.approx(0.538, abs=0.002) for branch in noted)
+    for branch in noted:
+        held = branch.details["outside_table_strips"]
+        assert held.sum() < result.details["outside_table_strips"].sum()
+        assert _notes(branch)[0].startswith(f"{held.sum()} of 8 strips hold")
+        assert f"(largest correction {_largest_turn(branch):.1f} deg)" in _notes(branch)[0]
+        assert _estimated_lift(branch) == pytest.approx(complete.totals.CL, rel=0.01)
+        assert "short_polar_table" in branch.totals.trust.factors
 
 
 @pytest.mark.gpu
