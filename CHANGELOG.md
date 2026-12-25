@@ -258,7 +258,8 @@ a minor version can change a public interface.
   one body, and the message named two settings that the tools did not take.
   When a call gives no body counts, the tools now solve such a body with
   smaller counts that fit, and a note gives them. The solver itself still
-  refuses the body.
+  refuses the body. The error bars have a note that they do not include the
+  error of the body mesh.
 - `TabulatedAirfoil.h_over_c`: the ground height of a section polar in chords.
   `PolarTable.at` and the live 2D solver source set it, and copies, blends,
   control deflections and the JSON files keep it. None is free air. A section

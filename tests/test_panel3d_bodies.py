@@ -1373,6 +1373,9 @@ def test_agent_error_bars_take_the_body_mesh_counts():
     assert panel["status"] == "success", panel
     for name in ("CL", "Cm"):
         assert out["error_bars"]["bars"][name]["value"] == pytest.approx(panel["metrics"][name], abs=1e-5)
+    # The output says that the bars leave out the error of the body mesh.
+    assert any("do not include the error of the body mesh" in note and "body_resolution" in note for note in out["notes"])
+    assert "The error of the body mesh is not included" in out["executive_summary"]
     # The wing has 4 x 4, 4 x 6, 4 x 9, 6 x 4 and 9 x 4 panels. The body panels are the same in each mesh.
     default = _agent_bars([body])["settings_used"]
     assert (default["panel_body_n_rings"], default["panel_body_n_circ"]) == (32, 32)

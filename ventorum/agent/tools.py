@@ -3593,6 +3593,11 @@ PANEL_BAR_NOTE = (
     "(the coarsest level of the study). The model-form error is not implemented. "
     "It is not an error against experiment."
 )
+#: Second note of the panel bars, for an aircraft with bodies.
+PANEL_BAR_BODY_NOTE = (
+    "The bars do not include the error of the body mesh: the study refines the lifting surfaces only and keeps the two "
+    "counts of the body mesh. The trust factor body_resolution rates the body mesh."
+)
 
 
 def _panel_error_bars(
@@ -3676,7 +3681,7 @@ def _panel_error_bars(
     ground_solver = string(sett_dict.get("panel_ground_solver", "auto"), "panel_settings.panel_ground_solver",
                            ["auto", "direct", "krylov"])
     cache = boolean(sett_dict["panel_cache"], "panel_settings.panel_cache") if "panel_cache" in sett_dict else True
-    # The study refines the lifting surfaces. The body mesh is the same in each solve.
+    # The study refines the lifting surfaces. The two counts of the body mesh are the same in each solve.
     body_counts, mesh_note = _panel_body_counts(ac, sett_dict, "panel_settings")
 
     # Mesh limit per mesh and work budget of the whole study, before any solve.
@@ -3773,7 +3778,8 @@ def _panel_error_bars(
 
     from ventorum.gpu.memory import is_memory_note
 
-    notes = [PANEL_BAR_NOTE] + ([] if mesh_note is None else [mesh_note]) + list(report.notes[:1])
+    notes = [PANEL_BAR_NOTE, *([PANEL_BAR_BODY_NOTE] if ac.bodies else []), *([] if mesh_note is None else [mesh_note]),
+             *report.notes[:1]]
     notes += [note for note in report.notes[1:] if is_memory_note(note)]
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
     if airfoil_note is not None:
@@ -3795,7 +3801,8 @@ def _panel_error_bars(
         f"chord levels {chords[0]}/{chords[1]}/{chords[2]}):\n"
         + "\n".join(lines)
         + "\nOnly the mesh (chordwise and spanwise discretisation) part is included; the model-form error "
-        f"is not implemented. {device_summary_text(device, precision)}"
+        f"is not implemented. {'The error of the body mesh is not included. ' if ac.bodies else ''}"
+        f"{device_summary_text(device, precision)}"
     )
     out: dict[str, Any] = {
         "status": "success",
