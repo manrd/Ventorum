@@ -39,6 +39,8 @@ from ventorum.aero.section_speed import (
     section_axis,
     section_flow,
     section_residual,
+    section_speed_ratio,
+    zero_lift_direction,
 )
 
 try:
@@ -588,8 +590,10 @@ class TorchReference:
         -------
         outputs : dict
             Torch scalars for each scalar output, plus ``strip_force``
-            (n_strips, 3) and ``section_cl`` (n_strips,). Empty when
-            *system_only* is True.
+            (n_strips, 3), ``section_cl`` (n_strips,) and
+            ``section_cl_plane`` (n_strips,): the section lift coefficient on
+            the onset speed in the section plane for a lifting line, equal to
+            ``section_cl`` for the lattice. Empty when *system_only* is True.
         A : torch.Tensor
             System matrix, shape (n, n). For the nonlinear lifting line it
             is the Newton Jacobian dR/dG at *g_unknown* (no graph).
@@ -676,7 +680,6 @@ class TorchReference:
         qc_mid = 0.5 * (qc_l + qc_r)
         width = torch.sqrt(dl[:, 1] ** 2 + dl[:, 2] ** 2)
         width = torch.clamp_min(width, 1e-12)
-        area = chord * width
 
         def _norm_rows(x: torch.Tensor) -> torch.Tensor:
             return x / torch.clamp_min(torch.linalg.norm(x, dim=1, keepdim=True), 1e-300)
@@ -1152,43 +1155,30 @@ class TorchReference:
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
                 tg_group, tg_rc, normal_g, _unknown_onset if rated or washed else None)
         else:
-            dl_u = dl[b["strip_of_unknown"]]
-            area_u = area[b["strip_of_unknown"]]
-            a0_u = a0[b["strip_of_unknown"]]
-            aL0_u = aL0[b["strip_of_unknown"]]
-            normal_u = normal[b["strip_of_unknown"]]
+            # The zero-lift direction of the section relation takes the place
+            # of the normal (ventorum.solvers.core._linear_llt_terms).
+            aL0_u, axis_u = aL0[sou], section_axis(cdir[sou], dl[sou])
+            direction = zero_lift_direction(normal[sou], axis_u, aL0_u)
             if self._vjp_backend() is not None:
-                # Compiled kernels: the normal component per source, added
-                # per unknown (equal to the tensor path to round-off).
-                a_ind = self._normal_matrix(cp_u, normal_u, s_a, s_b, s_ate, s_bte, s_wd,
+                # Compiled kernels: the component per source, added per
+                # unknown (equal to the tensor path to round-off).
+                a_ind = self._normal_matrix(cp_u, direction, s_a, s_b, s_ate, s_bte, s_wd,
                                             rc2_src, s_group, s_sign, s_col, n_u,
                                             tg_group, tg_rc, own=b["llt_own"])
             else:
                 Vt = self._tensor_unknowns(cp_u, s_a, s_b, s_ate, s_bte, s_wd,
                                            rc2_src, s_group, s_sign, s_col, n_u,
                                            tg_group, tg_rc, own=b["llt_own"])
-                a_ind = torch.einsum("ijk,ik->ij", Vt, normal_u)
-            a_ind = a_ind + torch.diag((correction * normal_u).sum(-1))
-            if rated or washed:
-                # Local onset at the three-quarter chord of each strip, at
-                # the span fraction of the control point (as llt_onset).
-                onset_u = _unknown_onset(p34)
-                speed = torch.linalg.norm(onset_u, dim=1)
-                unit = onset_u / speed[:, None]
-                diag = 2.0 * torch.linalg.norm(torch.linalg.cross(unit, dl_u), dim=1) / (a0_u * area_u)
-                A = torch.diag(diag) - a_ind
-                rhs = (normal_u * onset_u).sum(-1) - speed * aL0_u
-                with torch.no_grad():
-                    rhs_terms = ((torch.abs(normal_u) * torch.abs(onset_u)).sum(-1)
-                                 + speed * torch.abs(aL0_u))
-            else:
-                cross_dl = torch.linalg.cross(d.expand_as(dl_u), dl_u)
-                diag = 2.0 * torch.linalg.norm(cross_dl, dim=1) / (a0_u * area_u)
-                A = torch.diag(diag) - a_ind
-                rhs = V * ((normal_u * d).sum(-1) - aL0_u)
-                with torch.no_grad():
-                    rhs_terms = torch.abs(V) * ((torch.abs(normal_u) * torch.abs(d)).sum(-1)
-                                                + torch.abs(aL0_u))
+                a_ind = torch.einsum("ijk,ik->ij", Vt, direction)
+            a_ind = a_ind + torch.diag((correction * direction).sum(-1))
+            # With body rates: the local onset at the three-quarter chord of
+            # each strip, at the span fraction of the control point (as llt_onset).
+            onset_u = _unknown_onset(p34) if rated or washed else (V * d)[None, :]
+            A = torch.diag(2.0 / (a0[sou] * chord[sou])) - a_ind
+            rhs = (direction * onset_u).sum(-1)
+            with torch.no_grad():
+                rhs_terms = ((torch.abs(normal[sou]) + torch.abs(aL0_u)[:, None] * torch.abs(axis_u))
+                             * torch.abs(onset_u)).sum(-1)
 
         # Store the uncancelled terms also when the check skips the loads.
         # The nonlinear system stores its terms in _nonlinear_system.
@@ -1349,6 +1339,13 @@ class TorchReference:
             cl_strip = 2.0 * strip_gamma / (speed_qc * chord)
         else:
             cl_strip = 2.0 * strip_gamma / (V * chord)
+        cl_plane = cl_strip
+        if b["collocation"] == "llt":
+            # The angle of a lifting line uses the onset speed in the section
+            # plane (production: loads.compute_loads_batch and the residual of
+            # the viscous coupling). The output section_cl does not.
+            onset = u_qc if rated or washed else d
+            cl_plane = cl_strip / section_speed_ratio(onset, cdir, dl, torch)
         nd = (normal * d).sum(-1)
         cd_ = (cdir * d).sum(-1)
         alpha_geom = torch.atan2(nd, cd_)
@@ -1364,7 +1361,7 @@ class TorchReference:
             # production (loads.compute_loads_batch).
             alpha_eff = aL0 + cl_strip / (torch.clamp_min(a0, 1e-9) * inv_beta)
         else:
-            alpha_eff = aL0 + cl_strip / torch.clamp_min(a0, 1e-9)
+            alpha_eff = aL0 + cl_plane / torch.clamp_min(a0, 1e-9)
         # Prandtl-Glauert: the Cm0 of a linear airfoil scales by 1 / beta
         # (production: loads.compute_loads_batch). Tabulated strips take
         # their table moment (cm0 * lin is zero on them).
@@ -1429,7 +1426,7 @@ class TorchReference:
         coef = self._axes_moments(Cl_b, Cm_b, Cn_b, alpha, beta, b_ref, c_ref, b["axes"])
         outputs = {"CL": CL, "CY": CY, "CDi": CDi, "CDp": CDp, "CD": CD,
                    "Cl": coef[0], "Cm": coef[1], "Cn": coef[2],
-                   "strip_force": f_strip, "section_cl": cl_strip}
+                   "strip_force": f_strip, "section_cl": cl_strip, "section_cl_plane": cl_plane}
         _ = alpha_geom, alpha_eff, w_n
         return outputs, A, rhs
 

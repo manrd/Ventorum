@@ -909,6 +909,40 @@ def _lifting_line_long_wing() -> str:
     )
 
 
+def _lifting_line_section_angle() -> str:
+    """Return the section angle of the linear lifting line and of its coupling against the nonlinear one (Markdown)."""
+    from validation import nonlinear_line_speed as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        rows = measurement.section_angle_rows()
+    finally:
+        vt.gpu.set_device(previous)
+
+    def largest(part: list[dict]) -> str:
+        values = [measurement.largest_angle_differences(part, model) for model in ("linear", "coupling")]
+        worst = {key: max(abs(value[key]) for value in values) for key in values[0]}
+        return (f"{worst['stall']:.2f} deg, {worst['angle']:.2f} deg, {worst['drag']:.2f} % and "
+                f"{worst['lift']:.2f} %")
+
+    free = [row for row in rows if row["h"] is None]
+    ground = [row for row in rows if row["h"] is not None]
+    camber = measurement.ANGLE_CAMBERS[-1]
+    shown = [row for row in rows if row["alpha_L0"] == camber and (row["sweep"] or row["beta"] in (0.0, 20.0))]
+    attached = measurement.ATTACHED_ALPHA_DEG
+    return (
+        f"{measurement.section_angle_table(shown)}\n\n"
+        "The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the "
+        "zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with "
+        "this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle "
+        f"and the difference of the profile drag from the nonlinear solver, {attached:g} deg above the zero-lift "
+        f"angle. In all {len(free)} cases in free air (with and without camber), the largest differences of the stall "
+        f"warning, the section angle, the profile drag and CL are {largest(free)}. In the {len(ground)} cases near the "
+        f"ground, they are {largest(ground)}."
+    )
+
+
 def _lifting_line_ground_polar() -> str:
     """Return the lift increments of the nonlinear lifting line with an ideal ground polar in its sections (Markdown)."""
     from validation import nonlinear_line_speed as measurement
@@ -966,6 +1000,24 @@ def _v1_line_ground_polar() -> str:
     )
 
 
+def _v1_ground_camber() -> str:
+    """Return the lift differences of the lattice coupling with ideal ground polars of thin sections (Markdown)."""
+    from validation import v1_ground_camber as measurement
+
+    long_wing, wing = measurement.measure()
+    worst = max(abs(value) for row in long_wing.values() for value in row.values())
+    if worst > measurement.LONG_WING_LIMIT:
+        raise RuntimeError(f"A long wing does not have the lift of its ground polar: {worst:.2f} %.")
+    return (
+        f"The middle strip of a rectangular wing of aspect ratio {measurement.LONG_WING[0]:g} at {measurement.ALPHA_DEG:g} deg has "
+        f"the lift of its polar within {worst:.2f} %. The rest is the small-angle form of the relation. The first table gives "
+        f"the difference in per cent.\n\n{measurement.summary_table(long_wing)}\n\n"
+        f"The second table compares the coupled `CL` of a wing of aspect ratio {measurement.WING[0]:g} with the lattice "
+        f"without polars, in per cent. The flap has {100.0 * (1.0 - measurement.HINGE):g} % of the chord. The lattice has "
+        f"{measurement.N_CHORD} chordwise panels.\n\n{measurement.summary_table(wing)}"
+    )
+
+
 def _lifting_line_irodov() -> str:
     """Return the Irodov margins of the lattice and of the lifting lines (Markdown).
 
@@ -1020,11 +1072,13 @@ def measurements() -> dict[str, str]:
         "tenuon-mixed-solve": _tenuon_mixed_solve(),
         "float32-difference": _float32_difference(),
         "v1-line-ground-polar": _v1_line_ground_polar(),
+        "v1-ground-camber": _v1_ground_camber(),
         "ground-spread": _ground_spread(),
         "thick-wing-rule": _thick_wing_rule(),
         "thick-wing-limits": _thick_wing_limits(),
         "lifting-line-long-wing": _lifting_line_long_wing(),
         "lifting-line-ground": _lifting_line_ground(),
+        "lifting-line-section-angle": _lifting_line_section_angle(),
         "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
     }

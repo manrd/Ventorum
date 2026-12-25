@@ -205,7 +205,7 @@ fold when the rest of the case allows it.
 
 The nonlinear lifting line solves a residual that is nonlinear in the circulation. The
 adjoint uses the Newton Jacobian of this residual at the converged state (see
-[Section relation of the nonlinear solver](../theory/numerical_lifting_line.md#section-relation-of-the-nonlinear-solver)),
+[Section relation](../theory/numerical_lifting_line.md#section-relation)),
 so one adjoint solve per output gives the gradients, as for the linear solvers. For a manual comparison with finite differences, use a tight
 Newton `tolerance`. A loose tolerance can let Newton stop at the linear
 start. For the nonlinear lifting line, `check_gradients` limits this

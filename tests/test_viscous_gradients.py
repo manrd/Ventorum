@@ -550,7 +550,10 @@ def _gradient_pin_is_exact() -> bool:
 
 
 def test_v1_gradients_without_rates_stay_bit_identical() -> None:
-    """Pin the V1 gradients without body rates to the base commit.
+    """Pin the V1 gradients without body rates to their values before the terms of the body rates.
+
+    The values of the lifting line are from its section relation at the local
+    velocity.
 
     The reference-point term of the correction column is added only with body
     rates, and the Reynolds refusal for alpha, beta and the reference point
@@ -605,12 +608,12 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         l = vt.gradients(aircraft, condition, llt, outputs=outputs,
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=polar, tol=1e-13)
-        check(l.jacobian["CL"]["alpha"], 4.09679250633546)
-        check(l.jacobian["CL"]["beta"], -0.016786985489929476)
+        check(l.jacobian["CL"]["alpha"], 4.0948442290150755)
+        check(l.jacobian["CL"]["beta"], -0.026547613573933072)
         lref = l.jacobian["Cm"]["reference"]
-        check(lref["S_ref"], 0.010460334444225904)
-        check(lref["c_ref"], 0.08368267555380723)
-        for got, want in zip(lref["ref_point"], [0.3583458371758043, 0.0, 0.015993123410028433],
+        check(lref["S_ref"], 0.01046157826010699)
+        check(lref["c_ref"], 0.08369262608085593)
+        for got, want in zip(lref["ref_point"], [0.3581755360248207, 0.0, 0.01598310966968109],
                              strict=True):
             check(got, want)
 
@@ -618,11 +621,11 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         gl = vt.gradients(aircraft, ground, llt, outputs=outputs,
                           wrt=("alpha", "beta", "V_inf", "rho", "h", "reference"), coupling="v1",
                           polars=polar, tol=1e-13)
-        check(gl.jacobian["CL"]["alpha"], 4.22618062257364)
-        check(gl.jacobian["CL"]["h"], -0.010207251185235437)
+        check(gl.jacobian["CL"]["alpha"], 4.224104072096915)
+        check(gl.jacobian["CL"]["h"], -0.010196774625190095)
         glref = gl.jacobian["Cm"]["reference"]
-        check(glref["S_ref"], 0.010359956014402164)
-        for got, want in zip(glref["ref_point"], [0.37315273759489104, 0.0, 0.018672550113371784],
+        check(glref["S_ref"], 0.010361309084192121)
+        for got, want in zip(glref["ref_point"], [0.3729676790377646, 0.0, 0.018660000968382814],
                              strict=True):
             check(got, want)
 

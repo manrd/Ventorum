@@ -621,6 +621,7 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
         # The mesh check rejects an oversized mesh before any solve.
         return work
     from ventorum.aero.loads import leg_segments
+    from ventorum.bodies.geometry import _body_gap
     from ventorum.bodies.lattice import _quadrature, bind_bodies
 
     solver = resolve_solver_type(sett.solver_type)
@@ -636,6 +637,8 @@ def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onse
         from ventorum.aero.system import ground_plane_from_condition
 
         ground = ground_plane_from_condition(lattice, condition, ac.moment_reference())
+        if any(_body_gap(body, ground) <= 0 for body in model.bodies):
+            ground = None  # The solve refuses a body that touches the ground, before the image work.
     work += 3 * sum(len(body.x) - 1 for body in model.bodies)
     if not model.tail.any():
         if ground is not None:

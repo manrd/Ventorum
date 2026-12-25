@@ -26,6 +26,14 @@ Forces and moments from a solved vortex lattice.
   moment ``Cm0`` of a linear airfoil and the one-row pitch damping. The
   effective section angle uses the compressible section slope:
   ``alpha_eff = alpha_L0 + Cl / (a0 / beta)``.
+* Section angle of a linear lifting line: ``alpha_eff = alpha_L0 +
+  2 Gamma / (a0 c |U_s|)``. ``U_s`` is the onset in the section plane of the
+  strip, without its part along the bound vortex
+  (:mod:`ventorum.aero.section_speed`). It is the angle of the relation that
+  the solver solves. ``Cl`` stays on the speed of the whole onset, so with
+  sideslip, on a strip with dihedral and with a yaw rate the angle is not
+  ``alpha_L0 + Cl / a0``. The geometric angle of all lifting lines uses the
+  chord axis of the same plane.
 * Body rates (``FlightCondition.p, q, r``): the onset velocity at each
   point is ``V_inf d - Omega x (x - x_ref)`` (rotation about the moment
   reference point). It replaces the free stream in the Kutta-Joukowski
@@ -68,7 +76,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.section_speed import section_axis
+from ventorum.aero.section_speed import section_axis, section_speed_ratio
 from ventorum.aero.system import (
     GroundPlane,
     UnknownMap,
@@ -1083,7 +1091,6 @@ def compute_loads(
     wake_dir: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_control: np.ndarray | None = None,
-    _section_axis: bool = False,
 ) -> LoadsResult:
     """Integrate forces and moments of a solved lattice.
 
@@ -1107,7 +1114,9 @@ def compute_loads(
         Effective section angle of attack from the solver. If *None*, it is
         found from the strip lift: ``alpha_L0 + Cl / a0``, with the
         compressible slope ``a0 / beta`` (``beta = sqrt(1 - M^2)``) when the
-        condition has ``mach > 0``.
+        condition has ``mach > 0``. On a lifting-line lattice the lift
+        coefficient of this formula uses the onset speed in the section
+        plane (see the module notes).
     leg_forces : bool or None
         Apply the Kutta-Joukowski force also to the trailing legs that lie on
         the surface (from the bound vortex to the trailing edge). These legs
@@ -1123,8 +1132,6 @@ def compute_loads(
         Induced velocity at the control points [m/s] from the solver. On a
         lifting-line lattice without leg forces the force points are the
         control points, so this replaces the kernel evaluation of the loads.
-    _section_axis : bool
-        See :func:`compute_loads_batch` (internal).
 
     Notes
     -----
@@ -1140,7 +1147,6 @@ def compute_loads(
         wake_dirs=None if wake_dir is None else np.asarray(wake_dir, dtype=float)[None, :],
         leg_forces=leg_forces,
         v_controls=None if v_control is None else np.asarray(v_control, dtype=float)[None, :, :],
-        _section_axis=_section_axis,
     )[0]
 
 
@@ -1157,7 +1163,6 @@ def compute_loads_batch(
     wake_dirs: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_controls: np.ndarray | None = None,
-    _section_axis: bool = False,
 ) -> list[LoadsResult]:
     """Integrate forces and moments of K solved cases on the same lattice.
 
@@ -1196,12 +1201,6 @@ def compute_loads_batch(
     v_controls : (K, n_panels, 3) or None
         Induced velocity at the control points [m/s] from the solver (see
         ``v_control`` in :func:`compute_loads`).
-    _section_axis : bool
-        True for the angles of the nonlinear lifting line (internal). The
-        geometric angle of ``alpha_i`` then uses the chord axis of its
-        section relation (:mod:`ventorum.aero.section_speed`), as
-        *alpha_eff_strips* does. The two axes differ only on a swept strip,
-        in a flow along the span. Default False: the chord direction.
 
     Returns
     -------
@@ -1308,8 +1307,13 @@ def compute_loads_batch(
     # chord instead (below).
     Cl_ff = 2.0 * strip_gamma / (V[:, None] * chord)
     Cl = Cl_ff
+    U_qc = Vd
     alpha_geom = np.empty((K, n_s))
-    chord_axis = section_axis(lattice.chord_dir, lattice.dl) if _section_axis else lattice.chord_dir
+    # A strip of a lifting line has its angles in the plane of its section
+    # relation. This chord axis differs from the chord direction only on a
+    # swept strip, in a flow along the span.
+    line = lattice.collocation == "llt"
+    chord_axis = section_axis(lattice.chord_dir, lattice.dl) if line else lattice.chord_dir
     for k in range(K):
         alpha_geom[k] = np.arctan2(lattice.normal @ D[k], chord_axis @ D[k])
     if local:
@@ -1330,8 +1334,7 @@ def compute_loads_batch(
         # (|U_qc| c), with U_qc the onset (free stream and body rates, no
         # induced velocity) at the quarter-chord mid-point of the strip, the
         # point of the profile drag and the section moment. The effective
-        # angle alpha_L0 + Cl beta / a0 then uses one normalisation, as the
-        # lifting-line solve does with its local onset.
+        # angle below uses the same onset.
         Cl = Cl_ff.copy()
         speed_qc = np.linalg.norm(U_qc, axis=-1)
         for k in local:
@@ -1340,10 +1343,15 @@ def compute_loads_batch(
     # Mach number, so the incompressible results do not change).
     pg_beta = prandtl_glauert_beta(conditions)
     if alpha_eff_strips is None:
-        # Compressible section slope a0 / beta (Glauert 1928).
-        slope = np.maximum(lattice.a0, 1e-9)
+        slope = lattice.a0
+        if line:
+            # The linear line solves 2 Gamma / (a0 c) = |U_s| (alpha - alpha_L0)
+            # with the onset U_s in the section plane. Cl is on |U_qc|.
+            slope = slope * section_speed_ratio(U_qc, lattice.chord_dir, lattice.dl, np)
+        slope = np.maximum(slope, 1e-9)
         if np.any(pg_beta != 1.0):
-            slope = slope[None, :] / pg_beta[:, None]
+            # Compressible section slope a0 / beta (Glauert 1928).
+            slope = slope / pg_beta[:, None]
         alpha_eff = lattice.alpha_L0 + Cl / slope
     else:
         alpha_eff = np.asarray(alpha_eff_strips, dtype=float).reshape(K, n_s)

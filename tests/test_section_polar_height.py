@@ -242,13 +242,13 @@ def test_very_long_wing_has_the_lift_of_the_ground_polar(rule):
 
 @pytest.mark.parametrize("rule", ["weissinger", "quarter_chord"])
 def test_image_velocity_is_that_of_the_viscous_coupling(rule):
-    """The removed velocity has the normal part of the coupling, also with dihedral, twist and bank.
+    """The removed velocity is that of the coupling along the zero-lift direction, with camber, dihedral, twist and bank.
 
     The coupling reads a polar at the distance of the bound vortex from the
     ground line in the section plane, so a strip with dihedral has a larger
     distance than its height.
     """
-    aircraft = _wing(_free_section(), _free_section())
+    aircraft = _wing(vt.LinearAirfoil(alpha_L0=math.radians(-4.0)), vt.LinearAirfoil(a0=5.9))
     aircraft.surfaces[0].dihedral = math.radians(30.0)
     condition = _condition(5.0, phi=math.radians(6.0), beta=math.radians(3.0))
     settings = _nonlinear(section_point=rule)
@@ -256,17 +256,18 @@ def test_image_velocity_is_that_of_the_viscous_coupling(rule):
     ground = ground_plane_from_condition(lattice, condition, aircraft.moment_reference())
     strips = np.arange(lattice.n_strips)
     slopes = _llt_section_slopes(lattice, strips, ground, np.ones(lattice.n_strips, dtype=bool))
-    # The coupling has the slope a0 / (1 - a0 c K / 2) with the normal velocity K.
+    # The coupling has the slope a0 / (1 - a0 c (K - alpha_L0 K_a) / 2), with K along the normal and K_a along the chord.
     upwash = (1.0 - lattice.a0 / slopes) * 2.0 / (lattice.a0 * lattice.chord)
     vertical = ground.height(lattice.qc_mid) / lattice.chord
     read = _polar_read_heights(lattice, strips, ground, vertical)
     assert np.all(read / vertical > 1.05)
     velocity = image_velocity(lattice.chord_dir, lattice.normal, ground.normal,
                               (0.5 if rule == "weissinger" else 0.0) * lattice.chord, read * lattice.chord, np)
-    np.testing.assert_allclose((velocity * lattice.normal).sum(1), upwash, rtol=1e-9, atol=1e-15)
+    normal, chordwise = (velocity * lattice.normal).sum(1), (velocity * lattice.chord_dir).sum(1)
+    np.testing.assert_allclose(normal - lattice.alpha_L0 * chordwise, upwash, rtol=1e-9, atol=1e-15)
     # The velocity lies in the section plane, and the image lowers the chordwise speed.
     np.testing.assert_allclose((velocity * np.cross(lattice.normal, lattice.chord_dir)).sum(1), 0.0, atol=1e-16)
-    assert np.all((velocity * lattice.chord_dir).sum(1) < 0.0)
+    assert np.all(chordwise < 0.0)
 
 
 def test_only_flat_strips_with_a_ground_polar_lose_an_image():

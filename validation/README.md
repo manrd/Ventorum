@@ -54,16 +54,19 @@
   `--compare TREE_A TREE_B` times two source trees side by side,
   alternating (see `docs/design/performance_architecture.md`).
 
-* **Section relation of the nonlinear lifting line**:
-  `python -m validation.nonlinear_line_speed` compares the solver with exact
-  and independent results, and prints the measured value and the limit of each
-  check. The checks are the circulation of very long wings with sweep,
-  sideslip, dihedral, twist and camber, the linear system of a thin section,
-  the derivatives, the lift increment near the ground against the vortex
-  lattice, section polars of a ground height, the roll due to yaw of swept
-  wings, the change from the former relation and the convergence after the
-  maximum lift. Arguments select checks. The exit code is 1 when a value is
-  outside its limit.
+* **Section relation of the lifting lines**:
+  `python -m validation.nonlinear_line_speed` compares the two lifting lines with
+  exact and independent results, and prints the measured value and the limit of
+  each check. The checks of both solvers are the circulation of very long wings
+  with sweep, sideslip, dihedral, twist and camber, the lift increment near the
+  ground against the vortex lattice, the roll due to yaw of swept wings, and the
+  change from the former relations. One check compares the lift of the two solvers
+  at a small angle. Another check compares the stall warning, the section angle, the
+  profile drag and the lift of the linear solver and of its viscous coupling with
+  the nonlinear solver, in sideslip and near the ground. The checks of the nonlinear
+  solver are the linear system of a thin section, the derivatives, section polars of
+  a ground height and the convergence after the maximum lift. Arguments select checks.
+  The exit code is 1 when a value is outside its limit.
 
 * **Low-memory nonlinear lifting line**:
   `python validation/bench_nonlinear_low_memory.py` solves an attached case

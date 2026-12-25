@@ -2082,8 +2082,9 @@ class SpanwiseResult:
         velocity of the body rates, without the induced velocity) at the
         quarter-chord mid-point of the strip. Without body rates
         ``|U_qc| = V_inf`` and ``Cl`` equals ``Cl_freestream``. The
-        effective angle of the linear section, ``alpha_L0 + Cl / a0``, uses
-        this value. On a 3D panel strip ``Cl`` is the strip pressure lift
+        effective angle of a linear section of the vortex lattice,
+        ``alpha_L0 + Cl / a0``, uses this value (see ``alpha_eff`` for the
+        lifting lines). On a 3D panel strip ``Cl`` is the strip pressure lift
         over the strip area and the local dynamic pressure
         ``rho |U_qc|^2 / 2`` of the same onset ``U_qc`` at the strip
         quarter-chord point (the lattice rule); without body rates the
@@ -2099,6 +2100,10 @@ class SpanwiseResult:
         and the Trefftz plane stay along the free stream).
     alpha_eff, alpha_i : numpy.ndarray
         Effective and induced angle of attack of each strip [rad].
+        On a strip of a numerical lifting line, both angles are in the
+        section plane. The linear solver has ``alpha_eff = alpha_L0 +
+        2 Gamma / (a0 c |U_s|)`` with the part ``U_s`` [m/s] of the onset
+        ``U_qc`` in this plane, without the flow along the bound vortex.
         On a lattice strip with a mean line, both angles use the polar
         zero-lift angle ``alpha_L0`` [rad]. The mean line sets the boundary
         condition. A change of the polar zero-lift angle can thus change

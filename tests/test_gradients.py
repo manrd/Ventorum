@@ -769,10 +769,8 @@ def test_check_has_no_absolute_floor(float64_precision, monkeypatch, corrected) 
     from ventorum.sensitivity import adjoint
     from ventorum.solvers.linear import LLTSettings
 
-    # Keep the original small derivative on the uncorrected line. The
-    # tapered wing has forward quarter-chord sweep. With Weissinger
-    # points its drag varies more with sideslip. Use a smaller sideslip
-    # for the second check to keep the same absolute error test.
+    # The drag has no first derivative without sideslip. A very small
+    # sideslip gives a small derivative.
     real = adjoint.gradients
 
     def perturbed(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -782,7 +780,7 @@ def test_check_has_no_absolute_floor(float64_precision, monkeypatch, corrected) 
 
     monkeypatch.setattr(adjoint, "gradients", perturbed)
     ac = vt.Aircraft(surfaces=[_plain_wing()])
-    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(0.1 if corrected else 3.0))
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(0.02))
     st = LLTSettings(solver_type="linear", n_panels=12, section_point="weissinger" if corrected else "quarter_chord")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

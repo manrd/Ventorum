@@ -277,7 +277,8 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     uses the local onset dynamic pressure ``0.5 rho |U_qc|^2`` [Pa] at the
     quarter chord, as in the section loads. The body wash uses the body model
     bound to the ground plane of the result. In the linear range ``alpha_fp`` is
-    ``Cl beta / a0 - tau delta``. The Prandtl-Glauert pressure rule
+    ``Cl beta / a0 - tau delta`` (on a lifting line with ``Cl`` on the onset speed
+    in the section plane). The Prandtl-Glauert pressure rule
     (H. Glauert, Proc. R. Soc. Lond. A 118, 1928) scales the section
     hinge moment by ``1 / beta`` at that angle. The camber of the base
     section enters only through the strip lift, as the flat-plate angle

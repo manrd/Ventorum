@@ -14,6 +14,7 @@ import numpy as np
 
 from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
+from ventorum.aero.section_speed import section_speed_ratio
 from ventorum.core.datatypes import IntegratedResult, SolverResult
 from ventorum.solvers import core
 from ventorum.utils.parallel import solve_threads
@@ -167,8 +168,7 @@ class _Iteration:
         if self.method == "vlm":
             self.base, self.rhs, _ = core.assemble_vlm(lat, self.flow, self.ground, use_symmetry=False)
         else:
-            self.sd = core._llt_strip_data(lat, self.umap)
-            self.section = self.sd.get("section", lat.cp)
+            self.section = core._llt_strip_data(lat, self.umap).get("section", lat.cp)
             self.base = core.llt_velocity_tensors(lat, self.umap, self.e[None], [self.ground])[0]
             if self.method == "nonlinear":
                 core.remove_polar_images([self.base], lat, self.umap, [self.ground])
@@ -289,8 +289,7 @@ class _Iteration:
                     raw[idx[:, :, None], idx[:, None, :]] -= rows[:, :, None]
                     check_ground(raw, rows)
             else:
-                normal = np.einsum("ijk,ik->ij", self.base + change, self.sd["normal"])
-                mat, rhs = core._linear_llt_matrix(lat, self.flow, self.sd, normal)
+                mat, rhs = core.linear_llt_system(lat, self.flow, self.umap, self.base + change)
             g, cond = core.lu_solve_with_condition(mat, rhs)
             if not np.isfinite(cond) or cond * np.finfo(float).eps >= 1 or np.max(abs(mat @ g - rhs)) > 1e-10 * self.flow.V_inf:
                 raise ValueError("Singular or inaccurate bound solve.")
@@ -308,7 +307,10 @@ class _Iteration:
         sg = g.reshape(lat.n_strips, lat.n_chord).sum(1)
         # Retain the same section moments and profile drag as the rigid solve.
         if alpha is None:
-            alpha = lat.alpha_L0 + 2 * sg / (self.flow.V_inf * lat.chord * np.maximum(lat.a0, 1e-9))
+            slope = lat.a0
+            if self.method == "linear":
+                slope = slope * section_speed_ratio(self.e, lat.chord_dir, lat.dl, np)
+            alpha = lat.alpha_L0 + 2 * sg / (self.flow.V_inf * lat.chord * np.maximum(slope, 1e-9))
         cd = np.array([af.Cd(a) for af, a in zip(lat.airfoils, alpha)])
         cm = np.array([af.Cm(a) for af, a in zip(lat.airfoils, alpha)])
         if lat.geometric_camber is not None:

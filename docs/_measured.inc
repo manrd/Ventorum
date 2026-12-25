@@ -224,6 +224,26 @@ For a tapered wing with a tail, the float32 results of the GPU and the float64 r
 The table is for a rectangular wing of aspect ratio 8 at 4 deg. All models have 12 strips per semi-span, and the lattice has 8 chordwise panels. The lifting line has its section point at the three-quarter chord or at the quarter chord. The ranges below also include the aspect ratios 4, 8 and 16 at 2, 4 and 8 deg. The coupled minus the inviscid increment is -0.12 % to +0.56 % for the lattice and -0.40 % to +0.39 % for the lifting line with the section point at the three-quarter chord. With the section point at the quarter chord, the coupled increment is within 1.06 % of the coupled lattice.
 <!-- v1-line-ground-polar:end -->
 
+<!-- v1-ground-camber:start -->
+The middle strip of a rectangular wing of aspect ratio 150 at 4 deg has the lift of its polar within 0.14 %. The rest is the small-angle form of the relation. The first table gives the difference in per cent.
+
+| Section | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: |
+| no camber | -0.07 | -0.07 | -0.06 |
+| zero-lift angle -4 deg | -0.14 | -0.14 | -0.14 |
+| NACA 4402 mean line | -0.14 | -0.14 | -0.13 |
+
+The second table compares the coupled `CL` of a wing of aspect ratio 8 with the lattice without polars, in per cent. The flap has 25 % of the chord. The lattice has 8 chordwise panels.
+
+| Section | free air | h/c = 1.2 | h/c = 0.6 | h/c = 0.3 |
+| --- | ---: | ---: | ---: | ---: |
+| no camber | -0.04 | +0.13 | +0.18 | +0.17 |
+| zero-lift angle -4 deg | +0.03 | +0.27 | +0.36 | +0.35 |
+| NACA 4402 mean line | -0.45 | +0.24 | +0.36 | +0.38 |
+| no camber, flap 5 deg down | -0.31 | -0.89 | -1.44 | -2.16 |
+| no camber, flap 10 deg down | -0.59 | -1.92 | -3.02 | -4.32 |
+<!-- v1-ground-camber:end -->
+
 <!-- ground-spread:start -->
 | Same height | Aspect ratio | alpha [deg] | Free-air CL, vortex lattice | Free-air CL, 3D panels | h/c = 0.3 | h/c = 0.2 | h/c = 0.12 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -273,13 +293,13 @@ The limit of the lift coefficient falls with the height. It is zero when the mea
 | Sweep [deg] | Sideslip [deg] | Dihedral [deg] | Zero-lift angle [deg] | Linear solver, left / right [%] | Nonlinear solver, left / right [%] |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 0 | 0 | 0 | -0.80 / -0.80 | -0.80 / -0.80 |
-| 0 | 20 | 0 | 0 | +5.62 / +5.25 | -0.70 / -1.02 |
-| 30 | 10 | 0 | 0 | +10.10 / -7.42 | -0.62 / -0.66 |
-| 45 | 10 | 0 | 0 | +14.29 / -10.50 | -0.47 / -0.47 |
-| 0 | 20 | 0 | -4 | +9.32 / +8.94 | -0.70 / -1.02 |
-| 30 | 10 | 0 | -4 | +17.25 / -10.98 | -0.51 / -0.65 |
-| 45 | 10 | 0 | -4 | +26.70 / -16.89 | -0.27 / -0.43 |
-| 45 | 0 | 20 | -4 | +2.56 / +2.56 | -0.35 / -0.35 |
+| 0 | 20 | 0 | 0 | -0.70 / -1.02 | -0.70 / -1.02 |
+| 30 | 10 | 0 | 0 | -0.62 / -0.66 | -0.62 / -0.66 |
+| 45 | 10 | 0 | 0 | -0.47 / -0.47 | -0.47 / -0.47 |
+| 0 | 20 | 0 | -4 | -0.54 / -0.86 | -0.70 / -1.02 |
+| 30 | 10 | 0 | -4 | -0.38 / -0.53 | -0.51 / -0.65 |
+| 45 | 10 | 0 | -4 | -0.18 / -0.35 | -0.27 / -0.43 |
+| 45 | 0 | 20 | -4 | -0.26 / -0.26 | -0.35 / -0.35 |
 
 The table gives the difference of the circulation from the exact value, at the middle of the left and of the right half. The wing has an aspect ratio of 160, a constant chord and 40 strips per semi-span. The angle of attack is 4 deg.
 <!-- lifting-line-long-wing:end -->
@@ -294,6 +314,22 @@ The table gives the difference of the circulation from the exact value, at the m
 
 The table gives the range over unswept wings without camber at 2, 4 and 8 deg. The aspect ratios are 4, 8 and 16. The taper ratios are 1 and 0.5. The mesh has 32 strips per semi-span, with 8 chordwise panels in the lattice. Between two of these heights, the height centre of the lattice is 4 % to 20 % of the reference chord aft of the quarter chord.
 <!-- lifting-line-ground:end -->
+
+<!-- lifting-line-section-angle:start -->
+| Zero-lift angle [deg] | Sweep [deg] | Sideslip [deg] | Height [chord] | First stall warning [deg]: nonlinear / linear / coupling | Section angle, linear / coupling [deg] | Profile drag, linear / coupling [%] |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| -3 | 0 | 0 | free air | 8.75 / 9.00 / 9.00 | -0.01 / -0.01 | -0.10 / -0.13 |
+| -3 | 0 | 20 | free air | 9.00 / 9.00 / 9.00 | -0.01 / -0.01 | -0.10 / -0.13 |
+| -3 | 30 | 0 | free air | 10.75 / 10.75 / 10.75 | -0.02 / -0.02 | -0.13 / -0.15 |
+| -3 | 30 | 5 | free air | 10.00 / 10.25 / 10.25 | -0.02 / -0.02 | -0.14 / -0.15 |
+| -3 | 30 | 10 | free air | 9.50 / 9.50 / 9.50 | -0.02 / -0.02 | -0.15 / -0.16 |
+| -3 | 30 | 15 | free air | 9.00 / 9.00 / 9.00 | -0.03 / -0.03 | -0.17 / -0.18 |
+| -3 | 30 | 20 | free air | 8.25 / 8.25 / 8.25 | -0.03 / -0.03 | -0.20 / -0.21 |
+| -3 | 0 | 0 | 1.5 | 7.75 / 8.00 / 8.00 | -0.13 / -0.09 | -1.14 / -0.79 |
+| -3 | 0 | 0 | 3 | 8.50 / 8.50 / 8.50 | -0.04 / -0.03 | -0.44 / -0.34 |
+
+The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle and the difference of the profile drag from the nonlinear solver, 8 deg above the zero-lift angle. In all 20 cases in free air (with and without camber), the largest differences of the stall warning, the section angle, the profile drag and CL are 0.25 deg, 0.06 deg, 0.40 % and 0.16 %. In the 4 cases near the ground, they are 0.25 deg, 0.14 deg, 1.28 % and 0.35 %.
+<!-- lifting-line-section-angle:end -->
 
 <!-- lifting-line-ground-polar:start -->
 | h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |
