@@ -495,6 +495,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 1, \"uniform\", true]": [
@@ -993,6 +1003,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 1, \"cosine\", false]": [
@@ -1491,6 +1511,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 1, \"cosine\", true]": [
@@ -1989,6 +2019,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 4, \"uniform\", false]": [
@@ -3581,6 +3621,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 4, \"uniform\", true]": [
@@ -5209,6 +5259,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 4, \"cosine\", false]": [
@@ -6801,6 +6861,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 4, \"cosine\", true]": [
@@ -8429,6 +8499,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 16, \"uniform\", false]": [
@@ -10021,6 +10101,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 16, \"uniform\", true]": [
@@ -11649,6 +11739,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "052f194da96c15302aff2061f524dd8bda7067020f434124e374acd131371d1e"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 16, \"cosine\", false]": [
@@ -13241,6 +13341,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ],
   "[\"touching\", 16, \"cosine\", true]": [
@@ -14869,6 +14979,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "3bcc8d5600e845b6226378b1fd1d4ebd55cba7045ce1cb7bb1f8c79fc5eeb5e0"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        10,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "0052516839b94ee314a4e3b398c8036de3790d672194987a394ee60323848539"
     }
   ]
 }

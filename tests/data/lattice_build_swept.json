@@ -668,6 +668,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 1, \"uniform\", true]": [
@@ -1339,6 +1349,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 1, \"cosine\", false]": [
@@ -2010,6 +2030,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 1, \"cosine\", true]": [
@@ -2681,6 +2711,16 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 4, \"uniform\", false]": [
@@ -4333,6 +4373,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.53418199768529
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 4, \"uniform\", true]": [
@@ -5985,6 +6035,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.53418199768529
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 4, \"cosine\", false]": [
@@ -7637,6 +7697,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.59725892083007
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 4, \"cosine\", true]": [
@@ -9289,6 +9359,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.59725892083007
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 16, \"uniform\", false]": [
@@ -10941,6 +11021,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.53418199768529
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 16, \"uniform\", true]": [
@@ -12593,6 +12683,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.53418199768529
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 16, \"cosine\", false]": [
@@ -14245,6 +14345,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.59725892083007
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ],
   "[\"swept\", 16, \"cosine\", true]": [
@@ -15897,6 +16007,16 @@
       "sum": 33.513610498594645,
       "sum_abs": 33.513610498594645,
       "weighted_sum": 49.59725892083007
+    },
+    {
+      "path": "lattice.strip_joint",
+      "shape": [
+        25,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "c323c96b39b5155a4788a606c6fc05571befd551e693af4ec6b7f369cc42a834"
     }
   ]
 }
