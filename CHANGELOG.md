@@ -1353,9 +1353,9 @@ a minor version can change a public interface.
   full precision. The rule has a limit: it covers the legs at the joint only.
   Near narrow strips the next leg lines still see the two legs of an open joint.
   So the strip loads at such a joint can be far off while the total loads are
-  nearly right. With very narrow strips at the end of a flap at a joint, the
-  total lift can also be off by some percent. The theory manual gives the
-  reason.
+  nearly right. With very narrow strips the total lift can also be off by some
+  percent. A flap that ends at a joint has the same limit. The theory manual
+  gives the reason.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever
