@@ -985,6 +985,12 @@ _ERROR_SCORE_POINTS = (
 )
 
 
+#: Fit of the error of an open slit at a joint (:func:`joint_slit_error`) [-].
+_JOINT_SLIT_A = 1.9
+_JOINT_SLIT_B = 16.5
+_JOINT_SLIT_K = 1.55
+
+
 def error_score(k_error: float) -> float:
     """Return the trust score of a predicted error.
 
@@ -1017,6 +1023,85 @@ def error_score(k_error: float) -> float:
     (e0, s0), (e1, s1) = pts[i - 1], pts[i]
     x0, x1 = math.log(e0), math.log(e1)
     return float(min(1.0, max(0.0, s0 + (s1 - s0) * (x - x0) / (x1 - x0))))
+
+
+def joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list | None = None) -> float:
+    """Return the predicted error ``k E`` of the loads with an open slit at a joint of two surfaces [-].
+
+    A deflected control that ends at a joint opens a slit between the
+    trailing edges of the two surfaces. The two trailing vortices there are
+    a pair with the full circulation and opposite signs. At the distance d
+    of the next control point their velocity goes with ``(gap / d)^2`` for a
+    small gap, and it does not grow further for a large one. So the error is
+    ``E = A q^2 / (1 + B q^2)``, with q the gap over the least strip width.
+
+    A slit at a surface without a load has no pair of vortices. So the error
+    falls linearly to zero when the largest strip circulation of the less
+    loaded surface is below one third of the largest one of the lattice (a
+    setting). A joint at an inner edge of a surface, for example a fin below
+    a tail, is not included. The error there is larger, and the fit does not
+    hold.
+
+    ``A``, ``B`` and the factor k (the 90th percentile of the true error over
+    E) are a fit to 219 lattices with a flat joint against the same wing as
+    one surface: aspect ratios of 4 to 16, taper, sweep, camber, flaps and
+    ailerons on 25 % to 75 % of the semi-span with hinges at 0.6 to 0.9 of
+    the chord, 10 to 40 strips on each part and 1 to 20 deg. The error
+    measure is that of :func:`predicted_error`:
+    ``max(e_CL, e_CDi / 2, e_Cm)``.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    gamma : numpy.ndarray or None
+        Circulation of every panel [m^2/s], shape (n_panels,). None takes all
+        surfaces as loaded.
+    slits : list of tuple or None
+        The slits (:func:`ventorum.geometry.lattice.joint_slits`). None uses the
+        slits of the deflections of *lattice*.
+
+    Returns
+    -------
+    float
+        ``k E`` of the worst slit [-, fraction], 0 without a slit.
+    """
+    owner = np.asarray(lattice.strip_surface)
+    if slits is None:
+        slits = lattice.geom_cache.get("flap_field", {}).get("slits", ())
+    slits = [slit for slit in slits if owner[slit[0]] != owner[slit[2]]]
+    if not slits:
+        return 0.0
+    strip = np.ones(owner.size)
+    if gamma is not None:
+        strip = np.abs(np.asarray(gamma, dtype=float).reshape(-1, lattice.n_chord).sum(axis=1))
+    largest = float(strip.max())
+    if not largest > 0.0:
+        return 0.0
+    error = 0.0
+    for s, _, other, _, gap in slits:
+        bound = _JOINT_SLIT_K * _JOINT_SLIT_A * gap**2 / (1.0 + _JOINT_SLIT_B * gap**2)
+        load = min(float(strip[owner == owner[k]].max()) for k in (s, other))
+        error = max(error, bound * min(1.0, 3.0 * load / largest))
+    return error
+
+
+def _joint_slit_outcome(error: float) -> tuple[float, list[str], list[str]]:
+    """Return the penalty [-], the warnings and the recommendations of an open slit at a joint.
+
+    *error* is the result of :func:`joint_slit_error` [-]. The penalty is one
+    minus the score of this error, so the rating follows the error bands.
+    """
+    if error < ERROR_BAND_HIGH:
+        return 1.0 - error_score(error), [], []
+    warning = (
+        f"Open slit at a joint of two surfaces: a deflected control ends there, so the trailing edges do not meet. "
+        f"The predicted error is {100.0 * error:.2g} % of CL or {200.0 * error:.2g} % of CDi ({error_band(error)}). "
+        "The change of the loads with the deflection has a larger relative error, and more strips make it worse."
+    )
+    return 1.0 - error_score(error), [warning], [
+        "Model the two surfaces as one surface. Or end the control 0.05 chord before the joint: the loads then "
+        "converge, with a control that is a little shorter."]
 
 
 def error_band(k_error: float) -> str:
@@ -5347,11 +5432,12 @@ def _evaluate_aerodynamic_trust_case(
     uses_height: Sequence[bool] | None = None,
     thick_wing: dict | None = None,
     short_table: bool = False,
+    joint_slit: float = 0.0,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The solvers give four inputs that the public entry does not take. The
+    The solvers give five inputs that the public entry does not take. The
     viscous coupling gives *strip_spike_strips* (the strip indices of a strip
     spike) and *uses_height* (one flag [-] per strip: the section polar or the
     boundary layer is at the height of the strip). The second one selects only
@@ -5359,7 +5445,8 @@ def _evaluate_aerodynamic_trust_case(
     :func:`ventorum.core._thick_wing.case` for a thick main wing near the
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose held tip strips need a correction of 90 deg
-    or more, because the polar table is too short.
+    or more, because the polar table is too short. *joint_slit* is the result of
+    :func:`joint_slit_error` [-].
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5545,6 +5632,12 @@ def _evaluate_aerodynamic_trust_case(
             "so CL is under-predicted (Polhamus 1966; Lamar 1974)."
         )
     penalties["side_edge_vortex"] = side_pen
+
+    # 3d. Open slit of a deflected control at a joint of two surfaces ---------------------
+    if joint_slit:
+        penalties["joint_slit"], slit_warnings, slit_advice = _joint_slit_outcome(joint_slit)
+        warnings.extend(slit_warnings)
+        recommendations.extend(slit_advice)
 
     # 4. Compressibility (outside the valid envelope) ---------------------------------
     # A stated Mach number that does not agree with V_inf/a gets the penalty of

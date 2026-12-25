@@ -673,44 +673,11 @@ def _transform_six_to_stability(
 def _history_slit_strips(lattice: Any) -> np.ndarray:
     """Return the strip indices beside the open slits of the base lattice.
 
-    Use the hinge and edge-angle test of ``geometry.lattice._slit_notes``.
-    Use blended edge hinges when the base lattice has a transition seal.
-    Surface edge coordinates [m] are the geometry before the flap turn.
-    Do not infer strip indices from the rounded coordinates in its notes.
+    The lattice finds the slits (``geometry.lattice._open_slits``). Do not
+    infer strip indices from the rounded coordinates in its notes.
     """
-    from ventorum.geometry.lattice import _SLIT_ROUNDOFF_RAD
-
-    field = lattice.geom_cache.get("flap_field")
-    if field is None:
-        return np.empty(0, dtype=int)
-    hinges, angles = field["hinge"], field["angle"]
-    edge_hinge = field.get("edge_hinge")
-    pairs = []
-    ends = []
-    for surface in lattice.surfaces:
-        start, stop = surface.strips.start, surface.strips.stop
-        pairs.extend((s, 1, s + 1, 0, False) for s in range(start, stop - 1))
-        if stop > start:
-            ends.extend(((start, 0, surface, 0), (stop - 1, 1, surface, -1)))
-    for i, (s, side, surface, edge) in enumerate(ends):
-        for q, other_side, other_surface, other_edge in ends[i + 1:]:
-            if surface.index == other_surface.index:
-                continue
-            tol = 1e-9 * max(1.0, float(lattice.chord[s]))
-            if (np.max(np.abs(surface.edge_le[edge] - other_surface.edge_le[other_edge])) <= tol
-                    and np.max(np.abs(surface.edge_te[edge] - other_surface.edge_te[other_edge])) <= tol):
-                pairs.append((s, side, q, other_side, True))
-    excluded = set()
-    for s, side, q, other_side, joint in pairs:
-        h_s, h_q = ((hinges[s], hinges[q]) if edge_hinge is None
-                    else (edge_hinge[s, side], edge_hinge[q, other_side]))
-        if np.isnan(h_s) and np.isnan(h_q):
-            continue
-        d_s, d_q = float(angles[s, side]), float(angles[q, other_side])
-        if ((h_s != h_q and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD)
-                or (joint and abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD)):
-            excluded.update((s, q))
-    return np.asarray(sorted(excluded), dtype=int)
+    slits = lattice.geom_cache.get("flap_field", {}).get("slits", ())
+    return np.asarray(sorted({strip for s, _, q, _, _ in slits for strip in (s, q)}), dtype=int)
 
 
 def _build_unsteady_trust(
@@ -730,6 +697,7 @@ def _build_unsteady_trust(
     lattice: Any = None,
     peak_local_mach: float = 0.0,
     peak_local_mach_time: float = 0.0,
+    joint_slits: list | None = None,
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
@@ -745,6 +713,8 @@ def _build_unsteady_trust(
     ``peak_local_mach`` [-] and ``peak_local_mach_time`` [s] identify the
     largest local onset Mach number and its time. Apply the steady
     compressibility penalty without changing the loads or refusing the run.
+    ``joint_slits`` are the slits at the joints of two surfaces that a motion
+    of the controls opens, with their largest gap. They get the steady penalty.
     """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
@@ -895,8 +865,29 @@ def _build_unsteady_trust(
         if trust_copy is not None:
             trust_copy.warnings.extend(history_notes)
 
+    if joint_slits and lattice is not None and trust_copy is not None:
+        _apply_joint_slit_trust(trust_copy, trust_notes, base_totals, lattice, joint_slits)
     _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time)
     return trust_copy, trust_notes
+
+
+def _apply_joint_slit_trust(trust_copy, trust_notes, base_totals, lattice, slits):
+    """Apply the penalty of an open slit at a joint of two surfaces to a history with moving controls."""
+    from ventorum.core.trust import _joint_slit_outcome, _rated_bands, joint_slit_error
+
+    penalty, messages, advice = _joint_slit_outcome(joint_slit_error(lattice, None, slits))
+    if penalty <= trust_copy.factors.get("joint_slit", 0.0):
+        return
+    trust_copy.factors["joint_slit"] = penalty
+    trust_copy.score, trust_copy.rating = _later_score(trust_copy, trust_copy.factors)
+    messages = [f"{message} This is the largest deflection of the history." for message in messages]
+    trust_notes.extend(messages)
+    trust_copy.warnings.extend(messages)
+    trust_copy.recommendations.extend(text for text in advice if text not in trust_copy.recommendations)
+    if base_totals is not None:
+        (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi, trust_copy.uncertainty_LD) = _rated_bands(
+            float(base_totals.CL), float(base_totals.CDi), getattr(base_totals, "CD_total", None),
+            float(trust_copy.score), trust_copy._drag_limited, trust_copy._lift_effect)
 
 
 def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time):

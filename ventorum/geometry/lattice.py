@@ -62,7 +62,7 @@ from __future__ import annotations
 import bisect
 import math
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -4136,6 +4136,8 @@ def _build_lattice(
                "with a finer chord grid.")
         mesh_warnings.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
+    strip_joint = _strip_joints(surfaces, joined_pairs, n_strips)
     normal_bc_clean = None
     flap_hinges = {}
     leg_kinks = {}
@@ -4357,9 +4359,11 @@ def _build_lattice(
             # of _common_leg_node_set, also at the hinge.
             if common_off is not None:
                 hinge_off |= common_off
-            _slit_notes(hinge_of, angle, strip_surf, ends, coincident, le_l, le_r, surfaces,
-                        strip_flap_name_all, strip_flap_nominal_all, mesh_warnings, edge_hinge)
-            flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "built": built,
+            turned = np.stack([te_l - undeflected[2], te_r - undeflected[3]], axis=1)
+            slits = _open_slits(edge_hinge, angle, strip_surf, strip_joint, turned, width)
+            _slit_notes(slits, strip_surf, le_l, le_r, surfaces, strip_flap_name_all, strip_flap_nominal_all,
+                        mesh_warnings)
+            flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "built": built, "slits": slits,
                           "partner": partner, "far": far,
                           "strip_angle": strip_angle, "strip_coef": strip_coef,
                           "hinge_coverage": hinge_coverage,
@@ -4372,7 +4376,6 @@ def _build_lattice(
 
     if hinge_off is None and common_off is not None:
         hinge_off = common_off
-    joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
     a_kink = b_kink = None
     leg_next = None
     chain_strips = np.flatnonzero(curved) if n_chord > 1 else np.zeros(0, dtype=np.int64)
@@ -4433,7 +4436,7 @@ def _build_lattice(
                               for _, lines, _ in mean_surfaces for line in lines),
         camber_frames=camber_frames,
         control_edge_step=control_edge_steps(strip_ctrl_sig_all, [sf.strips for sf in surfaces]),
-        strip_joint=_strip_joints(surfaces, joined_pairs, n_strips),
+        strip_joint=strip_joint,
     )
     if camber_frames is not None:
         lattice.geom_cache["camber_frames"] = camber_frames
@@ -4534,49 +4537,145 @@ def _build_lattice(
 #: an open slit.
 _SLIT_ROUNDOFF_RAD = 1e-9
 
+#: Smallest gap over the strip width [-] at a joint of two surfaces with equal
+#: hinges and deflections that is an open slit. The edges of a joint that is
+#: slightly off turn about two lines, and their gap is far below this value.
+#: The error of the loads with this gap is below 0.1 %
+#: (:func:`ventorum.core.trust.joint_slit_error`).
+_SLIT_MIN_GAP = 0.01
+
+
+def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, turned: np.ndarray,
+                width: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+    """Return the gaps that a deflection opens at the joints of two surfaces.
+
+    The parameters and the result are those of :func:`_open_slits`, with all
+    pairs of edges at a joint, also without a gap. A joint at an inner edge
+    of a surface, for example a fin below a tail, is not in the result.
+    """
+    edges = np.argwhere(strip_joint >= 0)
+    number = strip_joint[edges[:, 0], edges[:, 1]]
+    surface = strip_surface[edges[:, 0]]
+    at_one_joint = number[:, None] == number
+    inner = np.triu(at_one_joint & (surface[:, None] == surface), 1)
+    end = ~np.isin(number, number[np.any(inner, axis=1)])
+    met = np.triu(at_one_joint & (surface[:, None] != surface)) & end[:, None]
+    out = []
+    for i, k in zip(*np.nonzero(met)):
+        (s, side), (q, jq) = edges[i].tolist(), edges[k].tolist()
+        out.append((s, side, q, jq, float(np.linalg.norm(turned[s, side] - turned[q, jq]) / min(width[s], width[q]))))
+    return out
+
+
+def joint_slits(lattice: VortexLattice, te_left: np.ndarray,
+                te_right: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+    """Return the slits at the joints of two surfaces for moved trailing edges.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    te_left, te_right : numpy.ndarray
+        Trailing-edge points of the strips in the axes of the lattice after a
+        motion of the controls [m], shape (n_strips, 3).
+
+    Returns
+    -------
+    list of tuple
+        ``(strip, side, other strip, other side, gap)``, with the gap of the
+        trailing edges that the deflection opens, over the smaller strip
+        width [-]. A joint at an inner edge of a surface is not in the result.
+    """
+    if lattice.strip_joint.max(initial=-1) < 0:
+        return []
+    # The surface edges keep the geometry before the flap turn.
+    left = te_left - np.concatenate([surface.edge_te[:-1] for surface in lattice.surfaces])
+    right = te_right - np.concatenate([surface.edge_te[1:] for surface in lattice.surfaces])
+    return _joint_gaps(np.asarray(lattice.strip_surface), lattice.strip_joint, np.stack([left, right], axis=1), lattice.width)
+
+
+def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.ndarray, strip_joint: np.ndarray,
+                turned: np.ndarray, width: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+    """Return the deflected strip edges that are an open slit.
+
+    At an edge between two strips with different hinges (a control and a
+    strip without a hinge, or two controls with different hinge fractions),
+    or at a surface joint, the two strips turn their edge nodes about
+    different hinge lines or by different angles. When a side of such an
+    edge has a deflection, the deflected surfaces do not meet there. Two
+    surfaces at an angle can also turn by one angle about different lines.
+    A joint at an inner edge of a surface, for example a fin below a tail, is
+    not in the result.
+
+    Parameters
+    ----------
+    edge_hinge : numpy.ndarray
+        Effective hinge fraction [-] at the left and the right edge of each
+        strip, NaN for no hinge, shape (n_strips, 2).
+    angle : numpy.ndarray
+        Deflection [rad] of the left and right edge node of each strip,
+        shape (n_strips, 2).
+    strip_surface : numpy.ndarray
+        Surface index of each strip, shape (n_strips,).
+    strip_joint : numpy.ndarray
+        Joint number of each strip edge (``VortexLattice.strip_joint``).
+    turned : numpy.ndarray
+        Displacement [m] of the trailing edge at the two edges of each strip
+        by the deflection, shape (n_strips, 2, 3).
+    width : numpy.ndarray
+        Strip widths [m], shape (n_strips,).
+
+    Returns
+    -------
+    list of tuple
+        ``(strip, side, other strip, other side, gap)`` of each pair of
+        edges, side 0 left and 1 right, with the gap of the trailing edges
+        that the deflection opens, over the smaller strip width [-]. At a
+        joint the strips are on different surfaces.
+    """
+    same = np.flatnonzero(strip_surface[:-1] == strip_surface[1:])
+    gaps = np.linalg.norm(turned[same, 1] - turned[same + 1, 0], axis=1) / np.minimum(width[same], width[same + 1])
+    pairs = [(int(s), 1, int(s) + 1, 0, float(gap)) for s, gap in zip(same, gaps)]
+    found = []
+    for s, side, q, jq, gap in pairs + _joint_gaps(strip_surface, strip_joint, turned, width):
+        h_s, h_q = edge_hinge[s, side], edge_hinge[q, jq]
+        if np.isnan(h_s) and np.isnan(h_q):
+            continue
+        d_s, d_q = float(angle[s, side]), float(angle[q, jq])
+        # NaN compares unequal: a strip without a hinge differs from a control.
+        other_hinge = not (h_s == h_q) and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD
+        if other_hinge or (strip_surface[s] != strip_surface[q]
+                           and (abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD or gap > _SLIT_MIN_GAP)):
+            found.append((s, side, q, jq, gap))
+    return found
+
 
 def _slit_notes(
-    hinge_of: np.ndarray,
-    angle: np.ndarray,
+    slits: list[tuple[int, int, int, int, float]],
     strip_surf: np.ndarray,
-    ends: list[tuple[int, int, int]],
-    coincident: Callable[[int, int, int, int], bool],
     le_l: np.ndarray,
     le_r: np.ndarray,
     surfaces: list[SurfaceSlice],
     names: list[str | None],
     hinges: list[float],
     notes: list[str],
-    edge_hinge: np.ndarray | None = None,
 ) -> None:
     """Add a note for each deflected strip edge that is an open slit.
 
-    At an edge between two strips with different hinges (a control and a
-    strip without a hinge, or two controls with different hinge fractions),
-    or at a surface joint, the two strips turn their edge nodes about
-    different hinge lines or by different angles. When a side of such an
-    edge has a deflection, the deflected surfaces do not meet there: the
-    edge is an open slit of about 2e-2 to 4e-2 chord. The flap increment
+    The edge is an open slit of about 2e-2 to 4e-2 chord. The flap increment
     does not converge with the spanwise mesh at that edge. The note names
-    the edge (no penalty of the trust score). The side edges of a control
+    the edge. The trust score of a result has the penalty ``joint_slit`` for
+    the slits at the joints of two surfaces
+    (:func:`ventorum.core.trust.joint_slit_error`). The side edges of a control
     inside one surface are sealed by the joins (see
     :class:`ventorum.geometry.controls.ControlJoinField`) and get no note.
 
     Parameters
     ----------
-    hinge_of : numpy.ndarray
-        Effective hinge fraction [-] of each strip, NaN for no hinge, shape
-        (n_strips,).
-    angle : numpy.ndarray
-        Deflection [rad] of the left and right edge node of each strip,
-        shape (n_strips, 2).
+    slits : list of tuple
+        The edges of :func:`_open_slits`.
     strip_surf : numpy.ndarray
         Surface index of each strip, shape (n_strips,).
-    ends : list of tuple
-        ``(strip, side, surface)`` of the end edges of the surfaces.
-    coincident : callable
-        ``coincident(s, side, q, jq)`` is True when edge *jq* of strip *q*
-        is at the place of edge *side* of strip *s*.
     le_l, le_r : numpy.ndarray
         Leading-edge points of the strip edges [m], shape (n_strips, 3).
     surfaces : list of SurfaceSlice
@@ -4588,34 +4687,15 @@ def _slit_notes(
     notes : list of str
         The function appends the notes here and issues each as a
         RuntimeWarning.
-    edge_hinge : numpy.ndarray or None
-        Effective hinge fractions [-] at the two edges of each strip,
-        shape (n_strips, 2). None uses the constant strip hinge fractions.
     """
-    n_s = hinge_of.shape[0]
-    pairs = [(s, 1, s + 1, 0) for s in range(n_s - 1) if strip_surf[s] == strip_surf[s + 1]]
-    for i, (s, side, si) in enumerate(ends):
-        for q, jq, sq in ends[i + 1:]:
-            if sq != si and coincident(s, side, q, jq):
-                pairs.append((s, side, q, jq))
-
     def label(s: int) -> str:
         if names[s] is None:
             return "a strip without a control"
         return f"control {names[s]!r} (hinge x/c = {float(hinges[s]):.4g})"
 
     found: dict[tuple[str, str, str, bool], list[float]] = {}
-    for s, side, q, jq in pairs:
-        h_s, h_q = (hinge_of[s], hinge_of[q]) if edge_hinge is None else (edge_hinge[s, side], edge_hinge[q, jq])
-        if np.isnan(h_s) and np.isnan(h_q):
-            continue
-        d_s, d_q = float(angle[s, side]), float(angle[q, jq])
+    for s, side, q, _, _ in slits:
         joint = bool(strip_surf[s] != strip_surf[q])
-        # NaN compares unequal: a strip without a hinge differs from a control.
-        other_hinge = not (h_s == h_q)
-        tol = _SLIT_ROUNDOFF_RAD
-        if not ((other_hinge and max(abs(d_s), abs(d_q)) > tol) or (joint and abs(d_s - d_q) > tol)):
-            continue
         where = " and ".join(dict.fromkeys(surfaces[int(strip_surf[x])].name for x in (s, q)))
         first, second = sorted((label(s), label(q)))
         y = float((le_l, le_r)[side][s][1])

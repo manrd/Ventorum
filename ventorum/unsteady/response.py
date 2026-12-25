@@ -273,13 +273,13 @@ def _uses_panels(settings, resolution, polars=None, dynamic_stall=None):
 
 
 def _history_section_inputs(resp, lattice, condition):
-    """Use the solved viscous angles [rad] or the original linear reconstruction."""
+    """Use the solved viscous angles [rad] or the original linear reconstruction. Add the slits at the joints."""
     if resp.viscous_alpha is not None:
-        return dict(alpha_eff=resp.viscous_alpha, airfoils=resp.viscous_airfoils, viscous=True)
+        return dict(alpha_eff=resp.viscous_alpha, airfoils=resp.viscous_airfoils, viscous=True, joint_slits=resp.joint_slits)
     alpha = lattice.alpha_L0 + resp.local_cl / (
         np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
     )
-    return dict(alpha_eff=alpha, airfoils=lattice.airfoils)
+    return dict(alpha_eff=alpha, airfoils=lattice.airfoils, joint_slits=resp.joint_slits)
 
 
 def _mean_state_trust(base: SolverResult, resp: Any) -> TrustScore | None:

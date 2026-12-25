@@ -76,6 +76,20 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | 32 | 1.177 | 1.055 | 1.013 |
 <!-- fold-loads:end -->
 
+<!-- joint-slits:start -->
+| flap | strips on each part | gap over strip width | $C_L$ | $C_{Di}$ | change of $C_L$ with the flap | predicted error of $C_L$ | band |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 deg | 12 | 0.03 | -0.0 % | +0.2 % | -0.2 % | 0.2 % | HIGH |
+| 1 deg | 24 | 0.05 | -0.1 % | +1.0 % | -2.0 % | 0.8 % | HIGH |
+| 1 deg | 48 | 0.10 | -0.6 % | +3.8 % | -8.1 % | 2.7 % | MODERATE |
+| 5 deg | 12 | 0.13 | -0.9 % | +5.7 % | -3.2 % | 3.9 % | MODERATE |
+| 5 deg | 24 | 0.26 | -3.0 % | +15.2 % | -10.5 % | 9.5 % | LOW |
+| 5 deg | 48 | 0.52 | -6.2 % | +23.0 % | -21.9 % | 14.6 % | LOW |
+| 15 deg | 12 | 0.39 | -5.6 % | +19.8 % | -10.4 % | 12.8 % | LOW |
+| 15 deg | 24 | 0.78 | -9.1 % | +23.9 % | -17.0 % | 16.2 % | UNRELIABLE |
+| 15 deg | 48 | 1.57 | -10.5 % | +24.2 % | -19.5 % | 17.4 % | UNRELIABLE |
+<!-- joint-slits:end -->
+
 <!-- panel2d-reynolds:start -->
 | Chord Re | Section | Converged | Cl | Cd | Cm |
 | ---: | --- | --- | ---: | ---: | ---: |

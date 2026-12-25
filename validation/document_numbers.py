@@ -337,6 +337,43 @@ def _fold_loads() -> str:
     return "\n".join(rows)
 
 
+def _joint_slits() -> str:
+    """Compare a wing with a flap that ends at a joint with the wing as one surface [%].
+
+    The wing has the chord 1 m and the semi-span 4 m. The flap is on the inner
+    half, with the hinge at 0.75 of the chord.
+    """
+    from ventorum.core.trust import error_band, joint_slit_error
+
+    def solve(parts: int, deflection: float, count: int) -> vt.SolverResult:
+        ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+        flap = vt.ControlSurface("flap", 0.0, 0.5 if parts == 1 else 1.0, hinge_x_c=0.75, deflection=math.radians(deflection))
+        if parts == 1:
+            surfaces = [vt.LiftingSurface("wing", semi_span=4.0, sections=ends, controls=[flap])]
+        else:
+            outer = vt.LiftingSurface("outer", semi_span=2.0, sections=ends, position=np.array([0.0, 2.0, 0.0]), is_symmetric=False)
+            surfaces = [vt.LiftingSurface("inner", semi_span=2.0, sections=ends, controls=[flap]), outer, outer.mirrored()]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0), vt.FlightCondition(alpha=math.radians(4.0)),
+                              vt.SolverSettings(solver_type="vlm", n_panels=count * (3 - parts), n_chord=4))
+
+    rows = ["| flap | strips on each part | gap over strip width | $C_L$ | $C_{Di}$ | change of $C_L$ with the flap "
+            "| predicted error of $C_L$ | band |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for deflection in (1.0, 5.0, 15.0):
+        for count in (12, 24, 48):
+            parts, one, rest, rest_one = (solve(k, d, count) for d in (deflection, 0.0) for k in (2, 1))
+            mesh = parts.details["lattice"]
+            gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
+            error = joint_slit_error(mesh, parts.details["gamma"])
+            a, b = parts.totals, one.totals
+            change = (a.CL - rest.totals.CL) / (b.CL - rest_one.totals.CL)
+            rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {100.0 * (a.CL / b.CL - 1.0):+.1f} % | "
+                        f"{100.0 * (a.CDi / b.CDi - 1.0):+.1f} % | {100.0 * (change - 1.0):+.1f} % | {100.0 * error:.1f} % | "
+                        f"{error_band(error)} |")
+    return "\n".join(rows)
+
+
 def _yaw_wing() -> vt.Aircraft:
     """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
@@ -1125,6 +1162,7 @@ def measurements() -> dict[str, str]:
         "joint-ratios": _joint_ratios(),
         "joint-offsets": _joint_offsets(),
         "fold-loads": _fold_loads(),
+        "joint-slits": _joint_slits(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

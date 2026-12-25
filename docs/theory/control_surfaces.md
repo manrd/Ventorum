@@ -97,6 +97,39 @@ deflection step, and the one-sided and central difference quotients
 agree to within the round-off of the coefficients
 (`tests/test_open_slit_edge_model.py`).
 
+### A control that ends at a joint of two surfaces
+
+The join does not continue across a joint of two surfaces. The end strip of the control has the full deflection. The strip of the other surface has its own deflection, zero for a clean surface. So the trailing edges of the two strips do not meet, and the lattice has an open slit there. Two surfaces with the same hinge and the same deflection at the joint turn the joint node about one axis and have no slit.
+
+The legs of the two strips at the joint have different nodes, and they move apart. The forces of these legs on each other are internal, so they do not change the loads (see [Legs at a joint of two surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)).
+
+The slit changes the circulation. The trailing vortices of the two strips have about the same circulation $\Gamma$ [m$^2$/s] and opposite signs. At a closed edge they cancel. With a gap $g$ [m] normal to the surface they are a pair. At the distance $d$ [m] along the span the normal velocity of this pair is
+
+$$
+w = \frac{\Gamma}{2\pi}\left(\frac{1}{d} - \frac{d}{d^2 + g^2}\right) = \frac{\Gamma}{2\pi d}\,\frac{g^2}{d^2 + g^2}.
+$$
+
+The nearest control points are about half of a strip width away. So the velocity grows with the square of the gap over the strip width. For a wide gap it is the velocity of one trailing vortex with the full circulation, and the circulation falls next to the slit as at a wing tip. More strips make this error larger.
+
+The table compares a rectangular wing of aspect ratio 8 in parts with the same wing as one surface. The flap is on the inner half, and it ends at the joint. The script `validation/document_numbers.py` writes the table.
+
+:::{include} ../_measured.inc
+:start-after: <!-- joint-slits:start -->
+:end-before: <!-- joint-slits:end -->
+:::
+
+The trust score has the penalty `joint_slit` for this error (see [Trust score](trust_score.md)). The predicted error is
+
+$$
+k E = k\,\frac{A q^2}{1 + B q^2}, \qquad q = g / w_\text{min},
+$$
+
+with the smaller strip width $w_\text{min}$ [m] at the joint. The constants $A$, $B$ and $k$ are a fit to lattices with a joint against the same wing as one surface (`ventorum.core.trust.joint_slit_error`). In a time history with a moving control, the largest gap of the history counts. The derivatives of `control_derivatives` use differences with both signs. The slit has the same effect for both signs, so it cancels there in first order.
+
+To close the edge, model the two surfaces as one surface. Or end the control 0.05 chord before the joint. The join then reaches zero deflection at the joint, and the loads converge. The control is then a little shorter.
+
+A joint at an inner edge of a surface, for example the tip of a fin below a tail, does not get this penalty. The trailing vortex of a deflected rudder moves over the tail there. The error is larger, and the fit does not hold.
+
 The wake starts at the deflected trailing edge and follows the selected wake direction. The same geometric model applies in free air and in ground effect. The ground images, clearance check and Trefftz plane use the deflected points. The strip reference chord, area, normal and airfoil data keep their reference values. Hinge moments of cambered sections use the mean-line hinge even at zero deflection; these replace the former chord-line hinge moments. Rigid lattice transforms carry the hinge endpoints and the leg-force rules with the other geometry.
 
 The leg-force rules of a lattice with a chordwise control come from the lattice before the flap turn, which has the same topology, and are kept for every deflection (see [Forces and moments](forces_and_moments.md)). The legs of two strips that turn about slightly different lines separate a little with the deflection; a rule from the deflected points would change when the gap passes the join tolerance, and the loads would jump (`test_leg_rules_from_undeflected_lattice`).
@@ -271,7 +304,7 @@ The control surface model uses these assumptions:
 - The ground clearance rule sets the count before the hinge fit. In ground effect the solver warns when the longest fitted panel exceeds 1.25 times the longest base panel.
 - At the outer edge of a join, the adjacent strip can have different bound stations. A cambered strip needs the same leg path on both sides of that edge to obtain converged leg forces. The same requirement applies where two surfaces meet. The common path follows the union of the bound points on the mean surface. Each segment can take one intermediate node. It uses the other strip's bound point, the mean-surface node for a matching interval, or the segment end for a straight interval. If the interval needs more than one intermediate node, the lattice retains the separate paths and warns about the leg forces. Check chordwise refinement in this case. The adjoint reconstructs the common nodes from `geom_cache["leg_mid_frac"]`. See `tests/test_off_node_hinge.py`.
 - Two controls with different hinge fractions use the fixed transition seal described above when they share a mesh edge or have one gap strip. This approximation does not represent slot flow. Controls that share a mesh strip keep their existing multiple-hinge treatment. The lattice still gives a trust note for an open slit outside the transition seal.
-- A control at the end of a surface that is joined to another surface: the join does not continue across the joint, so the end strip has the full deflection and the strip of the other surface has its own (zero for a clean surface). The two strips then have different edge points at the joint, an open slit, and the flap increment does not converge with the spanwise panels. The lattice gives a trust note that names the deflected joint (no penalty). Two joined surfaces with the same hinge and deflection at the joint turn the joint node about one axis and have no slit.
+- A control at the end of a surface that is joined to another surface leaves an open slit at the joint. The loads do not converge with the spanwise panels there. The lattice gives a note that names the deflected joint, and the trust score has a penalty (see [A control that ends at a joint of two surfaces](#a-control-that-ends-at-a-joint-of-two-surfaces)).
 - The join is a sealed transition: it models no side gap and no side-edge vortex of a real flap.
 - The aileron side force follows the existing leg rules with the tangential velocity relative to the reference strip normal. This is not a resolved flap-edge flow model. On the rectangular flat-wing test at positive incidence, the near-field side force is positive for right flap down. It is finite and changes sign when the aileron deflection changes sign. The Trefftz plane uses the moved trailing edges. The join at the inboard end of the aileron makes the step of the trailing edge continuous, and the trace then gives a positive far-field side force too (`test_aileron_far_field_side_force_sign`, thin-wing theory). DATCOM (Finck 1978, section 6.2.3) neglects the plain-wing control side force.
 - The classical Fourier solver does not support deflected control surfaces.

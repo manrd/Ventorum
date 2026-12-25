@@ -140,7 +140,15 @@ from ventorum.core.datatypes import Aircraft, FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, _chordwise_fractions, section_cd, section_cm
+from ventorum.geometry.lattice import (
+    CLAF_MAX,
+    CLAF_MIN,
+    VortexLattice,
+    _chordwise_fractions,
+    joint_slits,
+    section_cd,
+    section_cm,
+)
 from ventorum.unsteady.harmonic import (
     NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
@@ -944,6 +952,10 @@ class _TimeDomainResponse:
         induced velocity and includes gust and surface motion.
     peak_local_mach_time : float
         First time [s] at which the peak onset Mach number occurs.
+    joint_slits : list of tuple
+        Slits at the joints of two surfaces with the largest gap of the march
+        (:func:`ventorum.geometry.lattice.joint_slits`). Empty without a motion
+        of the controls.
     viscous_notes : list of str
         Warnings from the optional strip solve.
     viscous_alpha : numpy.ndarray or None
@@ -1004,6 +1016,7 @@ class _TimeDomainResponse:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    joint_slits: list[tuple[int, int, int, int, float]] = field(default_factory=list)
     viscous_notes: list[str] = field(default_factory=list)
     viscous_alpha: np.ndarray | None = None
     viscous_airfoils: list[Any] | None = None
@@ -3390,6 +3403,7 @@ class _TimeDomainStepper:
         self.leg_normal_b = leg_normal_b
         self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b, te_l_phys_b, te_r_phys_b)
         self._rc_given = rc
+        self.joint_slits: list[tuple[int, int, int, int, float]] = []
         self._update_joint_legs()
 
         self.P_load_u_b = P_load_u_b
@@ -3466,6 +3480,10 @@ class _TimeDomainStepper:
             self.a_b, self.b_b, self.cp_b, self.normal_bc_b, self.corners_b, self.te_left_b, self.te_right_b,
             self.te_l_phys_b, self.te_r_phys_b, self.side_nodes_b, self.a_kink_b, self.b_kink_b,
         ), rc=self._rc_given)
+        if self.ctrl_rig is not None:
+            # Keep the largest gap of each slit for the trust score.
+            gaps = joint_slits(self.lattice, self.te_l_phys_b, self.te_r_phys_b)
+            self.joint_slits = [max(pair, key=lambda slit: slit[4]) for pair in zip(gaps, self.joint_slits or gaps)]
 
     def _init_cpu_matrices(self) -> None:
         """Assemble CPU bound influence matrix, caches and wake buffers."""
@@ -6080,6 +6098,7 @@ def _solve_time_rings(
         initial_wake_length=stepper.initial_wake_length,
         peak_local_mach=float(np.max(stepper.local_mach)),
         peak_local_mach_time=float(stepper.time[np.argmax(stepper.local_mach)]),
+        joint_slits=stepper.joint_slits,
         viscous_notes=stepper.viscous_notes(n_steps_int),
         viscous_alpha=stepper.viscous_alpha,
         viscous_airfoils=stepper.viscous_airfoils,
