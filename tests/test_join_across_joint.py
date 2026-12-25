@@ -220,6 +220,20 @@ def test_the_join_continues_where_the_lattice_joins_the_edges(offset, continues)
     assert np.any(angle[20:] != 0.0) == continues
 
 
+@pytest.mark.parametrize("offset, move, continues", [(0.3, -0.3, True), (0.0, 0.3, False)])
+def test_the_join_follows_the_node_displacements(offset, move, continues):
+    """Node displacements can close a joint or open it. The lattice joins the moved edges, and so does the control."""
+    aircraft, shift = _wing(2, inner=FLAP, offset=offset), np.tile([0.0, 0.0, move], (11, 1))
+    for surface in aircraft.surfaces[1:]:
+        surface.node_displacements = vt.NodeDisplacements(le=shift, te=shift.copy())
+    result = _solve(aircraft)
+    angle = result.details["lattice"].geom_cache["flap_field"]["angle"]
+    assert angle[19, 1] == pytest.approx((4.0 if continues else 8.0) * RAD)
+    assert np.any(angle[20:] != 0.0) == continues
+    if continues:
+        _assert_same_loads(result, _solve(_wing(2, inner=FLAP)), 1)
+
+
 def test_two_hinges_at_a_joint():
     """The nodes of the join use the mean of the two hinge fractions, as at an edge between two controls of one surface."""
     options = dict(inner=[("flap", 10.0, 0.0, 1.0, 0.75)], outer=[("aileron", 10.0, 0.0, 1.0, 0.6)], strips=(20, 20))

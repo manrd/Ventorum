@@ -105,7 +105,7 @@ So a wing in two parts has the deflected surface of the same wing as one surface
 
 The join has the same limits as inside one surface, also on the other surface: it is not longer than a control, and it shares the room to the next control edge. A control that goes on across the joint, with one name, one hinge fraction and one deflection, needs no join.
 
-The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. It does not continue at a joint of three or more surfaces and at an inner edge of a surface, for example the tip of a fin below a tail.
+The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. The rule uses the edges with their node displacements. The join does not continue at a joint of three or more surfaces and at an inner edge of a surface, for example the tip of a fin below a tail.
 
 ### Open slit at a joint
 

@@ -3387,11 +3387,11 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
                          stations: Sequence[np.ndarray]) -> tuple[list[tuple], dict]:
     """Find the ends of the surfaces where the join of a control continues on another surface.
 
-    Two ends meet when the lattice joins their edges (:func:`_relate_surfaces`)
-    and no third edge is within half of a strip width. The join then
-    continues as inside one surface, unless no surface has a control there or
-    one control goes on across the joint: the same name, hinge fraction and
-    deflection.
+    Two ends meet when the lattice joins their edges (:func:`_relate_surfaces`),
+    with the node displacements of the surfaces, and no third edge is within
+    half of a strip width. The join then continues as inside one surface,
+    unless no surface has a control there or one control goes on across the
+    joint: the same name, hinge fraction and deflection.
 
     Parameters
     ----------
@@ -3418,6 +3418,10 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
     for i, (surf, eta) in enumerate(zip(surfaces, stations)):
         geo = surface_edge_geometry(surf, eta, paired[i])
         points, chord, twist = np.stack([geo["le"], geo["te"]]), geo["chord"], geo["twist"]
+        moved = surf.node_displacements
+        # The lattice joins the moved edges. _check_displacement_grid refuses a wrong shape later.
+        if moved is not None and moved.le.shape == moved.te.shape == points.shape[1:]:
+            points = points + np.stack([moved.le, moved.te])
         if surf.is_symmetric:
             points = np.concatenate([(points * mirror)[:, ::-1], points[:, 1:]], axis=1)
             chord, twist = (np.concatenate([values[::-1], values[1:]]) for values in (chord, twist))
