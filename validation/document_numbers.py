@@ -343,7 +343,7 @@ def _joint_slits() -> str:
     The wing has the chord 1 m and the semi-span 4 m. The flap is on the inner
     half, with the hinge at 0.75 of the chord.
     """
-    from ventorum.core.trust import error_band, joint_slit_error
+    from ventorum.core.trust import error_band, _joint_slit_error
 
     def solve(parts: int, deflection: float, count: int) -> vt.SolverResult:
         ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
@@ -365,7 +365,7 @@ def _joint_slits() -> str:
             parts, one, rest, rest_one = (solve(k, d, count) for d in (deflection, 0.0) for k in (2, 1))
             mesh = parts.details["lattice"]
             gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
-            error = joint_slit_error(mesh, parts.details["gamma"])
+            error = _joint_slit_error(mesh, parts.details["gamma"])
             a, b = parts.totals, one.totals
             change = (a.CL - rest.totals.CL) / (b.CL - rest_one.totals.CL)
             rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {100.0 * (a.CL / b.CL - 1.0):+.1f} % | "

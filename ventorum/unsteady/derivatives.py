@@ -873,9 +873,9 @@ def _build_unsteady_trust(
 
 def _apply_joint_slit_trust(trust_copy, trust_notes, base_totals, lattice, slits):
     """Apply the penalty of an open slit at a joint of two surfaces to a history with moving controls."""
-    from ventorum.core.trust import _joint_slit_outcome, _rated_bands, joint_slit_error
+    from ventorum.core.trust import _joint_slit_outcome, _rated_bands, _joint_slit_error
 
-    penalty, messages, advice = _joint_slit_outcome(joint_slit_error(lattice, None, slits))
+    penalty, messages, advice = _joint_slit_outcome(_joint_slit_error(lattice, None, slits))
     if penalty <= trust_copy.factors.get("joint_slit", 0.0):
         return
     trust_copy.factors["joint_slit"] = penalty

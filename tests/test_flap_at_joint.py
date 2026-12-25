@@ -37,7 +37,7 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.core import trust
-from ventorum.geometry.lattice import joint_slits
+from ventorum.geometry.lattice import _joint_slits
 from ventorum.unsteady import derivatives
 
 RAD = math.pi / 180.0
@@ -259,7 +259,7 @@ def test_the_penalty_covers_the_error_of_the_slit(options):
     for deflection in (1.0, 5.0, 15.0):
         parts, one = _both(deflection, **options)
         lattice = parts.details["lattice"]
-        predicted = trust.joint_slit_error(lattice, parts.details["gamma"])
+        predicted = trust._joint_slit_error(lattice, parts.details["gamma"])
         true = _error(parts, one, *zero)
         assert 0.5 * true < predicted < 6.0 * true + 5e-3
         order = trust.TRUST_RATING_ORDER
@@ -383,7 +383,7 @@ def test_a_moving_flap_has_the_penalty_of_its_largest_deflection():
 
 def test_the_slits_of_moved_trailing_edges():
     lattice = _solve(_wing(2, 5.0)).details["lattice"]
-    slits = joint_slits(lattice, lattice.te_left, lattice.te_right)
+    slits = _joint_slits(lattice, lattice.te_left, lattice.te_right)
     stored = lattice.geom_cache["flap_field"]["slits"]
     assert not any(slit.over for slit in stored)
     assert [slit[:4] for slit in slits] == [slit[:4] for slit in stored] and len(slits) == 2
@@ -391,7 +391,7 @@ def test_the_slits_of_moved_trailing_edges():
         assert slit[4] == pytest.approx(other[4], rel=1e-12)
         # The flap has a chord of 0.25 m.
         assert slit[4] * min(lattice.width[slit[0]], lattice.width[slit[2]]) == pytest.approx(0.5 * math.sin(2.5 * RAD), rel=1e-9)
-    assert joint_slits(_solve(_wing(1, 5.0)).details["lattice"], lattice.te_left, lattice.te_right) == []
+    assert _joint_slits(_solve(_wing(1, 5.0)).details["lattice"], lattice.te_left, lattice.te_right) == []
 
 
 def test_the_history_check_leaves_out_the_strips_at_all_slits():

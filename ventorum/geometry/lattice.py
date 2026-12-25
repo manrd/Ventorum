@@ -4541,11 +4541,11 @@ _SLIT_ROUNDOFF_RAD = 1e-9
 #: hinges and deflections that is an open slit. The edges of a joint that is
 #: slightly off turn about two lines, and their gap is far below this value.
 #: The error of the loads with this gap is below 0.1 %
-#: (:func:`ventorum.core.trust.joint_slit_error`).
+#: (:func:`ventorum.core.trust._joint_slit_error`).
 _SLIT_MIN_GAP = 0.01
 
 
-class OpenSlit(NamedTuple):
+class _OpenSlit(NamedTuple):
     """Two strip edges at one place whose trailing edges a deflection moves apart.
 
     Attributes
@@ -4572,12 +4572,12 @@ class OpenSlit(NamedTuple):
 
 #: Smallest cosine [-] of the angle between the motion of a trailing edge and
 #: the span direction of another surface at the joint for a trailing vortex
-#: that lies on this surface (:attr:`OpenSlit.over`). It is a code setting.
+#: that lies on this surface (:attr:`_OpenSlit.over`). It is a code setting.
 _SLIT_OVER_COSINE = 0.9
 
 
 def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.ndarray, turned: np.ndarray,
-                width: np.ndarray) -> list[OpenSlit]:
+                width: np.ndarray) -> list[_OpenSlit]:
     """Return the gaps that a deflection opens at the joints of two surfaces.
 
     The parameters are those of :func:`_open_slits`. The result has all pairs
@@ -4601,12 +4601,12 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.nda
     for i, k in zip(*np.nonzero(met)):
         (s, side), (q, jq) = edges[i].tolist(), edges[k].tolist()
         motion = turned[s, side] - turned[q, jq]
-        out.append(OpenSlit(s, side, q, jq, float(np.linalg.norm(motion) / min(width[s], width[q])),
+        out.append(_OpenSlit(s, side, q, jq, float(np.linalg.norm(motion) / min(width[s], width[q])),
                             along(motion, q, jq) or along(-motion, s, side)))
     return out
 
 
-def joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarray) -> list[OpenSlit]:
+def _joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarray) -> list[_OpenSlit]:
     """Return the slits at the joints of two surfaces for moved trailing edges.
 
     Parameters
@@ -4619,7 +4619,7 @@ def joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarra
 
     Returns
     -------
-    list of OpenSlit
+    list of _OpenSlit
         All pairs of edges at the joints, also without a gap. A joint at an
         inner edge of a surface is not in the result.
     """
@@ -4633,7 +4633,7 @@ def joint_slits(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarra
 
 
 def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.ndarray, strip_joint: np.ndarray,
-                rest: np.ndarray, turned: np.ndarray, width: np.ndarray) -> list[OpenSlit]:
+                rest: np.ndarray, turned: np.ndarray, width: np.ndarray) -> list[_OpenSlit]:
     """Return the deflected strip edges that are an open slit.
 
     At an edge between two strips with different hinges (a control and a
@@ -4667,12 +4667,12 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
 
     Returns
     -------
-    list of OpenSlit
+    list of _OpenSlit
         The pairs of edges.
     """
     same = np.flatnonzero(strip_surface[:-1] == strip_surface[1:])
     gaps = np.linalg.norm(turned[same, 1] - turned[same + 1, 0], axis=1) / np.minimum(width[same], width[same + 1])
-    pairs = [OpenSlit(int(s), 1, int(s) + 1, 0, float(gap)) for s, gap in zip(same, gaps)]
+    pairs = [_OpenSlit(int(s), 1, int(s) + 1, 0, float(gap)) for s, gap in zip(same, gaps)]
     found = []
     for slit in pairs + _joint_gaps(strip_surface, strip_joint, rest, turned, width):
         s, side, q, jq, gap = slit[:5]
@@ -4689,7 +4689,7 @@ def _open_slits(edge_hinge: np.ndarray, angle: np.ndarray, strip_surface: np.nda
 
 
 def _slit_notes(
-    slits: list[OpenSlit],
+    slits: list[_OpenSlit],
     strip_surf: np.ndarray,
     le_l: np.ndarray,
     le_r: np.ndarray,
@@ -4704,13 +4704,13 @@ def _slit_notes(
     does not converge with the spanwise mesh at that edge. The note names
     the edge. The trust score of a result has the penalty ``joint_slit`` for
     the slits at the joints of two surfaces
-    (:func:`ventorum.core.trust.joint_slit_error`). The side edges of a control
+    (:func:`ventorum.core.trust._joint_slit_error`). The side edges of a control
     inside one surface are sealed by the joins (see
     :class:`ventorum.geometry.controls.ControlJoinField`) and get no note.
 
     Parameters
     ----------
-    slits : list of OpenSlit
+    slits : list of _OpenSlit
         The edges of :func:`_open_slits`.
     strip_surf : numpy.ndarray
         Surface index of each strip, shape (n_strips,).
