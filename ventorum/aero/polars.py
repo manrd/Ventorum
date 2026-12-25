@@ -190,18 +190,20 @@ class CompletedPolar(TabulatedAirfoil):
         """Copy both the coefficients and the point labels."""
         fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model",
                   "two_solution_rating")
-        return replace(self, **{key: np.copy(getattr(self, key)) for key in fields if getattr(self, key) is not None})
+        copy = replace(self, **{key: np.copy(getattr(self, key)) for key in fields if getattr(self, key) is not None})
+        copy._cached_points = self._cached_points
+        return copy
 
-    def _compute_linear_fit(self) -> None:
+    def _linear_points(self) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Keep model points out of the linear fit of a sparse polar."""
         use = ~self.completed
-        if use.sum() < 2:
-            # A blend can have fewer than two common input points.
-            super(CompletedPolar, self)._compute_linear_fit()
-            return
-        original = TabulatedAirfoil(alpha=self.alpha[use], Cl_data=self.Cl_data[use], Cd_data=self.Cd_data[use])
-        self._cached_a0 = original.a0
-        self._cached_alpha_L0 = original.alpha_L0
+        if self._cached_points is None and use.sum() >= 2:
+            circulation = self.Cl_circulation_data
+            original = TabulatedAirfoil(alpha=self.alpha[use], Cl_data=self.Cl_data[use], Cd_data=self.Cd_data[use],
+                                        Cl_circulation_data=None if circulation is None else circulation[use])
+            self._cached_points = original._linear_points()
+        # A blend can have fewer than two common input points.
+        return super(CompletedPolar, self)._linear_points()
 
 
 def _post_stall_side(polar, index, width, cd_max):

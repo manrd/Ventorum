@@ -164,14 +164,34 @@ the thickness in its wing model, so there only the viscous effects stay those of
 the height of the polar.
 
 A polar in a wing section has one fixed height. Without a coupling, the vortex
-lattice and the linear lifting line count the 2D ground effect of such a
-polar twice, because they take the lift slope from it. The nonlinear lifting line
-counts it once: it removes the image velocity of the polar (see
+lattice counts the 2D ground effect of such a polar twice, because it takes the
+lift slope from it. The two lifting lines count it once: they take the image of
+the section out, at the height of the polar (see
 [Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
-Each of these solvers gives a warning that names the number of such strips and
-the two alternatives: free-air section polars, or the viscous coupling. The
-solvers find these polars by `TabulatedAirfoil.h_over_c`. When you make a polar
-of a ground height yourself, set this field.
+The images of the wing then give the 2D ground effect at the height of each
+strip. With the section point at the quarter chord (`section_point="quarter_chord"`,
+and `"auto"` on a surface without sweep), only the loss of speed is at the height
+of the strip. The upwash of the 2D ground effect then stays that of the height of
+the polar. The effects of the thickness and the viscosity stay those of the height
+of the polar. Follow these rules:
+
+- Give a polar its circulation lift (`Cl_circulation_data`). The 2D solver of
+  Ventorum gives it.
+- Give the lifting lines a polar that was made at one chord or higher.
+- Do not use a polar of a ground height in free air. The solvers read it as a
+  polar of free air, and the lift then has the 2D ground effect of the polar.
+
+The vortex lattice and the nonlinear lifting line give a warning that names the
+number of such strips and the two alternatives: free-air section polars, or the
+viscous coupling. The linear lifting line gives a warning in three cases: the
+circulation lift of the polar does not rise with the angle of attack (the strips
+then carry no lift), the polar has no circulation lift (the 2D ground effect then
+counts twice), or its height is too far from the height of the strip. The limit is
+on the difference of $1/h^2$, because the ground effect is about proportional to it
+(see
+[Section polars of a ground height](../theory/numerical_lifting_line.md#section-polars-of-a-ground-height)).
+The solvers find these polars by `TabulatedAirfoil.h_over_c`. When you make a
+polar of a ground height yourself, set this field.
 
 ### Rating of a thick wing at low lift
 

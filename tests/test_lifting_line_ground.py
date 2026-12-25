@@ -42,6 +42,21 @@ def test_note_states_the_measured_difference(solver):
     assert note.endswith("With camber, the difference can be larger.")
 
 
+@pytest.mark.parametrize("solver", measurement.SOLVERS)
+@pytest.mark.parametrize("rule", ["quarter_chord", "auto"])
+def test_note_states_no_agreement_at_the_quarter_chord(solver, rule):
+    """At the quarter chord the ground images give no upwash, and the lift increment differs much more from the VLM.
+
+    "auto" puts an unswept wing at the quarter chord.
+    """
+    condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0), h=1.5 + math.sin(math.radians(4.0)))
+    settings = vt.LLTSettings(solver_type=solver, n_panels=8, section_point=rule)
+    with pytest.warns(RuntimeWarning, match="^Lifting line in ground effect"):
+        note = _note(vt.analyze(measurement.make_aircraft(8.0, 1.0), condition, settings))
+    assert "agreed with the VLM" not in note
+    assert note.endswith("Use the VLM for the pitching moment near the ground.")
+
+
 def test_no_note_at_the_warning_height_and_for_the_lattice():
     """The note stops at h_min/c = 2, and the vortex lattice never gives it."""
     aircraft, alpha = measurement.make_aircraft(8.0, 1.0), math.radians(4.0)

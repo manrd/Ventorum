@@ -2,10 +2,11 @@
 """A section polar of a ground height counts the 2D ground effect of a wing once, or a note says so.
 
 Such a polar knows its height. The nonlinear lifting line removes the image
-velocity of the polar from its section relation. The vortex lattice and the
-linear lifting line give a note. The checks use the inviscid polar of a thin
-flat plate near the ground (``validation/v1_line_ground_polar.py``), as the
-checks of the viscous coupling do.
+velocity of the polar from its section relation. The vortex lattice gives a
+note. ``tests/test_linear_ground_polar.py`` checks the linear lifting line. The
+checks use the inviscid polar of a thin flat plate near the ground
+(``validation/v1_line_ground_polar.py``), as the checks of the viscous coupling
+do.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ def _ground_section(height: float) -> vt.TabulatedAirfoil:
 
 
 def _free_section() -> vt.TabulatedAirfoil:
-    return measurement.plate_sections(1.0)["free"]
+    return measurement.ideal_sections(1.0)["free"]
 
 
 def _wing(*airfoils, **options) -> vt.Aircraft:
@@ -130,7 +131,7 @@ def test_blend_of_a_ground_polar_and_a_free_air_polar_counts_the_ground_once(alp
     With a blend height that is linear in ``1/h``, the lift is 0.7 % of CL too high.
     """
     height = 1.0001 + 0.75 * math.sin(math.radians(alpha_deg))
-    sections = measurement.plate_sections(height)
+    sections = measurement.ideal_sections(height)
 
     def lift(root):
         wing = vt.LiftingSurface(name="w", semi_span=4.0, sections=[
@@ -180,15 +181,21 @@ def test_each_solver_gives_its_own_note():
         assert note in result.totals.trust.warnings
         assert texts.setdefault(solver, note) == note
         # The strips between the last two sections have a blend with the free-air polar.
-        assert note.startswith("16 of 16 strips") and "(lowest h/c 1.0" in note
-        assert "free-air section polars" in note and "solve_viscous" in note
-        # A sweep passes the same way.
-        for case in _sweep(aircraft, condition, settings, [ALPHA, 1.5 * ALPHA]):
-            assert _notes(case) == [note]
-    # The two lattices have different strips, so the lowest height differs a little.
-    assert texts["linear"].partition(")")[2] == texts["vlm"].partition(")")[2]
-    assert "a second time" in texts["linear"]
+        assert "of 16 strips" in note and "(lowest h/c 1.0" in note
+        assert "solve_viscous" in note
+        if solver != "linear":
+            assert note.startswith("16 of") and "free-air section polars" in note
+        # A sweep passes the same way. The note of the linear line counts the strips of each case, and a strip can
+        # cross the limit of the height between two angles of attack.
+        for alpha, case in zip((ALPHA, 1.5 * ALPHA), _sweep(aircraft, condition, settings, [ALPHA, 1.5 * ALPHA])):
+            single = vt.analyze(aircraft, dataclasses.replace(condition, alpha=alpha), settings)
+            assert _notes(case) == _notes(single)
+            if solver != "linear":
+                assert _notes(case) == [note]
+    assert "a second time" in texts["vlm"]
     assert "removes the 2D image velocity" in texts["nonlinear"] and "second time" not in texts["nonlinear"]
+    # The linear line names the strips whose polar has another height.
+    assert "not the height of the strip" in texts["linear"] and "second time" not in texts["linear"]
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
@@ -208,13 +215,14 @@ def test_no_note_without_the_double_count(solver):
         assert coupled.converged and not _notes(coupled)
 
 
-def test_only_the_strips_with_such_a_polar_count():
-    """The note gives the number of the strips and the range of their heights."""
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_only_the_strips_with_such_a_polar_count(solver):
+    """The note gives the number of the strips and their lowest height."""
     wing, tail = _wing(_ground_section(1.0), _ground_section(1.0)), _wing(_free_section(), _free_section())
     tail.surfaces[0].name, tail.surfaces[0].position = "tail", np.array([5.0, 0.0, 0.0])
     aircraft = vt.Aircraft(surfaces=[wing.surfaces[0], tail.surfaces[0]])
     aircraft.compute_reference_values()
-    note, = _notes(vt.analyze(aircraft, _condition(2.2), vt.SolverSettings(solver_type="linear", n_panels=6)))
+    note, = _notes(vt.analyze(aircraft, _condition(2.2), vt.SolverSettings(solver_type=solver, n_panels=6)))
     assert note.startswith("12 of 24 strips") and "(lowest h/c 1.00)" in note
 
 
@@ -348,7 +356,7 @@ def _with_body(airfoil) -> vt.Aircraft:
 
 def test_a_body_and_a_relaxed_wake_use_the_same_relation():
     """The ground lift with a ground polar stays near that of the free-air polar in these paths too."""
-    sections, condition = measurement.plate_sections(1.7), _condition(1.7)
+    sections, condition = measurement.ideal_sections(1.7), _condition(1.7)
 
     def lift(name, path):
         aircraft = _with_body(sections[name]) if path == "body" else _wing(sections[name], sections[name])

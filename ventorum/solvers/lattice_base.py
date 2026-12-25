@@ -25,7 +25,13 @@ import numpy as np
 
 from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
-from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG, polar_ground_heights
+from ventorum.aero.section_speed import (
+    _GROUND_LINE_SLOPE_FLOOR,
+    STEEP_STRIP_LIMIT_DEG,
+    ground_polar_points,
+    line_without_image,
+    polar_ground_heights,
+)
 from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -54,6 +60,7 @@ from ventorum.core.trust import (
     _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
     _evaluate_aerodynamic_trust_case,
+    _llt_weissinger_mask,
     _wake_core_warning,
     body_rate_note,
     _camber_chord_note,
@@ -140,10 +147,13 @@ LLT_GE_WARN_H_OVER_C = 2.0
 
 #: Largest difference of the ground lift increment of the lifting lines from
 #: the vortex lattice [% of the free-air CL]. The values hold for sections
-#: without camber. The ground images lower the speed along the chord, and both
-#: solvers include this in the section lift. With camber, one vortex per strip
-#: puts the lift of the camber at the quarter chord, and both differences can
-#: be larger. validation/lifting_line_ground.py measures and checks the values.
+#: without camber and the section point at the three-quarter chord. At the
+#: quarter chord the ground images give no upwash at the section point, and the
+#: difference is several percent. The ground images lower the speed along the
+#: chord, and both solvers include this in the section lift. With camber, one
+#: vortex per strip puts the lift of the camber at the quarter chord, and both
+#: differences can be larger. validation/lifting_line_ground.py measures and
+#: checks the values.
 _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 
 # Body rates: above this rotation speed on the geometry, as a fraction of
@@ -152,14 +162,16 @@ _LLT_GE_LIFT_DIFFERENCE_PERCENT = {"linear": 0.4, "nonlinear": 0.4}
 LARGE_ROTATION_FRACTION = 0.1
 
 
-def _lifting_line_ground_note(solver: str, clearance: float) -> str:
+def _lifting_line_ground_note(solver: str, clearance: float, quarter_chord: bool = False) -> str:
     """Return the ground effect note of a numerical lifting line.
 
     *solver* is ``"linear"`` or ``"nonlinear"``. *clearance* is the smallest
-    clearance over the largest physical chord [-].
+    clearance over the largest physical chord [-]. *quarter_chord* is True when
+    a strip has its section point at the quarter chord. The note then states no
+    agreement with the VLM.
     """
     claim = ""
-    if solver in _LLT_GE_LIFT_DIFFERENCE_PERCENT:
+    if solver in _LLT_GE_LIFT_DIFFERENCE_PERCENT and not quarter_chord:
         claim = (f" The inviscid lift increment of the {solver} solver agreed with the VLM within "
                  f"{_LLT_GE_LIFT_DIFFERENCE_PERCENT[solver]:g} % of CL on unswept wings without camber "
                  "(AR 4 to 16, alpha 2 to 8 deg, h_min/c 1 to 2). With camber, the difference can be larger.")
@@ -172,8 +184,9 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
     """Return the note about section polars of a ground height for a case in ground effect.
 
     Such a polar holds the 2D ground effect of the section, and the ground
-    images of a wing hold it too. *solver* is ``"vlm"``, ``"linear"`` or
-    ``"nonlinear"``. *heights* [chord] is the result of
+    images of a wing hold it too. *solver* is ``"vlm"`` or ``"nonlinear"``
+    (see :func:`_line_polar_note` for the linear lifting line). *heights*
+    [chord] is the result of
     :func:`ventorum.aero.section_speed.polar_ground_heights` for all strips.
     """
     own = heights[np.isfinite(heights)]
@@ -188,6 +201,109 @@ def _ground_polar_note(solver: str, heights: np.ndarray) -> str:
     return (f"{text} The solver takes the lift slope from this polar, and its ground images add the 2D ground effect "
             "a second time, so the lift increment near the ground is too large. Use free-air section polars, or give "
             "the polar table with its height axis to the viscous coupling (solve_viscous).")
+
+
+#: Largest |1/h_p^2 - 1/h^2| [-] without a note of the linear lifting line about a section polar of the height h_p on
+#: a strip at the height h. Both heights are in chords, and h is the height in the section plane. The 2D ground effect
+#: of a section is about proportional to 1/h^2, so this difference is about proportional to the error of the lift.
+#: The limits are code settings, one for each section point. At the limit, the lift of the thin sections of
+#: validation/nonlinear_line_speed.py changes by at most about 0.35 % of CL, and at twice the limit the lift of the
+#: section with a mean line changes by more than 0.3 % (tests/test_linear_ground_polar.py checks both). At the
+#: quarter chord the upwash stays that of h_p, so the limit is smaller. The limits are for thin sections: a section
+#: with thickness can change more below them (the manual gives values for the NACA 2412 section).
+_POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER = 0.15, 0.06
+
+
+def _polars_without_slope(lattice: VortexLattice) -> np.ndarray:
+    """Return True for each strip whose ground polar gives the linear lifting line no positive lift slope.
+
+    This is a polar whose circulation lift does not rise with the angle of
+    attack, for example with the wrong sign. The line of the polar without its
+    image then gets the slope floor, so the strip carries no lift
+    (:func:`ventorum.solvers.core._llt_ground_strip_data`).
+    """
+    rows: dict[int, list] = {}
+    for strip, airfoil in enumerate(lattice.airfoils):
+        points = ground_polar_points(airfoil)
+        if points is not None:
+            rows.setdefault(points[0].size, []).append((strip, *points, airfoil.h_over_c))
+    out, offset = np.zeros(lattice.n_strips, dtype=bool), 0.5 * _llt_weissinger_mask(lattice)
+    # One call for all strips whose fit has the same number of points: blended polars differ from strip to strip.
+    for group in rows.values():
+        strips, alpha, lift, height = (np.array(values) for values in zip(*group))
+        slope, _ = line_without_image(alpha, lift, height[:, None], offset[strips][:, None], np)
+        out[strips] = slope < _GROUND_LINE_SLOPE_FLOOR
+    return out
+
+
+def _line_polar_note(lattice: VortexLattice, ground: GroundPlane, heights: np.ndarray,
+                     single: np.ndarray, flat: np.ndarray) -> str | None:
+    """Return the note of the linear lifting line about section polars of a ground height, or None.
+
+    The solver takes the image of the section out of such a polar, so it
+    counts the 2D ground effect once
+    (:func:`ventorum.aero.section_speed.line_without_image`). Three cases need
+    a note: a polar whose circulation lift does not rise with the angle of
+    attack, a polar without circulation lift, which keeps its image, and a
+    polar of another height than its strip. With the section point at the
+    quarter chord, the upwash of the ground effect stays that of the height of
+    the polar, and the note says so.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lifting-line lattice.
+    ground : GroundPlane
+        Ground plane of the case.
+    heights : numpy.ndarray
+        Heights of the section polars [chord], NaN for the other airfoils
+        (:func:`ventorum.aero.section_speed.polar_ground_heights`).
+    single : numpy.ndarray
+        True for the strips whose polar has lost its image.
+    flat : numpy.ndarray
+        True for the strips whose line has no positive lift slope
+        (:func:`_polars_without_slope`).
+    """
+    notes = []
+    if np.any(flat):
+        notes.append(
+            f"{np.count_nonzero(flat)} of {heights.size} strips have a section polar of a ground height whose "
+            "circulation lift does not rise with the angle of attack. The solver gives these strips a lift slope of "
+            "about zero, so they carry no lift. Check the sign of Cl_circulation_data of the polar.")
+    twice = np.isfinite(heights) & ~single
+    if np.any(twice):
+        notes.append(
+            f"{np.count_nonzero(twice)} of {heights.size} strips have a section polar of a ground height without "
+            f"circulation lift (lowest h/c {heights[twice].min():.2f}). The solver takes the lift slope from this "
+            "polar, and its ground images add the 2D ground effect a second time. Use a polar with its circulation "
+            "lift or free-air section polars, or give the polar table with its height axis to the viscous coupling "
+            "(solve_viscous).")
+    # The height of a polar is the distance of the bound vortex from the ground line in the section plane.
+    across = np.hypot(lattice.chord_dir @ ground.normal, lattice.normal @ ground.normal)
+    strip_height = ground.height(lattice.qc_mid) / (lattice.chord * across)   # [chord]
+    weissinger = _llt_weissinger_mask(lattice)
+    limit = np.where(weissinger, _POLAR_HEIGHT_LIMIT, _POLAR_HEIGHT_LIMIT_QUARTER)
+    other = single & ~flat & (np.abs(heights ** -2 - strip_height ** -2) > limit)   # A flat strip has no lift.
+    if np.any(other):
+        count = np.count_nonzero(other)
+        # At the quarter chord, the image of the bound vortex of a strip gives only a loss of speed, and no upwash.
+        quarter = np.count_nonzero(other & ~weissinger)
+        if quarter == 0:
+            once = "The solver counts the 2D ground effect of a thin section once, at the height of the strip."
+        else:
+            which = "these strips" if quarter == count else f"{quarter} of these strips"
+            once = (f"The solver counts the 2D ground effect of a thin section once. On {which}, the section point is "
+                    "at the quarter chord. There only the loss of speed is at the height of the strip, and the upwash "
+                    "stays that of the height of the polar.")
+            if quarter < count:
+                once += " On the others, both are at the height of the strip."
+        notes.append(
+            f"{count} of {heights.size} strips have a section polar of a ground height that is not the height of the "
+            f"strip (lowest h/c {heights[other].min():.2f}). {once} The effects of the mean line, the thickness and "
+            "the viscosity stay those of the height of the polar. They can be large for a polar made below one chord. "
+            "Use polars of the height of each strip, or give the polar table with its height axis to the viscous "
+            "coupling (solve_viscous).")
+    return " ".join(notes) or None
 
 
 def _unknown_count(lattice: VortexLattice, condition: FlightCondition,
@@ -1035,7 +1151,7 @@ class LatticeSolver(BaseSolver):
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
         if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
-            notes.append(_lifting_line_ground_note(self.name, hc))
+            notes.append(_lifting_line_ground_note(self.name, hc, not np.all(_llt_weissinger_mask(lattice))))
         # Without body rates there is no rotation velocity: do not stack the points.
         w_rot = rotation_velocity(condition, lattice.all_points(), ref_point) if has_rates(condition) else None
         if w_rot is not None:
@@ -1079,7 +1195,11 @@ class LatticeSolver(BaseSolver):
         keys are ``sweep_deg`` (mean quarter-chord sweep of the main surface [deg]),
         ``max_sweep_rad`` (the same [rad]), ``sweep_note`` (the lifting-line
         sweep note, or None), ``polar_heights`` (the ground heights of the
-        section polars, or None), ``convergence`` (the warnings, then the notes
+        section polars, or None), ``polar_single`` (True for each strip whose
+        ground polar loses its image in the linear lifting line, or None),
+        ``polar_flat`` (the result of :func:`_polars_without_slope` for the
+        lifting lines, or None),
+        ``convergence`` (the warnings, then the notes
         of :func:`lattice_convergence_notes`), ``quiet`` (the trust notes
         that are not run-time warnings: the convergence notes, the body-rate
         note and the tip edge suction note), ``polar_limits``,
@@ -1098,11 +1218,16 @@ class LatticeSolver(BaseSolver):
             )
         conv_notes, conv_warnings = lattice_convergence_notes(lattice, self.collocation == "llt", main_surface)
         conv_notes.extend(_chordwise_notes(lattice, main_surface))
+        heights = polar_ground_heights(lattice.airfoils)
         return {
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
             "sweep_note": sweep_note,
-            "polar_heights": polar_ground_heights(lattice.airfoils),
+            "polar_heights": heights,
+            "polar_single": None if heights is None else np.array(
+                [ground_polar_points(airfoil) is not None for airfoil in lattice.airfoils]),
+            "polar_flat": (None if heights is None or self.collocation != "llt"
+                           else _polars_without_slope(lattice)),
             "convergence": tuple(conv_warnings + conv_notes),
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
@@ -1178,7 +1303,10 @@ class LatticeSolver(BaseSolver):
         if cst["sweep_note"] is not None:
             notes.append(cst["sweep_note"])
         if ground is not None and cst["polar_heights"] is not None:
-            notes.append(_ground_polar_note(self.name, cst["polar_heights"]))
+            note = (_line_polar_note(lattice, ground, cst["polar_heights"], cst["polar_single"], cst["polar_flat"])
+                    if self.name == "linear" else _ground_polar_note(self.name, cst["polar_heights"]))
+            if note is not None:
+                notes.append(note)
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]

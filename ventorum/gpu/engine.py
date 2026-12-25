@@ -663,6 +663,32 @@ class DeviceLattice:
             self._maps[key] = data
         return data or None
 
+    def ground_map(self, lattice, umap: UnknownMap) -> dict:
+        """Return the data of :meth:`unknown_map` for the linear lifting line in ground effect.
+
+        The section polars of a ground height give their line without their
+        image (:func:`ventorum.solvers.core._llt_ground_strip_data`). Without
+        such a polar, the data are those of :meth:`unknown_map`.
+        """
+        from ventorum.solvers.core import _llt_ground_strip_data, _llt_strip_data
+
+        md, sd = self.unknown_map(lattice, umap), _llt_ground_strip_data(lattice, umap)
+        if sd is _llt_strip_data(lattice, umap):
+            return md
+        key = (bool(umap.symmetric), "ground")
+        data = self._maps.get(key)
+        if data is None:
+            # The views and the source columns are made again for this dict.
+            data = {name: value for name, value in md.items() if isinstance(name, str) and name != "_tenuon_columns"}
+            for name in ("a0", "zero_lift"):
+                data[name] = _f64(sd[name])
+            # The matrix has the influence along the zero-lift direction at the section points.
+            tg = panel_targets(lattice, np.asarray(umap.unknown_panels), section_rows=False)
+            points = ("section", sd["section"]) if "section" in sd else ("pts", lattice.cp[umap.unknown_panels])
+            data[points[0]] = PointSet(self, points[1], sd["zero_lift"], tg.group, tg.rc, self.use_tg)
+            self._maps[key] = data
+        return data
+
     def fixed(self, md: dict, want_v: bool, *, section: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the transposed velocity tensor (n, n, 3) (or a placeholder) and normal part (n, n) of the fixed legs.
 
@@ -1355,7 +1381,8 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
 
     The system is that of :func:`ventorum.solvers.core.solve_llt_linear`:
     ``[2 / (a0_i c_i)] G_i - sum_j (v_ij . z_i) G_j = V u . z_i`` with
-    ``z_i = n_i - alpha_L0_i a_s,i``.
+    ``z_i = n_i - alpha_L0_i a_s,i``. In ground effect, *md* is the result of
+    :meth:`DeviceLattice.ground_map`.
     """
     K, n = cs.K, md["n"]
     view = _argument_view(dl.k)

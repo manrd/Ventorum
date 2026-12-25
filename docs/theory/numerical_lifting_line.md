@@ -107,7 +107,7 @@ Equation {eq}`eq-llt-nonlinear` has the local speed $W_{s,i}$, which is the onse
 
 - On a flat wing in free air, the induced velocity is nearly normal to the onset. The change of the speed is a product of two small angles.
 - A vortex above or below the strip gives a velocity along its chord. Near the ground, the image of the bound vortex lowers the speed by about $\Gamma/(4\pi h)$ at the height $h$ [m]. This is the part $C_l c/(8\pi h)$ of the speed. The linear solver does not have this part in the section angle, so the angle is a little too small near the ground. Use the nonlinear solver for the stall there.
-- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed.
+- A section polar of the ground height has its lift coefficient on the onset speed, and it holds the velocity of the image. The viscous coupling with such a polar thus needs the onset speed. For the same reason, $a_0$ and $\alpha_{L0}$ in this equation are those of the polar with its image, also in the linear solver.
 
 Body rates change the onset along the span, and this change is in $\mathbf U_i$. The point on the chord is not important: the velocity of the rotation has the same component along the chord at each point of the chord line.
 
@@ -265,7 +265,7 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 - The tables are interpolated with a shape-preserving piecewise cubic Hermite interpolant (`scipy.interpolate.PchipInterpolator`; F. N. Fritsch and R. E. Carlson 1980; F. N. Fritsch and J. Butland 1984), so that $dC_l/d\alpha$ is continuous for Newton's method.
 - A lookup outside the table uses the end values ($dC_l/d\alpha = 0$). A linear lift fit continues outside the table. The trust score checks the effective angle against the table limits (see [Trust score](trust_score.md)).
-- For the linear solvers (the linear lifting line, the vortex lattice and the classical lifting line), $a_0$ and $\alpha_{L0}$ come from a least-squares line through the table points near the zero-lift angle (`TabulatedAirfoil._compute_linear_fit`).
+- For the linear solvers (the linear lifting line, the vortex lattice and the classical lifting line), $a_0$ and $\alpha_{L0}$ come from a least-squares line through the table points near the zero-lift angle (`TabulatedAirfoil._compute_linear_fit`). In ground effect, the linear lifting line takes the image out of a ground polar first (see [Section polars of a ground height](#section-polars-of-a-ground-height)).
 - A polar can come from a file (`ventorum.aero.polars.load_xfoil_polar`, `load_csv_polar`) or from a run of XFOIL as a separate program (`ventorum.aero.xfoil_runner.run_xfoil`; M. Drela 1989). Ventorum takes the polar as given; its accuracy is that of its source.
 - Between two linear sections, the solver interpolates each coefficient linearly along the span. For two tables, it blends the values at all angles in the common range. It gives a warning if the ranges differ (`ventorum.aero.polars.blend_tabulated`). For a linear section next to a table, the solver first samples the linear model at the table angles. It then blends the two tables. The linear model gives the same values for the pressure lift and the circulation lift, so a blend keeps the circulation lift when both ends have it. The nonlinear lifting line uses the circulation lift and its slope when the polar has them, on the CPU and the GPU.
 
@@ -291,7 +291,7 @@ circulation, the image gives at $P_i$ the velocity [1/m]
 \mathbf r_i = x_i\,\hat{\mathbf a}_i + 2\, h_p\, c_i\, \hat{\mathbf g}_s .
 ```
 
-The nonlinear solver removes it from the diagonal of the influence:
+**Nonlinear solver.** The nonlinear solver removes it from the diagonal of the influence:
 $\mathbf v_{ii} \rightarrow \mathbf v_{ii} - \mathbf v_{{\rm img},i}$. The polar then gives
 the 2D ground effect, and the images of the wing give the rest. The
 [viscous coupling](viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect)
@@ -301,19 +301,95 @@ no such section, so it keeps its influence. The polar needs its circulation lift
 (`Cl_circulation_data`): with the pressure lift alone, the circulation is too small near
 the ground.
 
-The check uses the ideal polar of a thin flat plate. This polar has no viscous effect and
-no thickness effect, so the lift increment must be that of the free-air polar.
+**Linear solver.** The linear solver needs a line, and a ground polar is not a line. The
+image lowers the speed in the section plane in proportion to the lift. With the section
+point at the three-quarter chord, equation {eq}`eq-llt-linear` for one strip and its image
+gives the polar of a thin section ($a_0 = 2\pi$ per radian). For a small angle
+$x=\alpha-\alpha_{L0}$ above the zero-lift line it is
+
+```{math}
+:label: eq-llt-ground-polar
+C_{l,\Gamma}(x) \approx 2\pi\, x\left(1 + \frac{1}{16\,h_p^2} - \frac{x}{4\,h_p}\right).
+```
+
+The second term is the upwash of the image. The third term is the loss of speed. A line
+through the points of the polar holds the image of a mean angle, and a strip has another
+angle. The solver thus takes the image out of the polar before it fits the line. The
+section of the polar turns about its quarter chord at the height $h_p$, and its onset is
+parallel to the ground (the unit vector $\hat{\mathbf x}$). At the angle $\alpha_k$ it has the
+circulation $\Gamma_k = \tfrac12 V c\, C_{l,\Gamma}(\alpha_k)$. Its local velocity at the
+section point is
+
+```{math}
+:label: eq-llt-polar-local
+\mathbf W_k = V\,\hat{\mathbf x} + \mathbf v_{\rm img}(h_p, \alpha_k)\,\Gamma_k .
+```
+
+The section relation {eq}`eq-llt-nonlinear` gives the lift coefficient
+$2\,\Gamma_k/(c\,|\mathbf W_k|)$ on the local speed, at the local angle of equation
+{eq}`eq-llt-section`. The least-squares line through these local points gives $a_0$ and
+$\alpha_{L0}$ of the linear system. The points are those of the linear fit of the polar. For
+a thin section they lie on the line of free air, at each height $h_p$. The strip keeps all
+its ground images, so the images of the wing give the 2D ground effect. The rule does not
+need a section above the ground, so it is also correct on a steep strip. It extends the rule
+of Cayon et al. (2023) for free air: the two-dimensional velocity that the section data hold
+must act once. The method of images gives the velocity (J. Katz and A. Plotkin, *Low-Speed
+Aerodynamics*, 2nd ed., 2001). The calculation at each point of the polar is our own. The code
+is `ventorum.aero.section_speed.line_without_image`.
+
+**The height of the image.** Both solvers take the image at the height of the polar $h_p$, not
+at the height of the strip. A very long, unswept wing at the height $H$ [chord] shows the
+reason. Its strip has the slope $a(H)$ of a section with its image at this height (see
+[Section of the lifting line in ground effect](viscous_alpha_correction.md#section-of-the-lifting-line-in-ground-effect)).
+The polar has the slope $a(h_p)$. Without its image at $h_p$, the polar gives the slope of
+free air, and the images of the wing then give $a(H)$ at each height. With an image at the
+height of the strip, the wing would have the lift of the polar at each height. Its lift
+would not change with the height. For a polar from `PolarTable.at` at the height of the strip,
+$h_p=H$, and the two rules are the same.
+
+**Section point at the quarter chord.** The argument above needs the section point at the
+three-quarter chord. At the quarter chord, the image of the bound vortex of a strip gives a
+loss of speed and no upwash. Both solvers then take only this loss out of the polar at $h_p$,
+and the images of the wing give it at the height of each strip. The upwash of the 2D ground
+effect stays that of the polar at $h_p$. A polar of another height than its strip thus keeps
+the upwash of its own height. With this section point, give the lifting lines a polar of the
+height of each strip.
+
+**The circulation lift.** The relation has the circulation on both sides, and the image
+velocity comes from the circulation. The lift of the force is lower, because the image
+lowers the speed at the bound vortex. The solver calculates this loss in the force of the
+strip. The linear solver therefore uses the circulation lift of a ground polar. Without
+circulation lift, the image is not known. The polar then keeps its image and the line of its
+`Cl`, the 2D ground effect counts twice, and the solver gives a note. When the circulation
+lift does not rise with the angle of attack, for example with the wrong sign, its line has no
+positive slope. The strips of this polar then carry no lift, and the solver gives a note.
+
+**What stays at the height of the polar.** The effects of the thickness and the viscosity stay
+those of $h_p$. The effect of the shape of the mean line stays there too, because one vortex
+per strip does not have it. The linear solver gives a note when the height $h_p$ of a polar
+and the height $h$ [chord] of its strip have $|1/h_p^2 - 1/h^2|$ above a limit: 0.15 with the
+section point at the three-quarter chord and 0.06 at the quarter chord (code settings). The
+2D ground effect is about proportional to $1/h^2$, so this difference is about proportional
+to the error of the lift. The limits are for thin sections. A section with thickness can
+change more below them: the last table of this part gives values for one thick section. One
+vortex is not accurate for a section below one chord. Give the lifting lines a polar that was
+made at one chord or higher.
+
+The check uses ideal polars of thin sections. The polar of a flat plate has no viscous
+effect and no thickness effect, so the lift increment must be that of the free-air polar.
 
 :::{include} ../_measured.inc
 :start-after: <!-- lifting-line-ground-polar:start -->
 :end-before: <!-- lifting-line-ground-polar:end -->
 :::
 
-The vortex lattice and the linear lifting line use only the lift slope and the zero-lift
-angle of a polar. They do not remove the image, so they count the 2D ground effect twice.
-In ground effect, each solver gives a note about such polars. The height of a polar in a
-wing section does not follow the height of the strip. For polars at the height of each
-strip, use the viscous coupling with a polar table that has a height axis.
+The vortex lattice uses only the lift slope and the zero-lift angle of a polar. It does not
+remove the image, so it counts the 2D ground effect twice. In ground effect, the vortex
+lattice and the nonlinear lifting line always give a note about such polars. The height of
+a polar in a wing section does not follow the height of the strip. For polars at the height
+of each strip, use the viscous coupling with a polar table that has a height axis. In free
+air, all solvers read a ground polar as a polar of free air. The lift then has the 2D ground
+effect of the polar.
 
 ## Assumptions
 
@@ -343,12 +419,16 @@ line gives the larger increment.
 :end-before: <!-- lifting-line-ground:end -->
 :::
 
-For sections without camber, both solvers agree with the vortex lattice. The
-verification case [V7](../verification_report.md) also shows this for the linear
-solver. The ground images decrease the streamwise speed at the bound vortex. The
-lattice includes this decrease in the circulation and in the force. The section
-relation of the lifting lines, equation {eq}`eq-llt-nonlinear`, includes it in the
-section lift, also in the part of the camber.
+For sections without camber, both solvers agree with the vortex lattice with the
+section point at the three-quarter chord (the default). The verification case
+[V7](../verification_report.md) also shows this for the linear solver. At the
+quarter chord, the ground images give no upwash at the section point, and this
+agreement does not hold.
+
+The ground images decrease the streamwise speed at the bound vortex. The lattice
+includes this decrease in the circulation and in the force. The section relation of
+the lifting lines, equation {eq}`eq-llt-nonlinear`, includes it in the section lift,
+also in the part of the camber.
 
 With camber, both solvers agree with a lattice whose normal is turned by the
 zero-lift angle. The difference from a lattice on the mean line of the section can be

@@ -295,6 +295,8 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
         # The same curve uses the same fitted points, also without a zero crossing.
         shifted._cached_a0 = airfoil.a0
         shifted._cached_alpha_L0 = airfoil.alpha_L0 - tau * delta
+        points = airfoil._linear_points()
+        shifted._cached_points = points[0] - tau * delta, *points[1:]
         return shifted
     raise TypeError(f"Unsupported airfoil type: {type(airfoil)}")
 

@@ -34,7 +34,10 @@ import numpy as np
 
 from ventorum.aero.loads import group_strips_by_airfoil, stretched_wake_direction
 from ventorum.aero.section_speed import (
+    _GROUND_LINE_SLOPE_FLOOR,
+    ground_polar_points,
     image_velocity,
+    line_without_image,
     polar_ground_heights,
     residual_direction,
     section_axis,
@@ -558,6 +561,46 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
     return sd
 
 
+def _llt_ground_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.ndarray]:
+    """Return the strip data of the linear lifting line in ground effect.
+
+    A section polar of a ground height holds the 2D ground effect, and the
+    ground images of the wing hold it too. The slope and the zero-lift angle
+    of such a polar are therefore those of the polar without its image
+    (:func:`ventorum.aero.section_speed.line_without_image`). The image is at
+    the height of the polar. The images of the wing give the 2D ground effect
+    at the height of the strip. With the section point at the quarter chord,
+    the image has no upwash there, so the upwash stays that of the height of
+    the polar. A polar without circulation lift keeps its line. Without a
+    strip to change, the result is :func:`_llt_strip_data`.
+    """
+    key = ("llt_ground_strip_data", umap.symmetric)
+    data = lattice.geom_cache.get(key)
+    if data is None:
+        from ventorum.core.trust import _llt_weissinger_mask
+
+        data = _llt_strip_data(lattice, umap)
+        a0, alpha_L0 = data["a0"].copy(), data["alpha_L0"].copy()
+        offset = 0.5 * _llt_weissinger_mask(lattice)[data["strip"]]
+        changed = False
+        for airfoil, idx in llt_strip_groups(lattice, umap):
+            points = ground_polar_points(airfoil)
+            if points is None:
+                continue
+            for value in np.unique(offset[idx]):
+                own = idx[offset[idx] == value]
+                a0[own], alpha_L0[own] = line_without_image(*points, airfoil.h_over_c, value, np)
+                changed = True
+        if changed:
+            a0 = np.maximum(a0, _GROUND_LINE_SLOPE_FLOOR)
+            data = {**data, "a0": a0, "alpha_L0": alpha_L0,
+                    "zero_lift": zero_lift_direction(data["normal"], data["axis"], alpha_L0)}
+            for arr in data.values():
+                arr.setflags(write=False)
+        lattice.geom_cache[key] = data
+    return data
+
+
 def polar_image_velocity(lattice: VortexLattice, umap: UnknownMap, ground: GroundPlane | None) -> np.ndarray | None:
     """Return the image velocity that the section polars of a case hold.
 
@@ -641,9 +684,12 @@ def assemble_llt_linear(
     (:func:`ventorum.aero.section_speed.zero_lift_direction`). ``U_i`` is the
     free stream. With body rates it is the local onset of the strip (see
     :func:`llt_onset`). The structure is that of Phillips and Snyder (2000);
-    the section lift uses the local velocity on both sides.
+    the section lift uses the local velocity on both sides. In ground effect,
+    a section polar of a ground height gives ``a0_i`` and ``alpha_L0_i``
+    without its image (:func:`_llt_ground_strip_data`).
     """
-    M, rhs, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point)
+    M, rhs, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point,
+                                           without_images=True)
     return M, rhs, umap
 
 
@@ -704,6 +750,7 @@ def llt_onset(
 
 def _linear_llt_terms(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
+    ground: GroundPlane | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the terms of the linear section relation of a lifting line.
 
@@ -711,6 +758,11 @@ def _linear_llt_terms(
     sum_j v_ij G_j`` (:func:`ventorum.aero.section_speed.zero_lift_direction`).
     The linear lifting line solves this system. The nonlinear lifting line
     starts from its solution.
+
+    With *ground*, the section polars of a ground height give their line
+    without their image (:func:`_llt_ground_strip_data`). The start of the
+    nonlinear lifting line and the viscous coupling do not give *ground*: they
+    remove the image of a polar in another way.
 
     Returns
     -------
@@ -721,7 +773,7 @@ def _linear_llt_terms(
     rhs : numpy.ndarray
         Onset ``U_i`` along the direction [m/s], shape (n,).
     """
-    sd = _llt_strip_data(lattice, umap)
+    sd = _llt_strip_data(lattice, umap) if ground is None else _llt_ground_strip_data(lattice, umap)
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
         onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
@@ -743,24 +795,31 @@ def _linear_llt_matrix(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarr
 
 def linear_llt_system(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, Vt: np.ndarray,
-    ref_point: np.ndarray | None = None,
+    ref_point: np.ndarray | None = None, ground: GroundPlane | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the matrix [1/m] and the right-hand side [m/s] of the linear lifting line.
 
     *Vt* is the velocity tensor per unknown of the case
     (:func:`llt_velocity_tensors`). *ref_point* [m] is the centre of the body
-    rates (see :func:`llt_onset`).
+    rates (see :func:`llt_onset`), and *ground* the ground plane of the case
+    (see :func:`_linear_llt_terms`).
     """
-    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
+    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point, ground)
     return _linear_llt_matrix(Vt, direction, diagonal), rhs
 
 
-def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point=None):
+def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point=None, *,
+                         without_images=False):
     """Linear lifting-line system, and the velocity tensor per unknown when it was computed.
 
     Return a reusable force tensor only when the section points coincide
     with the bound vortices. In sweeps use the cached influence along the
     zero-lift direction.
+
+    The linear solver sets *without_images*: in ground effect, a section polar
+    of a ground height then gives its line without its image. The viscous
+    coupling reads its polars in its own section relation, and this relation
+    has the same line of the wing section as the system.
     """
     wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
@@ -774,7 +833,7 @@ def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref
         Vt = velocity_tensor_unknowns(P, src, umap.n, tg)
         if "section" in sd:
             Vt[i, i] += sd["self"]
-        M, rhs = linear_llt_system(lattice, condition, umap, Vt, ref_point)
+        M, rhs = linear_llt_system(lattice, condition, umap, Vt, ref_point, ground if without_images else None)
         return M, rhs, umap, None if "section" in sd else Vt
     direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
     M = -influence_matrix(P, direction, src, umap.n, tg, cache=cache, cache_key=("llt", umap.symmetric))
@@ -800,7 +859,8 @@ def solve_llt_linear(
     and ``SolveInfo.condition_number`` gets the 1-norm condition estimate;
     otherwise (default) the solve is ``numpy.linalg.solve``.
     """
-    M, rhs, umap, Vt = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point)
+    M, rhs, umap, Vt = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point,
+                                            without_images=True)
     if report_condition:
         g, cond = lu_solve_with_condition(M, rhs)
         info = direct_solve_info(g, symmetric=umap.symmetric, condition_number=cond)
@@ -1159,9 +1219,10 @@ def solve_llt_linear_batch(
     memory.check_case_fits(_llt_batch_case_bytes(n), n, "lifting-line batch")
 
     rhs = np.empty((K, n))
-    for k, c in enumerate(conditions):
-        # The direction and the diagonal are the same for all cases.
-        direction, diagonal, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point)
+    lines = []
+    for k, (c, ground) in enumerate(zip(conditions, grounds)):
+        *line, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point, ground)
+        lines.append(line)
 
     # The cases are solved in chunks: the velocity tensors and the dense
     # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
@@ -1177,7 +1238,7 @@ def solve_llt_linear_batch(
             Vts = llt_velocity_tensors(lattice, umap, wake_dirs[k0:k1], grounds[k0:k1])
 
             def system(j: int, Vts=Vts, k0=k0) -> np.ndarray:
-                return _linear_llt_matrix(Vts[j], direction, diagonal)
+                return _linear_llt_matrix(Vts[j], *lines[k0 + j])
 
             M = np.empty((k1 - k0, n, n))
             for j, Mj in enumerate(_map_cases(system, k1 - k0, n)):

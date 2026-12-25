@@ -397,14 +397,32 @@ The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximu
 <!-- lifting-line-section-angle:end -->
 
 <!-- lifting-line-ground-polar:start -->
-| h_min/c | Free-air polar | Ground polar | Ground polar, image not removed |
-| ---: | ---: | ---: | ---: |
-| 1 | 10.46 | 10.33 | 14.02 |
-| 1.25 | 7.97 | 8.02 | 10.09 |
-| 1.5 | 6.38 | 6.48 | 7.74 |
-| 2 | 4.44 | 4.55 | 5.07 |
+| h_min/c | Linear, free-air polar | Linear, ground polar | Linear, ground polar, image counted twice | Nonlinear, free-air polar | Nonlinear, ground polar | Nonlinear, ground polar, image counted twice |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 10.45 | 10.10 | 11.74 | 10.46 | 10.33 | 14.02 |
+| 1.25 | 7.97 | 7.82 | 8.29 | 7.97 | 8.02 | 10.09 |
+| 1.5 | 6.38 | 6.30 | 6.24 | 6.38 | 6.48 | 7.74 |
+| 2 | 4.43 | 4.41 | 3.95 | 4.44 | 4.55 | 5.07 |
 
-The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of aspect ratio 8 at 4 deg. The section is an ideal flat plate. In all 36 cases (aspect ratios 4, 8 and 16 at 2, 4 and 8 deg), the increment with the ground polar differs from that with the free-air polar by -0.38 % to +0.50 %. Without the removal, the difference is up to +4.95 %. At mid-span of a very long wing, the lift differs from that of the plate by +0.04 %. Without the removal, the difference is +4.15 %.
+The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of aspect ratio 8 at 4 deg. The section is an ideal flat plate. In all 36 cases (aspect ratios 4, 8 and 16 at 2, 4 and 8 deg), the increment with the ground polar differs from that with the free-air polar by -0.43 % to -0.02 % for the linear solver and -0.38 % to +0.50 % for the nonlinear solver. When the image is counted twice, the difference is -1.73 % to +2.19 % and -0.13 % to +4.95 %. At mid-span of a very long wing, the lift differs from that of the plate by -0.10 % (linear) and +0.04 % (nonlinear). When the image is counted twice, it differs by +2.17 % and +4.15 %.
+
+A ground polar also holds the effect of the shape of the mean line, which one vortex per strip does not have. With polars of the NACA 4402 mean line, the increment of the linear solver differs by -0.12 % to +0.31 % from that of the vortex lattice on this mean line, in 27 cases. With the free-air polar, the difference is +0.29 % to +2.19 %.
+
+The next table is for one polar at other heights. It gives the difference of the CL of the linear solver from the CL with the free-air polar, in per cent, for the same wing. The section has a zero-lift angle of -4 deg.
+
+| Height of the polar | wing at h/c = 1.1 | wing at h/c = 1.5 | wing at h/c = 2 | wing at h/c = 3 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.4 | -5.21 | -5.10 | -5.03 | -4.96 |
+| 0.6 | -1.83 | -1.79 | -1.77 | -1.74 |
+| 1 | -0.35 | -0.34 | -0.33 | -0.33 |
+| 2 | -0.03 | -0.03 | -0.03 | -0.02 |
+
+A section with thickness changes more with the height than this ideal section. The next table is for the NACA 2412 section, with polars of the 2D panel method, on the same wing. It gives the difference of the CL of the linear solver from the CL with the polar of the height of the wing, in per cent.
+
+| Height of the polar | wing at h/c = 1.1 | wing at h/c = 1.5 | wing at h/c = 2 | wing at h/c = 3 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | -0.43 | -1.26 | -1.61 | -1.80 |
+| 2 | +1.19 | +0.35 | +0.00 | -0.20 |
 <!-- lifting-line-ground-polar:end -->
 
 <!-- lifting-line-irodov:start -->

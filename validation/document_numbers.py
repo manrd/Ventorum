@@ -962,7 +962,7 @@ def _lifting_line_section_angle() -> str:
 
 
 def _lifting_line_ground_polar() -> str:
-    """Return the lift increments of the nonlinear lifting line with an ideal ground polar in its sections (Markdown)."""
+    """Return the lift increments of the lifting lines with ideal ground polars in their sections (Markdown)."""
     from validation import nonlinear_line_speed as measurement
 
     def listed(values) -> str:
@@ -972,21 +972,44 @@ def _lifting_line_ground_polar() -> str:
     previous = vt.gpu.get_device()
     vt.gpu.set_device("cpu")
     try:
-        rows = measurement.ground_polar_rows()
-        once, twice = (measurement.ground_polar_long_wing(name) for name in ("ground", "twice"))
+        rows = {solver: measurement.ground_polar_rows(solver=solver) for solver in measurement.SOLVERS}
+        line = measurement.ground_polar_rows(gaps=measurement.GROUND_POLAR_CAMBER_GAPS, section=measurement.MEAN_LINE,
+                                             solver="linear")
+        long_wings = {solver: [measurement.ground_polar_long_wing(name, solver=solver) for name in ("ground", "twice")]
+                      for solver in measurement.SOLVERS}
+        one_polar = measurement.one_polar_errors()
+        thick = measurement.thick_polar_errors()
     finally:
         vt.gpu.set_device(previous)
-    errors, former = ([row[name] - row["free"] for row in rows] for name in ("ground", "twice"))
+
+    def span(rows: list[dict], name: str, reference: str = "free") -> str:
+        errors = [row[name] - row[reference] for row in rows]
+        return f"{min(errors):+.2f} % to {max(errors):+.2f} %"
+
     ar, alpha_deg = measurement.GROUND_POLAR_TABLE
+    linear, nonlinear = (rows[solver] for solver in ("linear", "nonlinear"))
     return (
         f"{measurement.ground_polar_table(rows)}\n\n"
         f"The table gives the lift increment near the ground in per cent of the free-air CL, for a rectangular wing of "
-        f"aspect ratio {ar:g} at {alpha_deg:g} deg. The section is an ideal flat plate. In all {len(rows)} cases (aspect "
+        f"aspect ratio {ar:g} at {alpha_deg:g} deg. The section is an ideal flat plate. In all {len(linear)} cases (aspect "
         f"ratios {listed(measurement.ground_script.AR_VALUES)} at {listed(measurement.ground_script.ALPHA_VALUES_DEG)} "
-        "deg), the increment with the ground polar differs from that with the free-air "
-        f"polar by {min(errors):+.2f} % to {max(errors):+.2f} %. Without the removal, the difference is up to "
-        f"{max(former):+.2f} %. At mid-span of a very long wing, the lift differs from that of the plate by {once:+.2f} %. "
-        f"Without the removal, the difference is {twice:+.2f} %."
+        "deg), the increment with the ground polar differs from that with the free-air polar by "
+        f"{span(linear, 'ground')} for the linear solver and {span(nonlinear, 'ground')} for the nonlinear solver. When "
+        f"the image is counted twice, the difference is {span(linear, 'twice')} and {span(nonlinear, 'twice')}. At mid-span "
+        "of a very long wing, the lift differs from that of the plate by "
+        f"{long_wings['linear'][0]:+.2f} % (linear) and {long_wings['nonlinear'][0]:+.2f} % (nonlinear). When the image is "
+        f"counted twice, it differs by {long_wings['linear'][1]:+.2f} % and {long_wings['nonlinear'][1]:+.2f} %.\n\n"
+        "A ground polar also holds the effect of the shape of the mean line, which one vortex per strip does not have. "
+        f"With polars of the NACA 4402 mean line, the increment of the linear solver differs by "
+        f"{span(line, 'ground', 'lattice')} from that of the vortex lattice on this mean line, in {len(line)} cases. With "
+        f"the free-air polar, the difference is {span(line, 'free', 'lattice')}.\n\n"
+        "The next table is for one polar at other heights. It gives the difference of the CL of the linear solver from "
+        "the CL with the free-air polar, in per cent, for the same wing. The section has a zero-lift angle of -4 deg.\n\n"
+        f"{measurement.one_polar_table(one_polar)}\n\n"
+        "A section with thickness changes more with the height than this ideal section. The next table is for the "
+        f"NACA {measurement.THICK_SECTION} section, with polars of the 2D panel method, on the same wing. It gives the "
+        "difference of the CL of the linear solver from the CL with the polar of the height of the wing, in per "
+        f"cent.\n\n{measurement.one_polar_table(thick)}"
     )
 
 

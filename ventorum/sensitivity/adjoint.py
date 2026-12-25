@@ -604,11 +604,14 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
     unknowns, and the cubic pieces for Cl, Cd and Cm (Cm None without
     moment data). Only the nonlinear lifting line reads Cl here. Its
     residual uses circulation lift when available. The reference takes
-    the slope of this same cubic for the Newton Jacobian.
+    the slope of this same cubic for the Newton Jacobian. The linear
+    lifting line near the ground reads the points of the linear fit of a
+    ground polar (:func:`ventorum.aero.section_speed.ground_polar_points`).
     """
     import torch
 
     from ventorum.aero.loads import group_strips_by_airfoil
+    from ventorum.aero.section_speed import ground_polar_points
     from ventorum.core.datatypes import TabulatedAirfoil
     from ventorum.sensitivity.reference import pp_from_scipy
 
@@ -622,6 +625,7 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
         lin[idx] = 0.0
         f = af._pchip()
         pos = np.flatnonzero(np.isin(unknown_strip, idx))
+        line = ground_polar_points(af)
         tables.append({
             "name": af.name,
             "strips": torch.as_tensor(np.asarray(idx, dtype=np.int64), device=device),
@@ -632,6 +636,8 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
             "table_alpha": np.asarray(af.tables()[0], dtype=float),
             # Ground height of the polar [chord], or None (nonlinear lifting line).
             "h_over_c": af.h_over_c,
+            # Angles [rad] and circulation lift [-] of the linear fit of a ground polar, or None (linear line).
+            "line": None if line is None else torch.as_tensor(np.stack(line), dtype=dtype, device=device),
         })
     if not tables:
         return [], None

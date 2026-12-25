@@ -43,6 +43,15 @@ the ground, the images lower the local speed by about ``G / (4 pi h)`` at the
 height ``h``, and the linear line does not have this part. A section polar of
 a ground height has its coefficients on the onset speed.
 
+A section polar of a ground height holds the 2D ground effect of its section,
+and the ground images of a wing hold it too. The nonlinear lifting line removes
+the image of such a polar (:func:`image_velocity`) from ``W``. The linear
+lifting line takes the image out of the polar before it fits the line
+(:func:`line_without_image`). In both, the image is at the height of the polar.
+The images of the wing then give the 2D ground effect at the height of each
+strip. With the section point at the quarter chord, the image of the bound vortex
+gives only a loss of speed, so the upwash stays that of the height of the polar.
+
 The solvers on the CPU, the low-memory solver, the loads, the viscous coupling
 and the gradients call these functions. *xp* is numpy or torch. The GPU kernels
 (:mod:`ventorum.gpu.kernels` and :mod:`ventorum.gpu.kernels_torch`) have the
@@ -205,6 +214,79 @@ def polar_ground_heights(airfoils):
     return np.array([np.nan if height is None else float(height) for height in heights])
 
 
+#: Smallest lift slope [1/rad] of the line of a ground polar without its image, in the linear lifting line. A
+#: circulation lift that does not rise with the angle of attack gives no positive slope. Its strips then carry no lift,
+#: and the solver gives a note.
+_GROUND_LINE_SLOPE_FLOOR = 1.0e-6
+
+
+def ground_polar_points(airfoil):
+    """Return the points of the linear fit of a ground polar, or None.
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        The angles of attack [rad] and the circulation lift coefficients
+        ``2 G / (V c)`` [-], shape (m,). None for an airfoil that is not a
+        polar of a ground height, and for a polar without circulation lift:
+        its velocity of the image is not known. A polar whose lift does not
+        change has no line to correct.
+    """
+    if getattr(airfoil, "h_over_c", None) is None or not airfoil.has_circulation_lift:
+        return None
+    alpha, _, lift = airfoil._linear_points()
+    return None if alpha.size < 2 or np.ptp(lift) == 0.0 else (alpha, lift)
+
+
+def line_without_image(alpha, lift, height, offset, xp):
+    """Return the slope [1/rad] and the zero-lift angle [rad] of a ground polar without its image.
+
+    The section of the polar turns about its bound vortex at a constant
+    height, and the onset ``V`` is parallel to the ground. The circulation of
+    the section is ``V c Cl / 2``. Its image (:func:`image_velocity`) adds a
+    velocity to the onset at the section point. This gives the local speed
+    ``|W|`` and the local angle of each point of the polar, and ``2 G = c |W|
+    Cl`` gives the lift coefficient on the local speed. The result is the
+    least-squares line through these local points.
+
+    For a thin section, the local points lie on the line of free air at each
+    height of the polar. The polar itself is not a line: its image lowers the
+    speed in proportion to the lift. A line through the polar thus holds the
+    image of a mean angle, and not that of the strip.
+
+    This extends the rule of O. Cayon, M. Gaunaa and R. Schmehl (Energies 16,
+    3061, 2023, eq. 3) for free air: the two-dimensional velocity that the
+    section data hold must act once. The calculation at each point of the
+    polar is our own.
+
+    Parameters
+    ----------
+    alpha, lift : (..., m) arrays
+        Angles of attack [rad] and circulation lift coefficients [-] of the
+        points (:func:`ground_polar_points`).
+    height : float
+        Height of the bound vortex above the ground, ``h_over_c`` of the
+        polar [chord].
+    offset : float or (..., 1) array
+        Distance of the section point from the bound vortex [chord]: 0.5 for
+        the three-quarter chord, 0 for the quarter chord.
+    xp : module
+        numpy or torch.
+    """
+    one, zero = xp.ones_like(alpha), xp.zeros_like(alpha)
+    cos, sin = xp.cos(alpha), xp.sin(alpha)
+    chord_dir, normal = xp.stack((cos, zero, -sin), -1), xp.stack((sin, zero, cos), -1)
+    image = image_velocity(chord_dir, normal, xp.stack((zero, zero, one), -1), offset * one, height * one, xp)
+    # The onset speed and the chord are 1, so the circulation is half the lift coefficient.
+    _, _, speed, angle = section_flow(xp.stack((one, zero, zero), -1) + (0.5 * lift)[..., None] * image,
+                                      normal, chord_dir, xp)
+    lift = lift / speed
+    mean_angle, mean_lift = angle.mean(-1), lift.mean(-1)
+    x, y = angle - mean_angle[..., None], lift - mean_lift[..., None]
+    slope = (x * y).sum(-1) / (x * x).sum(-1)
+    return slope, mean_angle - mean_lift / slope
+
+
 def image_velocity(chord_dir, normal, ground_normal, offset, distance, xp):
     """Return the velocity of the 2D image of the bound vortex of a section [1/m], shape (..., 3).
 
@@ -216,8 +298,9 @@ def image_velocity(chord_dir, normal, ground_normal, offset, distance, xp):
 
     A section polar of a ground height holds this velocity. The ground images
     of a wing hold it too. The nonlinear lifting line removes it from the
-    velocity of a strip with such a polar. The viscous coupling of the linear
-    lifting line removes it in the slope of the section.
+    velocity of a strip with such a polar. The linear lifting line takes it out
+    of the polar (:func:`line_without_image`), and its viscous coupling removes
+    it in the slope of the section.
 
     A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG` to
     the ground plane is not a section above a parallel ground. Its result is
@@ -225,13 +308,13 @@ def image_velocity(chord_dir, normal, ground_normal, offset, distance, xp):
 
     Parameters
     ----------
-    chord_dir, normal : (n, 3) arrays
+    chord_dir, normal : (..., n, 3) arrays
         Unit chord direction and unit normal of the strips [-].
-    ground_normal : (3,) or (K, 1, 3) array
+    ground_normal : (3,), (K, 1, 3) or (..., n, 3) array
         Unit normal of the ground [-].
-    offset : (n,) array
+    offset : (..., n) array
         Distance of the section point from the bound vortex [m].
-    distance : (n,) array
+    distance : (..., n) array
         Distance of the bound vortex from the ground line in the section
         plane [m]. The height of a section polar is this distance.
     xp : module

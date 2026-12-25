@@ -270,10 +270,25 @@ a minor version can change a public interface.
     lift near the ground with such polars only.
     `validation/nonlinear_line_speed.py` measures it with the polar of an ideal
     flat plate, and the lifting-line page gives the table.
-  - The vortex lattice and the linear lifting line count it twice, as before.
-  - Each of these solvers gives a warning in ground effect that names the number
-    of such strips and the alternatives: free-air section polars, or the
-    viscous coupling with a polar table that has a height axis.
+  - The linear lifting line takes the image out of the polar, at the height of the
+    polar and at each of its angles, before it fits its line. It uses the
+    circulation lift of the polar. The ground images of the wing then give the 2D
+    ground effect once, at the height of each strip. With the section point at
+    the quarter chord, the upwash of this effect stays that of the height of the
+    polar. This changes its lift near the ground with such polars only: single
+    solves, sweeps, batches, GPU solves, a slender body, a relaxed wake and the
+    gradients. The same script measures it, also with camber and with one polar
+    at other heights.
+  - The vortex lattice counts it twice, as before. So does the linear lifting line
+    with a polar without circulation lift.
+  - The vortex lattice and the nonlinear lifting line give a warning in ground
+    effect that names the number of such strips and the alternatives: free-air
+    section polars, or the viscous coupling with a polar table that has a height
+    axis. The linear lifting line gives a warning only for a polar without
+    circulation lift, for a circulation lift that does not rise with the angle of
+    attack (its strips carry no lift), and for a polar of a height h_p on a strip
+    at a height h with |1/h_p^2 - 1/h^2| above a limit (0.15, or 0.06 with the
+    section point at the quarter chord; heights in chords).
 - The key `trust_rating` in each `irodov` dictionary: the results of
   `height_derivatives` and `derivative_matrix`, and the agent tools
   `ventorum_ground_effect`, `ventorum_stability_derivatives` and

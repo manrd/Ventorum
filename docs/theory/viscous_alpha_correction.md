@@ -205,6 +205,10 @@ polar at its geometric angle, for each polar and for both section points. The sm
 the only difference, as in free air. This condition extends the rule of Cayon et al. (2023) for free air (see
 [](numerical_lifting_line.md)) to the image: subtract the two-dimensional velocity that the polar already has.
 
+A section polar of a ground height in the wing itself gives only $a_0$ and $\alpha_{L0}$. The coupling keeps the line of
+this polar with its image. The linear system and the section relation have the same line, so it cancels in the effective
+angle.
+
 The rest of the image velocity stays in the effective angle. It comes from the finite length of the bound image and from
 the images of the trailing vortices. This is the 3D ground effect, and the polar does not hold it.
 
