@@ -731,8 +731,10 @@ a minor version can change a public interface.
     a wrong solution of a spheroid could have the rating HIGH.
   - A body with straight lines between its stations has a corner at each
     station. A corner gives a force also on a correct solution. The level of
-    the penalty 0.40 grows with the square of the largest corner: it is 0.3 at
-    40 deg. Below the level, a force above 0.07 gives a note without a penalty.
+    the penalty 0.40 grows with the square of the largest corner. At 40 deg it
+    is 0.3 for a convex corner and 0.2 for a concave one (the start of a flare,
+    the end of a rear step), and the larger level counts. Below the level, a
+    force above 0.07 gives a note without a penalty.
     Before, a body with a steep nose could be LOW or UNRELIABLE on one mesh and
     MODERATE on the next one.
   - With body rates, and above a ground plane that is not parallel to the

@@ -29,11 +29,12 @@ Options:
   q times their largest section area, derives the levels of the body
   pressure force check and checks them against the trust rule
   (``ventorum.core.trust._PANEL3D_BODY_FORCE_LEVELS`` and
-  ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``). Three measurements give the levels: a
+  ``_PANEL3D_BODY_FORCE_NOTE_LEVEL``). Four measurements give the levels: a
   few bodies at three section sizes (the note level), round bodies with
-  corners of up to 60 deg against an independent Munk moment (the level of a
-  linear body, and the errors that the rating misses), and spheroids near
-  the ground (the level of a spheroid). The others show what the levels see:
+  convex corners of up to 60 deg and others with concave corners of up to
+  60 deg against an independent Munk moment (the levels of a linear body, and
+  the errors that the rating misses), and spheroids near the ground (the
+  level of a spheroid). The others show what the levels see:
   spheroids in very small gaps, and spheroids and hulls with wrong sources on
   one half.
 * ``--refused-cases`` measures the bodies that the default mesh refuses
@@ -80,7 +81,7 @@ from ventorum.panel3d.body_mesh import (  # noqa: E402
     BODY_MIN_N_RINGS,
     BODY_N_CIRC,
     BODY_N_RINGS,
-    _largest_corner_deg,
+    _body_corners,
     mesh_body,
 )
 from ventorum.panel3d.mesh import check_mesh  # noqa: E402
@@ -451,6 +452,12 @@ CHECK_SEED = 20261225
 CHECK_BODIES = 40
 CHECK_COUNTS = ((16, 16), (16, 24), (24, 24), (32, 32))
 
+#: Bodies with a concave corner for the levels of the pressure force: the seed
+#: and the number of random round bodies, and the body mesh counts [-].
+CONCAVE_SEED = 20261226
+CONCAVE_BODIES = 24
+CONCAVE_COUNTS = ((16, 16), (16, 24), (24, 24), (28, 28))
+
 #: Spheroids near the ground for the level of a spheroid: fineness [-], gap over
 #: the diameter [-], incidence [deg] and body mesh counts [-], from the refusal
 #: limits to the default.
@@ -469,13 +476,16 @@ SMALL_GAP_PAIR = (4.0, 1.0)
 #: is missing on one half of the body [-].
 WRONG_FINENESS = (2.0, 4.0, 8.0, 16.0)
 WRONG_SOURCE_PART = 0.2
-#: Ordinary hulls with wrong sources on one half: stations and diameters
-#: [diameters], and the factors of the sources [-] (half the strength, no
-#: sources, the wrong sign, and three times the strength with the wrong sign).
+#: Hulls with wrong sources on one half: stations and diameters [diameters].
+#: Three have small convex corners only, and two have a concave corner. The
+#: factors of the sources [-] are half the strength, no sources, the wrong
+#: sign, and three times the strength with the wrong sign.
 WRONG_HULLS = {
     "cone-cylinder-cone hull of 6 D": ((0.0, 1.5, 4.5, 6.0), (0.0, 1.0, 1.0, 0.0)),
     "hull of 10 D with a long tail": ((0.0, 2.0, 7.0, 10.0), (0.0, 1.0, 1.0, 0.0)),
     "double cone of 6 D": ((0.0, 2.4, 6.0), (0.0, 1.0, 0.0)),
+    "hull of 9 D with a flare": ((0.0, 1.2, 3.0, 3.179, 3.316, 3.494, 6.5, 9.0), (0.0, 0.6, 0.6, 0.85, 0.95, 1.0, 1.0, 0.0)),
+    "hull of 9 D with a rear step": ((0.0, 2.5, 5.0, 5.112, 5.233, 5.333, 7.5, 9.0), (0.0, 1.0, 1.0, 0.94, 0.8, 0.6, 0.6, 0.0)),
 }
 WRONG_HULL_FACTORS = (0.5, 0.0, -1.0, -3.0)
 
@@ -589,6 +599,29 @@ def _check_bodies() -> dict[str, SlenderBody]:
     return bodies
 
 
+def _concave_bodies() -> dict[str, SlenderBody]:
+    """Return random round linear bodies with a concave corner of 20 to 60 deg and small convex corners.
+
+    A thin front part ends in a flare to the largest section (a diameter of
+    1 m). The flare starts with the concave corner and ends in equal small
+    turns. Every second body is reversed, so it has a step at the rear.
+    """
+    rng = np.random.default_rng(CONCAVE_SEED)
+    bodies = {}
+    for k in range(CONCAVE_BODIES):
+        thin, angle = rng.uniform(0.15, 0.36), rng.uniform(20.0, 60.0)
+        steps = int(np.ceil(angle / rng.uniform(9.0, 18.0)))
+        slope = np.radians(angle) * (1.0 - np.arange(steps) / steps)
+        rise = (0.5 - thin) * np.sin(slope) / np.sum(np.sin(slope))
+        front, rear = np.array([thin, 0.5]) / np.tan(np.radians(rng.uniform(8.0, 18.0, 2)))
+        x = np.cumsum([0.0, front, rng.uniform(0.5, 3.0), *(rise / np.tan(slope)), rng.uniform(1.0, 4.0), rear])
+        r = np.concatenate([[0.0, thin, thin], thin + np.cumsum(rise), [0.5, 0.0]])
+        if k % 2:
+            x, r = x[-1] - x[::-1], r[::-1]
+        bodies[f"{'rear step' if k % 2 else 'flare'} {k}"] = SlenderBody(name="Concave", x=x, width=2.0 * r, height=2.0 * r)
+    return bodies
+
+
 def _corner_moment(body: SlenderBody) -> float:
     """Return the Munk moment coefficient [-] of a round linear body at the incidence of the script.
 
@@ -635,11 +668,11 @@ def measure_corner_table(counts: tuple[tuple[int, int], ...] = CORNER_TABLE_COUN
     """Return the pressure force, the Munk moment error and the rating of round bodies with corners on each mesh.
 
     *bodies* are round linear bodies. None takes :func:`_corner_bodies`. Each
-    row has the body, its largest corner [deg], the counts, the full panel
-    count, the volume error of the mesh [-], the error of the moment [-] at the
-    incidence of the script against :func:`_corner_moment`, the trust rating
-    at this incidence, and the force coefficient [-] with the largest
-    magnitude over the incidences :data:`FORCE_TABLE_ALPHAS_DEG`.
+    row has the body, its largest convex and concave corner [deg], the counts,
+    the full panel count, the volume error of the mesh [-], the error of the
+    moment [-] at the incidence of the script against :func:`_corner_moment`,
+    the trust rating at this incidence, and the force coefficient [-] with the
+    largest magnitude over the incidences :data:`FORCE_TABLE_ALPHAS_DEG`.
     """
     rows = []
     solver = make_solver("panel3d")
@@ -658,7 +691,7 @@ def measure_corner_table(counts: tuple[tuple[int, int], ...] = CORNER_TABLE_COUN
             totals = results[FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)].totals
             rows.append({
                 "body": name,
-                "turn_deg": _largest_corner_deg(body),
+                **_body_corners(body),
                 "n_rings": int(n_rings),
                 "n_circ": int(n_circ),
                 "panels": 2 * int(results[0].details["mesh_stats"]["n_panels_total"]),
@@ -776,7 +809,7 @@ def measure_wrong_hulls() -> list[dict]:
     """Return the pressure force and the moment error of wrong solutions of ordinary hulls.
 
     One half of the hull has the wrong sources of :data:`WRONG_HULL_FACTORS`.
-    Each row has the hull, its largest corner [deg], the half (``front`` or
+    Each row has the hull, its largest corners [deg], the half (``front`` or
     ``rear``), the factor [-], the error of the Munk moment [-] at the
     incidence of the script against the right solution on the same mesh, and
     the force coefficient [-] with the largest magnitude over the incidences
@@ -786,12 +819,13 @@ def measure_wrong_hulls() -> list[dict]:
     middle = FORCE_TABLE_ALPHAS_DEG.index(ALPHA_DEG)
     for name, (x, diameter) in WRONG_HULLS.items():
         body = SlenderBody(name="Hull", x=x, width=diameter, height=diameter)
+        corners = _body_corners(body)
         _, right = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC)
         for half in ("front", "rear"):
             for factor in WRONG_HULL_FACTORS:
                 _, wrong = _solve_alone(body, BODY_N_RINGS, BODY_N_CIRC, _wrong_sources(factor, front=half == "front"))
                 rows.append({
-                    "body": name, "turn_deg": _largest_corner_deg(body), "half": half, "factor": factor,
+                    "body": name, "half": half, "factor": factor, **corners,
                     "error": float(wrong[middle].Cm) / float(right[middle].Cm) - 1.0,
                     "force": max((float(result.CD_pressure) for result in wrong), key=abs),
                 })
@@ -803,7 +837,7 @@ def _round_up(value: float, step: float) -> float:
     return round(math.ceil(value / step - 1e-9) * step, 10)
 
 
-def derive_force_levels(few: list[dict], corners: list[dict], ground: list[dict]) -> dict[str, float]:
+def derive_force_levels(few: list[dict], corners: list[dict], concave: list[dict], ground: list[dict]) -> dict[str, float]:
     """Return the levels [-] of the pressure force check of a body alone.
 
     Parameters
@@ -811,12 +845,14 @@ def derive_force_levels(few: list[dict], corners: list[dict], ground: list[dict]
     few : list of dict
         Rows of :func:`measure_force_table`. The largest force gives ``note``,
         the level of the note without a penalty.
-    corners : list of dict
-        Rows of :func:`measure_corner_table`. The largest force of a mesh with
-        a moment error below the lower limit of the rating LOW gives
-        ``linear``, the level of a linear body at the reference corner of the
-        trust rule. The force is scaled to this corner with the square of the
-        largest corner of its body.
+    corners, concave : list of dict
+        Rows of :func:`measure_corner_table` for the bodies of the table and
+        for :func:`_concave_bodies`. The largest force of a mesh with a moment
+        error below the lower limit of the rating LOW gives ``linear`` and
+        ``concave``, the levels of a linear body at the reference corner of
+        the trust rule. The force is scaled to this corner with the square of
+        the largest convex or concave corner of its body. A force below the
+        level of a spheroid does not count, because no level is lower.
     ground : list of dict
         Rows of :func:`measure_smooth_ground`. The largest force gives
         ``spheroid``, the level of a spheroid.
@@ -824,35 +860,37 @@ def derive_force_levels(few: list[dict], corners: list[dict], ground: list[dict]
     Returns
     -------
     dict
-        The three levels, rounded up to :data:`FORCE_LEVEL_STEP`, or to
+        The four levels, rounded up to :data:`FORCE_LEVEL_STEP`, or to
         :data:`CORNER_LEVEL_STEP` for a linear body.
     """
     from ventorum.core import trust
 
-    right = [abs(row["force"]) * (trust._PANEL3D_BODY_FORCE_CORNER_DEG / row["turn_deg"]) ** 2 for row in corners
-             if abs(row["error"]) < ERROR_BAND_MODERATE]
-    return {
-        "note": _round_up(max(abs(row["force"]) for row in few), FORCE_LEVEL_STEP),
-        "linear": _round_up(max(right), CORNER_LEVEL_STEP),
-        "spheroid": _round_up(max(abs(row["force"]) for row in ground), FORCE_LEVEL_STEP),
-    }
+    spheroid = _round_up(max(abs(row["force"]) for row in ground), FORCE_LEVEL_STEP)
+
+    def level(rows: list[dict], corner: str) -> float:
+        """Return the largest force of a mesh with a small moment error, scaled to the reference corner."""
+        return _round_up(max(abs(row["force"]) * (trust._PANEL3D_BODY_FORCE_CORNER_DEG / row[corner]) ** 2 for row in rows
+                             if abs(row["error"]) < ERROR_BAND_MODERATE and abs(row["force"]) > spheroid), CORNER_LEVEL_STEP)
+
+    return {"note": _round_up(max(abs(row["force"]) for row in few), FORCE_LEVEL_STEP),
+            "linear": level(corners, "corner_deg"), "concave": level(concave, "concave_deg"), "spheroid": spheroid}
 
 
-def count_force_levels(corners: list[dict]) -> dict[str, int]:
-    """Return how many meshes of the corner table are above the levels of the trust rule.
+def count_force_levels(rows: list[dict]) -> dict[str, int]:
+    """Return how many meshes of linear bodies are above the levels of the trust rule.
 
-    ``right`` counts the meshes with a moment error below the lower limit of
-    the rating LOW, ``wrong`` the others. ``..._above_note`` and
-    ``..._above_level`` count the meshes of each group above the note level and
-    above the level of the body, which follows its largest corner.
+    ``right`` counts the rows of :func:`measure_corner_table` with a moment
+    error below the lower limit of the rating LOW, ``wrong`` the others.
+    ``..._above_note`` and ``..._above_level`` count the meshes of each group
+    above the note level and above the level of the body, which follows its
+    largest corners.
     """
     from ventorum.core import trust
 
-    levels = {"note": lambda row: trust._PANEL3D_BODY_FORCE_NOTE_LEVEL,
-              "level": lambda row: trust._body_force_level([{"corner_deg": row["turn_deg"]}])}
+    levels = {"note": lambda row: trust._PANEL3D_BODY_FORCE_NOTE_LEVEL, "level": lambda row: trust._body_force_level([row])}
     counts = {}
-    for name, group in (("right", [row for row in corners if abs(row["error"]) < ERROR_BAND_MODERATE]),
-                        ("wrong", [row for row in corners if abs(row["error"]) >= ERROR_BAND_MODERATE])):
+    for name, group in (("right", [row for row in rows if abs(row["error"]) < ERROR_BAND_MODERATE]),
+                        ("wrong", [row for row in rows if abs(row["error"]) >= ERROR_BAND_MODERATE])):
         counts[name] = len(group)
         for key, level in levels.items():
             counts[f"{name}_above_{key}"] = sum(abs(row["force"]) > level(row) for row in group)
@@ -879,7 +917,7 @@ def derive_corner_model(corners: list[dict]) -> dict[str, float]:
     from ventorum.core import trust
 
     volume = np.array([abs(row["volume_error"]) for row in corners])
-    turn = np.array([row["turn_deg"] for row in corners]) / trust._PANEL3D_BODY_CORNER_DEG
+    turn = np.array([row["corner_deg"] for row in corners]) / trust._PANEL3D_BODY_CORNER_DEG
     true = _error_bands([abs(row["error"]) for row in corners])
     best = None
     for factor in CORNER_MODEL_FACTORS:
@@ -916,7 +954,7 @@ def count_corner_ratings(corners: list[dict]) -> dict[str, dict[str, int]]:
     """
     counts = {}
     for name, steep in (("ordinary", False), ("steep", True)):
-        group = [row for row in corners if (row["turn_deg"] >= STEEP_CORNER_DEG) == steep]
+        group = [row for row in corners if (row["corner_deg"] >= STEEP_CORNER_DEG) == steep]
         wrong = [row for row in group if abs(row["error"]) >= ERROR_BAND_MODERATE]
         counts[name] = {"meshes": len(group), "wrong": len(wrong),
                         "missed": sum(row["rating"] in ("MODERATE", "HIGH") for row in wrong)}
@@ -987,12 +1025,13 @@ def _run_corner_table() -> int:
 
 def _print_corner_rows(rows: list[dict]) -> None:
     """Print rows of :func:`measure_corner_table`."""
-    print("| body | largest corner [deg] | counts | panels | volume error [%] | moment error [%] | force coefficient [-] | "
-          "rating |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+    print("| body | largest convex corner [deg] | largest concave corner [deg] | counts | panels | volume error [%] | "
+          "moment error [%] | force coefficient [-] | rating |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for row in rows:
-        print(f"| {row['body']} | {row['turn_deg']:.1f} | {row['n_rings']} x {row['n_circ']} | {row['panels']} | "
-              f"{100.0 * row['volume_error']:+.2f} | {100.0 * row['error']:+.2f} | {row['force']:+.4f} | {row['rating']} |")
+        print(f"| {row['body']} | {row['corner_deg']:.1f} | {row['concave_deg']:.1f} | {row['n_rings']} x {row['n_circ']} | "
+              f"{row['panels']} | {100.0 * row['volume_error']:+.2f} | {100.0 * row['error']:+.2f} | "
+              f"{row['force']:+.4f} | {row['rating']} |")
 
 
 def _run_ground() -> int:
@@ -1057,14 +1096,25 @@ def _run_force_table() -> int:
         print(f"Largest corner {side} {STEEP_CORNER_DEG:g} deg: {group['meshes']} meshes, {group['wrong']} with the larger "
               f"error, of them {group['missed']} with the rating MODERATE or HIGH.")
 
+    concave = measure_corner_table(CONCAVE_COUNTS, _concave_bodies())
+    print()
+    print(f"{CONCAVE_BODIES} round bodies with a flare or a rear step:")
+    print()
+    _print_corner_rows(concave)
+    counts = count_force_levels(concave)
+    print()
+    print(f"Meshes with a moment error below {100.0 * ERROR_BAND_MODERATE:g} %: {counts['right']}, of them "
+          f"{counts['right_above_level']} above the level of their corners.")
+
     print()
     print(f"Hulls with wrong sources on one half, body mesh {BODY_N_RINGS} x {BODY_N_CIRC}:")
     print()
-    print("| hull | largest corner [deg] | half | factor of the sources [-] | moment error [%] | force coefficient [-] |")
-    print("| --- | ---: | --- | ---: | ---: | ---: |")
+    print("| hull | largest convex corner [deg] | largest concave corner [deg] | half | factor of the sources [-] | "
+          "moment error [%] | force coefficient [-] | level [-] |")
+    print("| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |")
     for row in measure_wrong_hulls():
-        print(f"| {row['body']} | {row['turn_deg']:.1f} | {row['half']} | {row['factor']:g} | "
-              f"{100.0 * row['error']:+.1f} | {row['force']:+.4f} |")
+        print(f"| {row['body']} | {row['corner_deg']:.1f} | {row['concave_deg']:.1f} | {row['half']} | {row['factor']:g} | "
+              f"{100.0 * row['error']:+.1f} | {row['force']:+.4f} | {trust._body_force_level([row]):.3f} |")
 
     ground = measure_smooth_ground()
     print()
@@ -1103,7 +1153,7 @@ def _run_force_table() -> int:
     for row in measure_wrong_sources():
         print(f"| {row['fineness']:g} | {row['alpha_deg']:g} | {100.0 * row['error']:+.2f} | {row['force']:.4f} |")
 
-    derived = derive_force_levels(rows, corners, ground)
+    derived = derive_force_levels(rows, corners, concave, ground)
     print()
     print(f"Force levels: {derived}.")
     stated = {"note": trust._PANEL3D_BODY_FORCE_NOTE_LEVEL, **trust._PANEL3D_BODY_FORCE_LEVELS}

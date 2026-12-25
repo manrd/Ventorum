@@ -677,7 +677,10 @@ depends on the profile of the body.
   mesh. Its largest value grows with about the square of the largest corner,
   and the level of the penalty grows in the same way. The level at a corner of
   40 deg is the largest force of a mesh with a Munk moment error below 5 %,
-  scaled to this corner and rounded up. A smaller force above the note level
+  scaled to this corner and rounded up. A concave corner (the start of a flare,
+  the end of a rear step) also gives a force on a correct solution, but a
+  smaller one. It has its own level, and the larger of the two levels counts. A
+  smaller force above the note level
   gives a note without a penalty: the solution can be correct, but most
   measured meshes with such a force had a larger moment error. Compare the
   moment with that of a finer body mesh.

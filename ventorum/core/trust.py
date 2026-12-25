@@ -326,18 +326,20 @@ _PANEL3D_BODY_CORNER_DEG = 45.0
 #:   that is the same at the nose and at the tail gives no force: the check
 #:   cannot see it.
 #: * A linear body (straight lines between stations) has corners at its
-#:   stations. The exact pressure is singular there, so a correct solution
-#:   has a corner force. It changes sign with the mesh and grows with the square
-#:   of the corner. The level is the value here at a largest convex corner of
-#:   ``_PANEL3D_BODY_FORCE_CORNER_DEG`` and grows in the same way. The value is
-#:   the largest force of a mesh with a Munk moment error below 5 %, scaled to
-#:   this corner and rounded up to 0.1.
+#:   stations. The panels resolve the flow at a corner only slowly, so a
+#:   correct solution has a corner force. It changes sign with the mesh and
+#:   grows with the square of the corner. The value ``linear`` is the level at a
+#:   largest convex corner of ``_PANEL3D_BODY_FORCE_CORNER_DEG``, and
+#:   ``concave`` that at a largest concave corner of this size (the start of a
+#:   flare, the end of a rear step). Both grow with the square of the corner,
+#:   and the larger one counts. Each value is the largest force of a mesh with a
+#:   Munk moment error below 5 %, scaled to this corner and rounded up to 0.1.
 #:
 #: The levels of several linear bodies add, because their forces can add
 #: (:func:`_body_force_level`). With body rates the pressure force is physical
 #: (the momentum of the fluid turns with the body), so the check does not act. A
 #: body with a blunt end keeps its own rule (``body_blunt_end``).
-_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.30, "spheroid": 0.01})
+_PANEL3D_BODY_FORCE_LEVELS = _MappingProxyType({"linear": 0.30, "concave": 0.20, "spheroid": 0.01})
 _PANEL3D_BODY_FORCE_CORNER_DEG = 40.0
 
 #: Level [-] of the pressure force note of a linear body alone. The note has no
@@ -2408,21 +2410,22 @@ def _body_force_scale(mesh_stats: dict) -> float:
 def _body_force_level(entries: Sequence[Mapping]) -> float:
     """Return the level of the pressure force check of the bodies alone [-], on q times the largest section area.
 
-    A linear body has the level ``_PANEL3D_BODY_FORCE_LEVELS`` of its profile
-    times the square of its largest convex corner over
-    ``_PANEL3D_BODY_FORCE_CORNER_DEG``, on its own section area. The rim of a
-    blunt end is a corner of 90 deg here: its force has the penalty of the
-    blunt end rule. The levels of several linear bodies add. The level is
-    never below that of a spheroid.
+    A linear body has two levels: the values ``linear`` and ``concave`` of
+    ``_PANEL3D_BODY_FORCE_LEVELS`` times the square of its largest convex and
+    of its largest concave corner over ``_PANEL3D_BODY_FORCE_CORNER_DEG``, on
+    its own section area. The larger one counts. The rim of a blunt end is a
+    convex corner of 90 deg here: its force has the penalty of the blunt end
+    rule. The levels of several linear bodies add. The level is never below
+    that of a spheroid.
 
     Parameters
     ----------
     entries : sequence of mapping
         Entries ``body_meshes`` of the mesh statistics, with ``profile``,
-        ``corner_deg`` [deg], ``blunt_ends`` and ``largest_section_area``
-        [m^2]. An entry without a profile counts as a linear body, one without
-        a corner has the reference corner, and one without an area the
-        largest area.
+        ``corner_deg`` and ``concave_deg`` [deg], ``blunt_ends`` and
+        ``largest_section_area`` [m^2]. An entry without a profile counts as a
+        linear body, one without a convex corner has the reference corner, and
+        one without an area the largest area.
 
     Returns
     -------
@@ -2434,9 +2437,11 @@ def _body_force_level(entries: Sequence[Mapping]) -> float:
     level = 0.0
     for info, area in zip(entries, areas):
         if info.get("profile") != "spheroid":
-            corner = 90.0 if info.get("blunt_ends") else float(info.get("corner_deg", _PANEL3D_BODY_FORCE_CORNER_DEG))
-            level += (_PANEL3D_BODY_FORCE_LEVELS["linear"] * (corner / _PANEL3D_BODY_FORCE_CORNER_DEG) ** 2
-                      * (area / largest if area > 0.0 else 1.0))
+            convex = 90.0 if info.get("blunt_ends") else float(info.get("corner_deg", _PANEL3D_BODY_FORCE_CORNER_DEG))
+            own = max(_PANEL3D_BODY_FORCE_LEVELS["linear"] * (convex / _PANEL3D_BODY_FORCE_CORNER_DEG) ** 2,
+                      _PANEL3D_BODY_FORCE_LEVELS["concave"]
+                      * (float(info.get("concave_deg", 0.0)) / _PANEL3D_BODY_FORCE_CORNER_DEG) ** 2)
+            level += own * (area / largest if area > 0.0 else 1.0)
     if not entries:
         level = _PANEL3D_BODY_FORCE_LEVELS["linear"]
     return max(level, _PANEL3D_BODY_FORCE_LEVELS["spheroid"])

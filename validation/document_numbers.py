@@ -623,7 +623,8 @@ def _body_trust_rules() -> str:
         "body alone measures the pressure drag on q times the largest body section area: it gives the "
         f"penalty {trust.PANEL3D_PENALTY_RESOLUTION_STRONG:.2f} above {force['spheroid']:g} for a spheroid. The level of a "
         f"linear body is {force['linear']:g} times the square of its largest convex corner over "
-        f"{trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg, and at least that of a spheroid. A linear body gets a note without a "
+        f"{trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg, or {force['concave']:g} times the square of its largest concave corner "
+        f"over {trust._PANEL3D_BODY_FORCE_CORNER_DEG:g} deg when this is larger, and at least that of a spheroid. A linear body gets a note without a "
         f"penalty above {trust._PANEL3D_BODY_FORCE_NOTE_LEVEL:g} (validation/panel3d_body_mesh.py --force-table). A body alone with a blunt end "
         f"gets the penalty {trust._PANEL3D_PENALTY_BODY_BLUNT_END:.2f} (factor `body_blunt_end`). A body "
         f"alone in ground effect gets at least the ground penalty {trust._PANEL3D_PENALTY_BODY_GROUND:.2f} "
@@ -672,15 +673,24 @@ def _body_force_levels(corners: list[dict]) -> str:
     from ventorum.core import trust
 
     counts = measurement.count_force_levels(corners)
-    turns = [row["turn_deg"] for row in corners]
+    turns = [row["corner_deg"] for row in corners]
     limit = f"{100.0 * measurement.ERROR_BAND_MODERATE:g} %"
     steep = f"{measurement.STEEP_CORNER_DEG:g} deg"
     ratings = [f"| {label} | {group['meshes']} | {group['wrong']} | {group['missed']} |" for label, group in zip(
         (f"below {steep}", f"{steep} or more"), measurement.count_corner_ratings(corners).values())]
+    concave = measurement.measure_corner_table(measurement.CONCAVE_COUNTS, measurement._concave_bodies())
+    concave_counts = measurement.count_force_levels(concave)
+    concave_turns = [row["concave_deg"] for row in concave]
     hulls = measurement.measure_wrong_hulls()
-    hull_errors = [100.0 * abs(row["error"]) for row in hulls]
-    hull_forces = [abs(row["force"]) for row in hulls]
-    hull_turns = [row["turn_deg"] for row in hulls]
+
+    def hull_line(rows: list[dict], corner: str, kind: str) -> str:
+        """Return what the level sees of the wrong solutions *rows* of hulls with corners of one *kind*."""
+        errors, turns = [100.0 * abs(row["error"]) for row in rows], [row[corner] for row in rows]
+        seen = sum(abs(row["force"]) > trust._body_force_level([row]) for row in rows)
+        return (f"{len({row['body'] for row in rows})} hulls with {kind} corners of up to {min(turns):.0f} to {max(turns):.0f} "
+                f"deg: {seen} of {len(rows)} solutions are above the level. Their moment error is {min(errors):.0f} to "
+                f"{max(errors):.0f} %.")
+
     ground = max(abs(row["force"]) for row in measurement.measure_smooth_ground())
     small = measurement.measure_small_gaps()
     default = (measurement.BODY_N_RINGS, measurement.BODY_N_CIRC)
@@ -705,11 +715,13 @@ def _body_force_levels(corners: list[dict]) -> str:
         f"below {limit}, so it is too high for the meshes of the last column:\n\n"
         f"| Largest corner | Meshes | Error of {limit} or more | Of these, rated MODERATE or HIGH |\n"
         "| --- | ---: | ---: | ---: |\n" + "\n".join(ratings) + "\n\n"
-        f"Wrong solutions of ordinary hulls: wrong sources on one half of {len({row['body'] for row in hulls})} hulls with "
-        f"corners of up to {min(hull_turns):.0f} to {max(hull_turns):.0f} deg ({len(hulls)} solutions). The error of the Munk "
-        f"moment was {min(hull_errors):.0f} to {max(hull_errors):.0f} %, and the largest force was {max(hull_forces):.2f}. "
-        f"{sum(abs(row['force']) > trust._body_force_level([{'corner_deg': row['turn_deg']}]) for row in hulls)} solutions "
-        "are above the level of the penalty.\n\n"
+        f"Concave corners: {len(concave)} meshes of {len({row['body'] for row in concave})} round bodies with a flare or a rear "
+        f"step, with concave corners of {min(concave_turns):.0f} to {max(concave_turns):.0f} deg. The error is below {limit} on "
+        f"{concave_counts['right']} meshes, and {concave_counts['right_above_level']} of them are above the level of the "
+        "penalty.\n\n"
+        "Wrong solutions, with wrong sources on one half of a hull:\n\n"
+        f"* {hull_line([row for row in hulls if row['concave_deg'] < 1.0], 'corner_deg', 'convex')}\n"
+        f"* {hull_line([row for row in hulls if row['concave_deg'] >= 1.0], 'concave_deg', 'concave')}\n\n"
         f"Spheroids: near the ground, the largest force of a correct solution was {ground:.4f}. In gaps of "
         f"{' and '.join(f'{gap:g}' for gap in measurement.SMALL_GAPS)} diameters to the ground or to a second spheroid it was "
         f"{fine:.4f} on the default mesh and {coarse:.4f} on meshes of {coarse_counts[0]} x {coarse_counts[1]} and coarser. "

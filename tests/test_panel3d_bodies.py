@@ -518,35 +518,71 @@ def test_the_corner_of_a_body_with_a_wing_counts_once():
         assert (drag, body) == (pytest.approx(0.40 if corner < 60.0 else 0.0), pytest.approx(volume + corner_part, abs=1e-12))
 
 
-@pytest.mark.parametrize("changes, corner_deg", [
+@pytest.mark.parametrize("changes, convex_deg, concave_deg", [
     # A round nose cone of 45 deg and a tail cone of atan(0.5 / 2.5).
-    (dict(x=[0.0, 0.5, 3.5, 6.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0]), 45.0),
+    (dict(x=[0.0, 0.5, 3.5, 6.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0]), 45.0, 0.0),
     # A double cone: the turn is the sum of the two half angles.
     (dict(x=[0.0, 1.0, 3.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0]),
-     math.degrees(math.atan(0.5) + math.atan(0.25))),
+     math.degrees(math.atan(0.5) + math.atan(0.25)), 0.0),
     # Elliptic sections: the larger of the side and of the top.
-    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 0.4, 0.4, 0.0], height=[0.0, 1.2, 1.2, 0.0]), math.degrees(math.atan(0.6))),
-    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 1.2, 1.2, 0.0], height=[0.0, 0.4, 0.4, 0.0]), math.degrees(math.atan(0.6))),
+    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 0.4, 0.4, 0.0], height=[0.0, 1.2, 1.2, 0.0]), math.degrees(math.atan(0.6)), 0.0),
+    (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 1.2, 1.2, 0.0], height=[0.0, 0.4, 0.4, 0.0]), math.degrees(math.atan(0.6)), 0.0),
     # A bend of the axis turns the top and the bottom. The upper side of a drooped nose has the larger corner.
     (dict(x=[0.0, 1.0, 4.0, 6.0], width=[0.0, 1.0, 1.0, 0.0], height=[0.0, 1.0, 1.0, 0.0], centerline_z=[-0.3, 0.0, 0.0, 0.0]),
-     math.degrees(math.atan(0.8))),
-    # The corner at a waist is concave: only the convex corners beside it count.
+     math.degrees(math.atan(0.8)), 0.0),
+    # A bend in the middle of a cylinder is a convex corner on one side and a concave one on the other side.
+    (dict(x=[0.0, 2.0, 5.0], width=[1.0, 1.0, 1.0], height=[1.0, 1.0, 1.0], centerline_z=[-0.4, 0.0, 0.0]),
+     math.degrees(math.atan(0.2)), math.degrees(math.atan(0.2))),
+    # The corner at a waist is concave, and the corners beside it are convex.
     (dict(x=[0.0, 2.0, 2.5, 3.0, 5.0], width=[0.0, 1.0, 0.4, 1.0, 0.0], height=[0.0, 1.0, 0.4, 1.0, 0.0]),
-     math.degrees(math.atan(0.25) + math.atan(0.6))),
+     math.degrees(math.atan(0.25) + math.atan(0.6)), 2.0 * math.degrees(math.atan(0.6))),
     # The rim of a blunt end does not count.
-    (dict(x=[0.0, 2.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0]), math.degrees(math.atan(0.25))),
-    (dict(x=[0.0, 6.0], width=[1.0, 1.0], height=[1.0, 1.0]), 0.0),
-    (dict(x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0], profile="spheroid"), 0.0),
+    (dict(x=[0.0, 2.0, 6.0], width=[0.0, 1.0, 1.0], height=[0.0, 1.0, 1.0]), math.degrees(math.atan(0.25)), 0.0),
+    (dict(x=[0.0, 6.0], width=[1.0, 1.0], height=[1.0, 1.0]), 0.0, 0.0),
+    (dict(x=[0.0, 3.0, 6.0], width=[0.0, 1.0, 0.0], height=[0.0, 1.0, 0.0], profile="spheroid"), 0.0, 0.0),
 ])
-def test_the_largest_corner_of_a_body(changes, corner_deg):
-    """The corner is the largest turn of a generator toward the axis, at any size, position and attitude."""
-    from ventorum.panel3d.body_mesh import _largest_corner_deg
+def test_the_largest_corners_of_a_body(changes, convex_deg, concave_deg):
+    """A corner is the largest turn of a generator, toward or away from the axis, at any size, position and attitude."""
+    from ventorum.panel3d.body_mesh import _body_corners
 
     body = SlenderBody(name="Corner", **changes)
-    assert _largest_corner_deg(body) == pytest.approx(corner_deg, abs=1e-9)
     moved = dataclasses.replace(body, x=3.0 + 10.0 * body.x, width=10.0 * body.width, height=10.0 * body.height, position=[1.0, 2.0, 3.0],
                     centerline_z=None if body.centerline_z is None else 10.0 * body.centerline_z, pitch=0.1, yaw=0.2, mirror_y=True)
-    assert _largest_corner_deg(moved) == pytest.approx(corner_deg, abs=1e-9)
+    for corners in (_body_corners(body), _body_corners(moved)):
+        assert corners["corner_deg"] == pytest.approx(convex_deg, abs=1e-9)
+        assert corners["concave_deg"] == pytest.approx(concave_deg, abs=1e-9)
+
+
+def _moment_error(body: SlenderBody, n_rings: int, n_circ: int):
+    """Return the error of the Munk moment [-] against the boundary solution of the script, and the totals of the solve."""
+    from validation import panel3d_body_mesh as script
+
+    totals = vt.analyze(_body_aircraft(body), condition=_condition(), settings=SolverSettings(
+        solver_type="panel3d", panel_body_n_rings=n_rings, panel_body_n_circ=n_circ)).totals
+    return float(totals.Cm) / script._corner_moment(body) - 1.0, totals
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["flare", "rear step"])
+def test_a_concave_corner_gives_no_false_alarm_of_the_force_check(reverse):
+    """The level of the pressure force follows the largest corner of either kind.
+
+    The hull has a flare of 35 deg and convex corners of up to 15 deg.
+    Regression: the level read the convex corners only, so correct solutions
+    were LOW with the text "probably a wrong solution".
+    """
+    from validation import panel3d_body_mesh as script
+
+    x, diameter = (np.array(values) for values in script.WRONG_HULLS["hull of 9 D with a flare"])
+    if reverse:
+        x, diameter = x[-1] - x[::-1], diameter[::-1]
+    body = SlenderBody(name="Flare", x=x, width=diameter, height=diameter)
+    for count in (16, 24):
+        error, totals = _moment_error(body, count, 24)
+        assert abs(error) < 0.05
+        # The force is above the level of the convex corners.
+        assert abs(totals.CDi_nearfield) > 0.30 * (15.0 / 40.0) ** 2
+        assert totals.trust.factors["mesh_resolution"] == 0.0 and totals.trust.rating != "LOW"
+        assert not _force_messages(totals.trust.warnings)
 
 
 @pytest.mark.parametrize(("rings", "circ", "rating"), [(32, 32, "HIGH"), (16, 16, "MODERATE"), (4, 16, "LOW")])
@@ -623,20 +659,30 @@ def test_the_reference_moment_of_the_force_level_script(x, diameter, added_mass)
 
 
 def test_force_level_script_derives_the_levels_from_the_rows():
-    """The level of a linear body comes from the meshes with a small moment error only. Each level is rounded up."""
+    """The levels of a linear body come from the meshes with a small moment error only. Each level is rounded up."""
     from validation import panel3d_body_mesh as script
 
+    def rows(corner: str, *values):
+        other = {"corner_deg": "concave_deg", "concave_deg": "corner_deg"}[corner]
+        return [{corner: turn, other: 0.0, "error": error, "force": force} for turn, error, force in values]
+
     few = [{"force": 0.021}, {"force": -0.0654}]
-    # The forces of the meshes with a small moment error are 0.31 and 0.32 at a corner of 40 deg.
-    corners = [{"turn_deg": 20.0, "error": -0.049, "force": -0.0775}, {"turn_deg": 50.0, "error": 0.012, "force": 0.5},
-               {"turn_deg": 40.0, "error": -0.051, "force": 0.55}, {"turn_deg": 40.0, "error": 0.2, "force": -0.02}]
+    # The forces of the meshes with a small moment error are 0.31 and 0.32 at a corner of 40 deg. A force below
+    # the level of a spheroid does not count.
+    corners = rows("corner_deg", (20.0, -0.049, -0.0775), (50.0, 0.012, 0.5), (40.0, -0.051, 0.55), (40.0, 0.2, -0.02),
+                   (3.0, 0.01, 0.009))
+    concave = rows("concave_deg", (20.0, 0.03, 0.03), (60.0, 0.06, 0.9))
     ground = [{"force": -0.0096}, {"force": 0.004}]
-    assert script.derive_force_levels(few, corners, ground) == {"note": 0.07, "linear": 0.4, "spheroid": 0.01}
+    assert script.derive_force_levels(few, corners, concave, ground) == {
+        "note": 0.07, "linear": 0.4, "concave": 0.2, "spheroid": 0.01}
     # A force of exactly a multiple of the step is not rounded up.
-    assert script.derive_force_levels([{"force": 0.07}], [{"turn_deg": 40.0, "error": 0.0, "force": 0.4}], ground)["linear"] == 0.4
-    # The trust level is 0.30 at 40 deg, so 0.075 at 20 deg and 0.469 at 50 deg.
+    exact = rows("corner_deg", (40.0, 0.0, 0.4))
+    assert script.derive_force_levels([{"force": 0.07}], exact, concave, ground)["linear"] == 0.4
+    # The trust level is 0.30 at 40 deg, so 0.075 at 20 deg and 0.469 at 50 deg. For a concave corner it is 0.20.
     assert script.count_force_levels(corners) == {
-        "right": 2, "right_above_note": 2, "right_above_level": 2, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
+        "right": 3, "right_above_note": 2, "right_above_level": 2, "wrong": 2, "wrong_above_note": 1, "wrong_above_level": 1}
+    assert script.count_force_levels(concave) == {
+        "right": 1, "right_above_note": 0, "right_above_level": 0, "wrong": 1, "wrong_above_note": 1, "wrong_above_level": 1}
 
 
 def test_corner_table_script_derives_the_constants_from_the_rows():
@@ -650,10 +696,10 @@ def test_corner_table_script_derives_the_constants_from_the_rows():
         for turn in (5.0, 20.0, 30.0, 40.0, 50.0, 60.0):
             # Errors just below the prediction of the factor 2.25 and the corner part 0.08.
             error = 0.999 * (2.25 * volume + 0.08 * (turn / trust._PANEL3D_BODY_CORNER_DEG) ** 3)
-            rows.append({"turn_deg": turn, "volume_error": -volume, "error": -error, "rating": "MODERATE"})
+            rows.append({"corner_deg": turn, "volume_error": -volume, "error": -error, "rating": "MODERATE"})
     model = script.derive_corner_model(rows)
     predicted = [model["volume_factor"] * abs(row["volume_error"])
-                 + model["corner_error"] * (row["turn_deg"] / trust._PANEL3D_BODY_CORNER_DEG) ** 3 for row in rows]
+                 + model["corner_error"] * (row["corner_deg"] / trust._PANEL3D_BODY_CORNER_DEG) ** 3 for row in rows]
     assert [trust.error_band(p) for p in predicted] == [trust.error_band(abs(row["error"])) for row in rows]
     # The ratings against the errors: right, one band too high, more than one too high, and too low.
     rated = [{"error": error, "rating": rating} for error, rating in [
@@ -665,7 +711,7 @@ def test_corner_table_counts_the_ratings_that_miss_the_moment_error():
     """A rating of MODERATE or HIGH misses a moment error of 5 % or more. A corner of exactly the limit is steep."""
     from validation import panel3d_body_mesh as script
 
-    rows = [{"turn_deg": turn, "error": error, "rating": rating} for turn, error, rating in [
+    rows = [{"corner_deg": turn, "error": error, "rating": rating} for turn, error, rating in [
         (20.0, 0.03, "MODERATE"), (44.9, -0.06, "MODERATE"), (44.9, 0.06, "LOW"), (45.0, 0.05, "HIGH"),
         (59.0, -0.09, "MODERATE"), (59.0, 0.2, "UNRELIABLE"), (59.0, 0.0499, "HIGH")]]
     assert script.count_corner_ratings(rows) == {
@@ -680,7 +726,8 @@ def test_body_force_levels_match_the_measurement():
     few = script.measure_force_table()
     assert {row["profile"] for row in few} == {"linear", "spheroid"}
     corners, ground, wrong = script.measure_corner_table(), script.measure_smooth_ground(), script.measure_wrong_sources()
-    levels = script.derive_force_levels(few, corners, ground)
+    concave = script.measure_corner_table(script.CONCAVE_COUNTS, script._concave_bodies())
+    levels = script.derive_force_levels(few, corners, concave, ground)
     assert levels == {"note": _PANEL3D_BODY_FORCE_NOTE_LEVEL, **_PANEL3D_BODY_FORCE_LEVELS}
     # A spheroid without the ground has no force on any mesh.
     assert max(abs(row["force"]) for row in few if row["profile"] == "spheroid") < 1e-12
@@ -692,11 +739,20 @@ def test_body_force_levels_match_the_measurement():
     assert counts["right"] > 100 and counts["wrong"] > 50
     assert counts["right_above_level"] == 0
     assert counts["wrong_above_note"] > counts["right_above_note"]
-    # Most wrong solutions of ordinary hulls are above the level of their corner. A correct solution of a
-    # spheroid in a very small gap is above its level on a coarse mesh only.
+    # The same with concave corners of 20 to 60 deg. Regression: the level of their small convex corners gave a
+    # false alarm on many of these meshes.
+    assert min(row["concave_deg"] for row in concave) > 20.0 and max(row["corner_deg"] for row in concave) < 20.0
+    counts = script.count_force_levels(concave)
+    assert counts["right"] > 80 and counts["right_above_level"] == 0
+    assert sum(abs(row["force"]) > _body_force_level([{"corner_deg": row["corner_deg"]}]) for row in concave) > 10
+    # Most wrong solutions of ordinary hulls are above the level of their corners, and some of hulls with a large
+    # concave corner. A correct solution of a spheroid in a very small gap is above its level on a coarse mesh only.
     hulls = script.measure_wrong_hulls()
-    assert min(abs(row["error"]) for row in hulls) > 0.05 and max(row["turn_deg"] for row in hulls) < 25.0
-    assert sum(abs(row["force"]) > _body_force_level([{"corner_deg": row["turn_deg"]}]) for row in hulls) > 0.75 * len(hulls)
+    assert min(abs(row["error"]) for row in hulls) > 0.05 and max(row["corner_deg"] for row in hulls) < 25.0
+    for limit, group in ((0.75, [row for row in hulls if row["concave_deg"] < 1.0]),
+                         (0.25, [row for row in hulls if row["concave_deg"] > 30.0])):
+        assert len(group) >= 16
+        assert sum(abs(row["force"]) > _body_force_level([row]) for row in group) > limit * len(group)
     small = script.measure_small_gaps()
     for to in ("ground", "body"):
         forces = {default: max(abs(row["force"]) for row in small if row["to"] == to and (row["n_circ"] == 32) == default)
@@ -1801,6 +1857,9 @@ def test_the_force_level_of_a_linear_body_follows_its_largest_corner(corner_deg,
                               ([entry, {**entry, "largest_section_area": 0.5}], 1.25 * corner_level),
                               ([entry, {"profile": "spheroid", "corner_deg": 0.0, "largest_section_area": 4.0}], 0.5 * corner_level)):
         assert _body_force_level(entries) == pytest.approx(max(expected, least), rel=1e-12)
+    # A concave corner has its own level, and the larger one counts.
+    concave = 0.20 * (30.0 / 40.0) ** 2
+    assert _body_force_level([{**entry, "concave_deg": 30.0}]) == pytest.approx(max(corner_level, concave, least), rel=1e-12)
     # The rim of a blunt end is a corner of 90 deg. Its force has the penalty of the blunt end rule.
     assert _body_force_level([{**entry, "blunt_ends": ["tail"]}]) == pytest.approx(0.30 * (90.0 / 40.0) ** 2)
 
