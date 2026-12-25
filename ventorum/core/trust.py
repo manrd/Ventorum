@@ -179,11 +179,13 @@ _SHORT_TABLE_PENALTY = 0.35
 #: normal there. It is at most the third value. The fourth value is the limit of
 #: the wake lift of the inflow strips as a fraction of that of the outflow
 #: strips [-]. Past a limit the rating is UNRELIABLE. The limits come from a
-#: comparison with lattices without these wakes: they separate errors above
-#: 15 % from errors below 5 %. Code settings, not from a source.
-_INFLOW_CIRCULATION_LIMIT = 0.75
-_INFLOW_ELLIPTIC_LIMIT = 1.8
-_INFLOW_CIRCULATION_MAX = 1.3
+#: comparison with lattices without these wakes. They do not separate all cases:
+#: some results with a lift error above 15 % stay within the limits, most often
+#: for a wing with winglets, and a few results with an error below 5 % are past
+#: them. Code settings, not from a source.
+_INFLOW_CIRCULATION_LIMIT = 0.64
+_INFLOW_ELLIPTIC_LIMIT = 1.53
+_INFLOW_CIRCULATION_MAX = 1.1
 _INFLOW_LIFT_LIMIT = 0.15
 #: The rating is at most LOW above this fraction of the circulation limit [-],
 #: and when the inflow strips have more than this share of the span [-] (a

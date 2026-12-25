@@ -200,14 +200,22 @@ def test_long_inflow_edge_is_at_most_low():
     assert set(after.factors) == set(before.factors) and after.score == before.score
 
 
+def test_a_fifth_of_excess_lift_is_unreliable():
+    """A circle at 12 deg of sideslip with 36 strips per side has 20 % too much lift."""
+    exact = circular_wing_cl_alpha() * np.arcsin(np.sin(np.radians(4.0)) * np.cos(np.radians(12.0)))
+    totals = _solve(_ellipse(1.0), 4.0, 12.0, 36).totals
+    assert totals.CL / exact > 1.15
+    assert totals.trust.rating == "UNRELIABLE" and totals.trust.factors["inflow_wake"] == _INFLOW_WAKE_PENALTY
+
+
 def test_large_circulation_within_the_limit_is_at_most_low():
-    """A circle at 10 deg of sideslip with 40 strips per side has 15 % too much lift."""
+    """A circle at 10 deg of sideslip with 48 strips per side has 8 % too much lift."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        result = _solve(_ellipse(1.0), 4.0, 10.0, 40)
+        result = _solve(_ellipse(1.0), 4.0, 10.0, 48)
     exact = circular_wing_cl_alpha() * np.arcsin(np.sin(np.radians(4.0)) * np.cos(np.radians(10.0)))
     trust = result.totals.trust
-    assert 1.1 < result.totals.CL / exact < 1.2
+    assert 1.05 < result.totals.CL / exact < 1.12
     assert trust.rating == "LOW" and trust.score > 0.65 and _INFLOW_EDGE_NOTE in trust.warnings
     # A note of the rating is not a run-time warning.
     assert all(_INFLOW_EDGE_NOTE not in str(w.message) for w in caught)
@@ -234,14 +242,14 @@ def test_measure_uses_each_sheet_and_ignores_a_surface_without_load():
     assert hit["ratio"] == pytest.approx(0.9 / smooth[~inflow].max())
     assert hit["span"] == pytest.approx(lat.width[inflow].sum() / lat.width[wing].sum())
     # Two thirds of the limit give LOW. The limit follows the elliptic loading on a wider inflow edge.
-    assert hit["limit"] == 0.75
-    middle = np.where(inflow, 0.6 * smooth[~inflow].max(), smooth)
+    assert hit["limit"] == 0.64
+    middle = np.where(inflow, 0.5 * smooth[~inflow].max(), smooth)
     assert _inflow_wake_load(lat, _spanwise(lat, middle), d)["rating"] == "LOW"
     wide = freestream_direction(np.radians(4.0), np.radians(35.0))
     edge = _wake_outflow_width(lat.te_left, lat.te_right, wide, lat.normal) < 0.0
     span = lat.width[edge].sum() / lat.width[wing].sum()
     limit = _inflow_wake_load(lat, _spanwise(lat, np.where(edge, 0.9, smooth)), wide)["limit"]
-    assert limit == pytest.approx(1.8 * np.sqrt(1.0 - (1.0 - 2.0 * span) ** 2)) and limit > 0.75
+    assert limit == pytest.approx(1.53 * np.sqrt(1.0 - (1.0 - 2.0 * span) ** 2)) and limit > 0.64
     # The limits are relative: the unit of the circulation has no effect.
     assert _inflow_wake_load(lat, _spanwise(lat, 1e-6 * high), d) == pytest.approx(hit)
     # A sheet with a small load gives no message, and a bad value has its own rule.
@@ -284,9 +292,9 @@ def test_limits_of_a_long_inflow_edge(aspect_ratio):
     d = freestream_direction(0.0, onset + 1e-3)
     np.testing.assert_array_equal(_wake_outflow_width(lat.te_left, lat.te_right, d, lat.normal) < 0.0, right)
     # The length of the edge alone gives LOW. The circulation has its highest limit here.
-    for peak, rating in ((0.5, "LOW"), (1.25, "LOW"), (1.35, "UNRELIABLE")):
+    for peak, rating in ((0.5, "LOW"), (1.05, "LOW"), (1.15, "UNRELIABLE")):
         hit = _inflow_wake_load(lat, _spanwise(lat, np.where(right, peak, 1.0)), d)
-        assert (hit["rating"], hit["limit"]) == (rating, 1.3)
+        assert (hit["rating"], hit["limit"]) == (rating, 1.1)
         assert hit["span"] == pytest.approx(0.5) and hit["lift"] < 0.15
 
 

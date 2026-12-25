@@ -845,22 +845,25 @@ For each sheet of joined surfaces with load, the rule takes
   of the sum of the outflow strips. This is the ratio of the lift in the
   two wakes.
 
-The limit of the first value is `_INFLOW_CIRCULATION_LIMIT` (0.75). It
+The limit of the first value is `_INFLOW_CIRCULATION_LIMIT` (0.64). It
 rises with the elliptic loading at the inner end of the inflow strips,
-up to `_INFLOW_CIRCULATION_MAX` (1.3). The limit of the second value is
+up to `_INFLOW_CIRCULATION_MAX` (1.1). The limit of the second value is
 `_INFLOW_LIFT_LIMIT` (0.15). Past a limit the rating is UNRELIABLE. The
 rating is at most LOW above two thirds of the first limit, and when the
 inflow strips have more than a quarter of the span
 (`ventorum.core.trust._inflow_wake_load`). The rule applies to the vortex
 lattice, the lifting lines and their viscous coupling, on the CPU and
 the GPU. The limits are code settings. They come from a comparison with
-lattices whose inflow strips shed no wake.
+lattices whose inflow strips shed no wake. They do not separate all
+cases. Some results with a large lift error stay within the limits, most
+often for a wing with winglets. A few good results are past them.
 
-The rule can miss an error. Compare the loads on two meshes. In free
-air, compare with `wake_alignment="body"`. This wake leaves the wing at
-every trailing edge. It omits the lateral motion of the wake, so the
-rolling moment of an unswept wing in sideslip is too large. Krienes
-gives the solution of an elliptic wing for comparison.
+The rule can miss an error. A comparison of two meshes does not find
+each of these errors, because a wrong load can be the same on successive
+meshes. In free air, also compare with `wake_alignment="body"`. This
+wake leaves the wing at every trailing edge. It omits the lateral motion
+of the wake, so the rolling moment of an unswept wing in sideslip is too
+large. Krienes gives the solution of an elliptic wing for comparison.
 
 ### Fold note
 

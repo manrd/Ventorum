@@ -50,11 +50,11 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 deg | 0.125 | 0.126 | HIGH | 0.126 | HIGH | 0.125 |
 | 5 deg | 0.124 | 0.126 | MODERATE | 0.125 | MODERATE | 0.124 |
-| 10 deg | 0.123 | 0.123 | MODERATE | 0.141 | LOW | 0.121 |
-| 15 deg | 0.121 | 0.118 | LOW | 0.138 | LOW | 0.116 |
+| 10 deg | 0.123 | 0.123 | MODERATE | 0.141 | UNRELIABLE | 0.121 |
+| 15 deg | 0.121 | 0.118 | LOW | 0.138 | UNRELIABLE | 0.116 |
 | 20 deg | 0.117 | 0.115 | LOW | 0.115 | LOW | 0.110 |
 | 25 deg | 0.113 | 0.164 | UNRELIABLE | 0.107 | LOW | 0.102 |
-| 27 deg | 0.111 | 7.110 | UNRELIABLE | 0.104 | LOW | 0.099 |
+| 27 deg | 0.111 | 7.110 | UNRELIABLE | 0.104 | UNRELIABLE | 0.099 |
 <!-- inflow-wake:end -->
 
 <!-- panel2d-reynolds:start -->
