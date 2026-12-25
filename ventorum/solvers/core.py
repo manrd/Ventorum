@@ -1364,9 +1364,10 @@ def _llt_onset_speed_strips(
 
     At a round wing tip, the outer trailing leg of the last strip leaves the
     wing upstream of the section point of this strip. The leg then passes
-    over the section point at about one quarter of the strip width. The
-    sweep of the bound vortex turns its spanwise velocity into a negative
-    chordwise speed, and the section relation has no solution
+    over the section point at a distance of about one quarter of the strip
+    width (cosine spacing). The sweep of the bound vortex turns its spanwise
+    velocity into a negative chordwise speed, and the section relation has no
+    solution
     (:func:`ventorum.aero.section_speed._onset_speed_strips`).
 
     *g* [m^2/s] is the circulation that gives the induced velocity of the test,
@@ -1424,6 +1425,12 @@ def _own_circulation(g: float, flow, own, chord: float, lift) -> float | None:
     The function samples the equation at section angles between -90 and 90 deg,
     and then divides the nearest interval with a change of the sign. A jump of
     the angle over 180 deg also changes the sign, but it is not a solution.
+
+    To solve one equation for its own unknown is one step of the nonlinear
+    Gauss-Seidel method (J. M. Ortega and W. C. Rheinboldt, "Monotone
+    iterations for nonlinear equations with application to Gauss-Seidel
+    methods", Technical Report TR-66-32, University of Maryland, 1966,
+    section 7).
     """
     normal_speed, chord_speed = flow
     if own[0] == 0.0:
