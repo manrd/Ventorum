@@ -74,7 +74,7 @@ the compressible inviscid result, even at zero correction. See
 Each strip of the lattice behaves like a 2D section of the lattice model in its section plane, $C_l = a_j (\alpha_e - \alpha_{0,j})$:
 
 - **Vortex-lattice method.** The chordwise bound vortices, the control points and the boundary normals of the strip form a 2D discrete-vortex section (thin-airfoil theory with small angles; Katz and Plotkin 2001). The normals give the panel angles $\theta_k$, which hold the camber (the zero-lift turn of the normals) and the flap (the turn of the panels behind the hinge). Two right-hand sides with one factorization, a unit angle and the panel angles, give the circulations $\Gamma_\alpha$ and $\Gamma_\theta$. Then $a_j = 2 \sum \Gamma_\alpha / c_j$ and $\alpha_{0,j} = -\sum \Gamma_\theta / \sum \Gamma_\alpha$. For a clean thin strip this gives $a_j = 2\pi$ and $\alpha_{0,j} = 0$ to round-off. The influence of the vortices is their velocity along the strip normal. A section with camber near the ground also needs their velocity along the chord (see "Camber near the ground" below).
-- **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift. When the polar holds the ground height, the image of the bound vortex changes the slope (see "Section of the lifting line in ground effect" below). A ground polar in a wing section gives only this line. The coupling keeps the image of such a polar in the line, because the system and the section relation have the same line, and it cancels in the effective angle.
+- **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift. When the polar holds the ground height, the image of the bound vortex changes the slope (see "Section of the lifting line in ground effect" below).
 
 Take the section at the span fraction $f$ of the control points $P_f$.
 Interpolate each bound point $Q_f$ between its two ends before the flap
@@ -195,6 +195,10 @@ high by the factor $1 + 1/(16H^2)$ at small angles. With $a_j$, a strip of a ver
 polar at its geometric angle, for each polar and for both section points. The small-angle form of the linear equation is
 the only difference, as in free air. This condition extends the rule of Cayon et al. (2023) for free air (see
 [](numerical_lifting_line.md)) to the image: subtract the two-dimensional velocity that the polar already has.
+
+A section polar of a ground height in the wing itself gives only $a_0$ and $\alpha_{L0}$. The coupling keeps the line of
+this polar with its image. The linear system and the section relation have the same line, so it cancels in the effective
+angle.
 
 The rest of the image velocity stays in the effective angle. It comes from the finite length of the bound image and from
 the images of the trailing vortices. This is the 3D ground effect, and the polar does not hold it.
