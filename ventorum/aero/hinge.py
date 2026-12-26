@@ -9,11 +9,19 @@ Two models, the same as the two control modes of the lattice
   vortices of the flap panels, ``F = rho * Gamma * (U + v) x l``, with
   the local onset ``U`` and the induced velocity ``v`` [m/s].
 * Section mode (lifting lines, vortex lattice with ``n_chord = 1``): each
-  strip gets the thin-airfoil section hinge moment
-  ``Ch = (Ch_alpha * alpha_fp + Ch_delta * delta) / beta``
-  (:func:`ventorum.geometry.controls.hinge_moment_derivatives`), with
-  ``alpha_fp`` the flat-plate angle of attack [rad] ahead of the hinge
-  and ``beta = sqrt(1 - M^2)`` the Prandtl-Glauert factor.
+  strip gets the thin-airfoil section hinge moment of the section normal to
+  the wing span
+  ``Ch = (cos L Ch_alpha (alpha_fp + tau delta)
+  + cos^2 L (Ch_delta - tau Ch_alpha) delta) / beta``
+  (:func:`ventorum.geometry.controls.hinge_moment_derivatives`), on the
+  dynamic pressure of the onset in the section plane, with
+  ``alpha_fp`` the flat-plate angle of attack [rad] ahead of the hinge,
+  ``tau`` the flap effectiveness, ``L`` the sweep of the hinge line and
+  ``beta = sqrt(1 - M^2)`` the Prandtl-Glauert factor. The part that follows
+  the lift has one cosine, as the lift of the section angle; the part of the
+  flap at zero lift has two (:mod:`ventorum.aero.section_couple`). On a strip
+  without sweep and without flow along its span, it is
+  ``Ch_alpha alpha_fp + Ch_delta delta`` on the onset speed.
 
 The hinge moment of a copy of a control is positive when it tends to
 increase the local deflection of that copy: a right-hand moment about the
@@ -43,12 +51,15 @@ References
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from ventorum.aero.loads import _near_field_velocity, prandtl_glauert_beta, strip_onset_speed
+from ventorum.aero.loads import _near_field_velocity, _strip_onset, prandtl_glauert_beta
+from ventorum.aero.section_couple import couple_geometry
+from ventorum.aero.section_speed import ground_polar_points, line_without_image, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     build_sources,
@@ -59,6 +70,7 @@ from ventorum.aero.system import (
 )
 from ventorum.aero.vortex import induced_velocity
 from ventorum.core.datatypes import SolverResult
+from ventorum.core.trust import _llt_weissinger_mask
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
 from ventorum.geometry.lattice import VortexLattice, _joined_camber_offset
 from ventorum.utils.vec import cross3
@@ -162,6 +174,26 @@ def _local_deflection(lattice: VortexLattice, info: dict[str, Any], strip: int) 
     if bool(lattice.strip_is_right[strip]) or bool(info["symmetric"]):
         return delta
     return -delta
+
+
+def _image_free_lift_angle(lattice: VortexLattice, strip: int, weissinger: np.ndarray, gamma: float,
+                           speed: float) -> float | None:
+    """Return the lift angle [rad] of a strip of a lifting line with a ground polar, or None without one.
+
+    The lift angle is that from zero lift of the section of free air that gives the strip lift. A polar of a ground
+    height holds the 2D ground effect in its slope, and the lifting line takes the image out of it
+    (:func:`ventorum.aero.section_speed.line_without_image`). So the angle is ``Cl / a0'``, with the slope ``a0'`` of
+    the polar without its image and the lift ``Cl = 2 Gamma / (|U_s| c)`` on the speed *speed* [m/s] in the section
+    plane.
+    """
+    airfoil = lattice.airfoils[strip]
+    points = ground_polar_points(airfoil)
+    if points is None:
+        return None
+    offset = 0.5 * float(weissinger[strip])
+    slope, _ = line_without_image(*points, airfoil.h_over_c, offset, np)
+    lift = 2.0 * gamma / (speed * float(lattice.chord[strip]))
+    return float(lift / max(float(slope), 1e-6))
 
 
 def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -336,6 +368,7 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
         pg_beta = float(prandtl_glauert_beta([cond])[0])
         model = lattice.geom_cache.get("body_model")
         rated = has_rates(cond)
+        onset = freestream_direction(cond.alpha, cond.beta)[None, :]
         if rated or (model is not None and model.tail.any()):
             ground = d.get("ground")
             onset_lattice = lattice
@@ -343,11 +376,23 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
                 from ventorum.bodies.coupling import case_lattice
 
                 onset_lattice = case_lattice(lattice, ground)
-            speed = strip_onset_speed(onset_lattice, cond, d.get("ref_point"))
+            onset = _strip_onset(onset_lattice, cond, d.get("ref_point"))
+            speed = np.linalg.norm(onset, axis=-1)
             q_strip = 0.5 * float(cond.rho) * speed * speed
             if not rated:
                 # Keep the exact free-stream pressure on strips without wash.
                 q_strip[~model.tail] = q
+        # The dynamic pressure of the onset in the section plane over that of the whole onset: the flow
+        # along the span makes no pressure on the flap. And the sweep of each hinge line.
+        ratio = section_speed_ratio(onset, lattice.chord_dir, lattice.dl, np)
+        plane = np.broadcast_to(ratio * ratio, (lattice.n_strips,))
+        cos_hinge = couple_geometry(lattice).cos_hinge
+        # A lifting line near the ground takes the image out of a ground polar, so its section angle does not come
+        # from the slope of that polar (see _image_free_lift_angle).
+        weissinger = None
+        if d.get("ground") is not None and lattice.collocation == "llt":
+            weissinger = _llt_weissinger_mask(lattice)
+            gamma_strip = np.asarray(d["loads"].strip_gamma, dtype=float)
 
     out: list[HingeMoment] = []
     for p_idx, (info, side, strips, weights) in enumerate(plan):
@@ -369,9 +414,24 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
             tau = flap_effectiveness(h)
             for i, s in enumerate(strips):
                 dl = _local_deflection(lattice, info, int(s))
-                a_fp = alpha_eff[s] - lattice.alpha_L0[s] - tau * dl
-                q_s = q if q_strip is None else float(q_strip[s])
-                H += q_s * cf[i] ** 2 * w[i] * (ch_a * a_fp + ch_d * dl)
+                # The section angle of a lifting line is that of the section-plane speed. The one-panel lattice
+                # takes its Cl on the whole onset speed, so its lift angle gets the speed ratio.
+                lift = alpha_eff[s] - lattice.alpha_L0[s]
+                if lattice.collocation != "llt":
+                    lift = lift / math.sqrt(float(plane[s]))
+                a_fp = lift - tau * dl
+                q_s = (q if q_strip is None else float(q_strip[s])) * float(plane[s])
+                if weissinger is not None:
+                    speed = math.sqrt(2.0 * q_s / float(cond.rho))
+                    lift_angle = _image_free_lift_angle(lattice, int(s), weissinger, float(gamma_strip[s]), speed)
+                    if lift_angle is not None:
+                        a_fp = lift_angle - tau * dl
+                # The section normal to the span: the lift part (a_fp + tau dl) has one cosine of the hinge
+                # sweep, the flap part at zero lift two. Written so that no sweep keeps the bits.
+                cos_h = float(cos_hinge[s])
+                section = (ch_a * a_fp + ch_d * dl + (cos_h - 1.0) * ch_a * (a_fp + tau * dl)
+                           + (cos_h * cos_h - 1.0) * (ch_d - tau * ch_a) * dl)
+                H += q_s * cf[i] ** 2 * w[i] * section
             H /= pg_beta
         denom = q * float(np.sum(cf ** 2 * w))
         S_f = float(np.sum(cf * w))

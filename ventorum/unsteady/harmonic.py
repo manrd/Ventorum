@@ -95,6 +95,14 @@ import numpy as np
 from scipy import linalg as sl
 
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.section_couple import (
+    couple_axis_change,
+    couple_axis_parts,
+    couple_geometry,
+    section_plane_couple,
+    zero_lift_couple,
+)
+from ventorum.aero.section_speed import section_onset, section_speed_ratio
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -2271,10 +2279,10 @@ class _HarmonicRingSystem:
     def _prepare_section_moments(self) -> None:
         """Add the mean section couples [N m] and linearise the time-march rule.
 
-        Each strip gives q c^2 w Cm about the projection of its span onto
-        the plane normal to the onset (Katz and Plotkin, 2001). Here q is
-        the local dynamic pressure [Pa], c and w are lengths [m] and Cm
-        is dimensionless. The effective angle [rad] uses the circulation
+        Each strip gives q_s c^2 w Cm_eff about its span axis
+        (:mod:`ventorum.aero.section_couple`). Here q_s is the dynamic pressure
+        of the onset in the section plane [Pa], c and w are lengths [m] and
+        Cm_eff is dimensionless. The effective angle [rad] uses the circulation
         [m^2/s] of the last ring and the quarter-chord onset [m/s].
         """
         lat = self.lattice
@@ -2296,28 +2304,38 @@ class _HarmonicRingSystem:
                 inside = (angles >= knots[0]) & (angles <= knots[-1])
                 slope[idx[inside]] = airfoil._pchip()["Cm"](angles[inside], nu=1)
 
+        cm0 = zero_lift_couple(lat.airfoils)
+        if lat.geometric_camber is not None:
+            cm0[lat.geometric_camber] = 0.0
         self._moment_gamma = None
-        if not (np.any(cm) or np.any(slope)):
+        if not (np.any(cm) or np.any(slope) or np.any(cm0)):
             return
         direction = self.d_0
-        normal = cross3(direction, lat.dl)
-        span = np.maximum(np.linalg.norm(normal, axis=1), 1e-300)
-        normal /= span[:, None]
-        axis = cross3(normal, direction)
+        geometry = couple_geometry(lat)
+        # Couple coefficient on q_inf: Cm_eff |U_s|^2 / |U|^2 of the mean onset, about the direction
+        # normal to that onset (the span axis without flow along the span).
+        couple = section_plane_couple(lat, direction, cm, cm0, geometry.flap_cm)
+        along, chordwise = couple_axis_parts(lat.chord_dir, lat.dl, direction)
+        axis = geometry.axis * along[:, None] + lat.chord_dir * chordwise[:, None]
+        ratio = section_speed_ratio(direction, lat.chord_dir, lat.dl, np)
+        plane = section_onset(direction, lat.chord_dir, lat.dl)
+        plane_square = np.maximum(np.sum(plane * plane, axis=1), 1e-300)
         scale = self.q_inf * lat.chord ** 2 * lat.width
-        self.M_total_0 += (scale * cm) @ axis
-        self._moment_gamma = (scale * slope * angle_gain)[:, None] * axis
+        self.M_total_0 += (scale * couple) @ axis
+        self._moment_gamma = (scale * ratio * ratio * slope * angle_gain)[:, None] * axis
 
         def onset_moment(du: np.ndarray) -> np.ndarray:
             """Return the couple change [N m] for an onset increment [m/s]."""
             v = du / self.V_inf
-            # Differentiate the unit projection of dl. Only the components
-            # along the onset and the lift normal can change its direction.
-            turn = (lat.dl @ direction) / span * np.sum(normal * v, axis=1)
-            d_axis = -np.sum(axis * v, axis=1)[:, None] * direction - turn[:, None] * normal
-            # Pressure varies as speed squared. Incidence varies as 1/speed.
-            d_cm = (2.0 * cm - slope * incidence) * (v @ direction)
-            return (scale * d_cm) @ axis + (scale * cm) @ d_axis
+            # The pressure varies as the square of the speed in the section plane (the
+            # plane part is linear in the onset) and the incidence as 1/speed. The span
+            # axis turns with the body; the couple direction also turns with the onset.
+            change = section_onset(v, lat.chord_dir, lat.dl)
+            d_pressure = 2.0 * np.sum(plane * change, axis=1) / plane_square
+            d_cm = couple * d_pressure - ratio * ratio * slope * incidence * (v @ direction)
+            d_along, d_chordwise = couple_axis_change(lat.chord_dir, lat.dl, direction, v)
+            d_axis = geometry.axis * d_along[:, None] + lat.chord_dir * d_chordwise[:, None]
+            return (scale * d_cm) @ axis + (scale * couple) @ d_axis
 
         self._moment_alpha = onset_moment(-_ey_cross(self.V_0))
         self._moment_pitch_rate = onset_moment(-_ey_cross(lat.qc_mid - self.ref_point))

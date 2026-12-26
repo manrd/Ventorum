@@ -14,6 +14,12 @@ import numpy as np
 
 from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
+from ventorum.aero.section_couple import (
+    couple_axis_parts,
+    couple_geometry,
+    section_plane_couple,
+    zero_lift_couple,
+)
 from ventorum.aero.section_speed import section_speed_ratio
 from ventorum.core.datatypes import IntegratedResult, SolverResult
 from ventorum.solvers import core
@@ -314,14 +320,18 @@ class _Iteration:
             alpha = lat.alpha_L0 + 2 * sg / (self.flow.V_inf * lat.chord * np.maximum(slope, 1e-9))
         cd = np.array([af.Cd(a) for af, a in zip(lat.airfoils, alpha)])
         cm = np.array([af.Cm(a) for af, a in zip(lat.airfoils, alpha)])
+        cm0 = zero_lift_couple(lat.airfoils)
         if lat.geometric_camber is not None:
             cm[lat.geometric_camber] = 0.0
+            cm0[lat.geometric_camber] = 0.0
         qs = self.q * lat.width * lat.chord
         drag = qs * cd
         moment += np.cross(lat.qc_mid - self.ref, drag[:, None] * self.e).sum(0)
-        axis = np.cross(np.cross(self.e, lat.dl), self.e)
-        axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
-        moment += (qs * lat.chord * cm) @ axis
+        # The section couple of the rigid loads (ventorum.aero.section_couple).
+        geometry = couple_geometry(lat)
+        couple = section_plane_couple(lat, self.e, cm, cm0, geometry.flap_cm)
+        along, chordwise = couple_axis_parts(lat.chord_dir, lat.dl, self.e)
+        moment += (qs * lat.chord * couple) @ (geometry.axis * along[:, None] + lat.chord_dir * chordwise[:, None])
         # A fresh trace prevents the rigid cache or a symmetry fold from
         # replacing the displaced exit points.
         trace = replace(

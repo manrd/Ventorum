@@ -642,6 +642,8 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
             "Cd": pp_from_scipy(f["Cd"], device, dtype),
             "Cm": pp_from_scipy(f["Cm"], device, dtype) if "Cm" in f else None,
             "table_alpha": np.asarray(af.tables()[0], dtype=float),
+            # Zero-lift angle of the polar [rad], where the strip couple reads its zero-lift moment.
+            "alpha_L0": float(af.alpha_L0),
             # Ground height of the polar [chord], or None (nonlinear lifting line).
             "h_over_c": af.h_over_c,
             # Angles [rad] and circulation lift [-] of the linear fit of a ground polar, or None (linear line).
@@ -1440,6 +1442,12 @@ def build_reference(
     tables, lin_mask = _airfoil_tables(lattice, unknown_panels, device, dtype)
     build["tables"] = tables
     build["lin_strip_mask"] = lin_mask
+    # The strip couples of the section polars (ventorum.aero.section_couple).
+    from ventorum.aero.section_couple import couple_geometry
+
+    couple = couple_geometry(lattice)
+    build["couple_flap_cm"] = torch.as_tensor(np.array(couple.flap_cm), dtype=dtype, device=device)
+    build["couple_hinge"] = torch.as_tensor(np.array(couple.hinge), dtype=dtype, device=device)
     if local_origin:
         pts = np.vstack(
             [np.asarray(s["base_le"]) for s in surfaces]

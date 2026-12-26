@@ -233,7 +233,72 @@ The Trefftz plane has no chordwise position. A side force that acts at a chordwi
 For each strip, the section lift coefficient is $c_l = 2\Gamma_s/(V_\infty c_s)$ (lower case, to keep it apart from the rolling moment $C_l$). With body rates, $V_\infty$ becomes the speed of the local onset at the quarter-chord mid-point of the strip, and the free-stream value is kept as `Cl_freestream` (see [Body rates](rotation_rates.md)). The effective angle of attack $\alpha_\text{eff}$ comes from the nonlinear solver, or else from the linear section: $\alpha_\text{eff} = \alpha_{L0} + c_l/a_0$. The linear lifting line has its own [equation of the section angle](numerical_lifting_line.md#section-angle): it uses the speed of the onset in the section plane in place of the speed of $c_l$. With $\hat{\mathbf n}$ the geometric unit normal of the strip and $\hat{\mathbf a}$ its unit chord direction, the geometric angle of the strip is $\alpha_\text{geo} = \operatorname{atan2}(\hat{\mathbf u}\cdot\hat{\mathbf n}, \hat{\mathbf u}\cdot\hat{\mathbf a})$ and the induced angle is $\alpha_i = \alpha_\text{geo} - \alpha_\text{eff}$. The lifting lines measure $\alpha_\text{eff}$ from the axis $\mathbf a_s$ of their [section relation](numerical_lifting_line.md#section-relation). Their geometric angle uses the same axis in place of $\hat{\mathbf a}$.
 
 - **Profile drag.** $D_p = q_\infty c_s w_s C_d(\alpha_\text{eff})$ [N] along the free stream, applied at the quarter-chord point of the strip ($C_{d0}$ for a linear airfoil). It is added to the total force and to the moments.
-- **Section pitching moment.** $q_\infty c_s^2 w_s C_m(\alpha_\text{eff})$ [N m] about the quarter chord ($C_{m0}$ for a linear airfoil), added as a pure moment about the axis $\hat{\mathbf n}_\text{lift}\times\hat{\mathbf u}$, with $\hat{\mathbf n}_\text{lift}$ the unit vector along $\hat{\mathbf u}\times\mathbf{dl}$.
+- **Section couple.** The pitching moment of the section polar, $C_m(\alpha_\text{eff})$ about the quarter chord ($C_{m0}$ for a linear airfoil), is a pure couple about the span axis of the strip. With flow along the span, it turns normal to the onset (see [Section couple of a strip](#section-couple-of-a-strip)).
+
+## Section couple of a strip
+
+A strip without a mean-line mesh takes the pitching moment of its section polar as a pure couple. These are the strips of the lifting lines, of a vortex lattice with one chordwise panel and of a lattice surface without a mean line. The viscous couplings, the harmonic solver, the time march and the relaxed wake add their couples in the same way (`ventorum.aero.section_couple`). The couple of strip $s$ is
+
+```{math}
+:label: eq-section-couple
+\mathbf M_s = \tfrac{1}{2}\rho\,|\mathbf U_s|^2 c_s^2 w_s\,C_{m,\text{eff}}\,
+\frac{(\mathbf U\cdot\hat{\mathbf a}_s)\,\hat{\mathbf e}_s - (\mathbf U\cdot\hat{\mathbf e}_s)\,\hat{\mathbf a}_s}{\mathbf U_s\cdot\hat{\mathbf a}_s},
+\qquad
+C_{m,\text{eff}} = C_m(\alpha_s) - (1 - \cos\Lambda_s)\,C_m(\alpha_{L0}) + (\cos\Lambda_{h,s} - \cos\Lambda_s)\,\Delta C_{m,\text{flap}},
+```
+
+with $\mathbf U$ the onset of the strip (free stream, body rates and body wash), $\mathbf U_s$ the onset in the section plane (without the part along the bound vortex, see [the section relation](numerical_lifting_line.md#section-relation)), $\hat{\mathbf a}_s$ the unit chord direction, $\hat{\mathbf e}_s$ the span axis (the direction in the strip plane that is normal to the chord), $\Lambda_s$ the sweep of the mid-chord line of the strip, $\Lambda_{h,s}$ that of the hinge line, $\alpha_{L0}$ the zero-lift angle of the polar of the strip, and $\Delta C_{m,\text{flap}} = (dC_m/d\delta)\,\delta$ the thin-airfoil flap moment inside $C_m(\alpha_{L0})$ of a [section-mode control](control_surfaces.md#lifting-line-thin-airfoil-flap-theory). The couple uses no induced velocity, so it also has no ground image velocity.
+
+**Derivation.** On an infinite swept wing, only the flow normal to the wing span makes pressure (the independence principle, R. T. Jones, NACA Report 863, 1947). The section normal to the span has the chord $c\cos\Lambda$, camber slopes $1/\cos\Lambda$ times those of the streamwise section, and the speed of the normal flow. Thin-airfoil theory on this section gives the couple of a streamwise strip per unit span about $\hat{\mathbf e}$:
+
+```{math}
+m = q_s c^2 \cos\Lambda\,C_{m0}, \qquad q_s = \tfrac{1}{2}\rho |\mathbf U_s|^2 .
+```
+
+The part of $C_m$ that follows the lift is a shift of the load point on the chord. Its couple is the shift times the lift of the streamwise strip, and this lift has its cosine already: the section angle of a lifting line on a swept wing is $\alpha_s - \alpha_{L0} = \cos\Lambda\,(\alpha - \alpha_{L0})$. Thus this part gets no second cosine, and past the stall it keeps the factor 1. The two parts give $C_{m,\text{eff}}$. A thick section is relatively thicker in the normal plane, which moves its aerodynamic centre a little; the form neglects this.
+
+**Direction.** A couple is a load without net force: its vortices are closed loops. The Kutta-Joukowski forces of a uniform stream $\mathbf U$ on a closed loop of strength $\Gamma$, area $A$ and normal $\hat{\mathbf n}$ have the torque $\rho \Gamma A\,\hat{\mathbf n} \times \mathbf U$, which is normal to the stream. For a loop in the strip plane, $\hat{\mathbf n} \times \mathbf U = (\mathbf U\cdot\hat{\mathbf a})\,\hat{\mathbf e} - (\mathbf U\cdot\hat{\mathbf e})\,\hat{\mathbf a}$. The flow along the span axis acts on the chordwise sides of the loops. For example, at the side edges of a wing in sideslip it gives a rolling moment. The section theory gives the strength of the loops from the speed in the section plane, $|\mathbf U_s|$. The division by $\mathbf U_s\cdot\hat{\mathbf a}$ gives the value of the derivation above when no flow is along the span: then $\mathbf U\cdot\hat{\mathbf e} = 0$, $\mathbf U_s = \mathbf U$ and the couple is about $\hat{\mathbf e}$. `Cm_section` of a result holds the part about $\hat{\mathbf e}$; the totals hold the whole couple.
+
+On a tapered wing, the camber couple of the lattice follows the sweep of the mid-chord line, and the flap couple that of the hinge line. The pitch damping of a lattice with one chordwise panel (see [Body rates](rotation_rates.md)) keeps its form, about the axis normal to the onset and without a sweep factor. The lattice with many chordwise panels does not follow a cosine law for it:
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-couple-damping:start -->
+:end-before: <!-- section-couple-damping:end -->
+:::
+
+With a Mach number, the $C_{m0}$ of a linear airfoil has the factor $1/\beta$ of the free stream (see [Compressibility](compressibility.md)). The normal section of a swept wing has a smaller Mach number, and the lattice on the mean line follows it approximately. The table gives the ratio of the camber couple at mid-span at Mach 0.3 to that at Mach 0, of a long wing. The lifting lines do not take a Mach number.
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-couple-mach:start -->
+:end-before: <!-- section-couple-mach:end -->
+:::
+
+### Comparison with the vortex lattice
+
+The script `validation/section_couple.py` compares the couples and the moments at zero lift with the vortex lattice on the mean line. All the comparisons are with other calculations, not with measurements.
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-couple-errors:start -->
+:end-before: <!-- section-couple-errors:end -->
+:::
+
+### What a lifting line cannot give
+
+A lifting line puts the whole lift of a strip on its quarter-chord line and reads one two-dimensional section per strip. This lifting line does not have these effects of a finite wing:
+
+- the shift of the load point of the finite wing, aft at the centre of a swept-back wing and forward at its tips;
+- the basic load of a swept cambered wing: the camber vortices wash the wing near the kink at the root and near the tips, and this wash changes the local lift. This lifting line reads each section with the zero-lift angle of its polar and does not add the wash. Lifting-surface methods treat the local lift and the local moment of each section as unknowns (Multhopp, ARC R&M 2884, 1950);
+- the smaller camber couple of a short wing.
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-couple-limits:start -->
+:end-before: <!-- section-couple-limits:end -->
+:::
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-couple-lateral:start -->
+:end-before: <!-- section-couple-lateral:end -->
+:::
 
 ## Moments
 
@@ -323,6 +388,7 @@ Thus every column equals the result of its source function (`static_derivatives`
 
 - [V1](../verification_report.md), [V2](../verification_report.md): $C_{L\alpha}$ and $e$ against closed forms.
 - [V8](../verification_report.md): section pitching moment at zero lift.
+- `tests/test_section_couple.py` and `validation/section_couple.py`: the [section couple](#section-couple-of-a-strip).
 - [V9](../verification_report.md): signs of $C_{l\beta}$, $C_{Y\beta}$ and $C_{n\beta}$.
 
 ## References

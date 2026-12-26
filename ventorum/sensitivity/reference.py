@@ -34,6 +34,13 @@ from collections.abc import Callable
 
 import numpy as np
 
+from ventorum.aero.section_couple import (
+    chord_line_segments,
+    couple_axis_parts,
+    couple_coefficient,
+    span_axis,
+    sweep_cosine,
+)
 from ventorum.aero.section_speed import (
     _onset_speed_relation,
     image_velocity,
@@ -1450,12 +1457,28 @@ class TorchReference:
         # (production: loads.compute_loads_batch). Tabulated strips take
         # their table moment (cm0 * lin is zero on them).
         cm0_sec = cm0 * inv_beta if mach_active else cm0
-        cd_p, cm_s = self._section_drag_moment(t["Cd0"], cm0_sec, alpha_eff, shift_strip, cm_shift_strip)
+        cd_p, cm_s, cm_zero = self._section_drag_moment(t["Cd0"], cm0_sec, alpha_eff, shift_strip, cm_shift_strip)
         if "viscous_cm" in t:
-            # Viscous coupling: a zero change of the strip moment [-]. Its derivative is that of the loads.
+            # Viscous coupling: a zero change of the strip moment [-], a constant offset of the polar
+            # moment (at every angle). Its derivative is that of the loads.
             cm_s = cm_s + t["viscous_cm"]
+            cm_zero = cm_zero + t["viscous_cm"]
+        if "viscous_ground_cm0" in t:
+            # Viscous coupling: the ground moment of the 2D lattice section that the section polar holds,
+            # M0 + M1 Cl (production: alpha_correction._take_ground_moment).
+            cm_s = cm_s - (t["viscous_ground_cm0"] + t["viscous_ground_cm1"] * cl_strip)
+            cm_zero = cm_zero - t["viscous_ground_cm0"]
+        cos_mid, cos_hinge, flap_cm = self._couple_sweep(t, cdir, le_l, le_r, dl, inv_beta if mach_active else None)
         if b.get("strip_camber") is not None:
             cm_s = torch.where(b["strip_camber"], torch.zeros_like(cm_s), cm_s)
+            cm_zero = torch.where(b["strip_camber"], torch.zeros_like(cm_zero), cm_zero)
+            flap_cm = torch.where(b["strip_camber"], torch.zeros_like(flap_cm), flap_cm)
+        # Couple of the polar (production: section_couple.section_plane_couple and couple_axis_parts).
+        couple = couple_coefficient(cm_s, cm_zero, cos_mid, flap_cm, cos_hinge)
+        couple_onset = u_qc if rated or washed else d
+        ratio = section_speed_ratio(couple_onset, cdir, dl, torch)
+        couple = couple * ratio * ratio
+        cm_damp = None
         q_inf = 0.5 * rho * V * V
         S_ref = t["S_ref"]
         b_ref = t["b_ref"]
@@ -1469,7 +1492,7 @@ class TorchReference:
                 p34s = qc_mid + 0.5 * chord[:, None] * cdir
                 slope = -(normal * torch.linalg.cross(omega.expand_as(cdir), cdir)).sum(-1)
                 speed34 = torch.linalg.norm(_onset(p34s), dim=1)
-                cm_s = cm_s - (math.pi / 8.0) * slope * chord / (beta_pg * speed34 if mach_active else speed34)
+                cm_damp = -(math.pi / 8.0) * slope * chord / (beta_pg * speed34 if mach_active else speed34)
             d_loc = u_qc / speed_qc[:, None]
             q_loc = 0.5 * rho * speed_qc * speed_qc
         else:
@@ -1478,11 +1501,16 @@ class TorchReference:
         d_p = q_loc * chord * width * cd_p
         f_prof = d_p[:, None] * d_loc
         m_geo = m_geo + torch.linalg.cross(qc_mid - rp, f_prof).sum(0)
-        n_lift = torch.linalg.cross(d_loc, dl)
-        n_lift = n_lift / torch.clamp_min(torch.linalg.norm(n_lift, dim=1, keepdim=True), 1e-300)
-        axis = torch.linalg.cross(n_lift, d_loc)
-        axis = axis / torch.clamp_min(torch.linalg.norm(axis, dim=1, keepdim=True), 1e-300)
-        m_geo = m_geo + ((q_loc * chord * chord * width * cm_s)[:, None] * axis).sum(0)
+        # The couple is normal to the onset: along the span axis and, with flow along the span, the chord.
+        along, chordwise = couple_axis_parts(cdir, dl, couple_onset, torch)
+        axis = span_axis(cdir, dl, torch) * along[:, None] + cdir * chordwise[:, None]
+        m_geo = m_geo + ((q_loc * chord * chord * width * couple)[:, None] * axis).sum(0)
+        if cm_damp is not None:
+            n_lift = torch.linalg.cross(d_loc, dl)
+            n_lift = n_lift / torch.clamp_min(torch.linalg.norm(n_lift, dim=1, keepdim=True), 1e-300)
+            damp_axis = torch.linalg.cross(n_lift, d_loc)
+            damp_axis = damp_axis / torch.clamp_min(torch.linalg.norm(damp_axis, dim=1, keepdim=True), 1e-300)
+            m_geo = m_geo + ((q_loc * chord * chord * width * cm_damp)[:, None] * damp_axis).sum(0)
 
         # --- Trefftz induced drag --------------------------------------------
         di, w_n, _seg = self._trefftz(te_l + run_l, te_r + run_r, strip_gamma, wd, rho, b["wake_frac"],
@@ -1776,20 +1804,24 @@ class TorchReference:
 
     def _section_drag_moment(self, cd0: torch.Tensor, cm0: torch.Tensor, alpha_eff: torch.Tensor,
                              shift: torch.Tensor | None,
-                             cm_shift: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the section profile drag and moment coefficients per strip.
+                             cm_shift: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the section profile drag and moment coefficients per strip, and the moment at zero lift.
 
         Linear airfoils give Cd0 and Cm0. A tabulated airfoil gives its
         polar (the shape-preserving cubic of the production code) at the
         effective angle *alpha_eff* [rad], plus the deflection change of the
-        section mode (*shift* [rad] on the angle, *cm_shift* on Cm).
+        section mode (*shift* [rad] on the angle, *cm_shift* on Cm). The
+        moment at zero lift is that of the deflected polar at its zero-lift
+        angle: a deflection moves that angle and the read together, so only
+        *cm_shift* changes it.
         """
         tables = self.b.get("tables") or []
         if not tables:
-            return cd0, cm0
+            return cd0, cm0, cm0
         lin = self.b["lin_strip_mask"]
         cd_p = cd0 * lin
         cm_s = cm0 * lin
+        cm_zero = cm0 * lin
         record = []
         for tab in tables:
             idx = tab["strips"]
@@ -1802,8 +1834,43 @@ class TorchReference:
             if cm_shift is not None:
                 cm_t = cm_t + cm_shift[idx]
             cm_s = cm_s.index_add(0, idx, cm_t)
+            if tab["Cm"] is not None:
+                zero = torch.full_like(a_t, tab["alpha_L0"])
+                cm_0 = pp_eval(tab["Cm"], zero)
+            else:
+                cm_0 = torch.zeros_like(a_t)
+            if cm_shift is not None:
+                cm_0 = cm_0 + cm_shift[idx]
+            cm_zero = cm_zero.index_add(0, idx, cm_0)
         self.b["_table_alpha"] = record
-        return cd_p, cm_s
+        return cd_p, cm_s, cm_zero
+
+    def _couple_sweep(self, t: dict, cdir: torch.Tensor, le_l: torch.Tensor, le_r: torch.Tensor,
+                      dl: torch.Tensor, inv_beta: torch.Tensor | None) -> tuple:
+        """Return the sweep cosines and the flap moment of the strip couples (ventorum.aero.section_couple).
+
+        The cosines follow the nodes. The flap moment of a section-mode
+        control follows its deflection (the increment of the control) and,
+        with a Mach number, scales by *inv_beta* on a linear airfoil.
+        """
+        b = self.b
+        dle = le_r - le_l
+        cos_mid = sweep_cosine(cdir, chord_line_segments(le_l, le_r, dl, 0.5), torch)
+        cos_hinge = cos_mid
+        flap = b["couple_flap_cm"]
+        cs = b.get("ctrl_section")
+        if cs is not None:
+            strips = cs["strips"]
+            h = b["couple_hinge"][strips]
+            segment = (1.0 - 4.0 * h)[:, None] * dle[strips] + (4.0 * h)[:, None] * dl[strips]
+            cos_hinge = cos_mid.index_copy(0, strips, sweep_cosine(cdir[strips], segment, torch))
+            inc = self._control_increments(t)
+            if inc is not None:
+                flap = flap.index_add(0, strips, cs["dcm_sign"] * inc[cs["ctrl"]])
+        if inv_beta is not None:
+            lin = b.get("lin_strip_mask")  # None: every strip is linear
+            flap = flap * inv_beta if lin is None else torch.where(lin > 0, flap * inv_beta, flap)
+        return cos_mid, cos_hinge, flap
 
     def _section_cl_unknowns(self, alpha_u: torch.Tensor, a0: torch.Tensor, aL0: torch.Tensor,
                              shift: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:

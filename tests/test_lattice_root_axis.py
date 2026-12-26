@@ -292,7 +292,17 @@ def test_swept_section_pitch_does_not_change_roll_or_yaw():
         r = solve_viscous(ac, flow, settings=settings, polars=polar, model="panel3d")
         assert r.converged
         loads.append([r.totals.Cl, r.totals.Cm, r.totals.Cn])
-    np.testing.assert_allclose(np.subtract(*loads), [0., 0.1, 0.], rtol=1e-12, atol=1e-14)
+    # The couple has the cosine of the sweep and the dynamic pressure of the onset in the
+    # section plane (ventorum.aero.section_couple). The quarter-chord line is swept 20 deg in
+    # x-y, and the chord has the incidence of 6 deg. The couple is normal to the onset, which
+    # has no part along the strip axis +y: no roll or yaw, and the factor U . a / U_s . a.
+    chord = np.array([np.cos(np.radians(6.0)), 0.0, -np.sin(np.radians(6.0))])
+    bound = np.array([np.tan(np.radians(20.0)), 1.0, 0.0])
+    span = bound - (bound @ chord) * chord
+    onset = np.array([np.cos(flow.alpha), 0.0, np.sin(flow.alpha)])
+    plane = onset - bound * (onset @ span) / (bound @ span)
+    factor = np.linalg.norm(span) / np.linalg.norm(bound) * (plane @ plane) * (onset @ chord) / (plane @ chord)
+    np.testing.assert_allclose(np.subtract(*loads), [0., 0.1 * factor, 0.], rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize("spacing", ["cosine", "uniform"])

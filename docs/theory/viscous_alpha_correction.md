@@ -224,6 +224,31 @@ attitude of the strip, but the plate of the polar pitches with the section angle
 the plate as the section relation, as in the thick-surface coupling. A very long wing would then not have the lift of the
 polar at its geometric angle.
 
+**Section moment near the ground.** A polar of a ground height, and a table with a height axis, hold the moment of
+the ground images of the section. The lattice forces hold these images too. With more than one chordwise panel, the
+one-variable coupling therefore takes the ground part out of the polar couple of each strip without a mean line:
+
+$$
+\Delta C_{m,j} = -\,(M_{0,j} + M_{1,j}\,C_{l,j}),
+$$
+
+where $M_{0,j}$ and $M_{1,j}$ are the changes of the zero-lift moment and of the moment slope with lift of the 2D
+lattice section with the ground (the images of the section relation), and $C_{l,j}$ is the strip lift. On a strip
+where the coupling adds a flap to one polar of a ground height, the polar holds the ground moment of the clean section
+at the angle at which the coupling reads it (see "One polar of a ground height" above), and $M_0$, $M_1$ are those of
+that section. A polar without $C_m$ data adds no couple, and the coupling then keeps the lattice moment. A $C_m$
+column of zeros is a moment of zero, as of a section without moment: the coupling takes the ground part out, and
+the result has a note, because zeros are often a placeholder. A lattice
+with one chordwise panel and the lifting lines have no such moment of their own. The fixed-lift mode takes out the
+whole 2D moment of the lattice section. The table compares $C_m$ of wings with a flat section or a NACA 4412 mean line with the
+lattice on the mean line; the coupled strips have no mean line, and the polars are those of thin sections at a ground
+height (discrete vortices).
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-ground-moment:start -->
+:end-before: <!-- section-ground-moment:end -->
+:::
+
 **Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$ and
 $K_{a,j} = -\cos\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
 vortex. It only decreases the streamwise speed. The inviscid lifting line with this section point thus has no 2D upwash of
@@ -847,11 +872,15 @@ $$
 $$
 
 Here $q_j$ [Pa] is the local onset dynamic pressure, $S_j$ [m$^2$]
-is the strip area and $c_j$ [m] is the reporting chord. The panel
-method uses the local span axis. The lattice uses its original
-section-couple axis, the direction of the bound segment projected
-normal to the local onset. All force arms, the wake, the induced
-drag and the profile drag stay fixed.
+is the strip area, $c_j$ [m] is the reporting chord and
+$\mathbf e_j$ is the span axis of the strip. Both methods add the
+section couples with the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip):
+the pressure of the onset in the section plane, and the sweep factor
+on the part at zero lift. With flow along the span, each couple turns
+normal to the onset, as there. `delta_cm` holds the applied increments.
+All force arms, the wake, the induced drag and the profile drag stay
+fixed.
 
 **Limit of the check.** In 2D the reference plus the increment gives
 the polar moment at the same lift. If the polar and the inviscid
@@ -895,6 +924,9 @@ Check `details["alpha_polar"]` [rad] for the lookup angle
 section angle is their difference. The section relation has no
 compressibility correction at nonzero Mach. The fields
 `cm_section_inviscid` and `delta_cm` give the reference and increment.
+`delta_cm` is the applied increment: on a swept or sideslipping strip, it
+has the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip).
 Missing or nonfinite moment data, a held end value, a gap, an
 unavailable lift or a failed panel reference prevent the correction.
 A measured zero is valid. Check `moment_applied` and `strip_flags`
@@ -2012,6 +2044,9 @@ the polar has no moment data, $\Delta C_{m,j}=0$. The strip keeps its
 pressure moment, including the effect of a deflected flap. A supplied
 zero moment is a valid target and differs from missing data.
 The strip moment receives this correction about its local span axis.
+With flow along the span, the body moment of the correction is normal to
+the onset, as that of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip).
 The area-and-chord integral corrects the total body moments. The pressure
 distribution itself keeps its one-variable correction. A polar with the
 section lift line gives zero angle correction; matching the inviscid
@@ -2054,7 +2089,9 @@ C_{l,\mathrm{mesh},j}(\alpha_{e,j})=C_{l,\mathrm{pressure},j},\qquad
               -C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}).
 $$
 
-Add $\Delta C_{m,j}$ to `Cm_section`. The change in body moment [N m] is
+Add $\Delta C_{m,j}$ to `Cm_section`, with the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip) on a
+swept or sideslipping strip. The change in body moment [N m] is
 
 $$
 \Delta\mathbf M=\sum_j q_j S_j c_j\,\Delta C_{m,j}\,\mathbf e_{s,j}.
@@ -2065,7 +2102,9 @@ body rates, $q_j = q_\infty = \tfrac12\rho V_\infty^2$. With body rates,
 $q_j = \tfrac12\rho\,|\mathbf U_j|^2$, where $\mathbf U_j$ [m/s] is the
 onset velocity (free stream and rotation) at the strip quarter chord.
 $S_j$ is the strip area [$\mathrm{m}^2$], $c_j$ the chord at the
-reporting station [m] and $\mathbf e_{s,j}$ the unit span axis. The
+reporting station [m] and $\mathbf e_{s,j}$ the unit span axis. With
+flow along the span, each couple turns normal to the onset (see
+[section couple](forces_and_moments.md#section-couple-of-a-strip)). The
 coefficient changes are
 
 $$

@@ -53,6 +53,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from ventorum.aero.section_couple import couple_axis_parts
 from ventorum.aero.section_speed import section_axis
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
@@ -802,7 +803,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     def _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                      lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
                      segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
-                     washed=0, qc_wash=None, aft_wash=None):
+                     cax, ckc, ckf, washed=0, qc_wash=None, aft_wash=None):
         # The loads of strip s of case k (the equations of compute_loads_batch);
         # omega None: without body rates.
         K, n_s = int(dim[0]), int(dim[1])
@@ -866,24 +867,39 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             if has_ae:
                 ae = ae_in
             cd, cm_sec = polar_cd_cm(pol, sidx, ae)
-            cm_sec = torch.where(pol.kind.long()[sidx] == 0, cm_sec / pgb, cm_sec)
+            # Couple coefficient on the dynamic pressure of Cl (see the Warp function section_couple).
+            cm0 = polar_cd_cm(pol, sidx, pol.aL0[sidx])[1]
+            one = torch.ones_like(cm_sec)
+            beta = torch.where(pol.kind.long()[sidx] == 0, pgb * one, one)
+            onset_dir = d if omega is None else u_qc
+            across = dl - _dot(dl, cdir)[..., None] * cdir
+            plane = onset_dir - dl[None] * (_dot(onset_dir, across[None]) / _dot(across, across)[None])[..., None]
+            ratio2 = _dot(plane, plane) / torch.clamp(_dot(onset_dir, onset_dir), min=1e-300)
+            cm_sec = (cm_sec / beta - ckc[None] * (cm0 / beta) + ckf[None] / beta) * torch.clamp(ratio2, min=1e-18)
             if omega is None:
                 q = (0.5 * rk * Vk * Vk)[:, None]
                 d_loc = d.expand(K, n_s, 3)
             else:
-                if n_c == 1:
-                    slope = -_dot(nrm[None], _cross(omega[:, None, :], cdir[None]))
-                    cm_sec = cm_sec - 0.39269908169872414 * slope * c / (pgb * torch.linalg.vector_norm(u34, dim=-1))
                 d_loc = u_qc / torch.clamp(speed, min=1e-300)[..., None]
                 q = 0.5 * rk[:, None] * speed * speed
             Dp = q * c * w * cd
             Fprof = Dp[..., None] * d_loc
             M = M + _cross(qc[None] - rp, Fprof)
-            nl = _cross(d_loc, dl[None])
-            nl = nl / torch.clamp(torch.linalg.vector_norm(nl, dim=-1), min=1e-300)[..., None]
-            ax = _cross(nl, d_loc)
-            ax = ax / torch.clamp(torch.linalg.vector_norm(ax, dim=-1), min=1e-300)[..., None]
-            M = M + (q * c * c * w * cm_sec)[..., None] * ax
+            # The couple turns normal to the onset (the Warp function couple_parts): along cax + chordwise cdir.
+            along, chordwise = couple_axis_parts(cdir, dl, onset_dir, torch)
+            couple_axis = cax[None] * along[..., None] + cdir[None] * chordwise[..., None]
+            M = M + (q * c * c * w * cm_sec)[..., None] * couple_axis
+            cm_sec = cm_sec * along
+            if omega is not None and n_c == 1:
+                # The pitch damping of one chordwise panel acts about the axis normal to the onset.
+                slope = -_dot(nrm[None], _cross(omega[:, None, :], cdir[None]))
+                damp = -0.39269908169872414 * slope * c / (pgb * torch.linalg.vector_norm(u34, dim=-1))
+                nl = _cross(d_loc, dl[None])
+                nl = nl / torch.clamp(torch.linalg.vector_norm(nl, dim=-1), min=1e-300)[..., None]
+                ax = _cross(nl, d_loc)
+                ax = ax / torch.clamp(torch.linalg.vector_norm(ax, dim=-1), min=1e-300)[..., None]
+                M = M + (q * c * c * w * damp)[..., None] * ax
+                cm_sec = cm_sec + damp
             di = sg * wn * segl
             span[:, 0] = sg
             span[:, 1] = cl
@@ -904,22 +920,22 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def loads_strip(dim, G, vmid, vla, vlb, use_leg, D, V, rho, rp, lvec, mid, lega, legb, nla, nlb, lmida, lmidb,
                     n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span, sforce,
-                    part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL):
+                    part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, cax, ckc, ckf):
         # The loads of strip s of case k (see the Warp kernel loads_strip).
         _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, None, rp, lvec, mid, lega, legb, nla, nlb, lmida,
                      lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span,
-                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL)
+                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, cax, ckc, ckf)
 
     @_torch_kernel
     def loads_strip_rates(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                           lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
                           segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
-                          washed, qc_wash, aft_wash):
+                          washed, qc_wash, aft_wash, cax, ckc, ckf):
         # The loads of strip s of case k with body rates (see the Warp kernel loads_strip_rates).
         _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb, lmida,
                      lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span,
                      sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
-                     washed, qc_wash, aft_wash)
+                     cax, ckc, ckf, washed=washed, qc_wash=qc_wash, aft_wash=aft_wash)
 
     def _sign_change_run(gam, edge, s0, s1, gmax):
         # Longest run of consecutive sign changes of the strip-to-strip step

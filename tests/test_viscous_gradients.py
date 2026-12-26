@@ -553,7 +553,9 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
     """Pin the V1 gradients without body rates to their values before the terms of the body rates.
 
     The values of the lifting line are from its section relation at the local
-    velocity.
+    velocity. The moment values are those of the section couple normal to the
+    onset, with its speed in the section plane
+    (:mod:`ventorum.aero.section_couple`): this case has a sideslip of 2 deg.
 
     The reference-point term of the correction column is added only with body
     rates, and the Reynolds refusal for alpha, beta and the reference point
@@ -594,12 +596,12 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
                          polars=polar, tol=1e-13)
         check(g.jacobian["CL"]["alpha"], 4.1147749806121094)
         check(g.jacobian["CL"]["beta"], -0.025670791154930254)
-        check(g.jacobian["Cm"]["alpha"], 0.24955637445589682)
-        check(g.jacobian["Cl"]["beta"], -0.009745238491251251)
-        check(g.jacobian["Cn"]["alpha"], 0.0011692672088692883)
+        check(g.jacobian["Cm"]["alpha"], 0.24957919340474904)
+        check(g.jacobian["Cl"]["beta"], -0.009670539603276943)
+        check(g.jacobian["Cn"]["alpha"], 0.0007062038824248547)
         ref = g.jacobian["Cm"]["reference"]
-        check(ref["S_ref"], 0.010191085882896252)
-        check(ref["c_ref"], 0.08152868706317001)
+        check(ref["S_ref"], 0.010183226700031855)
+        check(ref["c_ref"], 0.08146581360025484)
         for got, want in zip(ref["ref_point"], [0.3597340917407833, 0.0, 0.016058234299912495],
                              strict=True):
             check(got, want)
@@ -611,8 +613,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         check(l.jacobian["CL"]["alpha"], 4.0948442290150755)
         check(l.jacobian["CL"]["beta"], -0.026547613573933072)
         lref = l.jacobian["Cm"]["reference"]
-        check(lref["S_ref"], 0.01046157826010699)
-        check(lref["c_ref"], 0.08369262608085593)
+        check(lref["S_ref"], 0.010453719950442749)
+        check(lref["c_ref"], 0.08362975960354199)
         for got, want in zip(lref["ref_point"], [0.3581755360248207, 0.0, 0.01598310966968109],
                              strict=True):
             check(got, want)
@@ -624,8 +626,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         check(gl.jacobian["CL"]["alpha"], 4.224104072096915)
         check(gl.jacobian["CL"]["h"], -0.010196774625190095)
         glref = gl.jacobian["Cm"]["reference"]
-        check(glref["S_ref"], 0.010361309084192121)
-        for got, want in zip(glref["ref_point"], [0.3729676790377646, 0.0, 0.018660000968382814],
+        check(glref["S_ref"], 0.010353439018020341)
+        for got, want in zip(glref["ref_point"], [0.3729676733066734, 0.0, 0.018660066475054846],
                              strict=True):
             check(got, want)
 
@@ -634,7 +636,7 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=table, tol=1e-13)
         check(t.jacobian["CL"]["alpha"], 4.691043746124897)
-        check(t.jacobian["Cl"]["beta"], -0.011483846274124496)
+        check(t.jacobian["Cl"]["beta"], -0.011409240717078474)
         tref = t.jacobian["Cl"]["reference"]
         for got, want in zip(tref["ref_point"], [0.0, 0.05130698599547497, 4.935585214495958e-05],
                              strict=True):
@@ -2449,7 +2451,7 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
         "aircraft": Aircraft(name="SingleWing", surfaces=[wing]),
     }
     section_difference = _SectionDifference(prep, state, None)
-    da, da0, da0ta, dcm_flap, _db = section_difference.terms(("h",))[("h", None)]
+    da, da0, da0ta, dcm_flap, _db, *_ground = section_difference.terms(("h",))[("h", None)]
     assert not np.any(dcm_flap)  # The strip moment has no term of the section relation without a flap.
     assert np.max(np.abs(da)) > 1e-2
     assert np.max(np.abs(da0)) > 1e-6

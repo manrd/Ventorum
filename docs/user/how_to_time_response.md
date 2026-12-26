@@ -193,7 +193,7 @@ moment about the moving reference. At prescribed motion the option leaves
 the ring strengths and wake unchanged. The polar is quasi-steady. Use it
 in attached flow. It has no dynamic stall or extra wall correction.
 
-Strips without geometric camber add their polar section moment at each step. The moment uses the local relative onset at the quarter chord. Strips with a mean-line shape already supply the camber moment through their vortex loads. Both types of strip can have profile drag.
+Strips without geometric camber add their polar section moment at each step. The moment uses the part of the local relative onset at the quarter chord that is in the section plane. It acts about the span axis of the strip and, with flow along the span, normal to the onset. Strips with a mean-line shape already supply the camber moment through their vortex loads. Both types of strip can have profile drag.
 
 In free air, the harmonic pitch response with `wake_alignment="body"` is not in general the periodic limit of this march. The two solvers use different steady-wake pitch geometry. Use `wake_alignment="freestream"` when comparing pitch or plunge motions.
 

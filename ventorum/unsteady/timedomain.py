@@ -122,6 +122,7 @@ from scipy import linalg as sl
 
 from ventorum.aero import vortex_ring_numba as _ring_nb
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.section_couple import couple_axis_parts, couple_geometry, section_plane_couple
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
@@ -3390,6 +3391,8 @@ class _TimeDomainStepper:
             self.viscous_airfoils = []
         self._section_moment_groups = []
         self._section_drag_groups = []
+        # Polar moment of each strip at its zero-lift angle [-] (ventorum.aero.section_couple).
+        self._section_cm0 = np.zeros(lattice.n_strips)
         for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
             # Geometric camber supplies a pitch couple but no profile drag.
             if profile_drag and (not isinstance(airfoil, LinearAirfoil) or airfoil.Cd0 != 0.0):
@@ -3400,6 +3403,7 @@ class _TimeDomainStepper:
                 indices = indices[~lattice.geometric_camber[indices]]
             if indices.size:
                 self._section_moment_groups.append((airfoil, indices))
+                self._section_cm0[indices] = section_cm(airfoil, airfoil.alpha_L0)
 
         self.a_b = a_b
         self.b_b = b_b
@@ -4583,10 +4587,12 @@ class _TimeDomainStepper:
     ) -> tuple[np.ndarray | None, np.ndarray]:
         """Return polar loads [N, N m] in mean axes.
 
-        Use the steady section moment rule of Katz and Plotkin (2001):
-        ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
-        Here ``q_local`` is pressure [Pa], ``c`` and ``width`` are lengths
-        [m], ``Cm`` is unitless and ``alpha_eff`` is an angle [rad].
+        Use the steady section couple of the loads
+        (:mod:`ventorum.aero.section_couple`): ``q_s c^2 width Cm_eff`` about
+        the span axis of each strip, which turns with the body, or normal to
+        the onset when the onset has a part along the span. Here ``q_s`` is
+        the pressure of the onset in the section plane [Pa], ``c`` and
+        ``width`` are lengths [m] and ``Cm_eff`` is unitless.
         The onset [m/s] at the moved quarter chord includes the gust and
         rigid-body velocity. Geometric camber already supplies its section
         moment. For profile drag, add the polar force along that onset
@@ -4638,19 +4644,21 @@ class _TimeDomainStepper:
             if not self._section_moment_groups and self._viscous is None:
                 return drag, drag_moment
         if self._viscous is not None:
-            cm = self._viscous.cm
+            cm, cm0 = self._viscous.cm, self._viscous.cm0
         else:
             cm = np.zeros(self.n_strips, dtype=np.float64)
             for airfoil, indices in self._section_moment_groups:
                 cm[indices] = section_cm(airfoil, alpha_eff[indices])
-        dl = np.asarray(lattice.dl)
-        if R is not None:
-            dl = dl @ R.T
-        normal = cross3(direction, dl)
-        normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
-        axis = cross3(normal, direction)
-        axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
-        moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * cm
+            cm0 = self._section_cm0
+        geometry = couple_geometry(lattice)
+        # The speed ratio and the flap moment are those of the body frame.
+        body = direction if R is None else direction @ R
+        couple = section_plane_couple(lattice, body, cm, cm0, geometry.flap_cm)
+        # With flow along the span, the couple turns normal to the onset (about the span axis without it).
+        along, chordwise = couple_axis_parts(lattice.chord_dir, lattice.dl, body)
+        axis = geometry.axis * along[:, None] + lattice.chord_dir * chordwise[:, None]
+        axis = axis if R is None else axis @ R.T
+        moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * couple
         moment = np.sum(moments[:, None] * axis, axis=0)
         if drag is not None:
             moment += drag_moment

@@ -7,6 +7,7 @@ import pytest
 
 from ventorum import gpu
 from ventorum.aero.polar_table import _SourcePolar
+from ventorum.aero.system import freestream_direction
 from ventorum.core.datatypes import (
     Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
@@ -241,18 +242,22 @@ def _asymmetric(model, args):
     _same_forces(result, base)
     d = result.details
     assert d["moment_applied"].all()
-    cm = d["cm_section_inviscid"] + d["delta_cm"]
+    # The couple has the dynamic pressure of the onset in the section plane. The
+    # dihedral puts a part of the onset along the bound vortex, so each applied
+    # increment has this factor.
+    ratio2 = 1.0 - (np.sin(cond.alpha) * np.sin(tilt)) ** 2
+    cm = d["cm_section_inviscid"] + d["delta_cm"] / ratio2
     assert cm[0] == pytest.approx(0.03, abs=1e-14, rel=1e-12)
     assert cm[-1] == pytest.approx(polars["default"].Cm(d["alpha_polar"][-1]), abs=1e-14, rel=1e-12)
     # Change only the left tip couple. Its axis has a negative z component.
     other = _fixed(model, args, {**polars, 0: replace(polars[0], Cm0=-0.03)})
     _same_forces(other, base)
-    axis = np.array([0., np.cos(tilt), -np.sin(tilt)])
-    if model != "panel3d":
-        flow = np.array([np.cos(cond.alpha), 0., np.sin(cond.alpha)])
-        axis -= (axis @ flow) * flow
-        axis /= np.linalg.norm(axis)
-    moment = 0.06 * d["strip_area"][0] * axis
+    # The couple of the left tip strip is normal to the onset U: e - (U . e) / (U . a) a, with the span axis e
+    # and the chord direction a = +x (the wing is not swept, so U_s . a = U . a).
+    span_axis = np.array([0., np.cos(tilt), -np.sin(tilt)])
+    onset = freestream_direction(cond.alpha, cond.beta)
+    axis = span_axis - (onset @ span_axis) / onset[0] * np.array([1., 0., 0.])
+    moment = 0.06 * ratio2 * d["strip_area"][0] * axis
     expected = moment / (ac.S_ref * np.array([-ac.b_ref, ac.c_ref, -ac.b_ref]))
     actual = [getattr(result.totals, key) - getattr(other.totals, key) for key in ("Cl", "Cm", "Cn")]
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)

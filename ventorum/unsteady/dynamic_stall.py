@@ -620,13 +620,19 @@ class _StripCoupling:
             summary = xp.stack((stalled.sum(), overshoot.max(), outside.sum(), gaps.sum(), error))
             if extra:
                 summary = xp.hstack((summary, active.sum().reshape(1)))
+            # The part of the one-mode couple at zero lift [-]: the march gives it the sweep factor.
+            if self.plan.two:
+                cm0 = xp.zeros_like(cm)
+            else:
+                cm0 = xp.where(data["has_cm"], data["cm_zero"] + data["cm_offset"] - data["section_moment"][:, 0],
+                               xp.zeros_like(cm))
             # The existing section forces and the trust history use host arrays.
-            output = xp.hstack((alpha, cd, cm, summary))
+            output = xp.hstack((alpha, cd, cm, cm0, summary))
             if xp is not np:
                 output = output.cpu().numpy()
             march.viscous_alpha[march.step] = output[:n]
-            self.cd, self.cm = output[n:2*n], output[2*n:3*n]
-            self.diagnostics[march.step] = output[3*n:]
+            self.cd, self.cm, self.cm0 = output[n:2*n], output[2*n:3*n], output[3*n:4*n]
+            self.diagnostics[march.step] = output[4*n:]
         return gamma + change @ delta
 
     def report(self, last, ground, gpu):

@@ -557,3 +557,100 @@ A section with thickness changes more with the height than this ideal section. T
 
 The table gives the margin at 4 deg about the root quarter chord. The wings have a chord of 1 m, no taper and an aspect ratio of 8. The swept wing has 30 deg of sweep. The tail has a chord of 0.6 m and an aspect ratio of 4, 4 m aft of the wing and in its plane. The mesh has 16 strips per semi-span, with 8 chordwise panels in the lattice. In these cases, the margin of a lifting line is 0.02 to 0.09 larger than the margin of the lattice.
 <!-- lifting-line-irodov:end -->
+
+<!-- section-couple-errors:start -->
+| class | wings | couple, former | couple, now | total, former | total, now | total worse |
+|---|---|---|---|---|---|---|
+| camber | 24 | 0.0172 / 0.0533 / 0.0534 | 0.0026 / 0.0054 / 0.0084 | 0.0121 / 0.0319 / 0.0420 | 0.0055 / 0.0184 / 0.0231 | 5 |
+| taper | 24 | 0.0160 / 0.0305 / 0.0316 | 0.0020 / 0.0047 / 0.0061 | 0.0125 / 0.0217 / 0.0243 | 0.0036 / 0.0087 / 0.0142 | 1 |
+| other mean line | 6 | 0.0095 / 0.0355 / 0.0463 | 0.0028 / 0.0058 / 0.0068 | 0.0072 / 0.0189 / 0.0261 | 0.0050 / 0.0126 / 0.0172 | 0 |
+| twist | 18 | 0.0009 / 0.0154 / 0.0164 | 0.0006 / 0.0017 / 0.0018 | 0.0012 / 0.0100 / 0.0122 | 0.0011 / 0.0032 / 0.0053 | 0 |
+| dihedral | 12 | 0.0160 / 0.0312 / 0.0321 | 0.0036 / 0.0061 / 0.0063 | 0.0070 / 0.0153 / 0.0197 | 0.0071 / 0.0145 / 0.0160 | 4 |
+| sideslip | 27 | 0.0147 / 0.0320 / 0.0333 | 0.0035 / 0.0073 / 0.0083 | 0.0091 / 0.0168 / 0.0241 | 0.0070 / 0.0203 / 0.0331 | 8 |
+| flap | 15 | 0.0075 / 0.0120 / 0.0123 | 0.0008 / 0.0018 / 0.0034 | 0.0050 / 0.0083 / 0.0087 | 0.0030 / 0.0052 / 0.0067 | 4 |
+| part flap | 3 | 0.0030 / 0.0051 / 0.0057 | 0.0003 / 0.0004 / 0.0004 | 0.0004 / 0.0009 / 0.0011 | 0.0035 / 0.0045 / 0.0048 | 2 |
+| all | 129 | 0.0133 / 0.0319 / 0.0534 | 0.0020 / 0.0058 / 0.0084 | 0.0076 / 0.0196 / 0.0420 | 0.0043 / 0.0150 / 0.0331 | 24 |
+
+The table gives the error of Cm at zero lift against the vortex lattice on the mean line, as median, 90th percentile and largest absolute value of the wings of a class. "Couple" is the moment of the strip couples. "Total" adds the moment of the spanwise load on the quarter-chord line. The lifting line is the nonlinear one. The total is worse in 24 of 129 wings: in 6 of the 84 wings with an aspect ratio of 8 or less, and in 18 of the 45 wings with an aspect ratio of 12 or more. There the former couple was too large and hid the basic load that this lifting line does not have. For example, on the cambered wing of aspect ratio 40 with 30 deg of sweep, the error of the total changes from 0.0008 to 0.0134. The meshes have 40 strips per semi-span (twice as many above the aspect ratio 16) and 16 chordwise panels in the lattice.
+<!-- section-couple-errors:end -->
+
+<!-- section-couple-limits:start -->
+| aspect ratio | sweep [deg] | centre strip | mid-span strip | tip strip |
+|---|---|---|---|---|
+| 8 | -30 | -0.063 | +0.001 | -0.007 |
+| 8 | 0 | -0.002 | -0.004 | -0.072 |
+| 8 | 30 | +0.072 | -0.003 | -0.137 |
+| 8 | 45 | +0.111 | -0.001 | -0.166 |
+| 16 | 45 | +0.111 | -0.000 | -0.166 |
+
+The table gives the load position x/c - 1/4 of strips of flat wings (lattice at 4 deg, aft positive). The shift is large at the centre and at the tips of a swept wing, and small at mid-span.
+
+| sweep [deg] | AR 8 | AR 16 | AR 40 |
+|---|---|---|---|
+| 30 | -0.0088 | -0.0121 | -0.0158 |
+| 45 | -0.0139 | -0.0185 | -0.0237 |
+| 60 | -0.0164 | -0.0209 | -0.0259 |
+
+The table gives Cm at zero lift of the forces of the cambered wing on its quarter-chord line (lattice, NACA 4412 mean line): the moment of the basic load. This lifting line, with one zero-lift angle per section, has no such load.
+<!-- section-couple-limits:end -->
+
+<!-- section-couple-lateral:start -->
+| sweep [deg] | aspect ratio | Cl lattice | Cl former | Cl now | Cn lattice | Cn former | Cn now |
+|---|---|---|---|---|---|---|---|
+| 0 | 4 | +0.0060 | +0.0069 | +0.0067 | +0.0002 | -0.0005 | -0.0000 |
+| 0 | 8 | +0.0030 | +0.0034 | +0.0033 | +0.0001 | -0.0002 | -0.0000 |
+| 25 | 4 | -0.0002 | +0.0023 | +0.0015 | +0.0008 | -0.0002 | +0.0004 |
+| 25 | 8 | -0.0049 | -0.0033 | -0.0037 | +0.0009 | +0.0003 | +0.0006 |
+| 45 | 4 | -0.0057 | -0.0017 | -0.0038 | +0.0021 | +0.0004 | +0.0015 |
+| 45 | 8 | -0.0109 | -0.0086 | -0.0096 | +0.0024 | +0.0015 | +0.0021 |
+
+The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule put the axis of the couple in the plane of the onset and the bound vortex. The couple is now normal to the onset in the strip plane. Both give about the rolling moment that the lattice gets from the side edges of a wing without sweep. On the swept wings, Cl and Cn are now nearer to those of the lattice.
+<!-- section-couple-lateral:end -->
+
+<!-- section-couple-damping:start -->
+| sweep [deg] | lattice / 2D value | cos of the sweep |
+|---|---|---|
+| 0 | 0.995 | 1.000 |
+| 30 | 0.998 | 0.866 |
+| 45 | 0.905 | 0.707 |
+| 60 | 0.659 | 0.500 |
+<!-- section-couple-damping:end -->
+
+<!-- section-couple-mach:start -->
+| sweep [deg] | mean-line lattice | one panel (1 / beta) | 1 / beta of the normal section |
+|---|---|---|---|
+| 0 | 1.0463 | 1.0483 | 1.0483 |
+| 30 | 1.0337 | 1.0483 | 1.0356 |
+| 45 | 1.0216 | 1.0483 | 1.0233 |
+<!-- section-couple-mach:end -->
+
+<!-- section-hinge:start -->
+| sweep [deg] | cases | former [%] | now [%] |
+|---|---|---|---|
+| -30 | 12 | 25 / 34 / 46 | 2 / 5 / 13 |
+| 0 | 12 | 6 / 16 / 19 | 6 / 16 / 19 |
+| 30 | 12 | 30 / 46 / 49 | 6 / 18 / 22 |
+| 45 | 12 | 69 / 89 / 107 | 3 / 14 / 17 |
+| all | 48 | 29 / 74 / 107 | 4 / 16 / 22 |
+<!-- section-hinge:end -->
+
+<!-- section-ground-moment:start -->
+| section | h [chord] | polar h/c | lattice on the mean line | coupled, former | coupled, now |
+|---|---|---|---|---|---|
+| flat | 0.35 | 0.35 | -0.0107 | -0.0247 | -0.0099 |
+| flat | 0.5 | 0.5 | -0.0052 | -0.0134 | -0.0048 |
+| flat | 1 | 1 | +0.0004 | -0.0021 | +0.0004 |
+| flat | free air | 0.35 | +0.0025 | -0.0068 | +0.0034 |
+| NACA 4412 mean line | 0.35 | 0.35 | -0.1087 | -0.1377 | -0.1090 |
+| NACA 4412 mean line | 0.5 | 0.5 | -0.1018 | -0.1205 | -0.1036 |
+| NACA 4412 mean line | 1 | 1 | -0.0961 | -0.1041 | -0.0990 |
+| NACA 4412 mean line | free air | 0.35 | -0.0965 | -0.1106 | -0.0899 |
+<!-- section-ground-moment:end -->
+
+<!-- section-ground-hinge:start -->
+| aspect ratio | h [chord] | lattice | ground polar, former | ground polar, now |
+|---|---|---|---|---|
+| 6 | 1.1 | +5.1 % | +2.4 % | +4.9 % |
+| 12 | 1.1 | +4.6 % | +2.8 % | +5.0 % |
+| 12 | 1.5 | +2.8 % | +2.3 % | +3.5 % |
+<!-- section-ground-hinge:end -->
