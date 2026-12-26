@@ -52,7 +52,7 @@ import weakref
 import numpy as np
 import torch
 
-from ventorum.aero.section_speed import image_velocity, polar_ground_heights, section_speed_ratio
+from ventorum.aero.section_speed import _onset_speed_strips, image_velocity, polar_ground_heights, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
@@ -1682,13 +1682,19 @@ def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
 
 
 def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Dfs: torch.Tensor,
-                          V: torch.Tensor, omega: torch.Tensor | None = None, ref_point=None) -> dict:
+                          V: torch.Tensor, omega: torch.Tensor | None = None, ref_point=None, umap=None) -> dict:
     """Return the data of the Newton solves of a batch: velocity tensor, projections, polars, linear start.
 
     The projections are those of the section relation
     (:mod:`ventorum.aero.section_speed`): on the strip normal ``n`` and on the
     axis ``a_s``. The start solves its linear form
     ``2 G / (a0 c) = W . (n - alpha_L0 a_s)``, the system of :func:`llt_linear`.
+
+    With the unknown map *umap*, the result also holds the strips of the
+    onset-speed rule of each case (:func:`_llt_rule_cases`): ``rule`` (K, n),
+    or None when no case has such strips, ``g_rule`` (K, n), the start of the
+    solves with the rule, and ``tested`` (K,), False for a case whose strips of
+    the rule have too much area.
     """
     K, n = cs.K, md["n"]
     k = dl.k
@@ -1706,11 +1712,82 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     onset = vinf if vinf.dim() == 3 else vinf[:, None, :]
     scale = torch.linalg.vector_norm(onset, dim=-1) * md["chord"]
     g_lin = batched_solve(Az, rhs, diag64=diag, kern=k)
+    cases = (None if umap is None
+             else _llt_rule_cases(dl, md, lattice, umap, Vt, Az, rhs, diag, vinf, g_lin))
     # Free the matrix of the start before the two projections.
     del Az
     An, As = _projections(dl, md, Vt, order)
-    return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
+    prep = {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "As": As, "pol": pol, "pol_t": pol_t,
             "Vinf": vinf, "scale": scale, "g_lin": g_lin, "separate_force": "section" in md or images is not None}
+    if cases is not None:
+        prep["rule"], prep["g_rule"], prep["tested"] = cases
+    return prep
+
+
+
+def llt_rule_test(md: dict, Vt: torch.Tensor, vinf: torch.Tensor, g: torch.Tensor, kern) -> torch.Tensor:
+    """Return the strips (K, n) of the onset-speed rule at the circulation *g* (K, n) [m^2/s].
+
+    The test of :func:`ventorum.aero.section_speed._onset_speed_strips` on the
+    velocity tensor *Vt* of the cases and their onset *vinf* [m/s], (K, 3) or
+    (K, n, 3).
+    """
+    K, n = g.shape
+    view = _argument_view(kern)
+    W = torch.empty((K, n, 3), dtype=_F64, device=_dev())
+    fold = fold_cases(n, elem_bytes(Vt, kern.vec))
+    contract = kern.fold.contract if fold else kern.contract
+    launch(contract, (K, n), [view_fold(Vt, kern.vec, fold, view), view(g.contiguous(), wp.float64),
+                             view(W, wp.vec3d)])
+    onset = vinf if vinf.dim() == 3 else vinf[:, None, :]
+    return _onset_speed_strips(W + onset, onset, md["axis"])
+
+
+def _llt_rule_cases(dl: DeviceLattice, md: dict, lattice, umap, Vt: torch.Tensor, Az: torch.Tensor,
+                    rhs: torch.Tensor, diag: torch.Tensor, vinf: torch.Tensor, g_lin: torch.Tensor) -> tuple:
+    """Return the strips of the onset-speed rule of each case, the start with the rule and the tested cases.
+
+    The strips are those of the linear solution *g_lin*
+    (:func:`ventorum.solvers.core._llt_onset_speed_strips`). A case whose
+    strips have too much area of one surface has no strip, and *tested* (K,)
+    is False for it. The start with the rule is the linear solution with the
+    onset speed on these strips (:func:`ventorum.solvers.core._llt_rule_start`):
+    on a row i of the rule, ``a_s' = 0`` and ``s' = U . a``. The matrix
+    *Az* (row i, column j at [k, j, i]) changes on these rows.
+    """
+    from ventorum.solvers.core import _llt_strip_data, _onset_speed_area_ok
+
+    k = dl.k
+    rule = llt_rule_test(md, Vt, vinf, g_lin, k)
+    host = rule.cpu().numpy()
+    tested = np.ones(host.shape[0], dtype=bool)
+    for case in np.flatnonzero(host.any(axis=1)):
+        if not _onset_speed_area_ok(lattice, umap, host[case]):
+            tested[case] = False
+    if not (host.any(axis=1) & tested).any():
+        # No case has strips of the rule: the batch keeps no array for them.
+        return None, g_lin, tested
+    if not tested.all():
+        rule[torch.as_tensor(np.flatnonzero(~tested), device=rule.device)] = False
+    g_rule = g_lin
+    cases = torch.nonzero(rule.any(dim=1)).flatten()
+    if cases.numel():
+        columns = torch.nonzero(rule[cases].any(dim=0)).flatten()
+        zero_lift = _f64(_llt_strip_data(lattice, umap)["alpha_L0"])
+        # Without camber on the strips of the rule, the start of the rule is the linear solution.
+        if bool(zero_lift[columns].any()):
+            onset = vinf if vinf.dim() == 3 else vinf[:, None, :]
+            factor = zero_lift[None, columns] * rule[cases][:, columns]
+            along = torch.einsum("kjic,ic->kji", Vt.index_select(0, cases).index_select(2, columns).to(Az.dtype),
+                                 md["axis"][columns].to(Az.dtype))
+            matrix = Az.index_select(0, cases)
+            matrix[:, :, columns] += factor[:, None, :].to(Az.dtype) * along
+            # On a row of the rule, U . (n - alpha_L0 a_s') - alpha_L0 s' has U . a in place of U . a_s.
+            speed = (onset * md["axis"]).sum(-1) - (onset * md["chord_dir"]).sum(-1)
+            rhs_rule = rhs[cases] + zero_lift[None, :] * rule[cases] * speed[cases]
+            g_rule = g_lin.clone()
+            g_rule[cases] = batched_solve(matrix, rhs_rule, diag64=diag[cases], kern=k)
+    return rule, g_rule, tested
 
 
 # The GPU hands the cases that are still not converged after this many Newton

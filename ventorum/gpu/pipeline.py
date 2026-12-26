@@ -654,10 +654,130 @@ _REASON_NL_NOT_SETTLED = "gpu: the nonlinear continuation did not settle; solved
 MAX_CONTINUATION_PASSES = 3
 
 
+def _take(out: dict, other: dict, mask) -> None:
+    """Copy the cases of the mask *mask* (K,) from the solve *other* into *out*."""
+    import torch
+
+    for key in ("g", "alpha", "W", "converged", "iterations", "unresolved", "strips"):
+        if out.get(key) is None:
+            continue
+        m = mask.view(-1, *([1] * (out[key].dim() - 1)))
+        out[key] = torch.where(m, other[key], out[key])
+    out["history"] = [h2 if bool(t) else h1 for h1, h2, t in zip(out["history"], other["history"], mask.tolist())]
+
+
+def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol: float, max_it: int, handover: int,
+                    start_rule, start_full, active=None) -> dict:
+    """Solve the cases *active* (K,) (None: all) once as the first solves of the CPU do; return the results.
+
+    A case with strips of the onset-speed rule solves with them from
+    *start_rule* (K, n); its converged state is tested again, as
+    :func:`ventorum.solvers.nonlinear._rechecked` does. A state with a strip
+    without the rule past the stall of its polar solves again with the full
+    relation from *start_full*. The other cases solve with the full relation
+    from *start_full*. A case that does not converge, a rejected state (too far
+    from the linear line) and a case whose converged state shows a strip of the
+    rule that the linear solution does not show are not converged here: the CPU
+    solves them. The result of :func:`ventorum.gpu.engine.llt_nonlinear` gets
+    ``strips`` (K, n), the strips of the rule of each state, or None when no
+    case of the batch has strips. Such a batch allocates no more device memory
+    before its solve than the solve with the full relation.
+    """
+    import torch
+
+    from ventorum.solvers.core import (
+        _LINEAR_LIFT_LIMIT,
+        _llt_distance_from_linear,
+        _llt_past_stall,
+        _onset_speed_area_ok,
+        _unknown_strips,
+    )
+    from ventorum.solvers.nonlinear import _ONSET_SPEED_RECHECKS
+
+    rule = prep["rule"]   # None: no case of the batch has strips of the rule
+    if rule is None:
+        out = engine.llt_nonlinear(prep, tol, max_it, start_full, active0=active, handover=handover)
+        out["strips"] = None
+    else:
+        with_rule = rule.any(dim=1)
+        start = torch.where(with_rule[:, None], start_rule, start_full)
+        out = engine.llt_nonlinear(prep, tol, max_it, start, active0=active, handover=handover, rule=rule)
+        out["strips"] = rule.clone()
+    solved = out["converged"] & ~out["unresolved"]
+    if active is not None:
+        solved = solved & active
+    failed = torch.zeros_like(solved)
+    if rule is not None and bool((solved & with_rule).any()):
+        # Test the converged states of the rule again (a new strip of the rule joins and the case solves again).
+        open_cases = solved & with_rule
+        for _ in range(_ONSET_SPEED_RECHECKS):
+            open_cases = open_cases & out["converged"] & ~out["unresolved"]
+            if not bool(open_cases.any()):
+                break
+            more = engine.llt_rule_test(md, prep["Vt"], prep["Vinf"], out["g"], prep["dl"].k) | out["strips"]
+            grown = open_cases & (more != out["strips"]).any(dim=1)
+            host = more.cpu().numpy()
+            for k in np.flatnonzero(grown.cpu().numpy()):
+                if not _onset_speed_area_ok(lattice, umap, host[k]):
+                    grown[k] = False
+            if not bool(grown.any()):
+                break
+            again = engine.llt_nonlinear(prep, tol, max_it, out["g"], active0=grown, handover=handover,
+                                         rule=torch.where(grown[:, None], more, out["strips"]))
+            again["strips"] = more
+            take = grown & again["converged"] & ~again["unresolved"]
+            _take(out, again, take)
+            open_cases = take
+        # The state of the rule stays unless it is too far from the linear line (the CPU solves it) or a strip
+        # without the rule is past the stall of its polar (the case solves with the full relation).
+        done = solved & with_rule & out["converged"] & ~out["unresolved"]
+        past = torch.zeros_like(done)
+        if bool(done.any()):
+            g, g_lin, alpha = out["g"].cpu().numpy(), prep["g_lin"].cpu().numpy(), out["alpha"].cpu().numpy()
+            strips = out["strips"].cpu().numpy()
+            for k in np.flatnonzero(done.cpu().numpy()):
+                marked = _unknown_strips(lattice, umap, strips[k])
+                if _llt_distance_from_linear(lattice, conditions[k], umap, g[k], g_lin[k]) > _LINEAR_LIFT_LIMIT:
+                    failed[k] = True
+                elif _llt_past_stall(lattice, _strip_angles(lattice, umap, alpha[k]), marked):
+                    past[k] = True
+        if bool(past.any()):
+            full = engine.llt_nonlinear(prep, tol, max_it, start_full, active0=past, handover=handover)
+            full["strips"] = torch.zeros_like(rule)
+            take = past & full["converged"] & ~full["unresolved"]
+            _take(out, full, take)
+            # The CPU keeps the state of the rule when the full relation does not converge.
+            failed = failed | (past & ~take)
+    # A state of the full relation of a case without strips of the linear solution is tested too (the CPU solves it
+    # when the test shows a strip).
+    plain = solved if rule is None else solved & ~with_rule
+    plain = plain & torch.as_tensor(prep["tested"], device=plain.device)
+    if bool(plain.any()):
+        more = engine.llt_rule_test(md, prep["Vt"], prep["Vinf"], out["g"], prep["dl"].k)
+        host = more.cpu().numpy()
+        for k in np.flatnonzero(plain.cpu().numpy() & host.any(axis=1)):
+            if _onset_speed_area_ok(lattice, umap, host[k]):
+                failed[k] = True
+    out["converged"] = out["converged"] & ~failed
+    return out
+
+
+def _strip_angles(lattice, umap, alpha_unknown: np.ndarray) -> np.ndarray:
+    """Return the section angle of every strip [rad] from that of the unknowns, with the mirror strips."""
+    alpha = np.empty(lattice.n_strips)
+    alpha[lattice.panel_strip[umap.unknown_panels]] = alpha_unknown
+    if umap.symmetric:
+        left = np.flatnonzero(~lattice.strip_is_right)
+        alpha[left] = alpha[lattice.strip_mirror[left]]
+    return alpha
+
+
 def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap,
                continuation: bool, gamma0, omega=None, ref_point=None, previous=None):
     """Newton solves of the nonlinear lifting line on the GPU; return panel circulation, velocity, alpha and infos.
 
+    Each solve of a case follows the CPU solver: the strips of the
+    onset-speed rule act from the first solve on (:func:`_nonlinear_pass`).
     With *continuation* (a sweep out of ground effect), the CPU solver starts
     each case from the converged circulation of the case before it. The GPU
     solves all cases together, so it repeats the solves: the first pass
@@ -681,24 +801,32 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     """
     import torch
 
-    from ventorum.solvers.core import SolveInfo, _LastSolveStart, _next_start
+    from ventorum.solvers.core import SolveInfo, _LastSolveStart, _next_start, _unknown_strips
 
     K = cs.K
     tol = float(settings.tolerance)
     max_it = int(settings.max_iterations)
     handover = max(1, K // 16)
-    prep = engine.llt_nonlinear_prepare(dl, md, cs, lattice, Dfs, V, omega=omega, ref_point=ref_point)
-    g_start = None
-    # Only the CPU has the last solve: such a start does not go to the GPU.
-    if gamma0 is not None and K == 1 and not isinstance(gamma0, _LastSolveStart):
-        up = md["unknown_panels"]
-        g_start = engine._f64(np.asarray(gamma0, dtype=float))[up][None, :]
-    out = engine.llt_nonlinear(prep, tol, max_it, g_start, handover=handover)
+    prep = engine.llt_nonlinear_prepare(dl, md, cs, lattice, Dfs, V, omega=omega, ref_point=ref_point, umap=umap)
+    up = md["unknown_panels"]
+    # The starts of the solves with the rule and with the full relation. A start of a state with the rule or of the
+    # last solve goes to the solves with the rule only (as on the CPU).
+    start_rule, start_full = prep["g_rule"], prep["g_lin"]
+    if gamma0 is not None and K == 1:
+        start_rule = engine._f64(np.asarray(gamma0, dtype=float))[up][None, :]
+        if not isinstance(gamma0, _LastSolveStart):
+            start_full = start_rule
+        # A seeded linear start gives the solves with the rule their own linear start.
+        rule_from = getattr(gamma0, "rule_start", None)
+        if rule_from is not None:
+            start_rule = engine._f64(np.asarray(rule_from, dtype=float))[up][None, :]
+    case = (engine, lattice, umap, md, prep, conditions, tol, max_it, handover)
+    out = _nonlinear_pass(*case, start_rule, start_full)
     ok = out["converged"] & ~out["unresolved"]
     unsettled = torch.zeros(K, dtype=torch.bool, device=ok.device)
     before = None
-    if continuation and previous is not None and not isinstance(previous, _LastSolveStart):
-        before = engine._f64(np.asarray(previous, dtype=float))[md["unknown_panels"]][None, :]
+    if continuation and previous is not None:
+        before = engine._f64(np.asarray(previous, dtype=float))[up][None, :]
     if continuation and (K > 1 or before is not None):
         for p in range(MAX_CONTINUATION_PASSES + 1):
             cand = torch.zeros(K, dtype=torch.bool, device=ok.device)
@@ -709,19 +837,19 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 break
             g1 = out["g"]
             start = torch.cat([g1[:1] if before is None else before, g1[:-1]], dim=0)
+            # A case after a state with the rule starts its full relation from the linear solution.
+            with_strips = torch.zeros_like(ok) if out["strips"] is None else out["strips"].any(dim=1)
+            after_rule = torch.cat([torch.tensor([isinstance(previous, _LastSolveStart)], device=ok.device),
+                                    with_strips[:-1]])
             if p == 0:
                 strips = md["strip"].cpu().numpy()
                 cl_per_g = 2.0 / (V[:, None] * engine._f64(lattice.chord[strips])[None, :])
-            out2 = engine.llt_nonlinear(prep, tol, max_it, start, active0=cand, handover=handover)
+            out2 = _nonlinear_pass(*case, start, torch.where(after_rule[:, None], prep["g_lin"], start), cand)
             ok2 = out2["converged"] & ~out2["unresolved"]
             same_root = ((out2["g"] - g1).abs() * cl_per_g).max(dim=1).values <= CONTINUATION_SAME_ROOT
             # Changed: converged in one pass only, or converged in both to different roots.
             changed = cand & ((ok != ok2) | (ok & ok2 & ~same_root))
-            take = cand
-            for key in ("g", "alpha", "W", "converged", "iterations", "unresolved"):
-                m = take.view(-1, *([1] * (out[key].dim() - 1)))
-                out[key] = torch.where(m, out2[key], out[key])
-            out["history"] = [h2 if bool(t) else h1 for h1, h2, t in zip(out["history"], out2["history"], take.tolist())]
+            _take(out, out2, cand)
             ok = out["converged"] & ~out["unresolved"]
             if not bool(changed.any()):
                 break
@@ -743,8 +871,12 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
             :, torch.as_tensor(np.array(lattice.strip_mirror[left]), device=g.device)]
     conv_h = out["converged"].cpu().numpy() & ~out["unresolved"].cpu().numpy()
     iters = out["iterations"].cpu().numpy()
+    marked = None if out["strips"] is None else out["strips"].cpu().numpy()
     infos = [SolveInfo(converged=bool(conv_h[k]), iterations=int(iters[k]), residual_history=out["history"][k],
-                       symmetric=umap.symmetric) for k in range(K)]
+                       symmetric=umap.symmetric,
+                       onset_speed_strips=(None if marked is None or not marked[k].any()
+                                           else _unknown_strips(lattice, umap, marked[k])))
+             for k in range(K)]
     # The cases that are not settled: the CPU solver, in order, with its restarts.
     # With continuation, every case after the first such case starts from a
     # solution that the CPU can change, so the CPU solves all of them.
