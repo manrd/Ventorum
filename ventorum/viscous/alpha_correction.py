@@ -5030,10 +5030,16 @@ def solve_viscous(
     max_iter : int
         Largest number of primary Newton iterations per condition in V1.
         Each of the two lifting-line restart methods has the same separate
-        limit. Each new start counts as one step. The result counts at most
-        three times this limit plus 36 steps if it uses a continued root.
-        It excludes the search for other branches. In V2 this limits the
-        outer updates and each section Newton solve.
+        limit. Each new start counts as one step. The lifting-line result
+        counts at most three times this limit plus 36 steps if it uses a
+        continued root. Each restart of a failed vortex-lattice solve also
+        takes at most this limit. A restarted lattice result counts at most
+        five times it, or seven times it when a converged neighbour condition
+        gives two more starts. The later starts of the 3D panel coupling use
+        the rest of this limit, and its continuation past the ends of the
+        polar tables takes at most this limit again. The counts exclude the
+        search for other branches. In V2 this limits the outer updates and
+        each section Newton solve.
     tol : float
         Tolerance on the largest strip Cl residual [-] and, for two
         variables, the largest strip Cm residual [-]. In V2 the limit
@@ -5158,6 +5164,11 @@ def solve_viscous(
     continuation from a clean adjacent solution finds a different root.
     Prefer that root if it passes the same checks. See
     ``continuation_iterations`` and, on convergence, ``continuation_CL`` [-].
+    A failed vortex-lattice solve with a strip past a stall restarts, unless
+    it has an asymmetric seed or belongs to the descending pass of the
+    hysteresis option. A failed 3D panel solve with a strip outside its polar
+    table continues past the table ends. The result notes name the method
+    that gave the result.
     The factorization is reused when the system matrix does not
     change between conditions (for example ``wake_alignment="body"`` out
     of ground effect). With the default free-stream wake the matrix

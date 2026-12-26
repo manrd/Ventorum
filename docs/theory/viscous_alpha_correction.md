@@ -1008,17 +1008,17 @@ result. Its note names the restart, and `details["recovery_runs"]`,
 record the restarts. A restart result does not start a later angle of a sweep.
 A solve with an asymmetric seed does not restart, because a restart would drop
 the seed. The descending pass of the hysteresis option and the unseeded
-comparison of a seeded start do not restart. The comparison of the two passes does not count an
-angle whose ascending result is restarted: a restart does not change
-`range_deg` or `differing_deg`. When all restarts fail, the result keeps the state
-of the failed solve.
+comparison of a seeded start do not restart. The comparison of the two passes
+does not count an angle whose ascending result is restarted: a restart does not
+change `range_deg` or `differing_deg`. When all restarts fail, the result keeps
+the state of the failed solve.
 
 The trust limits of a polar take the largest lift of its table as the stall. A
 table can reach that lift again far past the stall, or lose lift before it. For
 a restarted state, the [trust score](trust_score.md#rules) therefore counts as
 past the stall each strip whose lift curve does not rise all the way from zero
-lift to its angle. The rating is then at most LOW. The 3D panel coupling uses
-the same count for a state of its continuation.
+lift to its angle. The rating is then LOW or UNRELIABLE. The 3D panel coupling
+uses the same count for a state of its continuation.
 
 A root in this range can have strips on both sides of the maximum in turn, and
 other roots can exist. The roots depend on the last bits of the linear solves,
@@ -1328,14 +1328,17 @@ A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`
 
 A tabulated polar gives its end values outside its table, so the slope there is zero. A strip whose angle is outside its table, and that did not pass an interior Cl maximum (or minimum) of the table, has the flag `"outside polar table"`, not the post-stall flag. The minimum is the negative stall, so it must be at a smaller angle than the maximum, or the lift there must be negative. In a table that starts above its zero-lift angle, the lift past the stall can be smaller than at the first point. This minimum is not a stall of the strips below the table. `details["outside_table_strips"]` marks these strips. Such strips alone do not start the branch search. The trust score warns about them (the polar note of the trust score). Every other converged solution whose CL differs by more than $10^{-3}$ (`BRANCH_CL_DIFFERENCE`) is a branch: `details["branches"]` holds all of them (the first is the main result), `details["non_unique"]` is true, and the trust score gets the penalty `POST_STALL_BRANCH_PENALTY`.
 
-Only converged solutions form branches. When the main iteration does not converge, the result has `converged=False`, a warning and a note, no branch search and no branch verdict.
+Only converged solutions form branches. When the main iteration and its restarts do not converge, the result has `converged=False`, a warning and a note, no branch search and no branch verdict.
 
 **Policy when the coupling does not converge.** The coupling does not raise
 an error or fall back to the inviscid result. Except for the diagnostic
-lifting-line root above, it returns the last accepted iterate. Each
-accepted step lowers $\frac{1}{2}\|\mathbf{r}\|_2^2$. A pass stops at
-its iteration limit or when it cannot find a step that lowers the
-residual. The result has the following data.
+lifting-line root above, it returns the last accepted iterate of the primary
+solve. Each accepted step of this solve lowers
+$\frac{1}{2}\|\mathbf{r}\|_2^2$. A pass stops at its iteration limit or when
+it cannot find a step that lowers the residual. The vortex lattice then
+restarts when a strip is past a stall (see
+[Vortex-lattice restart past stall](#vortex-lattice-restart-past-stall)). The
+result has the following data.
 
 - `converged=False`, and the residual history in `details["viscous_residual_history"]`;
 - one `RuntimeWarning` and a note in `details["notes"]` that give the iteration count, the largest strip residual and the tolerance;
@@ -1346,7 +1349,7 @@ A state that the [limit of the correction](#limit-of-the-correction)
 refuses has the same data. Its residual is below the tolerance, and its
 warning and note also give the largest correction and the number of strips.
 
-The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall; if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
+The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall, and then the continuation past the table ends when a strip is outside its table (see [Pressure residual and Jacobian](#pressure-residual-and-jacobian)); if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
 
 ## Profile drag
 
