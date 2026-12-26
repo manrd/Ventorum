@@ -177,7 +177,8 @@ The persistent wake buffers have a limit of 1 GiB per device. An excessive reque
 
 Set `profile_drag=True` in `time_response` to include profile drag. The default
 is off. Each strip takes the dynamic pressure of its local speed in the steady
-state at the mean pose, as the steady loads do. Supply a `LinearAirfoil` with a nonzero `Cd0` or a `TabulatedAirfoil`
+state at the mean pose, as the steady loads do. This is meant for small
+motions near the ground. Supply a `LinearAirfoil` with a nonzero `Cd0` or a `TabulatedAirfoil`
 with `Cd_data`. For example, use the wing and condition above.
 
 ```python

@@ -118,7 +118,7 @@ def test_ground_polar_image_acts_once(solver, n_chord) -> None:
 
 @pytest.mark.parametrize("sweep,dihedral", [(30.0, 0.0), (0.0, 10.0), (30.0, 10.0)])
 def test_speed_converges_with_the_mesh(sweep, dihedral) -> None:
-    """On a swept or bent vortex lattice the drag speed has no singular strip at the kink."""
+    """In symmetric flow and with equal strip widths, a swept or bent vortex lattice has no singular strip at the kink."""
     ac = _wing(sweep=sweep, dihedral=dihedral)
     factors = []
     for n in (12, 48):

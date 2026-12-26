@@ -28,7 +28,9 @@ The section point is that of the section relation of a lifting line
 
 The velocity at the force points of a vortex lattice is not used. Where the
 bound vortices of two strips meet at an angle (sweep, dihedral, a winglet),
-that velocity grows without limit when the strips become narrow.
+that velocity grows without limit when the strips become narrow. At a kink
+with very different strip widths, or in sideslip, the speed of a strip at a
+section point can still depend on the mesh (see the theory manual).
 
 A polar of a ground height holds the velocity of the two-dimensional image of
 its section. ``W`` leaves it out (:func:`ventorum.aero.section_speed.image_velocity`),

@@ -1365,7 +1365,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         # legs with use_leg), their moments about rp, the section values, the
         # profile drag and the section moment, and the Trefftz-plane drag of
         # the strip. qd[k, s] is 1/2 rho |W|^2 [Pa] of the profile drag (see
-        # ventorum.gpu.engine._drag_pressure). span[k, :, s] gets the 8 spanwise arrays; part[k, s, :]
+        # ventorum.gpu.engine.drag_pressure). span[k, :, s] gets the 8 spanwise arrays; part[k, s, :]
         # the parts of the totals (force 3, moment 3, profile force 3,
         # profile drag, induced drag term, profile flag).
         # pgb is the Prandtl-Glauert factor beta = sqrt(1 - M^2) of the

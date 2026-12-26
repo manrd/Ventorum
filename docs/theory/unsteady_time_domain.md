@@ -155,7 +155,8 @@ of the strip to its onset speed in the steady solve at the mean pose, as the
 steady loads take it ([Speed of the profile
 drag](forces_and_moments.md#speed-of-the-profile-drag)). The march keeps it
 during the motion, so it agrees with the steady solve. A change of the
-circulation or of the height during the motion does not change $\kappa_s$.
+circulation or of the height during the motion does not change $\kappa_s$. The
+steady ratio is meant for small motions about the mean pose near the ground.
 
 Zero local speed gives zero force. Induced velocity affects the polar angle
 through circulation, and the speed through $\kappa_s$. It does not enter the onset a second time. The

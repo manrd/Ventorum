@@ -799,7 +799,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
                      washed=0, qc_wash=None, aft_wash=None):
         # The loads of strip s of case k (the equations of compute_loads_batch);
         # omega None: without body rates. qd (K, n_s) is 1/2 rho |W|^2 [Pa]
-        # of the profile drag (ventorum.gpu.engine._drag_pressure).
+        # of the profile drag (ventorum.gpu.engine.drag_pressure).
         K, n_s = int(dim[0]), int(dim[1])
         n_c = int(n_c)
         dev = G.device
