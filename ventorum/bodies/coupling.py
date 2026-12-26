@@ -92,11 +92,24 @@ def ground_circulation(solver, lattice, condition, settings, ground, wd, gamma0,
     if solver.name == "vlm" and lattice.has_tabulated:
         warnings.warn("The VLM uses the linear part of the tabulated polars. Stall is not modelled.",
                       RuntimeWarning, stacklevel=4)
-    matrix, rhs, umap = ground_system(lattice, condition, settings, ground, wd, ref_point)
+    line = lattice.collocation == "llt"
+    if line:
+        # The system of ground_system, with the velocity of the tensor kept for the speed of the profile drag.
+        tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
+        onset = core._llt_onset_rows(lattice, condition, umap, ref_point)
+        direction, diagonal, rhs = core._linear_llt_terms(lattice, condition, umap, ref_point, ground, onset)
+        matrix = core._linear_system_in_place(tensor, direction, diagonal,
+                                              core._llt_strip_data(lattice, umap)["dl"])
+    else:
+        matrix, rhs, umap = ground_system(lattice, condition, settings, ground, wd, ref_point)
     estimate = None
     if settings.report_condition:
         g, estimate = core.lu_solve_with_condition(matrix, rhs)
     else:
         g = np.linalg.solve(matrix, rhs)
     info = core.direct_solve_info(g, symmetric=umap.symmetric, condition_number=estimate)
+    if line:
+        del matrix   # a view of the tensor
+        info.section_speed = core._projected_section_speed(
+            lattice, umap, ground, g, onset, direction, diagonal, tensor[:, :, 1], tensor[:, :, 2])
     return g[umap.panel_column], None, info

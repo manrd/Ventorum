@@ -110,6 +110,10 @@ class SolveInfo:
     # (n_panels, 3), when the solver has it (lifting line). The loads then
     # use it instead of a second kernel evaluation at the same points.
     v_control: np.ndarray | None = None
+    # Speed |W| [m/s] at the section point of every panel, shape (n_panels,),
+    # when the solver has it (lifting line). The profile drag then takes it and
+    # needs no second kernel evaluation (ventorum.aero.drag_speed).
+    section_speed: np.ndarray | None = None
     # Strips (indices of the lattice) that took the chordwise speed of their
     # onset in the nonlinear lifting line (see _llt_onset_speed_strips). An
     # empty array: the solution is from the last solve, and all strips have the
@@ -797,7 +801,7 @@ def llt_onset(
 
 def _linear_llt_terms(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
-    ground: GroundPlane | None = None,
+    ground: GroundPlane | None = None, onset: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the terms of the linear section relation of a lifting line.
 
@@ -822,18 +826,112 @@ def _linear_llt_terms(
     """
     sd = _llt_strip_data(lattice, umap) if ground is None else _llt_ground_strip_data(lattice, umap)
     direction = sd["zero_lift"]
-    return direction, 2.0 / (sd["a0"] * sd["chord"]), _linear_llt_rhs(lattice, condition, umap, ref_point, direction)
+    rhs = _linear_llt_rhs(lattice, condition, umap, ref_point, direction, onset)
+    return direction, 2.0 / (sd["a0"] * sd["chord"]), rhs
 
 
 def _linear_llt_rhs(
     lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
-    direction: np.ndarray,
+    direction: np.ndarray, onset: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return the right-hand side of :func:`_linear_llt_terms` [m/s], the only term that depends on the case."""
+    """Return the right-hand side of :func:`_linear_llt_terms` [m/s], the only term that depends on the case.
+
+    *onset* is that of :func:`_llt_onset_rows`, when the caller has it.
+    """
+    if onset is None:
+        onset = _llt_onset_rows(lattice, condition, umap, ref_point)
+    return (onset * direction).sum(axis=1)
+
+
+def _llt_onset_rows(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, ref_point: np.ndarray | None,
+) -> np.ndarray:
+    """Return the onset [m/s] of :func:`llt_onset` as an array (n, 3), or (1, 3) for a uniform flow."""
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
         onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
-    return (onset * direction).sum(axis=1)
+    return onset
+
+
+def _linear_section_speed(
+    lattice: VortexLattice, umap: UnknownMap, ground: GroundPlane | None, g: np.ndarray,
+    onset: np.ndarray, induced: np.ndarray,
+) -> np.ndarray:
+    """Return |W| [m/s] at the section point of every panel of a linear lifting-line solve.
+
+    *induced* is the velocity (n, 3) [m/s] of the vortices at the section
+    points of the unknowns, with the section self term, and *onset* that of
+    :func:`_llt_onset_rows`. The image of a ground polar is removed here: the
+    linear line holds it in its section line, not in the velocity tensor.
+    """
+    velocity = onset + induced
+    images = polar_image_velocity(lattice, umap, ground)
+    if images is not None:
+        velocity = velocity - images * g[:, None]
+    return np.linalg.norm(velocity, axis=1)[umap.panel_column]
+
+
+def _speed_axes(direction: np.ndarray, dl: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the length of the section-relation direction and an orthonormal basis (3 arrays (n, 3)).
+
+    The first axis is along ``n - alpha_L0 a_s`` (*direction*), the second
+    along the bound vortex *dl* [m] and the third normal to both.
+    """
+    length = np.linalg.norm(direction, axis=1)
+    first = direction / length[:, None]
+    span = dl - np.sum(dl * first, axis=1)[:, None] * first
+    span = span / np.linalg.norm(span, axis=1)[:, None]
+    return length, first, span, np.cross(first, span)
+
+
+def _linear_system_in_place(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarray,
+                            dl: np.ndarray) -> np.ndarray:
+    """Overwrite the section tensor *Vt* (n, n, 3) for the solve and the speed; return the matrix [1/m].
+
+    ``Vt[:, :, 0]`` becomes the matrix of :func:`_linear_llt_matrix` (the
+    returned view), ``Vt[:, :, 1]`` and ``Vt[:, :, 2]`` the velocity along
+    the second and third axes of :func:`_speed_axes`. The rows are converted
+    in blocks, and the dense solve copies the matrix, so no other array of
+    n^2 values is alive at the peak of the solve.
+    """
+    _, _, span, third = _speed_axes(direction, dl)
+    n = len(direction)
+    step = max(1, int(_LLT_BLOCK_ROWS))
+    for i0 in range(0, n, step):
+        i1 = min(n, i0 + step)
+        block = Vt[i0:i1]
+        rows = (np.einsum("ijk,ik->ij", block, -direction[i0:i1]), np.einsum("ijk,ik->ij", block, span[i0:i1]),
+                np.einsum("ijk,ik->ij", block, third[i0:i1]))
+        for axis, values in enumerate(rows):
+            block[:, :, axis] = values
+    M = Vt[:, :, 0]
+    i = np.arange(n)
+    M[i, i] += diagonal
+    return M
+
+
+def _projected_section_speed(
+    lattice: VortexLattice, umap: UnknownMap, ground: GroundPlane | None, g: np.ndarray, onset: np.ndarray,
+    direction: np.ndarray, diagonal: np.ndarray, along_span: np.ndarray, along_third: np.ndarray,
+) -> np.ndarray:
+    """Return :func:`_linear_section_speed` from the velocity along the axes of :func:`_speed_axes`.
+
+    The component of ``W`` along the direction of the section relation is
+    that of the relation, ``W . (n - alpha_L0 a_s) = 2 G / (a0 c)``.
+    *along_span* and *along_third* are the matrices (n, n) [1/m] of the
+    velocity along the second and third axes.
+    """
+    length, first, span, third = _speed_axes(direction, _llt_strip_data(lattice, umap)["dl"])
+    # One contiguous copy at a time (views of a tensor): the peak of the single solve does not grow, and a
+    # single solve and a batch round in the same way.
+    second, third_part = (np.einsum("ij,j->i", np.ascontiguousarray(matrix), g)
+                          for matrix in (along_span, along_third))
+    parts = [diagonal * g / length, np.sum(onset * span, axis=1) + second,
+             np.sum(onset * third, axis=1) + third_part]
+    images = polar_image_velocity(lattice, umap, ground)
+    if images is not None:
+        parts = [part - np.sum(images * axis, axis=1) * g for part, axis in zip(parts, (first, span, third))]
+    return np.sqrt(parts[0] ** 2 + parts[1] ** 2 + parts[2] ** 2)[umap.panel_column]
 
 
 def _linear_llt_matrix(Vt: np.ndarray, direction: np.ndarray, diagonal: np.ndarray) -> np.ndarray:
@@ -864,7 +962,7 @@ def linear_llt_system(
 
 
 def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point=None, *,
-                         without_images=False):
+                         without_images=False, parts: dict | None = None):
     """Linear lifting-line system, and the velocity tensor per unknown when it was computed.
 
     Return a reusable force tensor only when the section points coincide
@@ -875,6 +973,11 @@ def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref
     of a ground height then gives its line without its image. The viscous
     coupling reads its polars in its own section relation, and this relation
     has the same line of the wing section as the system.
+
+    With *parts* and a computed tensor, *parts* gets the onset of
+    :func:`_llt_onset_rows`. A section tensor that is not the force tensor
+    then gets the form of :func:`_linear_system_in_place`, and *parts* gets it
+    as ``tensor``, with the ``direction`` and ``diagonal`` of the system.
     """
     wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
@@ -888,7 +991,16 @@ def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref
         Vt = velocity_tensor_unknowns(P, src, umap.n, tg)
         if "section" in sd:
             Vt[i, i] += sd["self"]
-        M, rhs = linear_llt_system(lattice, condition, umap, Vt, ref_point, ground if without_images else None)
+        onset = _llt_onset_rows(lattice, condition, umap, ref_point)
+        direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point,
+                                                     ground if without_images else None, onset)
+        if parts is not None:
+            parts["onset"] = onset
+            if "section" in sd:
+                M = _linear_system_in_place(Vt, direction, diagonal, sd["dl"])
+                parts.update(tensor=Vt, direction=direction, diagonal=diagonal)
+                return M, rhs, umap, None
+        M = _linear_llt_matrix(Vt, direction, diagonal)
         return M, rhs, umap, None if "section" in sd else Vt
     direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
     M = -influence_matrix(P, direction, src, umap.n, tg, cache=cache, cache_key=("llt", umap.symmetric))
@@ -914,16 +1026,27 @@ def solve_llt_linear(
     and ``SolveInfo.condition_number`` gets the 1-norm condition estimate;
     otherwise (default) the solve is ``numpy.linalg.solve``.
     """
+    parts: dict = {}
     M, rhs, umap, Vt = _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point,
-                                            without_images=True)
+                                            without_images=True, parts=parts)
     if report_condition:
         g, cond = lu_solve_with_condition(M, rhs)
         info = direct_solve_info(g, symmetric=umap.symmetric, condition_number=cond)
     else:
         g = np.linalg.solve(M, rhs)
         info = direct_solve_info(g, symmetric=umap.symmetric)
+    if "tensor" in parts:
+        del M   # a view of the tensor
+        tensor = parts.pop("tensor")
+        info.section_speed = _projected_section_speed(
+            lattice, umap, ground, g, parts["onset"], parts["direction"], parts["diagonal"],
+            tensor[:, :, 1], tensor[:, :, 2])
+        del tensor
     if Vt is not None:
-        info.v_control = _panel_velocity(lattice, umap, np.einsum("ijk,j->ik", Vt, g))
+        induced = np.einsum("ijk,j->ik", Vt, g)
+        info.v_control = _panel_velocity(lattice, umap, induced)
+        if parts:
+            info.section_speed = _linear_section_speed(lattice, umap, ground, g, parts["onset"], induced)
     elif "section" in _llt_strip_data(lattice, umap):
         wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir)
         info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
@@ -1280,15 +1403,17 @@ def solve_llt_linear_batch(
     memory.check_case_fits(_llt_batch_case_bytes(n), n, "lifting-line batch")
 
     rhs = np.empty((K, n))
+    # The onset of each case, for the right-hand side and for the speed of the profile drag.
+    onsets = [_llt_onset_rows(lattice, c, umap, ref_point) for c in conditions]
     # The direction and the diagonal do not depend on the case: one pair without a ground plane and one with it.
     lines: dict[bool, list[np.ndarray]] = {}
     for k, (c, ground) in enumerate(zip(conditions, grounds)):
         line = lines.get(ground is None)
         if line is None:
-            *line, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point, ground)
+            *line, rhs[k] = _linear_llt_terms(lattice, c, umap, ref_point, ground, onsets[k])
             lines[ground is None] = line
         else:
-            rhs[k] = _linear_llt_rhs(lattice, c, umap, ref_point, line[0])
+            rhs[k] = _linear_llt_rhs(lattice, c, umap, ref_point, line[0], onsets[k])
 
     # The cases are solved in chunks: the velocity tensors and the dense
     # matrices of one chunk stay below _LLT_BATCH_BYTES. Each case does the
@@ -1297,6 +1422,7 @@ def solve_llt_linear_batch(
     conds: list[float | None] = [None] * K
     g = np.empty((K, n))
     v_panel = None if "section" in sd else np.empty((K, lattice.n_panels, 3))
+    speeds: list = [None] * K
     for k0 in range(0, K, step):
         k1 = min(K, k0 + step)
         # A failed allocation gives the estimate and the memory, not a bare numpy error.
@@ -1323,13 +1449,25 @@ def solve_llt_linear_batch(
                 # Fill the panel velocity of each case now, so that the
                 # contracted velocities of all cases are not alive at the peak.
                 for j, v in enumerate(_map_cases(contract, k1 - k0, n)):
-                    v_panel[k0 + j] = _panel_velocity(lattice, umap, v)
+                    k = k0 + j
+                    v_panel[k] = _panel_velocity(lattice, umap, v)
+                    speeds[k] = _linear_section_speed(lattice, umap, grounds[k], g[k], onsets[k], v)
+            else:
+                # One case at a time, so that only one pair of extra matrices is alive.
+                for j in range(k1 - k0):
+                    k = k0 + j
+                    direction, diagonal = lines[grounds[k] is None]
+                    _, _, span, third = _speed_axes(direction, sd["dl"])
+                    speeds[k] = _projected_section_speed(
+                        lattice, umap, grounds[k], g[k], onsets[k], direction, diagonal,
+                        np.einsum("ijk,ik->ij", Vts[j], span), np.einsum("ijk,ik->ij", Vts[j], third))
     if "section" in sd:
         v_panel = _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g)
     out = []
     for k in range(K):
         info = direct_solve_info(g[k], symmetric=umap.symmetric, condition_number=conds[k])
         info.v_control = v_panel[k]
+        info.section_speed = speeds[k]
         out.append((g[k][umap.panel_column], info))
     return out
 
@@ -2054,6 +2192,7 @@ def solve_llt_nonlinear(
                          strip_steps=strip_steps, velocity=W)
         if _onset_strips is not None:
             info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
+        info.section_speed = np.linalg.norm(W, axis=1)[umap.panel_column]
         if separate_force:
             info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
         else:
@@ -2149,6 +2288,7 @@ def solve_llt_nonlinear(
                      strip_steps=strip_steps, velocity=W)
     if _onset_strips is not None:
         info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
+    info.section_speed = np.linalg.norm(W, axis=1)[umap.panel_column]
     if separate_force:
         info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
     else:

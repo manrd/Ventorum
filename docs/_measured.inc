@@ -494,10 +494,10 @@ The table gives the range over unswept wings without camber at 2, 4 and 8 deg. T
 | -3 | 30 | 10 | free air | 9.50 / 9.50 / 9.50 | -0.02 / -0.02 | -0.15 / -0.16 |
 | -3 | 30 | 15 | free air | 9.00 / 9.00 / 9.00 | -0.03 / -0.03 | -0.17 / -0.18 |
 | -3 | 30 | 20 | free air | 8.25 / 8.25 / 8.25 | -0.03 / -0.03 | -0.20 / -0.21 |
-| -3 | 0 | 0 | 1.5 | 7.75 / 8.00 / 8.00 | -0.13 / -0.09 | -1.14 / -0.79 |
+| -3 | 0 | 0 | 1.5 | 7.75 / 8.00 / 8.00 | -0.13 / -0.09 | -1.14 / -0.80 |
 | -3 | 0 | 0 | 3 | 8.50 / 8.50 / 8.50 | -0.04 / -0.03 | -0.44 / -0.34 |
 
-The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle and the difference of the profile drag from the nonlinear solver, 8 deg above the zero-lift angle. In all 20 cases in free air (with and without camber), the largest differences of the stall warning, the section angle, the profile drag and CL are 0.25 deg, 0.06 deg, 0.40 % and 0.16 %. In the 4 cases near the ground, they are 0.25 deg, 0.14 deg, 1.28 % and 0.35 %.
+The wing has an aspect ratio of 8 and a constant chord. Its polar has the maximum lift 10 deg above the zero-lift angle and a sharp lift loss after it. The first stall warning is the first angle of attack with this warning, in steps of 0.25 deg. The last two columns give the largest difference of the section angle and the difference of the profile drag from the nonlinear solver, 8 deg above the zero-lift angle. In all 20 cases in free air (with and without camber), the largest differences of the stall warning, the section angle, the profile drag and CL are 0.25 deg, 0.06 deg, 0.40 % and 0.16 %. In the 4 cases near the ground, they are 0.25 deg, 0.14 deg, 1.27 % and 0.35 %.
 <!-- lifting-line-section-angle:end -->
 
 <!-- lifting-line-round-tips:start -->

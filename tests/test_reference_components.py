@@ -12,6 +12,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.aero.drag_speed import result_speed
 from ventorum.bodies import isolated_loads
 from ventorum.reference.database import ReferenceError, load_case
 
@@ -87,6 +88,13 @@ def _solve(runner, case, solver, alpha_deg, beta_deg=3.0, h=None):
                       settings=vt.SolverSettings(solver_type=solver, n_panels=runner.N_PANELS))
 
 
+def _speed_factor(res):
+    """Return the area mean of (|W| / V)^2 [-], the factor of the profile drag of a constant Cd."""
+    lattice = res.details["lattice"]
+    area = lattice.chord * lattice.width
+    return float(np.sum((result_speed(res) / res.condition.V_inf) ** 2 * area) / np.sum(area))
+
+
 def _isolated(runner, case, name, alpha_deg, beta_deg=3.0):
     """Sum of the isolated free-air loads of the bodies of a case."""
     aircraft = _aircraft(case)
@@ -138,7 +146,9 @@ def test_lattice_drag_belongs_to_the_surfaces(tmp_path, runner, cd0):
     for q in ("CDi", "CD"):
         assert rows[q, "surfaces"][3] == rows[q, "total"][3] > 0.0
         assert rows[q, "surfaces"][6] == rows[q, "total"][6]
-    assert rows["CD", "surfaces"][3] == pytest.approx(rows["CDi", "surfaces"][3] + (cd0 or 0.0), abs=1e-12)
+    factor = _speed_factor(_solve(runner, case, "vlm", 4.0))
+    assert 0.99 < factor < 1.0
+    assert rows["CD", "surfaces"][3] == pytest.approx(rows["CDi", "surfaces"][3] + (cd0 or 0.0) * factor, abs=1e-12)
 
 
 def test_component_near_the_ground_includes_the_image(tmp_path, runner):
@@ -281,7 +291,8 @@ def test_the_report_says_what_the_drag_of_the_panel_solver_is(tmp_path, runner, 
         assert "with profile drag when" not in head
         assert f"| {drag[3]:.6f} (CDi (no profile drag)) |" in text
     else:
-        assert drag[3] == pytest.approx(induced[3] + 0.009, abs=1e-12) and drag[6] == ""
+        factor = _speed_factor(_solve(runner, case, "vlm", 4.0))
+        assert drag[3] == pytest.approx(induced[3] + 0.009 * factor, abs=1e-12) and drag[6] == ""
         assert "CD uses CD_total (with profile drag when the geometry gives cd0, else CDi)." in head
 
 

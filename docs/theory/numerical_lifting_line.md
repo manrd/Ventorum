@@ -434,7 +434,7 @@ lift then has the 2D ground effect of the polar. The viscous coupling takes it o
 ## Assumptions
 
 - One horseshoe per strip: no chordwise extent. Forces act on the bound vortex only. So the lifting line gives almost no rolling moment due to sideslip on a flat (planar, unswept) wing, where measurements show a stable rolling moment (Goodman and Brewer 1948); use the vortex lattice for lateral derivatives of planar wings.
-- The section behaves as in two-dimensional flow at the local angle of attack and the local velocity (strip theory). The profile drag and the section moment use the polar at the local angle. The profile drag uses the dynamic pressure of the onset (without the induced velocity). The section moment uses that of the onset in the section plane, with a sweep factor, and is normal to the onset (see [Section couple of a strip](forces_and_moments.md#section-couple-of-a-strip)).
+- The section behaves as in two-dimensional flow at the local angle of attack and the local velocity (strip theory). The profile drag and the section moment use the polar at the local angle. The profile drag has the dynamic pressure of the local speed ([Speed of the profile drag](forces_and_moments.md#speed-of-the-profile-drag)). The section moment uses that of the onset (without the induced velocity) in the section plane, with a sweep factor, and is normal to the onset (see [Section couple of a strip](forces_and_moments.md#section-couple-of-a-strip)).
 - Rigid, straight wake (see [Vortex filaments](vortex_kernels.md)); inviscid, incompressible flow.
 
 ## Envelope

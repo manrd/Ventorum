@@ -829,8 +829,15 @@ def test_forward_check_is_strict(float64_precision, monkeypatch) -> None:
 
 
 def test_output_without_graph(float64_precision) -> None:
-    """An output that does not depend on the requested inputs has a zero gradient (CDp, alpha)."""
-    ac = vt.Aircraft(surfaces=[_plain_wing()])
+    """An output that does not depend on the requested inputs has a zero gradient (CDp, alpha).
+
+    Without a section drag, CDp is zero and depends on no input. With one, CDp
+    depends on alpha through the local speed of the sections.
+    """
+    wing = _plain_wing()
+    for section in wing.sections:
+        section.airfoil = vt.LinearAirfoil(a0=2.0 * np.pi, alpha_L0=np.radians(-2.0), Cd0=0.0, Cm0=-0.05)
+    ac = vt.Aircraft(surfaces=[wing])
     cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=1)
     with warnings.catch_warnings():

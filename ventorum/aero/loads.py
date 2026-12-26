@@ -12,7 +12,9 @@ Forces and moments from a solved vortex lattice.
   trailing vortex sheet ``CY_farfield`` (wind axes) and the yawing moment of
   the induced-drag distribution ``Cn_trefftz`` (stability axes). The
   near-field ``CY`` and ``Cn`` stay the result values.
-* Profile drag: section polar ``Cd(alpha_eff)`` on every strip.
+* Profile drag: section polar ``Cd(alpha_eff)`` on every strip, at the
+  local speed ``|W|`` of its section, ``1/2 rho |W|^2 c ds Cd``
+  (:mod:`ventorum.aero.drag_speed`), along the onset.
 * Section pitching moment: ``Cm(alpha_eff)`` about the quarter chord
   (``Cm0`` for a linear airfoil), added as a pure couple about the span axis
   of the strip, with the dynamic pressure of the onset in the section plane.
@@ -41,9 +43,9 @@ Forces and moments from a solved vortex lattice.
 * Body rates (``FlightCondition.p, q, r``): the onset velocity at each
   point is ``V_inf d - Omega x (x - x_ref)`` (rotation about the moment
   reference point). It replaces the free stream in the Kutta-Joukowski
-  forces, and in the direction and the dynamic pressure of the profile drag
-  and in the dynamic pressure of the section moment of each strip (at the
-  quarter chord). The
+  forces, in the direction of the profile drag, and in the dynamic pressure
+  and the direction of the section moment of each strip (at the quarter
+  chord). The speed of the profile drag holds it too. The
   geometric angle of a strip uses the onset at its three-quarter chord.
   The section lift coefficient ``Cl`` of a strip and its effective angle
   ``alpha_L0 + Cl beta / a0`` use the dynamic pressure of the onset at the
@@ -81,6 +83,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.aero.joint_legs import leave_out_joint_legs
 from ventorum.aero.section_couple import couple_axis_parts, couple_geometry, section_plane_couple
 from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
@@ -1309,6 +1312,7 @@ def compute_loads(
     wake_dir: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_control: np.ndarray | None = None,
+    section_speed: np.ndarray | None = None,
 ) -> LoadsResult:
     """Integrate forces and moments of a solved lattice.
 
@@ -1350,6 +1354,10 @@ def compute_loads(
         Induced velocity at the control points [m/s] from the solver. On a
         lifting-line lattice without leg forces the force points are the
         control points, so this replaces the kernel evaluation of the loads.
+    section_speed : (n_panels,) or None
+        Speed ``|W|`` [m/s] at the section points of a lifting line from the
+        solver. The profile drag then needs no kernel evaluation of its own
+        (:func:`ventorum.aero.drag_speed.drag_speed` otherwise).
 
     Notes
     -----
@@ -1365,6 +1373,7 @@ def compute_loads(
         wake_dirs=None if wake_dir is None else np.asarray(wake_dir, dtype=float)[None, :],
         leg_forces=leg_forces,
         v_controls=None if v_control is None else np.asarray(v_control, dtype=float)[None, :, :],
+        section_speeds=[section_speed],
     )[0]
 
 
@@ -1381,6 +1390,7 @@ def compute_loads_batch(
     wake_dirs: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_controls: np.ndarray | None = None,
+    section_speeds: list | None = None,
 ) -> list[LoadsResult]:
     """Integrate forces and moments of K solved cases on the same lattice.
 
@@ -1419,6 +1429,9 @@ def compute_loads_batch(
     v_controls : (K, n_panels, 3) or None
         Induced velocity at the control points [m/s] from the solver (see
         ``v_control`` in :func:`compute_loads`).
+    section_speeds : list or None, optional
+        ``section_speed`` of :func:`compute_loads` of each case (K items, None
+        for a case without it).
 
     Returns
     -------
@@ -1648,7 +1661,8 @@ def compute_loads_batch(
     has_profile = np.any(Cd_p != 0.0, axis=1)
 
     # Profile drag along the free stream (the local onset with body
-    # rates), applied at the strip quarter chord.
+    # rates), applied at the strip quarter chord. Its magnitude uses the
+    # local speed |W| of the section (ventorum.aero.drag_speed).
     if local:
         speed = speed_qc
         D_loc = U_qc / speed[:, :, None]
@@ -1656,7 +1670,18 @@ def compute_loads_batch(
     else:
         D_loc = D[:, None, :]
         q_loc = q_inf[:, None]
-    D_p = q_loc * chord * width * Cd_p
+    # A lifting line gives |W| at its section points; the other cases need an evaluation.
+    given = np.zeros(K, dtype=bool)
+    speeds = np.zeros((K, lattice.n_strips))
+    if section_speeds is not None and lattice.collocation == "llt":
+        for k, value in enumerate(section_speeds):
+            if value is not None and has_profile[k]:
+                speeds[k, lattice.panel_strip] = value
+                given[k] = True
+    speed_w = drag_speed(lattice, strip_gamma, conditions, grounds, WD, rp, Vd[:, 0, :], models=wash,
+                         cases=has_profile & ~given)
+    speed_w[given] = speeds[given]
+    D_p = 0.5 * rho[:, None] * speed_w * speed_w * chord * width * Cd_p
     F_prof = D_p[:, :, None] * D_loc
     M_geo += np.sum(_cross(lattice.qc_mid - rp, F_prof), axis=1)
 

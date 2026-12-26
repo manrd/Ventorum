@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ventorum.aero.loads import prandtl_glauert_beta
+from ventorum.aero.drag_speed import speed_ratio
 from ventorum.aero.system import (
     freestream_direction,
     ground_plane_from_condition,
@@ -432,6 +433,41 @@ def _solve_steady_base(
     return base, fixed_sett
 
 
+def _drag_ratio_fn(
+    solver: Any,
+    ac: Aircraft,
+    sett: SolverSettings,
+    condition: FlightCondition,
+    rp: np.ndarray,
+    main_surface: Any,
+    base: SolverResult,
+) -> Callable[[dict[str, float]], np.ndarray]:
+    """Return ``f(controls0)`` -> |W| / |U| [-] of each strip in the steady state of a march.
+
+    ``controls0`` maps a control name to its deflection [rad] at t = 0. A
+    deflection that differs from the built one is solved with a steady lattice
+    with that deflection, so a commanded and a built control give the same
+    profile drag (:func:`ventorum.aero.drag_speed.speed_ratio`).
+    """
+    built = [(cs.name, float(cs.deflection)) for surf in ac.surfaces for cs in getattr(surf, "controls", None) or []]
+
+    def ratio(controls0: dict[str, float]) -> np.ndarray:
+        changed = {name: float(value) for name, value in controls0.items()
+                   if any(n == name and float(value) != d for n, d in built)}
+        if not changed:
+            return speed_ratio(base)
+        ac_t0 = ac.clone()
+        for surf in ac_t0.surfaces:
+            for cs in getattr(surf, "controls", None) or []:
+                if cs.name in changed:
+                    cs.deflection = changed[cs.name]
+        lattice_t0 = solver.build(ac_t0, sett, condition, None, rp)
+        base_t0, _ = _solve_steady_base(solver, lattice_t0, condition, sett, ac, rp, main_surface)
+        return speed_ratio(base_t0)
+
+    return ratio
+
+
 def _steady_moment_coefficients(
     result: SolverResult, condition: FlightCondition, ac: Aircraft, rp: np.ndarray,
     *, profile_drag: bool = False,
@@ -451,7 +487,8 @@ def _steady_moment_coefficients(
     direction = freestream_direction(condition.alpha, condition.beta)
     # Divide out the common dynamic pressure. Roll and yaw have the
     # opposite signs in geometry and flight-dynamics body axes.
-    drag = (lattice.chord * lattice.width * cd)[:, None] * direction
+    # The loads take each strip at its local speed (aero.drag_speed).
+    drag = (lattice.chord * lattice.width * cd * speed_ratio(result)**2)[:, None] * direction
     mx, my, mz = np.sum(np.cross(lattice.qc_mid - rp, drag), axis=0) / ac.S_ref
     return float(t.Cl + mx / ac.b_ref), float(t.Cm - my / ac.c_ref), float(t.Cn + mz / ac.b_ref)
 
@@ -1232,6 +1269,7 @@ def time_response(
         aircraft=ac if polars is not None else None,
         polars=polars,
         dynamic_stall=dynamic_stall,
+        drag_ratio=_drag_ratio_fn(solver, ac, sett, condition, rp, geo["main"], base),
         progress=_progress_callback(progress, "step", n_steps_val),
     )
 
@@ -1383,6 +1421,7 @@ def time_response_batch(
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
     base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
+    drag_ratio = _drag_ratio_fn(solver, ac, sett, condition, rp, geo["main"], base)
     device, _, _ = _select_time_device(
         n_steps_val, int(lattice.n_panels), int(lattice.n_strips), ground is not None,
     )
@@ -1410,6 +1449,7 @@ def time_response_batch(
                 aircraft=ac if polars is not None else None,
                 polars=polars,
                 dynamic_stall=dynamic_stall,
+                drag_ratio=drag_ratio,
             )
             return _build_time_response_result(
                 resp,
@@ -1651,6 +1691,9 @@ def indicial_response(
         return _time_march_work(ac, sett, condition, n_steps=n_steps, t_end_s=None, dt_s=dt_default, n_marches=2)
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
+    # The indicial controls are increments about the built state: the drag speed is that of the mean state.
+    def drag_ratio(controls0: dict[str, float]) -> np.ndarray:
+        return speed_ratio(base)
 
     # A wing with zero circulation can still have a profile force or moment.
     has_mean_load = bool(
@@ -1742,6 +1785,7 @@ def indicial_response(
         aircraft=ac if polars is not None else None,
         polars=polars,
         dynamic_stall=dynamic_stall,
+        drag_ratio=drag_ratio,
         progress=_progress_callback(progress, "step", total_steps),
     )
 
@@ -1761,6 +1805,7 @@ def indicial_response(
             aircraft=ac if polars is not None else None,
             polars=polars,
             dynamic_stall=dynamic_stall,
+            drag_ratio=drag_ratio,
             progress=_progress_callback(progress, "step", total_steps, offset=n_steps),
         )
         for note in resp_base.notes:

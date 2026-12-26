@@ -2112,7 +2112,9 @@ class SpanwiseResult:
         trailing segment and ``w`` [m] the strip width. It stays on the
         free-stream dynamic pressure also with body rates: the strips sum
         to the total induced drag ``CDi``, which uses ``V_inf`` (the wake
-        and the Trefftz plane stay along the free stream).
+        and the Trefftz plane stay along the free stream). The profile-drag
+        force of a lattice strip is ``Cd_profile rho |W|^2 / 2 c w`` [N] with
+        its local speed ``W`` (:mod:`ventorum.aero.drag_speed`).
     alpha_eff, alpha_i : numpy.ndarray
         Effective and induced angle of attack of each strip [rad].
         On a strip of a numerical lifting line, both angles are in the

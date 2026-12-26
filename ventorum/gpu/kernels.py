@@ -1416,13 +1416,15 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     legc: wp.array(dtype=wp.vec3d), legd: wp.array(dtype=wp.vec3d),
                     nlc: wp.array(dtype=wp.vec3d), nld: wp.array(dtype=wp.vec3d),
                     lmidc: wp.array(dtype=wp.vec3d), lmidd: wp.array(dtype=wp.vec3d),
-                    GL: wp.array2d(dtype=wp.float64), cax: wp.array(dtype=wp.vec3d),
+                    GL: wp.array2d(dtype=wp.float64), qd: wp.array2d(dtype=wp.float64),
+                    cax: wp.array(dtype=wp.vec3d),
                     ckc: wp.array(dtype=wp.float64), ckf: wp.array(dtype=wp.float64)):
         # The loads of strip s of case k (the equations of compute_loads_batch):
         # Kutta-Joukowski forces on the bound vortices (and on the chordwise
         # legs with use_leg), their moments about rp, the section values, the
         # profile drag and the section moment, and the Trefftz-plane drag of
-        # the strip. span[k, :, s] gets the 8 spanwise arrays; part[k, s, :]
+        # the strip. qd[k, s] is 1/2 rho |W|^2 [Pa] of the profile drag (see
+        # ventorum.gpu.engine.drag_pressure). span[k, :, s] gets the 8 spanwise arrays; part[k, s, :]
         # the parts of the totals (force 3, moment 3, profile force 3,
         # profile drag, induced drag term, profile flag).
         # pgb is the Prandtl-Glauert factor beta = sqrt(1 - M^2) of the
@@ -1482,7 +1484,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         cdm = polar_cd_cm(pol, s, ae)
         cm_sec = section_couple(cdm[1], polar_cd_cm(pol, s, pol.aL0[s])[1], pol.kind[s] == 0, pgb, ckc[s], ckf[s],
                                 d, cdir[s], dl[s])
-        Dp = q * c * w * cdm[0]
+        Dp = qd[k, s] * c * w * cdm[0]
         Fprof = Dp * d
         M = M + wp.cross(qc[s] - rp, Fprof)
         turn = couple_parts(d, cdir[s], dl[s])
@@ -1529,7 +1531,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                           legc: wp.array(dtype=wp.vec3d), legd: wp.array(dtype=wp.vec3d),
                           nlc: wp.array(dtype=wp.vec3d), nld: wp.array(dtype=wp.vec3d),
                           lmidc: wp.array(dtype=wp.vec3d), lmidd: wp.array(dtype=wp.vec3d),
-                          GL: wp.array2d(dtype=wp.float64), washed: int,
+                          GL: wp.array2d(dtype=wp.float64), qd: wp.array2d(dtype=wp.float64),
+                          washed: int,
                           qc_wash: wp.array2d(dtype=wp.vec3d), aft_wash: wp.array2d(dtype=wp.vec3d),
                           cax: wp.array(dtype=wp.vec3d), ckc: wp.array(dtype=wp.float64),
                           ckf: wp.array(dtype=wp.float64)):
@@ -1598,7 +1601,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                                   u_qc, cdir[s], dl[s])
         d_loc = u_qc / wp.max(speed, wp.float64(1e-300))
         q_loc = wp.float64(0.5) * rk * speed * speed
-        Dp = q_loc * c * w * cdm[0]
+        Dp = qd[k, s] * c * w * cdm[0]
         Fprof = Dp * d_loc
         M = M + wp.cross(qc[s] - rp, Fprof)
         turn = couple_parts(u_qc, cdir[s], dl[s])

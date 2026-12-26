@@ -594,14 +594,17 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     alpha_eff = None
     cpu_cases: dict = {}
     symmetric = umap.symmetric
+    speeds = None   # |W| of each strip of a lifting line, from the solve, for the profile drag
+    q_drag = None
     if solver.name == "linear":
-        g, v = engine.llt_linear(dl, md, cs, Dfs, V, omega=omega, ref_point=ref_point)
+        g, v, W = engine.llt_linear(dl, md, cs, Dfs, V, omega=omega, ref_point=ref_point)
         G, vp = engine.to_panels(lattice, md, g, v)
         v_points = [vp]
+        speeds = engine.strip_speeds(lattice, md, engine.section_speed(md, cs, lattice, W, g))
     elif solver.name == "nonlinear":
-        G, vp, alpha_eff, infos, cpu_cases = _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings,
-                                                        grounds, wds, Dfs, V, umap, continuation, gamma0,
-                                                        omega=omega, ref_point=ref_point, previous=previous)
+        G, vp, alpha_eff, infos, cpu_cases, speeds = _nonlinear(
+            solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap, continuation,
+            gamma0, omega=omega, ref_point=ref_point, previous=previous)
         v_points = [vp]
     else:
         from ventorum.solvers.horseshoe import _has_tabulated
@@ -618,32 +621,44 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
         # the host (one sync instead of two), so the host queues the load
         # kernels while the GPU factorises.
         pending: list = []
+
+        def drag(G):
+            # Before the load velocities, so that the device memory is not at its peak.
+            phys = engine.device_lattice(lattice, precision) if has_mach else dl
+            return engine.drag_pressure(phys, lattice, G, V, Dfs, rho, WD, grounds, bd["GK"], bd["GO"], omega,
+                                        ref_point, flow, symmetric)
+
         with engine.deferred_direct_checks(pending):
-            G, v_points = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric)
+            G, v_points, q_drag = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point,
+                                                   symmetric, drag)
     dl_phys = engine.device_lattice(lattice, precision) if has_mach else dl
 
-    def solve_loads(G, v_points):
+    def solve_loads(G, v_points, q_drag=None):
         return engine.loads(dl_phys, lattice, G, v_points, Dfs, V, rho, alpha, WD, grounds, S_ref, b_ref, c_ref,
                             ref_point, alpha_eff, use_leg=solver.name == "vlm", extra={"gamma": G},
                             symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega, body_flow=flow,
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0,
-                            polar_token=polar_token)
+                            polar_token=polar_token, q_drag=q_drag)
 
-    arrays = solve_loads(G, v_points)
+    if speeds is not None:
+        q_drag = 0.5 * rho[:, None] * speeds * speeds
+    arrays = solve_loads(G, v_points, q_drag)
     if solver.name == "vlm" and engine.any_deferred_bad(pending):
         # A case with a zero pivot or a non-finite float32 solution: solve
         # again with the check (float64 LU of these cases, or the error of a
         # singular system), as without the deferral.
-        G, v_points = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric)
-        arrays = solve_loads(G, v_points)
+        G, v_points, q_drag = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric,
+                                               drag)
+        arrays = solve_loads(G, v_points, q_drag)
     return (arrays, infos, umap, cpu_cases), None
 
 
-def _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric: bool) -> tuple:
-    """Return the panel circulation (K, n_panels) [m^2/s] of the vortex lattice and the velocities of its loads."""
+def _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric: bool, drag) -> tuple:
+    """Return the panel circulation [m^2/s] of the lattice, the velocities of its loads and ``drag(G)`` [Pa]."""
     g = engine.vlm_solve(dl, md, cs, lattice, Dfs, V, omega=omega, ref_point=ref_point)
     G = g[:, md["panel_column"]]
-    return G, engine.vlm_load_velocities(dl, lattice, cs, G, symmetric)
+    q_drag = drag(G)
+    return G, engine.vlm_load_velocities(dl, lattice, cs, G, symmetric), q_drag
 
 
 # Dispatch reasons of a nonlinear case that the CPU solves again after the GPU.
@@ -812,7 +827,11 @@ def _strip_angles(lattice, umap, alpha_unknown: np.ndarray) -> np.ndarray:
 
 def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap,
                continuation: bool, gamma0, omega=None, ref_point=None, previous=None):
-    """Newton solves of the nonlinear lifting line on the GPU; return panel circulation, velocity, alpha and infos.
+    """Newton solves of the nonlinear lifting line on the GPU.
+
+    Return the panel circulation, the velocity at the force points, the
+    section angle, the infos, the CPU cases and the speed |W| (K, n_strips)
+    [m/s] at the section points.
 
     Each solve of a case follows the CPU solver: the strips of the
     onset-speed rule act from the first solve on (:func:`_nonlinear_pass`).
@@ -913,6 +932,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     else:
         vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
     G, vp = engine.to_panels(lattice, md, g, vp_sub)
+    speeds = engine.strip_speeds(lattice, md, torch.linalg.vector_norm(W, dim=-1))
     alpha_full = torch.empty((K, lattice.n_strips), dtype=torch.float64, device=g.device)
     alpha_full[:, md["strip"]] = alpha_u
     if umap.symmetric:
@@ -983,9 +1003,11 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 G[k] = engine._f64(gk)
                 alpha_full[k] = engine._f64(ak)
                 vp[k] = engine._f64(v_control)
+                speeds[k, engine._tensor(np.asarray(lattice.panel_strip, dtype=np.int64))] = engine._f64(
+                    info.section_speed)
                 info.v_control = None
                 infos[k] = info
-    return G, vp, alpha_full, infos, cpu_cases
+    return G, vp, alpha_full, infos, cpu_cases, speeds
 
 
 # The kernel groups of a GPU batch of each solver family and the backend that

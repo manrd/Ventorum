@@ -770,6 +770,52 @@ a minor version can change a public interface.
   closer to that of the chordwise lattice (theory manual, Control surfaces,
   Section mode). A wing without sweep, sideslip and dihedral does not change.
   The chordwise lattice does not change.
+- **Early stall warning of the lifting lines (rating only).** The stall rules
+  of the linear and nonlinear lifting lines now read the section lift on the
+  speed of the section relation, `|W_s|`, not the strip `Cl` on the whole
+  onset speed. In sideslip on a swept wing, the old rule could miss the stall:
+  on a wing of aspect ratio 8 with 30 deg of sweep at 20 deg of sideslip, it
+  saw 71 % of `Cl_max` half a degree before the stall of the nonlinear line,
+  where the section had 96 %. On 140 random wings with a stall polar (both
+  lines, 4 to 22 deg in steps of 0.5 deg), the old rule warned before the
+  first stall on 108 (nonlinear) and 112 (linear) wings, and the new rule on
+  all 140. On these wings, each new warning is followed by a stall within 3
+  deg, as the warnings without sideslip are; on other wings a warning can come
+  more than 3 deg before the stall. 4 % (linear) and 1 % (nonlinear) of the
+  points change their rating. Loads do not change.
+
+- **Profile drag at the local speed of each section (results change).** The
+  profile drag of a strip is now `1/2 rho |W|^2 c ds Cd`, with `W` the local
+  velocity at the section: the onset plus the velocity that the vortices and
+  their ground images induce there. Before, the dynamic pressure was that of
+  the onset. `CDp` and `CD_total` change, and the moments from the profile
+  drag with them. The lift, the induced drag, the section moment and the hinge
+  moments do not change, and no rating changed in the cases below. `CL`
+  changes by less than 2e-6 with body rates, from the lift part of the profile
+  drag. Measured change of `CDp` on straight, swept, bent and winglet wings
+  and a wing with a tail: free air -0.8 to 0.0 %; sweep, dihedral and winglets
+  -2.2 to +0.9 %; sideslip -0.3 to -0.1 %; body rates -0.5 to 0.0 %; ground
+  `h/c` 1 to 2 -6.2 to -1.4 %; ground `h/c` 0.3 to 0.5 -17.9 to -7.4 %.
+  `CD_total` changes by -8.2 to +0.4 %. Single surfaces can change more: in
+  biplanes (gap 0.5 to 2 chords) the lower wing by -13 to -3 % and the upper
+  wing by +2 to +9 %, the fin of a T-tail by -12 to -6 %. Past the stall (40
+  random wings at 18 and 22 deg), `CDp` changes by -8 to +13 %. In sideslip,
+  the drag follows the whole speed, not the speed in the section plane. A
+  lifting line takes `W` at the section points of its section relation. A
+  vortex lattice takes it at the Weissinger points of a lifting line of its
+  strips, not at its force points, whose velocity grows without limit at a
+  sweep or dihedral break. A strip at a kink can still take a speed that
+  depends on the mesh, with very different strip widths or in sideslip (see
+  the theory manual). A polar of a ground height holds the image of its
+  section, so `W` leaves it out. The CPU, GPU, batch, sweep, relaxed-wake,
+  coupling and gradient paths use the same speed. A time march multiplies its
+  onset speed by the ratio of this speed to the onset speed in its steady
+  state at the t = 0 controls, so it agrees with the steady solve; this is
+  meant for small motions near the ground, and there the steady incidence
+  derivative includes the change of this ratio. A direct lifting-line solve
+  gives `W` itself, so its profile drag needs no extra kernel evaluation. The
+  classical lifting line keeps the free-stream speed, and the 3D panel method
+  and its couplings are not changed.
 - The rating of a body mesh in the 3D panel method follows the corners of a
   body with straight lines between its stations. The predicted error of the
   Munk moment is 1.25 times the volume error of the mesh plus 0.08 times a sum

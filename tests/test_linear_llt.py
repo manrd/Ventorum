@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.solvers.linear import LinearLLTSolver, LLTSettings
 
 
@@ -93,11 +94,18 @@ def test_linear_llt_airfoil_properties():
     # solution (measured: 0.035 % and 0.034 %).
     assert abs(res_linear.totals.CL - res_fourier.totals.CL) / res_fourier.totals.CL < 0.004
     assert abs(res_linear.totals.CDi - res_fourier.totals.CDi) / res_fourier.totals.CDi < 0.004
-    # Profile drag should be accounted for from Cd0. With a constant section
-    # Cd0 the area-weighted profile drag is Cd0 exactly (measured: relative
-    # difference 0.0), so the tolerance is round-off only.
+    # Profile drag should be accounted for from Cd0. A strip has the drag of
+    # its local speed |W|, so CDp is Cd0 times the area mean of |W|^2 / V^2.
+    # Here the induced velocity lowers it by 0.023 % (measured).
+    lat = res_linear.details["lattice"]
+    gamma = res_linear.details["gamma"]
+    direction = np.asarray(res_linear.details["wake_dir"], dtype=float)
+    speed = drag_speed(lat, gamma[None], [cond], [None], direction[None], res_linear.details["ref_point"],
+                       (cond.V_inf * direction)[None])[0] / cond.V_inf
+    area = lat.chord * lat.width
     assert res_linear.totals.CDp is not None
-    assert np.isclose(res_linear.totals.CDp, 0.008, rtol=1e-12, atol=0.0)
+    assert np.isclose(res_linear.totals.CDp, 0.008 * np.sum(speed**2 * area) / ac.S_ref, rtol=1e-12, atol=0.0)
+    assert np.isclose(res_linear.totals.CDp, 0.008, rtol=1e-3, atol=0.0)
 
 
 def test_linear_llt_swept_wing():

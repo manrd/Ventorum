@@ -11,6 +11,7 @@ import pytest
 import ventorum as vt
 import ventorum.aero.polar_source as polar_source
 import ventorum.aero.xfoil_runner as xfoil_runner
+from ventorum.aero.drag_speed import result_speed
 from ventorum.aero.parasite import DragComponent, flat_plate_cf, parasite_drag
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_table import PolarTable
@@ -150,7 +151,8 @@ def test_component_profile_drag_on_negative_lift_surface():
     assert np.all(sw.gamma < 0.0)
     lattice = result.details["lattice"]
     widths = lattice.width[lattice.surfaces[1].strips]
-    q = 0.5 * result.condition.rho * result.condition.V_inf**2
+    # The profile drag of a strip has the dynamic pressure of its local speed |W|.
+    q = 0.5 * result.condition.rho * result_speed(result)[lattice.surfaces[1].strips] ** 2
     expected = np.sum((sw.local_lift * sw.alpha_i + q * sw.chord * sw.Cd_profile) * widths)
     assert ax.patches[3].get_height() == pytest.approx(expected)
 

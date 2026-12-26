@@ -4518,6 +4518,70 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
     return stats
 
 
+def _line_section_lift(solver: str, lattice: VortexLattice, spanwise_list: Sequence) -> np.ndarray:
+    """Return the section lift coefficient [-] of each strip of a lifting line on the speed |W_s| of its relation.
+
+    The section relation of a lifting line is ``G = 1/2 c |W_s| Cl(alpha_s)``
+    (:mod:`ventorum.aero.section_speed`). The strip ``Cl`` of the results is
+    ``2 G / (c V)`` with the speed of the whole onset. In sideslip on a swept
+    wing, |W_s| is much lower than V, so ``Cl`` is much lower than the lift of
+    the section, and the stall rules would warn too late. They read this lift.
+
+    The nonlinear line solves the relation with the polar. Its lift is the
+    polar lift at the section angle ``alpha_eff`` (the circulation lift when
+    the polar has it). The linear line takes the speed ``|U_s|`` of the onset
+    in the section plane for |W_s|. Its section angle is
+    ``alpha_L0 + 2 G / (a0 c |U_s|)``, so its lift is
+    ``a0 (alpha_eff - alpha_L0)``.
+
+    Parameters
+    ----------
+    solver : str
+        ``"linear"`` or ``"nonlinear"``.
+    lattice : VortexLattice
+        Lifting-line lattice of the solve.
+    spanwise_list : sequence of SpanwiseResult
+        The spanwise results, one per surface of the lattice (``alpha_eff`` [rad]).
+
+    Returns
+    -------
+    numpy.ndarray
+        Lift coefficient of each strip [-].
+    """
+    alpha = np.empty(lattice.n_strips)
+    for surface, sw in zip(lattice.surfaces, spanwise_list):
+        alpha[surface.strips] = sw.alpha_eff
+    if solver == "linear":
+        return np.maximum(lattice.a0, 1e-9) * (alpha - lattice.alpha_L0)
+    groups: dict[int, tuple] = {}
+    for i, airfoil in enumerate(lattice.airfoils):
+        groups.setdefault(id(airfoil), (airfoil, []))[1].append(i)
+    cl = np.empty(lattice.n_strips)
+    for airfoil, strips in groups.values():
+        circulation = isinstance(airfoil, TabulatedAirfoil) and airfoil.has_circulation_lift
+        cl[strips] = (airfoil.Cl_circulation if circulation else airfoil.Cl)(alpha[strips])
+    return cl
+
+
+def _line_spanwise_stats(stats: dict | None, lattice: VortexLattice, spanwise_list: Sequence,
+                        line_cl: np.ndarray) -> dict | None:
+    """Return the spanwise statistics of a lifting line with its section lift in ``max_local_cl``.
+
+    *stats* is the result of :func:`lattice_spanwise_stats` (or of the GPU
+    kernel), or None. *line_cl* [-] is the result of :func:`_line_section_lift`.
+    Without *stats*, the other values come from the spanwise results. None when
+    one of their arrays is not finite: the trust score then reads them.
+    """
+    if stats is None:
+        arrays = {name: np.concatenate([getattr(sw, name) for sw in spanwise_list])[None, :]
+                  for name in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift")}
+        arrays["control_edge_step"] = lattice.control_edge_step
+        stats = spanwise_stats_batch([surface.strips for surface in lattice.surfaces], arrays)[0]
+    if stats is None:
+        return None
+    return {**stats, "max_local_cl": float(np.abs(line_cl).max())}
+
+
 def _completion_shares(mask, spanwise_list, spanwise_stats):
     """Return the shares of span and absolute lift on completed points [-]."""
     width = None if spanwise_stats is None else spanwise_stats.get("strip_width")

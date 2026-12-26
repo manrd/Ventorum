@@ -67,6 +67,7 @@ from ventorum.unsteady.response import (
     _add_viscous_notes,
     _default_dt_for_lattice,
     _device_execution_notes,
+    _drag_ratio_fn,
     _history_section_inputs,
     _initial_wake_note,
     _mean_state_trust,
@@ -941,6 +942,7 @@ def free_flight(
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
+    drag_ratio = _drag_ratio_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
     steady_loads = _make_steady_loads_fn(
         solver, ac, fixed_sett, condition, rp, geo["main"], base, profile_drag=profile_drag,
     )
@@ -976,6 +978,7 @@ def free_flight(
         aircraft=ac if polars is not None else None,
         polars=polars,
         dynamic_stall=dynamic_stall,
+        drag_ratio=drag_ratio,
     )
 
     return _build_free_flight_result(
@@ -1164,6 +1167,7 @@ def free_flight_batch(
         enabled: _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base, profile_drag=enabled)
         for enabled in {case.get("profile_drag", False) for case in case_list}
     }
+    drag_ratio = _drag_ratio_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
     device, _, _ = _select_time_device(
         n_steps_val, int(lattice.n_panels), int(lattice.n_strips), ground is not None,
     )
@@ -1203,6 +1207,7 @@ def free_flight_batch(
                 aircraft=ac if polars is not None else None,
                 polars=polars,
                 dynamic_stall=dynamic_stall,
+                drag_ratio=drag_ratio,
             )
             return _build_free_flight_result(
                 resp,

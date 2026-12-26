@@ -176,27 +176,31 @@ def test_pressure_only_ground_polar_keeps_the_old_rule_and_gets_a_note(ideal_gro
 
 #: Values from the code before the circulation-lift change (same inputs).
 #: The VLM drag values include the shared Trefftz core at each wake node.
+#: CD_total and Cm have the profile drag with the local speed |W| of each
+#: section (a later change): CD_total moved by -0.1 % in free air, -4.1 %
+#: near the ground with a free-air polar and +0.3 % with a ground table,
+#: and Cm with it in the fifth digit at most.
 #: The flap Cm reference excludes the thin-airfoil flap moment already in
 #: the lattice forces.
 _BEFORE = {
-    "vlm_free_tab": dict(CL=0.5435441783124823, CDi=0.012148046621224142, CD_total=0.020203986598829257,
-                         Cm=-0.18173593236450547, delta_sum=-0.3664367899874704),
-    "llt_free_tab": dict(CL=0.5716715834197666, CDi=0.013986473816739278, CD_total=0.022048756873390855,
-                         Cm=-0.19271024015380467, delta_sum=-0.35784389083069434),
-    "vlm_free_table": dict(CL=0.47092298023484497, CDi=0.009110894547962076, CD_total=0.019110894547962075,
-                           Cm=-0.15425799436047063, delta_sum=-0.3956453482234822),
+    "vlm_free_tab": dict(CL=0.5435441783124823, CDi=0.012148046621224142, CD_total=0.02018458218472887,
+                         Cm=-0.1817354252861088, delta_sum=-0.3664367899874704),
+    "llt_free_tab": dict(CL=0.5716715834197666, CDi=0.013986473816739278, CD_total=0.022028209302215468,
+                         Cm=-0.192709703202295, delta_sum=-0.35784389083069434),
+    "vlm_free_table": dict(CL=0.47092298023484497, CDi=0.009110894547962076, CD_total=0.019093861685843937,
+                           Cm=-0.1542576232325334, delta_sum=-0.3956453482234822),
     # Regenerated after the smooth control-edge rule of the lattice: the flap edges (eta 0.3 and 0.7)
     # lie inside strips of this 12-strip mesh, where the strip-mean edge angle changes the coarse-mesh
     # load by design. Former values: CL 0.5068129961262599, Cm -0.22067439143616738.
-    "vlm_free_flap": dict(CL=0.49656466302403407, CDi=0.012287457214222048, CD_total=0.02034489437700619,
-                          Cm=-0.21576964896003212, delta_sum=-0.3708771860539521),
+    "vlm_free_flap": dict(CL=0.49656466302403407, CDi=0.012287457214222048, CD_total=0.020323052794761376,
+                          Cm=-0.21576936318500897, delta_sum=-0.3708771860539521),
     "vlm_ground_freepolar": dict(CL=0.48437998186320635, CDi=0.004038108120146665,
-                                 CD_total=0.012085276827757369, Cm=-0.17726797265903152,
+                                 CD_total=0.011589152993012126, Cm=-0.17725932069671843,
                                  delta_sum=-0.3759016353990824),
     # Cm changed from -0.1722060563707576: the coupling takes the ground part of the lattice
     # section moment out of the couple of a ground table, so the ground moment counts once.
     "vlm_ground_table_nocirc": dict(CL=0.5030628232398021, CDi=0.0043383279208605175,
-                                    CD_total=0.014338327920860516, Cm=-0.16133497025851365,
+                                    CD_total=0.014386582512333285, Cm=-0.1613358117760494,
                                     delta_sum=-0.44038872235847437),
 }
 
