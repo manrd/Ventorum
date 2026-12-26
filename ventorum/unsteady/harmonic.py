@@ -95,7 +95,13 @@ import numpy as np
 from scipy import linalg as sl
 
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
-from ventorum.aero.section_couple import couple_geometry, section_plane_couple, zero_lift_couple
+from ventorum.aero.section_couple import (
+    couple_axis_change,
+    couple_axis_parts,
+    couple_geometry,
+    section_plane_couple,
+    zero_lift_couple,
+)
 from ventorum.aero.section_speed import section_onset, section_speed_ratio
 from ventorum.aero.system import (
     GroundPlane,
@@ -2279,9 +2285,11 @@ class _HarmonicRingSystem:
             return
         direction = self.d_0
         geometry = couple_geometry(lat)
-        axis = geometry.axis
-        # Couple coefficient on q_inf: Cm_eff |U_s|^2 / |U|^2 of the mean onset.
+        # Couple coefficient on q_inf: Cm_eff |U_s|^2 / |U|^2 of the mean onset, about the direction
+        # normal to that onset (the span axis without flow along the span).
         couple = section_plane_couple(lat, direction, cm, cm0, geometry.flap_cm)
+        along, chordwise = couple_axis_parts(lat.chord_dir, lat.dl, direction)
+        axis = geometry.axis * along[:, None] + lat.chord_dir * chordwise[:, None]
         ratio = section_speed_ratio(direction, lat.chord_dir, lat.dl, np)
         plane = section_onset(direction, lat.chord_dir, lat.dl)
         plane_square = np.maximum(np.sum(plane * plane, axis=1), 1e-300)
@@ -2292,13 +2300,15 @@ class _HarmonicRingSystem:
         def onset_moment(du: np.ndarray) -> np.ndarray:
             """Return the couple change [N m] for an onset increment [m/s]."""
             v = du / self.V_inf
-            # The span axis turns with the body, not with the onset. The pressure
-            # varies as the square of the speed in the section plane (the plane
-            # part is linear in the onset) and the incidence as 1/speed.
+            # The pressure varies as the square of the speed in the section plane (the
+            # plane part is linear in the onset) and the incidence as 1/speed. The span
+            # axis turns with the body; the couple direction also turns with the onset.
             change = section_onset(v, lat.chord_dir, lat.dl)
             d_pressure = 2.0 * np.sum(plane * change, axis=1) / plane_square
             d_cm = couple * d_pressure - ratio * ratio * slope * incidence * (v @ direction)
-            return (scale * d_cm) @ axis
+            d_along, d_chordwise = couple_axis_change(lat.chord_dir, lat.dl, direction, v)
+            d_axis = geometry.axis * d_along[:, None] + lat.chord_dir * d_chordwise[:, None]
+            return (scale * d_cm) @ axis + (scale * couple) @ d_axis
 
         self._moment_alpha = onset_moment(-_ey_cross(self.V_0))
         self._moment_pitch_rate = onset_moment(-_ey_cross(lat.qc_mid - self.ref_point))

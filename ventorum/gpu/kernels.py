@@ -1086,6 +1086,24 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         return (cm / beta - kc * (cm0 / beta) + kf / beta) * ratio2
 
     @wp.func(module=module)
+    def couple_parts(U: wp.vec3d, cdv: wp.vec3d, dlv: wp.vec3d):
+        # (along, chordwise) of ventorum.aero.section_couple.couple_axis_parts: the couple of a strip is
+        # its coefficient times along e + chordwise a, normal to the onset U. It is (1, 0) without flow
+        # along the span.
+        across = dlv - wp.dot(dlv, cdv) * cdv
+        square = wp.dot(across, across)
+        flow = wp.dot(U, across) / square
+        along_chord = wp.dot(dlv, cdv)
+        section = wp.dot(U, cdv) - flow * along_chord
+        floor = wp.float64(1e-9) * wp.length(U)
+        if wp.abs(section) <= floor:
+            if section < wp.float64(0.0):
+                section = -floor
+            else:
+                section = floor
+        return wp.vec2d(wp.float64(1.0) + flow * along_chord / section, -flow * wp.sqrt(square) / section)
+
+    @wp.func(module=module)
     def nl_residual(W: wp.vec3d, g: wp.float64, c: wp.float64, nv: wp.vec3d, sv: wp.vec3d, pol: Polars, i: int):
         # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of one strip (the equations
         # of ventorum.aero.section_speed) with the normal nv and the axis sv.
@@ -1445,7 +1463,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         Dp = q * c * w * cdm[0]
         Fprof = Dp * d
         M = M + wp.cross(qc[s] - rp, Fprof)
-        M = M + (q * c * c * w * cm_sec) * cax[s]
+        turn = couple_parts(d, cdir[s], dl[s])
+        M = M + (q * c * c * w * cm_sec) * (cax[s] * turn[0] + cdir[s] * turn[1])
+        cm_sec = cm_sec * turn[0]
         di = sg * wn[k, s] * segl[k, s]
         span[k, 0, s] = sg
         span[k, 1, s] = cl
@@ -1559,7 +1579,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         Dp = q_loc * c * w * cdm[0]
         Fprof = Dp * d_loc
         M = M + wp.cross(qc[s] - rp, Fprof)
-        M = M + (q_loc * c * c * w * cm_strip) * cax[s]
+        turn = couple_parts(u_qc, cdir[s], dl[s])
+        M = M + (q_loc * c * c * w * cm_strip) * (cax[s] * turn[0] + cdir[s] * turn[1])
+        cm_strip = cm_strip * turn[0]
         if n_c == 1:
             # The pitch damping of one chordwise panel acts about the axis normal to the onset.
             slope = -wp.dot(nrm[s], wp.cross(om, cdir[s]))

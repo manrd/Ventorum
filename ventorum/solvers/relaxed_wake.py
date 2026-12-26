@@ -14,7 +14,12 @@ import numpy as np
 
 from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
-from ventorum.aero.section_couple import couple_geometry, section_plane_couple, zero_lift_couple
+from ventorum.aero.section_couple import (
+    couple_axis_parts,
+    couple_geometry,
+    section_plane_couple,
+    zero_lift_couple,
+)
 from ventorum.aero.section_speed import section_speed_ratio
 from ventorum.core.datatypes import IntegratedResult, SolverResult
 from ventorum.solvers import core
@@ -324,7 +329,8 @@ class _Iteration:
         # The section couple of the rigid loads (ventorum.aero.section_couple).
         geometry = couple_geometry(lat)
         couple = section_plane_couple(lat, self.e, cm, cm0, geometry.flap_cm)
-        moment += (qs * lat.chord * couple) @ geometry.axis
+        along, chordwise = couple_axis_parts(lat.chord_dir, lat.dl, self.e)
+        moment += (qs * lat.chord * couple) @ (geometry.axis * along[:, None] + lat.chord_dir * chordwise[:, None])
         # A fresh trace prevents the rigid cache or a symmetry fold from
         # replacing the displaced exit points.
         trace = replace(

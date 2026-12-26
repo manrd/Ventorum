@@ -487,14 +487,14 @@ The table gives the margin at 4 deg about the root quarter chord. The wings have
 | camber | 24 | 0.0172 / 0.0533 / 0.0534 | 0.0026 / 0.0054 / 0.0084 | 0.0121 / 0.0319 / 0.0420 | 0.0055 / 0.0184 / 0.0231 | 5 |
 | taper | 24 | 0.0160 / 0.0305 / 0.0316 | 0.0020 / 0.0047 / 0.0061 | 0.0125 / 0.0217 / 0.0243 | 0.0036 / 0.0087 / 0.0142 | 1 |
 | other mean line | 6 | 0.0095 / 0.0355 / 0.0463 | 0.0028 / 0.0058 / 0.0068 | 0.0072 / 0.0189 / 0.0261 | 0.0050 / 0.0126 / 0.0172 | 0 |
-| twist | 18 | 0.0009 / 0.0154 / 0.0164 | 0.0006 / 0.0016 / 0.0018 | 0.0012 / 0.0100 / 0.0122 | 0.0011 / 0.0033 / 0.0054 | 0 |
-| dihedral | 12 | 0.0160 / 0.0312 / 0.0321 | 0.0041 / 0.0062 / 0.0063 | 0.0070 / 0.0153 / 0.0197 | 0.0067 / 0.0140 / 0.0145 | 3 |
-| sideslip | 27 | 0.0147 / 0.0320 / 0.0333 | 0.0034 / 0.0066 / 0.0083 | 0.0091 / 0.0168 / 0.0241 | 0.0068 / 0.0174 / 0.0244 | 7 |
+| twist | 18 | 0.0009 / 0.0154 / 0.0164 | 0.0006 / 0.0017 / 0.0018 | 0.0012 / 0.0100 / 0.0122 | 0.0011 / 0.0032 / 0.0053 | 0 |
+| dihedral | 12 | 0.0160 / 0.0312 / 0.0321 | 0.0036 / 0.0061 / 0.0063 | 0.0070 / 0.0153 / 0.0197 | 0.0071 / 0.0145 / 0.0160 | 4 |
+| sideslip | 27 | 0.0147 / 0.0320 / 0.0333 | 0.0035 / 0.0073 / 0.0083 | 0.0091 / 0.0168 / 0.0241 | 0.0070 / 0.0203 / 0.0331 | 8 |
 | flap | 15 | 0.0075 / 0.0120 / 0.0123 | 0.0008 / 0.0018 / 0.0034 | 0.0050 / 0.0083 / 0.0087 | 0.0030 / 0.0052 / 0.0067 | 4 |
 | part flap | 3 | 0.0030 / 0.0051 / 0.0057 | 0.0003 / 0.0004 / 0.0004 | 0.0004 / 0.0009 / 0.0011 | 0.0035 / 0.0045 / 0.0048 | 2 |
-| all | 129 | 0.0133 / 0.0319 / 0.0534 | 0.0021 / 0.0054 / 0.0084 | 0.0076 / 0.0196 / 0.0420 | 0.0043 / 0.0135 / 0.0244 | 22 |
+| all | 129 | 0.0133 / 0.0319 / 0.0534 | 0.0020 / 0.0058 / 0.0084 | 0.0076 / 0.0196 / 0.0420 | 0.0043 / 0.0150 / 0.0331 | 24 |
 
-The table gives the error of Cm at zero lift against the vortex lattice on the mean line, as median, 90th percentile and largest absolute value of the wings of a class. "Couple" is the moment of the strip couples. "Total" adds the moment of the spanwise load on the quarter-chord line. The lifting line is the nonlinear one. The total is worse in 22 of 129 wings. There the former couple was too large and hid the basic load that a lifting line does not have. For example, on the cambered wing of aspect ratio 40 with 30 deg of sweep, the error of the total changes from 0.0008 to 0.0134. The meshes have 40 strips per semi-span (twice as many above the aspect ratio 16) and 16 chordwise panels in the lattice.
+The table gives the error of Cm at zero lift against the vortex lattice on the mean line, as median, 90th percentile and largest absolute value of the wings of a class. "Couple" is the moment of the strip couples. "Total" adds the moment of the spanwise load on the quarter-chord line. The lifting line is the nonlinear one. The total is worse in 24 of 129 wings: in 6 of the 84 wings with an aspect ratio of 8 or less, and in 18 of the 45 wings with an aspect ratio of 12 or more. There the former couple was too large and hid the basic load that this lifting line does not have. For example, on the cambered wing of aspect ratio 40 with 30 deg of sweep, the error of the total changes from 0.0008 to 0.0134. The meshes have 40 strips per semi-span (twice as many above the aspect ratio 16) and 16 chordwise panels in the lattice.
 <!-- section-couple-errors:end -->
 
 <!-- section-couple-limits:start -->
@@ -514,20 +514,20 @@ The table gives the load position x/c - 1/4 of strips of flat wings (lattice at 
 | 45 | -0.0139 | -0.0185 | -0.0237 |
 | 60 | -0.0164 | -0.0209 | -0.0259 |
 
-The table gives Cm at zero lift of the forces of the cambered wing on its quarter-chord line (lattice, NACA 4412 mean line): the moment of the basic load. A lifting line with one zero-lift angle per section has no such load.
+The table gives Cm at zero lift of the forces of the cambered wing on its quarter-chord line (lattice, NACA 4412 mean line): the moment of the basic load. This lifting line, with one zero-lift angle per section, has no such load.
 <!-- section-couple-limits:end -->
 
 <!-- section-couple-lateral:start -->
 | sweep [deg] | aspect ratio | Cl lattice | Cl former | Cl now | Cn lattice | Cn former | Cn now |
 |---|---|---|---|---|---|---|---|
-| 0 | 4 | +0.0060 | +0.0069 | +0.0000 | +0.0002 | -0.0005 | -0.0000 |
-| 0 | 8 | +0.0030 | +0.0034 | +0.0000 | +0.0001 | -0.0002 | -0.0000 |
-| 25 | 4 | -0.0002 | +0.0023 | -0.0045 | +0.0008 | -0.0002 | +0.0004 |
-| 25 | 8 | -0.0049 | -0.0033 | -0.0067 | +0.0009 | +0.0003 | +0.0006 |
-| 45 | 4 | -0.0057 | -0.0017 | -0.0085 | +0.0021 | +0.0004 | +0.0015 |
-| 45 | 8 | -0.0109 | -0.0086 | -0.0119 | +0.0024 | +0.0015 | +0.0021 |
+| 0 | 4 | +0.0060 | +0.0069 | +0.0067 | +0.0002 | -0.0005 | -0.0000 |
+| 0 | 8 | +0.0030 | +0.0034 | +0.0033 | +0.0001 | -0.0002 | -0.0000 |
+| 25 | 4 | -0.0002 | +0.0023 | +0.0015 | +0.0008 | -0.0002 | +0.0004 |
+| 25 | 8 | -0.0049 | -0.0033 | -0.0037 | +0.0009 | +0.0003 | +0.0006 |
+| 45 | 4 | -0.0057 | -0.0017 | -0.0038 | +0.0021 | +0.0004 | +0.0015 |
+| 45 | 8 | -0.0109 | -0.0086 | -0.0096 | +0.0024 | +0.0015 | +0.0021 |
 
-The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule turned the axis of the couple with the onset. On a wing without sweep, this gave about the rolling moment that the lattice gets from the side edges. The couple about the span axis gives none.
+The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule put the axis of the couple in the plane of the onset and the bound vortex. The couple is now normal to the onset in the strip plane. Both give about the rolling moment that the lattice gets from the side edges of a wing without sweep. On the swept wings, Cl and Cn are now nearer to those of the lattice.
 <!-- section-couple-lateral:end -->
 
 <!-- section-couple-damping:start -->

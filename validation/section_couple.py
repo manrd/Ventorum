@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ventorum as vt  # noqa: E402
 from ventorum.aero import loads  # noqa: E402
-from ventorum.aero.section_couple import couple_geometry  # noqa: E402
+from ventorum.aero.section_couple import couple_axis_parts, couple_geometry  # noqa: E402
 from ventorum.aero.system import freestream_direction  # noqa: E402
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives  # noqa: E402
 
@@ -191,6 +191,20 @@ def reference(result: vt.SolverResult) -> tuple[float, float, float]:
     return 0.5 * condition.rho * condition.V_inf**2, result.b_ref**2 / result.totals.AR, result.c_ref
 
 
+def couple_vector(result: vt.SolverResult, weight: np.ndarray) -> np.ndarray:
+    """Return the sum of the strip couples of a solve without rates [N m], from ``Cm_section``.
+
+    *weight* [N m] is ``q c^2 width`` of each strip. ``Cm_section`` is the part about the span axis; the rest of
+    the couple is along the chord (:func:`ventorum.aero.section_couple.couple_axis_parts`).
+    """
+    lat, condition = result.details["lattice"], result.condition
+    applied = np.concatenate([s.Cm_section for s in result.spanwise])
+    onset = freestream_direction(condition.alpha, condition.beta)
+    along, chordwise = couple_axis_parts(lat.chord_dir, lat.dl, onset)
+    axes = couple_geometry(lat).axis + lat.chord_dir * (chordwise / along)[:, None]
+    return np.sum((weight * applied)[:, None] * axes, axis=0)
+
+
 def line_moments(result: vt.SolverResult, cm0: float) -> dict:
     """Return the section couples of a lifting-line solve (now and former rule) and the line part of Cm [-].
 
@@ -199,8 +213,7 @@ def line_moments(result: vt.SolverResult, cm0: float) -> dict:
     lat, condition = result.details["lattice"], result.condition
     q, area, chord = reference(result)
     weight = lat.chord**2 * lat.width
-    applied = np.concatenate([s.Cm_section for s in result.spanwise])
-    now = float(np.sum((q * weight * applied)[:, None] * couple_geometry(lat).axis, axis=0)[1])
+    now = float(couple_vector(result, q * weight)[1])
     onset = freestream_direction(condition.alpha, condition.beta)
     lift_normal = np.cross(onset, lat.dl)
     lift_normal /= np.linalg.norm(lift_normal, axis=1)[:, None]
@@ -322,8 +335,7 @@ def lateral_rows() -> list[dict]:
             lat, condition = line.details["lattice"], line.condition
             q, area, _ = reference(line)
             weight = q * lat.chord**2 * lat.width
-            applied = np.concatenate([s.Cm_section for s in line.spanwise])
-            now = np.sum((weight * applied)[:, None] * couple_geometry(lat).axis, axis=0)
+            now = couple_vector(line, weight)
             onset = freestream_direction(condition.alpha, condition.beta)
             lift_normal = np.cross(onset, lat.dl)
             lift_normal /= np.linalg.norm(lift_normal, axis=1)[:, None]

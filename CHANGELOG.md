@@ -742,22 +742,26 @@ a minor version can change a public interface.
 ### Changed
 
 - The section moment of a strip without a mean-line mesh is now a pure couple
-  about the span axis of the strip. It has the dynamic pressure of the onset
-  in the section plane and the sweep factor of the mid-chord line (the flap
-  part: of the hinge line). It applies to the lifting lines, the lattice with
-  one chordwise panel, lattice surfaces without a mean line, the panel-method
-  and viscous couplings, the harmonic solver, the time march and the relaxed
-  wake, on the CPU and the GPU. Before, it had the whole onset speed, no sweep
-  factor, and an axis normal to the onset. A wing without sweep, taper,
-  dihedral, sideslip and body rates does not change. A tapered wing changes a
-  little, because its mid-chord line has some sweep. On swept and sideslipping
-  wings, the couple is much closer to that of the vortex lattice on the mean
-  line. The total moment at zero lift of some cambered swept wings moves away
-  from the lattice, because the former couple hid the basic load that a lifting
-  line does not have. In sideslip, the couple no longer turns with the onset,
-  so the rolling moment due to sideslip of a cambered wing with polar couples
-  changes. The lift and both drags do not change. `Cm_section` holds the applied
-  coefficient (theory manual, Forces and moments, Section couple of a strip).
+  about the span axis of the strip. With flow along the span (sideslip,
+  dihedral at incidence, body rates), the couple turns normal to the onset,
+  as the torque of a stream on the closed loops of the camber vortices. It has
+  the dynamic pressure of the onset in the section plane and the sweep factor
+  of the mid-chord line (the flap part: of the hinge line). It applies to the
+  lifting lines, the lattice with one chordwise panel, lattice surfaces without
+  a mean line, the panel-method and viscous couplings, the harmonic solver, the
+  time march and the relaxed wake, on the CPU and the GPU. Before, it had the
+  whole onset speed and no sweep factor, and its axis was in the plane of the
+  onset and the bound vortex. A wing without sweep, taper, dihedral, sideslip
+  and body rates does not change. A tapered wing changes a little, because its
+  mid-chord line has some sweep. On swept and sideslipping wings, the couple is
+  much closer to that of the vortex lattice on the mean line. The total moment
+  at zero lift of some cambered swept wings moves away from the lattice, in
+  particular in large sideslip, because the former couple hid the basic load
+  that this lifting line does not have. In sideslip, the rolling moment of a
+  cambered wing with polar couples changes on swept wings. On unswept wings at
+  zero lift, it stays near that of the mean-line lattice (table in the theory
+  manual). The lift and both drags do not change. `Cm_section` holds the applied coefficient about
+  the span axis (theory manual, Forces and moments, Section couple of a strip).
 - The hinge moment of the section mode (lifting lines and the lattice with one
   chordwise panel) has the dynamic pressure of the onset in the section plane,
   and the sweep factors of the hinge line: one cosine on the part that follows
@@ -1417,7 +1421,8 @@ a minor version can change a public interface.
   height twice, on strips without a mean line: once from the polar and once from
   its own images. It now takes the ground part out of the polar couple (theory
   manual, Viscous alpha correction, Section moment near the ground). Gradients
-  of the coupling follow it.
+  of the coupling follow it. A ground polar with only zeros as Cm counts as a
+  section without moment; the result now has a note about it.
 - The vortex-lattice coupling with strips past the stall converges in many
   cases that did not. Past the lift maximum the strip equations have many
   roots, and the line search of the Newton iteration can stop at a point that

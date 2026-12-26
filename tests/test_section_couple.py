@@ -90,10 +90,13 @@ def test_swept_wing_couple_has_the_cosine_of_the_sweep(solver, sweep):
 
 @pytest.mark.parametrize("solver", SOLVERS)
 def test_sideslip_uses_the_speed_in_the_section_plane(solver):
-    # Rectangular wing: the couple has the onset speed normal to the span, and no roll.
+    # Rectangular wing: the couple has the onset speed normal to the span. It turns normal to the stream, so the
+    # flow along the span gives it a rolling moment, and no yawing moment.
     result, plain = _solve(_wing(), solver, beta=15.0), _solve(_wing(cm0=0.0), solver, beta=15.0)
-    assert _couple(result, plain) == pytest.approx(math.cos(15.0 * D2R) ** 2 * CM0, rel=1e-12)
-    assert result.totals.Cl == pytest.approx(plain.totals.Cl, abs=1e-15)
+    couple = _couple(result, plain)
+    assert couple == pytest.approx(math.cos(15.0 * D2R) ** 2 * CM0, rel=1e-12)
+    roll = -math.tan(15.0 * D2R) / math.cos(4.0 * D2R) * couple * result.c_ref / result.b_ref
+    assert result.totals.Cl - plain.totals.Cl == pytest.approx(roll, rel=1e-10)
     assert result.totals.Cn == pytest.approx(plain.totals.Cn, abs=1e-15)
 
 
@@ -123,14 +126,89 @@ def test_moment_that_follows_the_lift_gets_no_second_cosine(solver):
 
 
 def test_sideslip_couple_of_a_lifting_line_follows_the_section_plane_of_each_half():
-    # Flat swept wing at alpha = 0: |U_s| / V = cos(L -+ b) / cos L on the two halves.
+    # Flat swept wing at alpha = 0: |U_s| / V = cos(L -+ b) / cos L on the two halves. Cm_section is the part
+    # about the span axis: the couple is normal to the stream, so that part has U . a / U_s . a = cos b V / |U_s|.
     sweep, beta = 30.0, 10.0
     result = _solve(_wing(sweep, alpha_L0=-4.0 * D2R), "linear", alpha=0.0, beta=beta)
     lattice = result.details["lattice"]
     side = np.where(lattice.strip_is_right, 1.0, -1.0)
     ratio = np.cos((sweep - side * beta) * D2R) / math.cos(sweep * D2R)
-    np.testing.assert_allclose(_spanwise(result, "Cm_section"), ratio**2 * math.cos(sweep * D2R) * CM0,
-                               rtol=1e-12)
+    np.testing.assert_allclose(_spanwise(result, "Cm_section"),
+                               ratio * math.cos(beta * D2R) * math.cos(sweep * D2R) * CM0, rtol=1e-12)
+
+
+def _moment(result):
+    """Return the moment vector of *result* in geometry axes, over ``q S`` [m]."""
+    t = result.totals
+    return np.array([-t.Cl * result.b_ref, t.Cm * result.c_ref, -t.Cn * result.b_ref])
+
+
+def _skewed_wing(cm0, shape=None):
+    """Swept, tapered wing with dihedral, so that the couple direction has all three components."""
+    wing = _wing(30.0, taper=0.5, cm0=cm0, alpha_L0=-4.0 * D2R, shape=shape)
+    wing.dihedral = 8.0 * D2R
+    return wing
+
+
+@pytest.mark.parametrize("case", ["linear", "nonlinear", "vlm1", "vlm", "coupled vlm", "coupled llt",
+                                  "coupled panel3d"])
+def test_couple_is_normal_to_the_stream(case):
+    # The camber vortices of a strip at zero lift are closed loops: the torque of a uniform stream on them is
+    # normal to it, at any sweep and dihedral.
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    cond = vt.FlightCondition(V_inf=30.0, alpha=5.0 * D2R, beta=12.0 * D2R)
+    moments = []
+    for cm0 in (-0.1, -0.02):
+        polar = vt.LinearAirfoil(alpha_L0=-4.0 * D2R, Cm0=cm0)
+        if case == "coupled panel3d":
+            settings = vt.SolverSettings(n_panels=4, n_chord=12, panel_cache=False, panel_backend="numpy")
+            result = solve_viscous(_skewed_wing(0.0, shape="2412"), cond, settings, polar, model="panel3d",
+                                   decambering="moment_only")
+        elif case.startswith("coupled"):
+            model = case.split()[1]
+            settings = _settings("linear") if model == "llt" else _settings("vlm", n=12, n_chord=4)
+            result = solve_viscous(_skewed_wing(0.0), cond, settings, polar, model=model, decambering="fixed_lift")
+        else:
+            result = _solve(_skewed_wing(cm0), case, alpha=5.0, beta=12.0, n=12)
+        moments.append(_moment(result))
+    couple = moments[0] - moments[1]
+    stream = freestream_direction(cond.alpha, cond.beta)
+    assert np.linalg.norm(couple) > 0.05 and abs(couple[0]) > 0.005
+    assert abs(float(couple @ stream)) < 1e-12 * np.linalg.norm(couple)
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_roll_of_the_couple_with_body_rates_follows_the_local_onset(solver):
+    # With body rates each strip has its own onset U: the couple has a part along the chord, -(U . e) / (U_s . a)
+    # times the coefficient on the pressure of U_s, here written out for a flat swept wing (chord along x).
+    sweep = 30.0
+    kw = dict(alpha=5.0, beta=8.0, p=0.4, q=0.3, r=0.5)
+    result, plain = _solve(_wing(sweep), solver, **kw), _solve(_wing(sweep, cm0=0.0), solver, **kw)
+    lat, cond = result.details["lattice"], result.condition
+    omega = np.array([-cond.p, cond.q, -cond.r])
+    ref = np.asarray(result.details.get("ref_point", np.zeros(3)), dtype=float)
+    u = cond.V_inf * freestream_direction(cond.alpha, cond.beta) - np.cross(omega, lat.qc_mid - ref)
+    section = u[:, 0] - lat.dl[:, 0] / lat.dl[:, 1] * u[:, 1]
+    pressure = 0.5 * cond.rho * (section**2 + u[:, 2] ** 2)
+    moment_x = -np.sum(pressure * lat.chord**2 * lat.width * math.cos(sweep * D2R) * CM0 * u[:, 1] / section)
+    area = result.b_ref**2 / result.totals.AR
+    roll = -moment_x / (0.5 * cond.rho * cond.V_inf**2 * area * result.b_ref)
+    assert abs(roll) > 5e-4
+    assert result.totals.Cl - plain.totals.Cl == pytest.approx(roll, rel=1e-10)
+
+
+def test_sideslip_roll_of_the_camber_couple_matches_the_mean_line_lattice():
+    # An unswept cambered wing at zero lift in sideslip: the closed loops of the camber vortices of the
+    # mean-line lattice give a rolling moment. The couple of the lifting line gives the same.
+    alpha_l0, cm0, beta = -4.1544 * D2R, -0.1062, 15.0
+    mean_line = _wing(cm0=cm0, alpha_L0=alpha_l0, shape="4412")
+    first, second = (_solve(mean_line, "vlm", alpha=a, beta=beta, n=16, n_chord=8).totals for a in (-6.0, 2.0))
+    zero = -6.0 - first.CL * 8.0 / (second.CL - first.CL)
+    lattice = _solve(mean_line, "vlm", alpha=zero, beta=beta, n=16, n_chord=8).totals
+    line = _solve(_wing(cm0=cm0, alpha_L0=alpha_l0), "linear", alpha=alpha_l0 / D2R, beta=beta).totals
+    assert line.Cl / line.Cm == pytest.approx(lattice.Cl / lattice.Cm, rel=0.08)
+    assert line.Cl == pytest.approx(lattice.Cl, rel=0.15)
 
 
 def _strip_couples(result):
@@ -249,24 +327,49 @@ def test_coupling_moment_at_fixed_lift_takes_the_sweep_factor(model, n_chord):
     assert change == pytest.approx(math.cos(sweep * D2R) * (-0.10), rel=1e-9)
 
 
-def test_harmonic_mean_time_march_and_relaxed_wake_use_the_same_couple():
+@pytest.mark.parametrize("beta", [0.0, 10.0])
+def test_harmonic_mean_time_march_and_relaxed_wake_use_the_same_couple(beta):
     from ventorum.solvers.relaxed_wake import relax_wake
 
     sweep = 30.0
     aircraft = [vt.Aircraft(surfaces=[_wing(sweep, AR=6.0, cm0=cm0)]) for cm0 in (CM0, 0.0)]
-    cond = vt.FlightCondition(V_inf=30.0, alpha=4.0 * D2R)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=4.0 * D2R, beta=beta * D2R)
     settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2)
-    expected = math.cos(sweep * D2R) * CM0
+    steady = [vt.analyze(a, cond, settings) for a in aircraft]
+    expected = np.array([getattr(steady[0].totals, n) - getattr(steady[1].totals, n) for n in ("Cl", "Cm", "Cn")])
+    if beta == 0.0:
+        assert expected[1] == pytest.approx(math.cos(sweep * D2R) * CM0, rel=1e-10)
+
+    def couple(values):
+        return np.array(values[0]) - np.array(values[1])
 
     harmonic = [vt.dynamic_derivatives(a, cond, settings, k=(0.0,)) for a in aircraft]
-    assert harmonic[0].Cm0 - harmonic[1].Cm0 == pytest.approx(expected, rel=1e-10)
-    assert harmonic[0].k0["Cm_alpha"] == pytest.approx(harmonic[1].k0["Cm_alpha"], abs=1e-10)
+    means = [(h.mean_state["Cl"], h.mean_state["Cm"], h.mean_state["Cn"]) for h in harmonic]
+    np.testing.assert_allclose(couple(means), expected, rtol=1e-10, atol=1e-13)
+    # The couple turns with the onset: its derivative is that of the steady solves (Cl and Cn also get the
+    # turn of the mean moment with the body, see dynamic_derivatives).
+    static = [vt.static_derivatives(a, cond, settings, alpha_step_deg=0.05).derivatives for a in aircraft]
+    turn = {"Cl_alpha": expected[2], "Cm_alpha": 0.0, "Cn_alpha": -expected[0]}
+    for name, extra in turn.items():
+        change = harmonic[0].k0[name] - harmonic[1].k0[name]
+        assert change == pytest.approx(static[0][name] - static[1][name] + extra, abs=1e-7)
 
     marches = [vt.time_response(a, cond, settings, n_steps=3, initial_wake="steady") for a in aircraft]
-    assert marches[0].Cm[-1] - marches[1].Cm[-1] == pytest.approx(expected, rel=1e-10)
+    np.testing.assert_allclose(couple([(m.Cl[-1], m.Cm[-1], m.Cn[-1]) for m in marches]), expected,
+                               rtol=1e-10, atol=1e-13)
 
     relaxed = [relax_wake(vt.analyze(a, cond, settings), length=1.0, step=0.5, max_iterations=1) for a in aircraft]
-    assert relaxed[0].totals.Cm - relaxed[1].totals.Cm == pytest.approx(expected, rel=1e-10)
+    np.testing.assert_allclose(couple([(r.totals.Cl, r.totals.Cm, r.totals.Cn) for r in relaxed]), expected,
+                               rtol=1e-10, atol=1e-13)
+
+
+@pytest.mark.parametrize("solver", ["linear", "vlm1", "vlm"])
+def test_couple_gradients_in_sideslip(solver):
+    wing = _skewed_wing(-0.1)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=4.0 * D2R, beta=10.0 * D2R)
+    settings = _settings(solver, 10, n_chord=3) if solver == "vlm" else _settings(solver, 10)
+    report = vt.check_gradients(wing, cond, settings, outputs=("Cl", "Cm", "Cn"), wrt=("alpha", "beta"))
+    assert report["pass"], report["reasons"]
 
 
 def test_pitch_damping_of_one_panel_keeps_its_value_on_a_swept_wing():

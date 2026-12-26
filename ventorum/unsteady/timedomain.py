@@ -122,7 +122,7 @@ from scipy import linalg as sl
 
 from ventorum.aero import vortex_ring_numba as _ring_nb
 from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
-from ventorum.aero.section_couple import couple_geometry, section_plane_couple
+from ventorum.aero.section_couple import couple_axis_parts, couple_geometry, section_plane_couple
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
@@ -4541,8 +4541,9 @@ class _TimeDomainStepper:
 
         Use the steady section couple of the loads
         (:mod:`ventorum.aero.section_couple`): ``q_s c^2 width Cm_eff`` about
-        the span axis of each strip, which turns with the body. Here ``q_s``
-        is the pressure of the onset in the section plane [Pa], ``c`` and
+        the span axis of each strip, which turns with the body, or normal to
+        the onset when the onset has a part along the span. Here ``q_s`` is
+        the pressure of the onset in the section plane [Pa], ``c`` and
         ``width`` are lengths [m] and ``Cm_eff`` is unitless.
         The onset [m/s] at the moved quarter chord includes the gust and
         rigid-body velocity. Geometric camber already supplies its section
@@ -4605,7 +4606,10 @@ class _TimeDomainStepper:
         # The speed ratio and the flap moment are those of the body frame.
         body = direction if R is None else direction @ R
         couple = section_plane_couple(lattice, body, cm, cm0, geometry.flap_cm)
-        axis = geometry.axis if R is None else geometry.axis @ R.T
+        # With flow along the span, the couple turns normal to the onset (about the span axis without it).
+        along, chordwise = couple_axis_parts(lattice.chord_dir, lattice.dl, body)
+        axis = geometry.axis * along[:, None] + lattice.chord_dir * chordwise[:, None]
+        axis = axis if R is None else axis @ R.T
         moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * couple
         moment = np.sum(moments[:, None] * axis, axis=0)
         if drag is not None:

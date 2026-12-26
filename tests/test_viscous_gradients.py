@@ -553,8 +553,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
     """Pin the V1 gradients without body rates to their values before the terms of the body rates.
 
     The values of the lifting line are from its section relation at the local
-    velocity. The moment values are those of the section couple about the span
-    axis of each strip, with the onset in the section plane
+    velocity. The moment values are those of the section couple normal to the
+    onset, with its speed in the section plane
     (:mod:`ventorum.aero.section_couple`): this case has a sideslip of 2 deg.
 
     The reference-point term of the correction column is added only with body
@@ -597,7 +597,7 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         check(g.jacobian["CL"]["alpha"], 4.1147749806121094)
         check(g.jacobian["CL"]["beta"], -0.025670791154930254)
         check(g.jacobian["Cm"]["alpha"], 0.24957919340474904)
-        check(g.jacobian["Cl"]["beta"], -0.022597024219779927)
+        check(g.jacobian["Cl"]["beta"], -0.009670539603276943)
         check(g.jacobian["Cn"]["alpha"], 0.0007062038824248547)
         ref = g.jacobian["Cm"]["reference"]
         check(ref["S_ref"], 0.010183226700031855)
@@ -636,7 +636,7 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=table, tol=1e-13)
         check(t.jacobian["CL"]["alpha"], 4.691043746124897)
-        check(t.jacobian["Cl"]["beta"], -0.024319585773221037)
+        check(t.jacobian["Cl"]["beta"], -0.011409240717078474)
         tref = t.jacobian["Cl"]["reference"]
         for got, want in zip(tref["ref_point"], [0.0, 0.05130698599547497, 4.935585214495958e-05],
                              strict=True):

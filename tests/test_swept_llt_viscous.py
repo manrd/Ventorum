@@ -73,11 +73,13 @@ def test_swept_viscous_section_and_force_points(monkeypatch):
         np.testing.assert_allclose(values, expected, rtol=1e-12, atol=1e-14)
     # The couple of the polar has the dynamic pressure of the onset in the section
     # plane. Its part at zero lift has the cosine of the mid-chord sweep: the chords
-    # are 1.2 m and 0.6 m at the ends of the semi-span of 6 m.
+    # are 1.2 m and 0.6 m at the ends of the semi-span of 6 m. The couple is normal
+    # to the onset, so its part about the span axis +y has U . a / U_s . a (a = +x).
     cos_mid = 1.0 / math.hypot(1.0, math.tan(math.radians(35.0)) + 0.5 * (0.6 - 1.2) / 6.0)
     expected = [p.Cm(a) - (1.0 - cos_mid) * p.Cm(p.alpha_L0) for p, a in zip(sections, angle)]
     ratio = np.linalg.norm(plane, axis=1) / speed
-    np.testing.assert_allclose(strip.Cm_section, ratio**2 * np.array(expected), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(strip.Cm_section, ratio**2 * np.array(expected) * qc[:, 0] / plane[:, 0],
+                               rtol=1e-12, atol=1e-14)
 
     # Reconstruct the corrected normal velocity [m/s] with the ground images.
     umap = make_unknown_map(lattice, False)

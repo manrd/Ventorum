@@ -5,14 +5,20 @@ A strip without a mean-line mesh takes the pitching moment of its section polar 
 strips of the lifting lines, of a vortex lattice with one chordwise panel and of a lattice surface without a mean
 line, and the couples that the viscous couplings and the unsteady solvers add. The couple of a strip is::
 
-    M = 1/2 rho |U_s|^2 c^2 w Cm_eff e
+    M = 1/2 rho |U_s|^2 c^2 w Cm_eff [(U . a) e - (U . e) a] / (U_s . a)
     Cm_eff = Cm(alpha_s) - (1 - cos L) Cm(alpha_L0) + (cos L_h - cos L) Cm_flap
 
-``U_s`` [m/s] is the onset in the section plane of the strip
-(:func:`ventorum.aero.section_speed.section_onset`), ``c`` [m] its chord and ``w`` [m] its width. ``e`` is the unit
-span axis of the strip: the direction in the strip plane that is normal to the chord. ``L`` is the sweep of the
-mid-chord line and ``L_h`` the sweep of the hinge line. ``alpha_L0`` is the zero-lift angle of the polar of the
-strip, and ``Cm_flap`` is the thin-airfoil flap moment inside ``Cm(alpha_L0)`` of a section-mode control.
+``U`` [m/s] is the onset of the strip (free stream, body rates and body wash), ``U_s`` the onset in its section
+plane (:func:`ventorum.aero.section_speed.section_onset`), ``c`` [m] its chord and ``w`` [m] its width. ``a`` is the
+unit chord direction and ``e`` the unit span axis of the strip: the direction in the strip plane that is normal to
+the chord. ``L`` is the sweep of the mid-chord line and ``L_h`` the sweep of the hinge line. ``alpha_L0`` is the
+zero-lift angle of the polar of the strip, and ``Cm_flap`` is the thin-airfoil flap moment inside ``Cm(alpha_L0)``
+of a section-mode control. Without flow along the span (``U . e = 0``), ``U_s = U`` and the couple is about ``e``.
+
+The direction of the couple. A pure couple is a load without net force: its vortices are closed loops. The
+Kutta-Joukowski forces of a uniform stream on a closed loop with the normal ``n`` have a torque along
+``n x U = (U . a) e - (U . e) a``. It is normal to the stream. The flow along the span acts on the side legs of the
+loops, for example at the side edges of a wing in sideslip, and turns the couple with the stream.
 
 Infinite swept wing. Only the flow normal to the span axis of the wing makes pressure (the independence principle,
 R. T. Jones 1947). The section normal to that axis has the chord ``c cos L``, camber slopes ``1 / cos L`` times
@@ -53,6 +59,8 @@ from ventorum.geometry.lattice import VortexLattice, section_cm
 __all__ = [
     "CoupleGeometry",
     "chord_line_segments",
+    "couple_axis_change",
+    "couple_axis_parts",
     "couple_coefficient",
     "couple_geometry",
     "section_plane_couple",
@@ -122,6 +130,62 @@ def chord_line_segments(le_left, le_right, dl, fraction):
     trailing edge, so a deflected flap does not change it.
     """
     return (1.0 - 4.0 * fraction) * (le_right - le_left) + 4.0 * fraction * dl
+
+
+def _axis_terms(chord_dir, dl, onset, xp, span=None):
+    """Return ``(flow, U_s . a, dl . a, |across|)`` of each strip for :func:`couple_axis_parts`.
+
+    *flow* is the flow along the bound vortex in lengths of *dl*, so ``U . e = flow |across|`` with ``across`` the
+    part of *dl* normal to the chord. ``U_s . a`` is kept away from zero.
+    """
+    across, square = (_across(chord_dir, dl), None) if span is None else span
+    if square is None:
+        square = (across * across).sum(-1)
+    flow = (onset * across).sum(-1) / square
+    along_chord = (dl * chord_dir).sum(-1)
+    section = (onset * chord_dir).sum(-1) - flow * along_chord
+    floor = 1e-9 * xp.sqrt((onset * onset).sum(-1))
+    section = xp.where(xp.abs(section) > floor, section, xp.where(section < 0, -floor, floor))
+    return flow, section, along_chord, xp.sqrt(square)
+
+
+def couple_axis_parts(chord_dir, dl, onset, xp=np, span=None, axis=None):
+    """Return the direction of the couple of each strip for an onset: ``(along, chordwise)``, shape (..., n).
+
+    The couple of a strip with the coefficient ``Cm_eff`` is ``q_s c^2 w Cm_eff (along e + chordwise a)``, with
+    ``along = (U . a) / (U_s . a)`` and ``chordwise = -(U . e) / (U_s . a)`` (see the module text). *along* is the
+    part about the span axis. Without flow along the span, *along* is 1 and *chordwise* is 0, to the last bit.
+
+    Parameters
+    ----------
+    chord_dir, dl : (n, 3) arrays
+        Unit chord direction [-] and bound vortex [m] of each strip.
+    onset : array
+        Onset velocity or direction [m/s or -] of each strip; broadcasts to (..., n, 3). Its size does not matter.
+    xp : module
+        numpy or torch.
+    span : tuple or None
+        :func:`ventorum.aero.section_speed.span_part` of the lattice, when the caller has it (numpy).
+    axis : (n, 3) array or None
+        Span axis ``e`` [-] of the couple when it is not :func:`span_axis` of *chord_dir* and *dl* (the strip
+        axis of the 3D panel coupling). None takes :func:`span_axis`.
+    """
+    flow, section, along_chord, length = _axis_terms(chord_dir, dl, onset, xp, span)
+    stream = flow * length if axis is None else (onset * axis).sum(-1)
+    return 1.0 + flow * along_chord / section, -stream / section
+
+
+def couple_axis_change(chord_dir, dl, onset, change):
+    """Return the changes of ``(along, chordwise)`` of :func:`couple_axis_parts` for an onset change (numpy).
+
+    *change* is in the units of *onset*; the result is linear in it.
+    """
+    flow, section, along_chord, length = _axis_terms(chord_dir, dl, onset, np)
+    across = _across(chord_dir, dl)
+    d_flow = (change * across).sum(-1) / (across * across).sum(-1)
+    d_stream = d_flow * (onset * chord_dir).sum(-1) - flow * (change * chord_dir).sum(-1)
+    factor = d_stream / section**2
+    return along_chord * factor, -length * factor
 
 
 def couple_coefficient(cm, cm0, cos_mid, flap_cm, cos_hinge):

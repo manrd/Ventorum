@@ -192,7 +192,12 @@ from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
-from ventorum.aero.section_couple import couple_geometry, section_plane_couple, zero_lift_couple
+from ventorum.aero.section_couple import (
+    couple_axis_parts,
+    couple_geometry,
+    section_plane_couple,
+    zero_lift_couple,
+)
 from ventorum.aero.section_speed import (
     STEEP_STRIP_LIMIT_DEG,
     image_velocity,
@@ -767,6 +772,21 @@ class _StripPolars:
             f"{count} of {len(self.last_steep)} strips are steeper than {STEEP_STRIP_LIMIT_DEG:g} deg "
             "to the ground plane; they use free-air section data (no 2D ground effect in their polar "
             "or in their section relation)."
+        )
+
+    def zero_moment_note(self, lattice: VortexLattice, strips: np.ndarray) -> str | None:
+        """Return the trust note of the strips that read a ground polar whose Cm values are all zero, or None.
+
+        A column of zeros is a moment: the section has none. The ground moment of the lattice section then counts
+        as not held by the polar. Zeros are often a placeholder for missing data, so the result says so.
+        """
+        count = sum(bool(np.isfinite(height)) and _zero_moment_column(self._candidate(lattice, int(s)))
+                    for height, s in zip(self.last_image_height, strips))
+        if count == 0:
+            return None
+        return (
+            f"{count} of {len(strips)} strips read a ground polar whose Cm values are all zero. The coupling takes "
+            "them as a section without pitching moment. If the zeros are a placeholder, give the polar no Cm data."
         )
 
     def height_note(self) -> str | None:
@@ -3982,6 +4002,8 @@ def _solve_condition(
     if fallback is not None:
         notes = [*notes, fallback]
     notes = [*notes, *(note for note in (resolver.steep_note(), resolver.height_note()) if note is not None)]
+    # A note in the result, without a Python warning: an ideal polar can hold its zeros on purpose.
+    zero_note = resolver.zero_moment_note(lattice, strips)
     if ground is not None and model in ("vlm", "llt"):
         h_vals = h_over_c[np.isfinite(h_over_c)]
         if h_vals.size > 0 and float(np.min(h_vals)) < 0.30:
@@ -4310,6 +4332,8 @@ def _solve_condition(
         loads, gamma_unk = loads_gamma
         totals = loads.totals
         res_notes = [*notes, *(m for m in mesh_notes if m not in notes)]
+        if zero_note is not None:
+            res_notes.append(zero_note)
         branch_note = gap_note if is_primary else resolver.gap_note(sol["alpha_v"])
         if branch_note is not None:
             res_notes.append(branch_note)
@@ -4706,6 +4730,21 @@ def _fill_state(
 # Public API
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _zero_moment_column(polar) -> bool:
+    """Return True for a polar with moment data whose finite values are all zero."""
+    if isinstance(polar, TabulatedAirfoil):
+        data = polar.Cm_data
+    elif isinstance(polar, PolarTable):
+        data = polar.Cm
+    else:
+        return False
+    if data is None:
+        return False
+    values = np.asarray(data, dtype=float)
+    values = values[np.isfinite(values)]
+    return bool(values.size) and not np.any(values)
+
+
 def _invalid_moment_data(polar):
     """Return True for nonfinite section moment coefficients [-]."""
     data = polar.Cm0 if isinstance(polar, LinearAirfoil) else polar.Cm_data
@@ -4822,6 +4861,16 @@ def _fixed_lift_angles(polars, cl, alpha, circulation):
         if np.isfinite(angle) and np.isclose(lift(angle), target, atol=1e-14, rtol=1e-12):
             angles[i] = angle
     return angles, stalled, outside
+
+
+def _couple_directions(lattice, onset, axis):
+    """Return the couple direction of each strip for *onset*, shape (n_strips, 3), and its part along *axis*.
+
+    It is :func:`ventorum.aero.section_couple.couple_axis_parts` on the span axis *axis* of the path: ``along e +
+    chordwise a``. Without flow along the span it is *axis*, to the last bit.
+    """
+    along, chordwise = couple_axis_parts(lattice.chord_dir, lattice.dl, onset, axis=axis)
+    return axis * along[:, None] + lattice.chord_dir * chordwise[:, None], along
 
 
 def _apply_couple(result, aircraft, area, chord, axes, q_ratio, delta_cm):
@@ -4955,10 +5004,11 @@ def _take_ground_moment(result, aircraft, lattice, m0, m1):
     if has_rates(condition):
         onset = onset + rotation_velocity(condition, lattice.qc_mid, result.details["ref_point"])
     couple = -section_plane_couple(lattice, onset, m0 + m1 * cl, m0)
+    axes, along = _couple_directions(lattice, onset, couple_geometry(lattice).axis)
     for surf, sw in zip(lattice.surfaces, result.spanwise):
-        sw.Cm_section = sw.Cm_section + couple[surf.strips]
+        sw.Cm_section = sw.Cm_section + (couple * along)[surf.strips]
     speed = np.linalg.norm(onset, axis=-1)
-    _apply_couple(result, aircraft, lattice.width * lattice.chord, lattice.chord, couple_geometry(lattice).axis,
+    _apply_couple(result, aircraft, lattice.width * lattice.chord, lattice.chord, axes,
                   (speed / condition.V_inf) ** 2, couple)
 
 
@@ -5014,11 +5064,12 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
     couple0 = np.where(np.isfinite(static0), static0, 0.0) + change0
     # The swept-wing factors of ventorum.aero.section_couple, on the dynamic pressure of the strip Cl.
     applied_couple = section_plane_couple(lattice, onset, couple, couple0, flap_cm)
-    change = section_plane_couple(lattice, onset, change, change0)
+    axes, along = _couple_directions(lattice, onset, couple_geometry(lattice).axis)
+    # The increment about the span axis, which Cm_section holds.
+    change = section_plane_couple(lattice, onset, change, change0) * along
     for surf, sw in zip(lattice.surfaces, result.spanwise):
-        sw.Cm_section = sw.Cm_section + applied_couple[surf.strips]
+        sw.Cm_section = sw.Cm_section + (applied_couple * along)[surf.strips]
     speed = np.linalg.norm(onset, axis=-1)
-    axes = couple_geometry(lattice).axis
     area = lattice.width * lattice.chord
     _apply_couple(result, aircraft, area, lattice.chord, axes, (speed / condition.V_inf)**2, applied_couple)
     d.update(cl_inviscid=cl, strip_area=area, cm_section_inviscid=inv)
@@ -6256,7 +6307,8 @@ class _PanelCoupling:
             self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
         )
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
-                                      self.resolver.steep_note(), self.resolver.height_note()) if note is not None]
+                                      self.resolver.steep_note(), self.resolver.height_note(),
+                                      self.resolver.zero_moment_note(self.lattice, self.strips)) if note is not None]
         direction = freestream_direction(condition.alpha, condition.beta) if strip_onset is None else (
             strip_onset / strip_speed[:, None])
         slope, zero, moment, curves = self._section_curves(ground, uses_height, direction)
@@ -6531,7 +6583,10 @@ class _PanelCoupling:
         area = self.full(self.area)
         # The onset of each strip [m/s or -]: the speed ratio of the couple does not read its size.
         couple_onset = onset if has_rates(condition) else freestream_direction(condition.alpha, condition.beta)
-        delta_cm = section_plane_couple(self.lattice, couple_onset, self.full(increment), self.full(increment0))
+        coefficient = section_plane_couple(self.lattice, couple_onset, self.full(increment), self.full(increment0))
+        axes, along = _couple_directions(self.lattice, couple_onset,
+                                         _strip_span_axes(self.lattice, np.arange(len(cl))))
+        delta_cm = coefficient * along
         pressure_cm = np.concatenate([sw.Cm_section for sw in result.spanwise])
         effective = self.full(alpha)
         for surf, sw in zip(self.lattice.surfaces, result.spanwise):
@@ -6539,11 +6594,10 @@ class _PanelCoupling:
             geometric = sw.alpha_i + sw.alpha_eff
             sw.alpha_eff = effective[surf.strips]
             sw.alpha_i = geometric - sw.alpha_eff
-        axes = _strip_span_axes(self.lattice, np.arange(len(cl)))
         # Cm_section uses the chord at the reporting station. On a curved
         # planform this can differ from the mean of the edge chords.
         chord = np.concatenate([sw.chord for sw in result.spanwise])
-        _apply_couple(result, aircraft, area, chord, axes, q_ratio, delta_cm)
+        _apply_couple(result, aircraft, area, chord, axes, q_ratio, coefficient)
 
         held = self.full(outside)
         gaps = self.full(gap) & ~held
@@ -6566,7 +6620,7 @@ class _PanelCoupling:
             "The trust score does not assess the polar moment. Profile drag is absent."
         )
         notes = [self.resolver.fallback_note(self.lattice, self.strips), self.resolver.steep_note(),
-                 self.resolver.height_note()]
+                 self.resolver.height_note(), self.resolver.zero_moment_note(self.lattice, self.strips)]
         if not np.all(applied):
             reasons = ", ".join(np.unique(flags[~applied]))
             notes.append(f"Kept the pressure moment on {np.count_nonzero(~self.full(applied))} "
@@ -6641,8 +6695,10 @@ class _PanelCoupling:
             inv0 = np.sum(state["section_moment"] * np.column_stack([np.ones_like(co0), co0**2, co0 * si0, si0**2]), axis=1)
             couple_onset = (solver._condition_velocity(res.condition, self.lattice.qc_mid) if has_rates(res.condition)
                             else freestream_direction(res.condition.alpha, res.condition.beta))
-            delta_cm = section_plane_couple(self.lattice, couple_onset, delta_cm,
-                                            self.full(np.where(measured, zero_lift_couple(polars, zero) - inv0, 0.0)))
+            coefficient = section_plane_couple(self.lattice, couple_onset, delta_cm,
+                                               self.full(np.where(measured, zero_lift_couple(polars, zero) - inv0, 0.0)))
+            couple_axes, along = _couple_directions(self.lattice, couple_onset, axis)
+            delta_cm = coefficient * along
             cd = np.array([float(section_cd(p, a)) for p, a in zip(polars, state["alpha_v"])])
             pressure_cm = np.concatenate([sw.Cm_section.copy() for sw in res.spanwise])
             cd_full = self.full(cd)
@@ -6656,7 +6712,7 @@ class _PanelCoupling:
                 sw.alpha_eff = av[ids]
                 sw.alpha_i = alpha_geo - sw.alpha_eff
                 sw.Cd_profile = np.array(cd_full[ids], dtype=float)
-            moment = np.sum((area * chord * delta_cm * q_ratio)[:, None] * axis, axis=0) / aircraft.S_ref
+            moment = np.sum((area * chord * coefficient * q_ratio)[:, None] * couple_axes, axis=0) / aircraft.S_ref
             # Profile drag at each strip quarter chord follows the free
             # stream without rates, and the local onset with rates, as in
             # the lattice loads (Katz and Plotkin 2001, chapter 12).

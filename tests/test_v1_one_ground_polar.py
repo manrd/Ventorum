@@ -337,16 +337,26 @@ def test_an_ideal_polar_with_a_flap_gives_no_correction(h):
     assert abs(result.details["delta"][middle]) < math.radians(0.06)
 
 
+@pytest.mark.parametrize("zeros", [False, True], ids=["no Cm data", "Cm zeros"])
 @pytest.mark.parametrize("h", [0.4, 1.0, None])
-def test_the_flap_moment_of_one_polar_counts_once(h):
-    """The clean polar has no moment data. The coupling adds the moment of the flap, and the loads take the same out.
+def test_the_flap_moment_of_one_polar_counts_once(h, zeros):
+    """The coupling adds the moment of the flap to the clean polar, and the loads take the same out.
 
-    The ideal polar has a zero moment, which is not that of the section near the ground: without moment data, the
-    coupling keeps the lattice moment.
+    The ideal polar has a column of zeros as its moment, which is not that of the section near the ground. Without
+    moment data, the coupling keeps the lattice moment. A column of zeros is a moment: the section has none, so the
+    coupling takes the ground moment of the section out, and a note says so.
     """
     wing = make_wing(FLAT, 8.0, 10.0)
-    result, _ = _solve(wing, _case(h), dataclasses.replace(one_polar(FLAT, h), Cm_data=None), tol=1e-10)
-    assert result.totals.Cm == pytest.approx(vt.analyze(wing, _case(h), SETTINGS["vlm"]).totals.Cm, abs=1e-3)
+    polar = one_polar(FLAT, h) if zeros else dataclasses.replace(one_polar(FLAT, h), Cm_data=None)
+    result, _ = _solve(wing, _case(h), polar, tol=1e-10)
+    plain = vt.analyze(wing, _case(h), SETTINGS["vlm"]).totals.Cm
+    notes = [note for note in result.details["notes"] if "whose Cm values are all zero" in note]
+    if zeros and h is not None:
+        assert len(notes) == 1 and "8 of 8 strips" in notes[0]
+        assert abs(result.totals.Cm - plain) > 5e-3
+    else:
+        assert not notes
+        assert result.totals.Cm == pytest.approx(plain, abs=1e-3)
 
 
 def test_a_flap_that_puts_the_polar_section_below_its_ground_is_refused():

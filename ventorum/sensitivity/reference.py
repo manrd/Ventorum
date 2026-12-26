@@ -33,7 +33,13 @@ import os
 
 import numpy as np
 
-from ventorum.aero.section_couple import chord_line_segments, couple_coefficient, span_axis, sweep_cosine
+from ventorum.aero.section_couple import (
+    chord_line_segments,
+    couple_axis_parts,
+    couple_coefficient,
+    span_axis,
+    sweep_cosine,
+)
 from ventorum.aero.section_speed import (
     _onset_speed_relation,
     image_velocity,
@@ -1387,9 +1393,10 @@ class TorchReference:
             cm_s = torch.where(b["strip_camber"], torch.zeros_like(cm_s), cm_s)
             cm_zero = torch.where(b["strip_camber"], torch.zeros_like(cm_zero), cm_zero)
             flap_cm = torch.where(b["strip_camber"], torch.zeros_like(flap_cm), flap_cm)
-        # Couple of the polar about the span axis (production: section_couple.section_plane_couple).
+        # Couple of the polar (production: section_couple.section_plane_couple and couple_axis_parts).
         couple = couple_coefficient(cm_s, cm_zero, cos_mid, flap_cm, cos_hinge)
-        ratio = section_speed_ratio(u_qc if rated or washed else d, cdir, dl, torch)
+        couple_onset = u_qc if rated or washed else d
+        ratio = section_speed_ratio(couple_onset, cdir, dl, torch)
         couple = couple * ratio * ratio
         cm_damp = None
         q_inf = 0.5 * rho * V * V
@@ -1414,7 +1421,9 @@ class TorchReference:
         d_p = q_loc * chord * width * cd_p
         f_prof = d_p[:, None] * d_loc
         m_geo = m_geo + torch.linalg.cross(qc_mid - rp, f_prof).sum(0)
-        axis = span_axis(cdir, dl, torch)
+        # The couple is normal to the onset: along the span axis and, with flow along the span, the chord.
+        along, chordwise = couple_axis_parts(cdir, dl, couple_onset, torch)
+        axis = span_axis(cdir, dl, torch) * along[:, None] + cdir * chordwise[:, None]
         m_geo = m_geo + ((q_loc * chord * chord * width * couple)[:, None] * axis).sum(0)
         if cm_damp is not None:
             n_lift = torch.linalg.cross(d_loc, dl)

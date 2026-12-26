@@ -16,8 +16,9 @@ Forces and moments from a solved vortex lattice.
 * Section pitching moment: ``Cm(alpha_eff)`` about the quarter chord
   (``Cm0`` for a linear airfoil), added as a pure couple about the span axis
   of the strip, with the dynamic pressure of the onset in the section plane.
-  The part at zero lift takes the cosine of the sweep
-  (:mod:`ventorum.aero.section_couple`).
+  The part at zero lift takes the cosine of the sweep. With flow along the
+  span, the couple turns normal to the onset, about
+  ``(U . a) e - (U . e) a`` (:mod:`ventorum.aero.section_couple`).
 * Compressibility (``FlightCondition.mach > 0``, vortex lattice in free
   air): the Prandtl-Glauert rule (H. Glauert, "The effect of
   compressibility on the lift of an aerofoil", Proc. R. Soc. Lond. A 118,
@@ -80,7 +81,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.section_couple import couple_geometry, section_plane_couple
+from ventorum.aero.section_couple import couple_axis_parts, couple_geometry, section_plane_couple
 from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
 from ventorum.aero.system import (
     GroundPlane,
@@ -1396,11 +1397,15 @@ def compute_loads_batch(
         # the camber moment. A section moment here would count it twice.
         Cm_s[:, lattice.geometric_camber] = 0.0
         Cm0_s[:, lattice.geometric_camber] = 0.0
-    # Couple of the polar about the span axis of the strip: the sweep factor of
-    # its zero-lift part, then the dynamic pressure of the onset in the section
-    # plane in place of that of Cl. A strip without sweep or flow along its span
-    # keeps the bits of the polar moment.
-    Cm_s = section_plane_couple(lattice, U_qc if local else Vd, Cm_s, Cm0_s, flap_cm, span)
+    # Couple of the polar of the strip: the sweep factor of its zero-lift part,
+    # then the dynamic pressure of the onset in the section plane in place of
+    # that of Cl. A strip without sweep or flow along its span keeps the bits of
+    # the polar moment.
+    couple_onset = U_qc if local else Vd
+    Cm_s = section_plane_couple(lattice, couple_onset, Cm_s, Cm0_s, flap_cm, span)
+    # With flow along the span, the couple turns normal to the onset: its part
+    # about the span axis e (along) and a part along the chord a (chordwise).
+    along, chordwise = couple_axis_parts(lattice.chord_dir, lattice.dl, couple_onset, np, span)
     Cm_damp = None
     if rated and lattice.n_chord == 1:
         # One chordwise panel has no chordwise load. Thin-airfoil theory: a
@@ -1428,8 +1433,11 @@ def compute_loads_batch(
     F_prof = D_p[:, :, None] * D_loc
     M_geo += np.sum(_cross(lattice.qc_mid - rp, F_prof), axis=1)
 
-    # Section couple about the span axis of the strip (nose up is positive).
-    M_geo += np.sum((q_loc * chord ** 2 * width * Cm_s)[:, :, None] * couple.axis, axis=1)
+    # Section couple, normal to the onset in the strip plane (nose up about e is positive). Cm_section
+    # holds the part about the span axis e.
+    couple_axis = couple.axis * along[..., None] + lattice.chord_dir * chordwise[..., None]
+    M_geo += np.sum((q_loc * chord ** 2 * width * Cm_s)[:, :, None] * couple_axis, axis=1)
+    Cm_s = Cm_s * along
     if Cm_damp is not None:
         # The pitch damping acts about the axis n_lift x d (nose towards the lift side).
         n_lift = _cross(D_loc, lattice.dl)

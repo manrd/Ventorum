@@ -1202,8 +1202,12 @@ def _section_couple() -> dict[str, str]:
             ground_hinge = measurement.ground_hinge_rows()
     finally:
         vt.gpu.set_device(previous)
-    worse = sum(abs(measurement.errors(row, "now")[1]) > abs(measurement.errors(row, "former")[1]) + 1e-4
-                for row in rows)
+    def total_worse(part):
+        return sum(abs(measurement.errors(row, "now")[1]) > abs(measurement.errors(row, "former")[1]) + 1e-4
+                   for row in part)
+
+    low = [row for row in rows if row["case"]["ar"] <= 8]
+    high = [row for row in rows if row["case"]["ar"] >= 12]
     worst = measurement.worst_cancellation(rows)
     case = worst["case"]
     former, now = (abs(measurement.errors(worst, rule)[1]) for rule in ("former", "now"))
@@ -1212,8 +1216,10 @@ def _section_couple() -> dict[str, str]:
         "The table gives the error of Cm at zero lift against the vortex lattice on the mean line, as median, "
         "90th percentile and largest absolute value of the wings of a class. \"Couple\" is the moment of the "
         "strip couples. \"Total\" adds the moment of the spanwise load on the quarter-chord line. The lifting "
-        f"line is the nonlinear one. The total is worse in {worse} of {len(rows)} wings. There the former couple "
-        "was too large and hid the basic load that a lifting line does not have. For example, on the cambered wing "
+        f"line is the nonlinear one. The total is worse in {total_worse(rows)} of {len(rows)} wings: in "
+        f"{total_worse(low)} of the {len(low)} wings with an aspect ratio of 8 or less, and in {total_worse(high)} of "
+        f"the {len(high)} wings with an aspect ratio of 12 or more. There the former couple was too large and hid the "
+        "basic load that this lifting line does not have. For example, on the cambered wing "
         f"of aspect ratio {case['ar']} with {case['sweep']} deg of sweep, the error of the total changes from "
         f"{former:.4f} to {now:.4f}. The meshes have {measurement.STRIPS} strips per semi-span (twice as many above "
         f"the aspect ratio 16) and {measurement.CHORDWISE} chordwise panels in the lattice."
@@ -1224,14 +1230,15 @@ def _section_couple() -> dict[str, str]:
         "shift is large at the centre and at the tips of a swept wing, and small at mid-span.\n\n"
         f"{measurement.basic_load_table(basic)}\n\n"
         "The table gives Cm at zero lift of the forces of the cambered wing on its quarter-chord line (lattice, NACA "
-        "4412 mean line): the moment of the basic load. A lifting line with one zero-lift angle per section has no "
-        "such load."
+        "4412 mean line): the moment of the basic load. This lifting line, with one zero-lift angle per section, has "
+        "no such load."
     )
     moments = (
         f"{measurement.lateral_table(lateral)}\n\n"
-        "The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule "
-        "turned the axis of the couple with the onset. On a wing without sweep, this gave about the rolling moment "
-        "that the lattice gets from the side edges. The couple about the span axis gives none."
+        "The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule put "
+        "the axis of the couple in the plane of the onset and the bound vortex. The couple is now normal to the "
+        "onset in the strip plane. Both give about the rolling moment that the lattice gets from the side edges of "
+        "a wing without sweep. On the swept wings, Cl and Cn are now nearer to those of the lattice."
     )
     return {"section-couple-errors": errors, "section-couple-limits": limits,
             "section-couple-lateral": moments,

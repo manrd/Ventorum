@@ -53,6 +53,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from ventorum.aero.section_couple import couple_axis_parts
 from ventorum.aero.section_speed import section_axis
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
@@ -878,7 +879,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             Dp = q * c * w * cd
             Fprof = Dp[..., None] * d_loc
             M = M + _cross(qc[None] - rp, Fprof)
-            M = M + (q * c * c * w * cm_sec)[..., None] * cax[None]
+            # The couple turns normal to the onset (the Warp function couple_parts): along cax + chordwise cdir.
+            along, chordwise = couple_axis_parts(cdir, dl, onset_dir, torch)
+            couple_axis = cax[None] * along[..., None] + cdir[None] * chordwise[..., None]
+            M = M + (q * c * c * w * cm_sec)[..., None] * couple_axis
+            cm_sec = cm_sec * along
             if omega is not None and n_c == 1:
                 # The pitch damping of one chordwise panel acts about the axis normal to the onset.
                 slope = -_dot(nrm[None], _cross(omega[:, None, :], cdir[None]))
