@@ -762,6 +762,39 @@ def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol
     return out
 
 
+def _prefer_single(lattice, umap, out: dict, continued, single) -> None:
+    """Compare the continued states *out* with a stall at the ends of the surfaces only with single solves.
+
+    As on the CPU (:meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`),
+    a single solve that converges with no strip past its stall replaces such a
+    state. *continued* (K,) marks the cases whose state started from the case
+    before. *single* gives the single solves of the cases of a mask (K,), as
+    :func:`_nonlinear_pass` does. A case whose single solve does not converge
+    here is not converged: the CPU solves it.
+    """
+    import torch
+
+    from ventorum.solvers.core import _llt_stalled_strips, _llt_tip_stall
+
+    solved = continued & out["converged"] & ~out["unresolved"]
+    retry = torch.zeros_like(solved)
+    if bool(solved.any()):
+        alpha = out["alpha"].cpu().numpy()
+        for k in np.flatnonzero(solved.cpu().numpy()):
+            retry[k] = _llt_tip_stall(lattice, _strip_angles(lattice, umap, alpha[k]))
+    if not bool(retry.any()):
+        return
+    other = single(retry)
+    ok = retry & other["converged"] & ~other["unresolved"]
+    clean = ok.clone()
+    alpha = other["alpha"].cpu().numpy()
+    for k in np.flatnonzero(ok.cpu().numpy()):
+        if _llt_stalled_strips(lattice, _strip_angles(lattice, umap, alpha[k])).any():
+            clean[k] = False
+    _take(out, other, clean)
+    out["converged"] = out["converged"] & ~(retry & ~ok)
+
+
 def _strip_angles(lattice, umap, alpha_unknown: np.ndarray) -> np.ndarray:
     """Return the section angle of every strip [rad] from that of the unknowns, with the mirror strips."""
     alpha = np.empty(lattice.n_strips)
@@ -812,6 +845,8 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     # The starts of the solves with the rule and with the full relation. A start of a state with the rule or of the
     # last solve goes to the solves with the rule only (as on the CPU).
     start_rule, start_full = prep["g_rule"], prep["g_lin"]
+    # The starts of a single solve, and the cases whose start is the state of the case before.
+    single_starts, continued = (start_rule, start_full), None
     if gamma0 is not None and K == 1:
         start_rule = engine._f64(np.asarray(gamma0, dtype=float))[up][None, :]
         if not isinstance(gamma0, _LastSolveStart):
@@ -820,8 +855,17 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
         rule_from = getattr(gamma0, "rule_start", None)
         if rule_from is not None:
             start_rule = engine._f64(np.asarray(rule_from, dtype=float))[up][None, :]
+        continued = torch.tensor([getattr(gamma0, "continued", True)], device=start_full.device)
+        factor = getattr(gamma0, "factor", None)
+        if factor is not None:
+            factor = engine._f64(np.asarray(factor, dtype=float))[up][None, :]
+            single_starts = (prep["g_rule"] * factor, prep["g_lin"] * factor)
     case = (engine, lattice, umap, md, prep, conditions, tol, max_it, handover)
     out = _nonlinear_pass(*case, start_rule, start_full)
+    if continued is not None:
+        _prefer_single(lattice, umap, out, continued, lambda mask: _nonlinear_pass(*case, *single_starts, mask))
+    # Without a start value, these are the single solves of all cases.
+    singles = dict(out)
     ok = out["converged"] & ~out["unresolved"]
     unsettled = torch.zeros(K, dtype=torch.bool, device=ok.device)
     before = None
@@ -845,6 +889,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 strips = md["strip"].cpu().numpy()
                 cl_per_g = 2.0 / (V[:, None] * engine._f64(lattice.chord[strips])[None, :])
             out2 = _nonlinear_pass(*case, start, torch.where(after_rule[:, None], prep["g_lin"], start), cand)
+            _prefer_single(lattice, umap, out2, cand, lambda mask: singles)
             ok2 = out2["converged"] & ~out2["unresolved"]
             same_root = ((out2["g"] - g1).abs() * cl_per_g).max(dim=1).values <= CONTINUATION_SAME_ROOT
             # Changed: converged in one pass only, or converged in both to different roots.

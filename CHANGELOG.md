@@ -1452,7 +1452,10 @@ a minor version can change a public interface.
   strips can change: in attached flow their loads change little, and many
   ratings go from UNRELIABLE to LOW. States of other wings keep their results to
   the last bit. In sweeps past the stall, another branch of the solution can be
-  found. A state with a strip lift far from that of the linear lifting line is
+  found. A state of a sweep whose stalled strips are all at the ends of the
+  surfaces is compared with a solve of the case alone, and takes that state
+  when it has no stall, so a sweep does not keep a false state of a tip
+  strip. A state with a strip lift far from that of the linear lifting line is
   not a solution: it is not converged, with a note. The last solve can also move
   one strip that stops the iteration at the maximum of its lift curve, so more
   cases converge past the maximum lift on all wings. A second note marks such a

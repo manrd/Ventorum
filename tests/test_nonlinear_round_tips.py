@@ -38,6 +38,16 @@ def _cambered_stall_polar():
     return vt.TabulatedAirfoil(name="camber stall", alpha=alpha, Cl_data=lift, Cd_data=0.01 + 0.0 * alpha)
 
 
+def _peak_polar():
+    """Return a polar without camber with a maximum lift of 1.4 and a small drop after it, in steps of 0.5 deg."""
+    alpha = np.radians(np.arange(-30.0, 30.25, 0.5))
+    peak = 1.4 / (2.0 * math.pi)
+    after = 1.4 - 0.2 * (1.0 - np.exp(-(np.abs(alpha) - peak) / math.radians(3.0)))
+    lift = np.where(np.abs(alpha) <= peak, 2.0 * math.pi * alpha, np.sign(alpha) * after)
+    lift[1:-1] = np.convolve(lift, [0.25, 0.5, 0.25], "valid")
+    return vt.TabulatedAirfoil(name="peak", alpha=alpha, Cl_data=lift, Cd_data=0.008 + 0.01 * lift**2)
+
+
 def _noisy_polar():
     """Return a linear section table with noise on the lift coefficient, in steps of 1 deg."""
     alpha = np.radians(np.arange(-20.0, 20.5, 1.0))
@@ -75,6 +85,17 @@ def _pointed(aspect_ratio, line):
     """Return a triangular half wing with almost no tip chord. The line at the chord fraction *line* is straight."""
     root = 4.0 / aspect_ratio
     return _wing([0.0, 1.0], [root, 1e-3 * root], [0.0, line * root * (1.0 - 1e-3)], CAMBERED)
+
+
+def _superellipse(line, airfoil):
+    """Return a wing of aspect ratio 12 with the chord (1 - y^4)^(1/4), semi-span 1 m and a tip chord of 0.01.
+
+    The tip chord is relative to the root chord. The line at the chord fraction *line* is straight.
+    """
+    y = np.sin(np.linspace(0.0, 0.5 * math.pi, 37))
+    shape = np.maximum(np.clip(1.0 - y**4, 0.0, None) ** 0.25, 0.01)
+    chord = shape * (2.0 / 12.0 / np.sum(0.5 * (shape[1:] + shape[:-1]) * np.diff(y)))
+    return _wing(y, chord, -line * chord, airfoil)
 
 
 def _condition(alpha, beta=0.0, **more):
@@ -499,6 +520,45 @@ def test_the_start_of_the_rule_solves_its_linear_relation():
     assert np.max(np.abs(g - linear)) > 1e-4 * np.max(np.abs(linear))
 
 
+def _sweep_of(wing, alphas, beta, n_panels=40, hysteresis=False, **settings):
+    """Return the sweep of one wing over the angles *alphas* [deg] with the sideslip *beta* [deg]."""
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    settings = LLTSettings(solver_type="nonlinear", n_panels=n_panels, **settings)
+    return make_solver("nonlinear").solve_sweep(aircraft, _condition(0.0, beta), settings, np.radians(alphas),
+                                                hysteresis=hysteresis)
+
+
+@pytest.mark.parametrize("seed", [0.0, 0.02])
+@pytest.mark.parametrize("line, polar", [(0.25, _peak_polar), (0.5, _cambered_stall_polar)])
+def test_a_sweep_gives_the_states_of_single_solves(line, polar, seed):
+    """In attached flow with a stall table, each case of a sweep gives the state of its single solve.
+
+    From the case before, a tip strip can reach a false state. At 2 deg the
+    single solve has section angles up to 12 deg; from the case at 1 deg, the
+    tip strip reaches 74 deg with the full relation (first wing) and 80 deg with
+    the rule (second wing).
+    """
+    wing = _superellipse(line, polar())
+    for alpha, result in zip([0.0, 1.0, 2.0], _sweep_of(wing, [0.0, 1.0, 2.0], 3.0, asymmetric_seed=seed)):
+        single = _solve(wing, alpha, 3.0, n_panels=40, settings={"asymmetric_seed": seed})
+        assert result.totals.trust.rating == single.totals.trust.rating
+        assert result.totals.CL == pytest.approx(single.totals.CL, abs=1e-6)
+        assert np.max(np.abs(result.spanwise[0].alpha_eff - single.spanwise[0].alpha_eff)) < math.radians(0.01)
+
+
+def test_a_stall_of_the_wing_keeps_the_branch_of_the_case_before():
+    """On a rectangular wing with a stall table, the down branch of a hysteresis sweep keeps its stall cells.
+
+    Only a stall at the ends of the surfaces is compared with a single solve.
+    The stall here reaches the middle of the wing.
+    """
+    rectangle = _wing([0.0, 1.0], [1.0 / 3.0, 1.0 / 3.0], [0.0, 0.0], _cambered_stall_polar())
+    results = _sweep_of(rectangle, [9.0, 13.0, 17.0], 5.0, n_panels=20, hysteresis=True)
+    assert [result.details["hysteresis"]["differ"] for result in results] == [True, True, False]
+    assert results[0].details["hysteresis"]["other_result"].totals.CL < 0.8 * results[0].totals.CL
+
+
 def test_a_seeded_start_takes_the_start_of_the_rule():
     """With camber and a small seed, the tip strips keep the section angles of the linear solver.
 
@@ -581,7 +641,7 @@ def test_a_linear_section_has_no_stall():
 # ---------------------------------------------------------------------------------------------------------- GPU
 @pytest.mark.gpu
 @pytest.mark.parametrize("backend", ["warp", "torch"])
-@pytest.mark.parametrize("case", ["recheck", "camber", "past stall", "seeded", "far"])
+@pytest.mark.parametrize("case", ["recheck", "camber", "past stall", "seeded", "continued", "far"])
 def test_gpu_solves_the_rule_as_the_cpu(case, backend):
     """The GPU takes the strips of the rule, their recheck and the test past the stall as the CPU does.
 
@@ -596,6 +656,7 @@ def test_gpu_solves_the_rule_as_the_cpu(case, backend):
         "camber": (SHAPES["round 8"](), [3.0, 6.0, 9.0], 0.0, 40),
         "past stall": (SHAPES["ellipse 2"](_stall_polar()), [16.0], 3.0, 40),
         "seeded": (SHAPES["round 8"](_cambered_stall_polar()), [6.0, 8.0], 0.0, 40),
+        "continued": (_superellipse(0.25, _peak_polar()), [0.0, 1.0, 2.0], 3.0, 40),
         "far": (_round_tip(12.0, tip=0.01, sweep=35.0, airfoil=vt.LinearAirfoil()), [4.0, 19.0], 14.0, 40),
     }[case]
     aircraft = vt.Aircraft(surfaces=[wing])

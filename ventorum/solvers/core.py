@@ -1511,21 +1511,51 @@ def _llt_distance_from_linear(lattice: VortexLattice, condition: FlightCondition
     return float(np.max(np.abs(g - g_linear))) / scale
 
 
-def _llt_past_stall(lattice: VortexLattice, alpha: np.ndarray, strips: np.ndarray) -> bool:
-    """Return True if a strip without the rule is past the stall of its polar.
+def _llt_stalled_strips(lattice: VortexLattice, alpha: np.ndarray) -> np.ndarray:
+    """Return the mask of the strips past the stall of their polar, shape (n_strips,), bool.
 
-    *alpha* [rad] is the section angle of every strip and *strips* are the
-    strips of the rule (indices of the lattice). A strip is past its stall when
-    its angle is beyond that of the largest or the smallest lift of its table
-    (:func:`ventorum.core.trust.polar_limits`). A linear airfoil has no stall.
+    *alpha* [rad] is the section angle of every strip. A strip is past its
+    stall when its angle is beyond that of the largest or the smallest lift of
+    its table (:func:`ventorum.core.trust.polar_limits`). A linear airfoil has
+    no stall.
     """
     limits = polar_limits(lattice.airfoils)
     if limits is None:
-        return False
+        return np.zeros(lattice.n_strips, dtype=bool)
     # A strip without a stall has NaN limits: the comparisons are then False.
-    past = (alpha > limits["alpha_cl_max"]) | (alpha < limits["alpha_cl_min"])
+    return (alpha > limits["alpha_cl_max"]) | (alpha < limits["alpha_cl_min"])
+
+
+def _llt_past_stall(lattice: VortexLattice, alpha: np.ndarray, strips: np.ndarray) -> bool:
+    """Return True if a strip without the rule is past the stall of its polar (:func:`_llt_stalled_strips`).
+
+    *alpha* [rad] is the section angle of every strip and *strips* are the
+    strips of the rule (indices of the lattice).
+    """
+    past = _llt_stalled_strips(lattice, alpha)
     past[strips] = False
     return bool(past.any())
+
+
+def _llt_tip_stall(lattice: VortexLattice, alpha: np.ndarray) -> bool:
+    """Return True if some strips are past their stall and all of them are at the ends of their surface.
+
+    *alpha* [rad] is the section angle of every strip. A strip is at an end
+    when the strips between it and the nearer end of its surface have at most
+    the area limit of the onset-speed rule (``_ONSET_SPEED_AREA_LIMIT``) of the
+    area of the surface. The false states of tip strips are of this kind. A
+    stall of the wing reaches farther from the ends.
+    """
+    past = _llt_stalled_strips(lattice, alpha)
+    if not past.any():
+        return False
+    for surface in lattice.surfaces:
+        # The strips of a surface are in order along its span.
+        area = lattice.area[surface.strips]
+        outboard = np.minimum(np.cumsum(area) - area, np.sum(area) - np.cumsum(area))
+        if np.any(past[surface.strips] & (outboard > _ONSET_SPEED_AREA_LIMIT * np.sum(area))):
+            return False
+    return True
 
 
 def _llt_onset_speed_strips(

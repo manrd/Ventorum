@@ -146,6 +146,8 @@ At a round wing tip, some strips take the chordwise speed of the free stream fro
 
 In a sweep, a case without these strips does not start from a state that has them. It starts as after a case without convergence. A case with these strips starts from such a state.
 
+A state that continues from the case before can keep a false section angle at a tip strip, which a solve of the case alone does not reach. When only strips at the ends of the surfaces are past their stall in such a state, the solver also solves the case alone, from the linear solution (with the seed of a seeded sweep). It takes that state when it converges and no strip is past its stall. A strip is at an end when the strips between it and the nearer end of its surface have at most 5 % of the area of the surface. This applies to every case of a sweep, also to cases without the strips above. A stall of the wing that reaches farther from the ends keeps the state of the case before, so a hysteresis sweep keeps its stalled branches.
+
 The solve converges when $\max_i |R_i| / (V_\infty c_i)$, the largest error in the section lift coefficient, is below `SolverSettings.tolerance`. A solve that does not converge gives a warning, `converged=False`, and a trust penalty.
 
 ### Round wing tips
