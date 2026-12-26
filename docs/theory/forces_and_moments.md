@@ -115,9 +115,9 @@ Open point: on a cambered mean-line wing in sideslip the near-field side force d
 
 ### Legs at a joint of two surfaces
 
-The strips of two surfaces that share an edge have their legs on one line. Together these legs are one vortex with the circulation $\Gamma^A - \Gamma^B$. The force between two parts of one vortex is internal. For two straight vortices at the distance $d$ [m] the Biot-Savart law gives equal and opposite forces, so their sum is zero.
+The strips of two surfaces that share an edge have their legs [on one line](vortex_lattice.md#edges-of-a-joint-on-one-line). Together these legs are one vortex with the circulation $\Gamma^A - \Gamma^B$. The force between two parts of one vortex is internal. For two straight vortices at the distance $d$ [m] the Biot-Savart law gives equal and opposite forces, so their sum is zero.
 
-The lattice does not always keep this balance. It takes the force of each leg segment at one point. Let $\Gamma^A_i$ and $\Gamma^B_j$ [m$^2$/s] be the circulations of the chordwise rows on the two sides, and $l_i$ [m] the length of the leg of the row $i$. The leg of the row $j$ induces the velocity $\Gamma_j k_j$ beside itself, with
+The lattice does not keep this balance when two such legs part. This can occur when the chord grids of the two sides do not match, for example at a flat joint of [different chords](#legs-at-a-joint-of-different-chords) or between two controls with other hinge fractions. The lattice takes the force of each leg segment at one point. Let $\Gamma^A_i$ and $\Gamma^B_j$ [m$^2$/s] be the circulations of the chordwise rows on the two sides, and $l_i$ [m] the length of the leg of the row $i$. The leg of the row $j$ induces the velocity $\Gamma_j k_j$ beside itself, with
 
 ```{math}
 k_j = \frac{1}{2\pi}\,\frac{d}{d^2 + r_j^2}
@@ -129,7 +129,7 @@ and the core radius $r_j$ [m]. It induces almost no velocity ahead of its bound 
 F = \rho \sum_{i,j} h_{ij}\, l_i \left(\Gamma^A_i \Gamma^B_j k^B_j - \Gamma^B_i \Gamma^A_j k^A_j\right) .
 ```
 
-It is zero when the two edges coincide ($d = 0$). With an offset it is zero only when the two sides have the same cores, the same force points and the same chordwise distribution of the circulation. The velocity is large: at $d = r$ it is $\Gamma/(4\pi r)$, many times the flight speed on a usual mesh. An offset normal to the surface turns this velocity along the span, and the force on each leg is then a lift. So each of the two strips has a large false lift, also with equal cores. The total lift is wrong when one of the three conditions fails: strips of different width, a tapered wing (the panel length sets the core), or a flap that ends at the joint (the legs have a hinge node on one side only). Two different sections change the chordwise distribution too, but the error of the total lift is then small (see the table below).
+It is zero when the two edges coincide ($d = 0$). With an offset it is zero only when the two sides have the same cores, the same force points and the same chordwise distribution of the circulation. The velocity is large: at $d = r$ it is $\Gamma/(4\pi r)$, many times the flight speed on a usual mesh. An offset normal to the surface turns this velocity along the span, and the force on each leg is then a lift. So each of the two strips has a large false lift, also with equal cores. The total lift is wrong when one of the three conditions fails: strips of different width, a tapered wing (the panel length sets the core), or a flap that ends at the joint (the legs have a hinge node on one side only). Two different sections change the chordwise distribution too, but the error of the total lift is then small.
 
 The rule (`ventorum.aero.joint_legs`) leaves out the internal part of the velocity. A strip of another surface at the joint acts on a leg at the joint with its velocity at the corresponding point of its own edge:
 
@@ -149,16 +149,7 @@ The same rule acts at a strip edge inside a surface where the chord grids of the
 
 The rule is a Ventorum rule. We found no published statement of it. It applies to the steady loads on the CPU and on the GPU, to the viscous coupling on the lattice, to the march in time and to the harmonic solver. The unsteady solvers use the straight wake leg with the circulation of the last ring for the wake part of the rule. The gradients differentiate the rule. A lifting line has no leg forces.
 
-The table compares a joint that is slightly off with the exact joint. The wing has a span of 8 m, a root chord of 1 m, strips of 0.1 m and 8 chordwise panels. The last two columns show the loads without the rule. The script `validation/document_numbers.py` writes the table.
-
-:::{include} ../_measured.inc
-:start-after: <!-- joint-offsets:start -->
-:end-before: <!-- joint-offsets:end -->
-:::
-
-The rule has a limit: it acts on the two legs at the joint only. The legs on the next lines still see the two legs of an open joint. The first of these lines is at the other edge of each strip at the joint. At the distance $w$ [m] from two opposite vortices at the distance $d$ [m] from each other, the velocity is about $\Gamma d/(2\pi w^2)$. So it is large when the strips at the joint are narrow. The forces that it gives are nearly equal and opposite on the two strips at such a line. Thus the total loads are nearly right, but the loads of the strips near the joint can be far off. The strip lift coefficients and the stall check of the march use these loads. With very narrow strips at the joint, the total lift can also be off by some percent. A deflected control does not open the two legs: its edge is closed at each joint (see [A control that ends at a joint of two surfaces](control_surfaces.md#a-control-that-ends-at-a-joint-of-two-surfaces)). Where the gap of a joint grows along the chord, for example with a step of the incidence, `CDi_nearfield` is too low; `CDi` of the Trefftz plane does not have this error.
-
-The rule concerns the force only. The circulation also sees the offset. A gap along the span is a slit in the vortex sheet, and it costs lift. The loss depends on the gap divided by the strip width, so it becomes larger on a finer mesh. Give the two surfaces the same coordinates at the joint: calculate them with full precision, and do not round them.
+The rule concerns the force only, on the two legs at the joint. The legs on the next lines still see two parted legs. At the distance $w$ [m] from two opposite vortices at the distance $d$ [m] from each other, the velocity is about $\Gamma d/(2\pi w^2)$, so it is large when the strips are narrow. A deflected control does not open the two legs of a joint: its edge is closed at each joint (see [A control that ends at a joint of two surfaces](control_surfaces.md#a-control-that-ends-at-a-joint-of-two-surfaces)).
 
 ### Legs at a joint of different chords
 

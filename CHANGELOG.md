@@ -1332,6 +1332,24 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The edges of the surfaces at a joint are on one line. The join accepts edges up to
+  one strip width apart: a tailplane with an incidence on its fin, a winglet on a
+  wing with washout, or rounded coordinates. Each edge stayed on its own chord line,
+  so the large circulations at the joint did not cancel. This also happened with
+  equal chords. With the default mesh a T-tail with a tail incidence of 0.3 deg had
+  38 % too much side force, and with 0.5 deg a negative induced drag. A tailplane
+  3 mm too low lost 36 % of its lift. A winglet on a wing with 0.3 deg of washout had
+  a third of its induced drag. Most of these results had the rating HIGH and no note.
+  Now each surface is trimmed or extended in its own plane up to one common line, and
+  all wakes of the joint leave it at one point. The loads agree with closed vortex
+  rings as well as those of a joint without an offset. This holds for equal and
+  different chords, in all lattice solvers, the lifting lines, the gradients and on
+  the GPU. **The loads change for each aircraft whose edges part at a joint.** Edges
+  on one line keep every bit. A small gap between two parts of a wing is closed too:
+  a gap of 10 mm at strips of 0.1 m cost 6.5 % of the lift. The slit of a deflected
+  flap stays. The result gets a note when the gap was more than 0.5 % of the chord.
+  The join still ends at a distance of one strip width, and at most 10 % of the
+  chord. The loads have a step there.
 - Two surfaces with different chords at their common edge are joined: a winglet with
   a shorter root chord, a tailplane on a fin with a longer tip, a chord step in a
   wing. The join needed equal chords. Above a chord difference of about one strip
@@ -1451,12 +1469,6 @@ a minor version can change a public interface.
   the GPU and the gradients. A joint without an offset, a fold and a single
   surface keep their loads bit for bit. The derivatives of the loads with respect
   to the nodes of a flat joint change, because the false force had a slope there.
-  A gap at a joint still costs lift: calculate the coordinates of a joint with
-  full precision. The rule has a limit: it covers the legs at the joint only.
-  Near narrow strips the next leg lines still see the two legs of an open joint.
-  So the strip loads at such a joint can be far off while the total loads are
-  nearly right. With very narrow strips the total lift can also be off by some
-  percent. The theory manual gives the reason.
 - A control that goes on across the roots of two surfaces, for example a rudder on
   an upper and a lower fin, got a note about an open slit. The strips of the two
   surfaces run in opposite directions there, and the rule compared the signs of

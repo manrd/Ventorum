@@ -260,60 +260,77 @@ def _joint_ratios() -> str:
     return "\n".join(rows)
 
 
-def _joined_wing(offset: float = 0.0, gap: float = 0.0, tip: float = 1.0,
-                 sections: tuple[str | None, str | None] = (None, None)) -> vt.SolverResult:
-    """Return the lattice result of a wing with a semi-span of 4 m in three parts that meet at 2 m.
-
-    The outer parts are moved by *offset* normal to the wing and by *gap*
-    along the span [m]. *tip* is the tip chord [m] for a root chord of 1 m,
-    and *sections* gives the mean lines of the inner and the outer parts.
-    Each part has 20 even strips on each side and 8 chordwise panels.
-    """
-    middle = 0.5 * (1.0 + tip)
-    parts = [vt.LiftingSurface(name=name, semi_span=2.0, n_panels=20, spacing="uniform", **options, sections=[
-        vt.WingSection(0.0, root, x_le=0.0, shape=shape), vt.WingSection(1.0, end, x_le=0.0, shape=shape)])
-        for name, root, end, shape, options in (
-            ("inner", 1.0, middle, sections[0], {}),
-            ("outer", middle, tip, sections[1], {"position": np.array([0.0, 2.0 + gap, offset]), "is_symmetric": False}))]
-    aircraft = vt.Aircraft(surfaces=[*parts, parts[1].mirrored()], S_ref=8.0, b_ref=8.0, c_ref=1.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0)),
-                          vt.SolverSettings(solver_type="vlm", n_panels=20, n_chord=8))
-
-
-def _joint_offsets() -> str:
-    """Compare the loads of a wing with a joint that is slightly off with those of the exact joint."""
+@contextlib.contextmanager
+def _separate_edges() -> Iterator[None]:
+    """Leave the edges of the surfaces at a joint where the definition puts them."""
     from unittest import mock
 
-    from ventorum.aero import loads
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
 
-    def values(**options) -> tuple[float, float, np.ndarray]:
-        result = _joined_wing(**options)
-        mesh = result.details["lattice"]
-        force = result.details["gamma"] @ np.cross([1.0, 0.0, 0.0], mesh.b - mesh.a)[:, 2]
-        ends = [mesh.surfaces[0].strips.stop - 1, mesh.surfaces[1].strips.start]
-        return result.totals.CL, force, result.details["loads"].strip_force[ends, 2]
+    with mock.patch.object(lattice_module, "_close_joints", lambda *args: None):
+        lattice_cache.clear()
+        yield
+    lattice_cache.clear()
 
-    def percent(ratio: float) -> str:
-        text = f"{100.0 * (ratio - 1.0):+.2f} %"
-        return "0.00 %" if text[1:] == "0.00 %" else text
 
-    rows = ["| wing | joint | lift of the circulation | $C_L$ | $C_L$ without the rule | strips at the joint without the rule |",
-            "| --- | --- | --- | --- | --- | --- |"]
-    for text, options in (("rectangular", {}), ("taper ratio 0.5", {"tip": 0.5}),
-                          ("sections NACA 4412 and 0012", {"sections": ("4412", "0012")})):
-        lift, circulation, strips = values(**options)
-        places = [("0.1 mm normal", {"offset": 1e-4}), ("1 mm normal", {"offset": 1e-3})]
-        if not options:
-            places += [("gap of 1 mm", {"gap": 1e-3}), ("gap of 10 mm", {"gap": 1e-2})]
-        for place, moved in places:
-            got = values(**options, **moved)
-            with mock.patch.object(loads, "leave_out_joint_legs", lambda *args: None):
-                old = values(**options, **moved)
-            largest = np.max(np.abs(old[2] / strips))
-            rows.append(f"| {text} | {place} | {percent(got[1] / circulation)} | {percent(got[0] / lift)} | "
-                        f"{percent(old[0] / lift)} | {largest:.0f} times their lift |")
+def _ring_reference():
+    """Return the module tests/ring_reference.py: closed vortex rings without a core and without a join rule."""
+    from importlib import util
+
+    spec = util.spec_from_file_location("ring_reference", ROOT / "tests" / "ring_reference.py")
+    rings = util.module_from_spec(spec)
+    spec.loader.exec_module(rings)
+    return rings
+
+
+def _joint_lines() -> str:
+    """Compare joints whose edges part with closed vortex rings, with the edges on one line and with the edges of the definition.
+
+    The differences are in percent of the force and of the induced drag. The
+    strips have one width, and the rings have the same strips and rows.
+    """
+    rings, strips = _ring_reference(), 24
+    upright = {"is_symmetric": False, "dihedral": 0.5 * math.pi, "spacing": "uniform"}
+    flat = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+
+    def tail(angle: float, height: float) -> vt.Aircraft:
+        fin = vt.LiftingSurface("fin", semi_span=1.5, n_panels=strips, sections=flat, **upright)
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, n_panels=strips, spacing="uniform", sections=flat,
+                                  position=np.array([0.0, 0.0, 1.5 + height]), incidence=math.radians(angle))
+        return vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+
+    def wing(angle: float, height: float) -> vt.Aircraft:
+        main = vt.LiftingSurface("wing", semi_span=3.0, n_panels=2 * strips, spacing="uniform",
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0, twist=-math.radians(angle))])
+        plate = vt.LiftingSurface("winglet", semi_span=0.6, n_panels=2 * strips // 3, position=np.array([0.0, 3.0, height]),
+                                  sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.5, x_le=0.25)], **upright)
+        return vt.Aircraft(surfaces=[main, plate, plate.mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+    def solve(aircraft: vt.Aircraft) -> vt.IntegratedResult:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0), beta=math.radians(5.0)),
+                              vt.SolverSettings(solver_type="vlm", n_chord=8)).totals
+
+    rows = ["| joint | edges apart, over the strip width | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ "
+            "| $C_L$, edges of the definition | $C_Y$, edges of the definition | $C_{Di}$, edges of the definition |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    cases = [(f"tailplane with {angle:+g} deg" if angle else f"tailplane {1e3 * abs(height):g} mm too low", tail, rings.tail_on_fin,
+              "tail_incidence", strips, angle, height) for angle, height in ((0.3, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, -0.01))]
+    cases += [(f"winglet, washout {angle:g} deg" if angle else f"winglet {1e3 * height:g} mm too high", wing, rings.wing_with_winglets,
+               "washout", 2 * strips, angle, height) for angle, height in ((0.3, 0.0), (1.0, 0.0), (2.0, 0.0), (0.0, 0.01))]
+    for name, make, reference, key, count, angle, height in cases:
+        closed = reference(1.0, 0.0, incidence=4.0, sideslip=5.0, strips=count, **{key: angle, "height": height})
+        joined = solve(make(angle, height))
+        with _separate_edges():
+            apart = solve(make(angle, height))
+        force, cells = math.hypot(closed["CL"], closed["CY"]), []
+        for totals in (joined, apart):
+            cells += [100.0 * (totals.CL - closed["CL"]) / force, 100.0 * (totals.CY - closed["CY"]) / force, 100.0 * (totals.CDi / closed["CDi"] - 1.0)]
+        text = " | ".join(f"{value:+.1f} %".replace("-0.0", "0.0").replace("+0.0", "0.0") for value in cells)
+        gap = max(abs(height), 0.75 * math.sin(math.radians(abs(angle)))) * strips / 1.5
+        rows.append(f"| {name} | {gap:.2f} | {closed['CL']:.4f} | {closed['CY']:.4f} | {text} |")
     return "\n".join(rows)
 
 
@@ -389,15 +406,12 @@ def _joint_chords() -> str:
     The rings are those of tests/ring_reference.py, which has no vortex core
     and no join rule. The differences are in percent of the force.
     """
-    from importlib import util
     from unittest import mock
 
     from ventorum.geometry import lattice as lattice_module
     from ventorum.geometry import lattice_cache
 
-    spec = util.spec_from_file_location("ring_reference", ROOT / "tests" / "ring_reference.py")
-    rings = util.module_from_spec(spec)
-    spec.loader.exec_module(rings)
+    rings = _ring_reference()
     upright = {"is_symmetric": False, "dihedral": 0.5 * math.pi, "spacing": "uniform"}
 
     def section(place: float, chord: float, start: float = 0.0) -> vt.WingSection:
@@ -1272,7 +1286,7 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "joint-widths": _joint_widths(),
         "joint-ratios": _joint_ratios(),
-        "joint-offsets": _joint_offsets(),
+        "joint-lines": _joint_lines(),
         "fold-loads": _fold_loads(),
         "joint-slits": _joint_slits(),
         "held-edges": _held_edges(),

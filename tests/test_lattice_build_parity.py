@@ -192,16 +192,16 @@ def _regenerate():
 
 # Keep the original control-data and warning-text hashes exact.
 METADATA_REFERENCE = {
-    ('light', 1, 'uniform', False): '6497509ee37e3568e2881555439524bc09844c842df45d6787df93d7e281bdec',
-    ('light', 1, 'uniform', True): '8738819f476c16acdcf7ae2252159c504ca27d3e99d732c044ce91a4688801c0',
+    ('light', 1, 'uniform', False): '69937327499d01004b17e9de74ebeeb0cbacc4dc5a82367893cf5982892180a9',
+    ('light', 1, 'uniform', True): 'ea4c186c3d8805cc3b04de71d178680caba80e404009952ecbda21f197fa85db',
     ('light', 1, 'cosine', False): '8d5785cb34c2947965b618335026bf1ef654276af878f559b144956238fbaadb',
     ('light', 1, 'cosine', True): 'cd8235c1c753db521d51c47b2f78e314b22eb89e547caa99fc242c906876d8a4',
-    ('light', 4, 'uniform', False): '2410f0df31b3e86dd92de5a3f9f9b879423a76db1148f6d0bf43c3e475f48911',
-    ('light', 4, 'uniform', True): '6df202657fa29b9d3854cd7a46c7076038aaa7936e08e6aa2739a6b79867cfc3',
+    ('light', 4, 'uniform', False): '8f0af4bb6b60f1bc0892104e8ac0f428d77a2c426a22218836bb699e41c23b85',
+    ('light', 4, 'uniform', True): 'ec0a1340224f061ebdd8b77d95ad6347198eea2c6706afad728015f4b632e528',
     ('light', 4, 'cosine', False): '022a6b88cc65dfabe9971629071ba741dfc45ee04ee546a92587aa9e5dec9ee4',
     ('light', 4, 'cosine', True): '732cbdef81c3dc5b7a256b53201859938e3e1a2712376b7bacfb096431b370aa',
-    ('light', 16, 'uniform', False): '2410f0df31b3e86dd92de5a3f9f9b879423a76db1148f6d0bf43c3e475f48911',
-    ('light', 16, 'uniform', True): '6df202657fa29b9d3854cd7a46c7076038aaa7936e08e6aa2739a6b79867cfc3',
+    ('light', 16, 'uniform', False): '8f0af4bb6b60f1bc0892104e8ac0f428d77a2c426a22218836bb699e41c23b85',
+    ('light', 16, 'uniform', True): 'ec0a1340224f061ebdd8b77d95ad6347198eea2c6706afad728015f4b632e528',
     ('light', 16, 'cosine', False): '022a6b88cc65dfabe9971629071ba741dfc45ee04ee546a92587aa9e5dec9ee4',
     ('light', 16, 'cosine', True): '732cbdef81c3dc5b7a256b53201859938e3e1a2712376b7bacfb096431b370aa',
     ('swept', 1, 'uniform', False): '2eba103946ccb0ea13898f41eb73fec8a21fd20316489e45b093495f8ad3c42b',

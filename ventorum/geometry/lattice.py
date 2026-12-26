@@ -108,6 +108,7 @@ from ventorum.geometry.discretization import (
     compute_surface_n_panels,
     get_spacing,
 )
+from ventorum.geometry.joint_lines import close_edges, pair_distance
 from ventorum.utils.vec import cross3
 
 #: Limits of the control-point factor CLAF = a0 / (2 pi) of the vortex lattice
@@ -525,6 +526,10 @@ class SurfaceSlice:
     edge_le_chord: np.ndarray | None = None
     # Chord-line trailing-edge nodes before camber offset [m]: (n_edges, 3).
     edge_te_chord: np.ndarray | None = None
+    # Chord-line nodes of the definition [m]: (n_edges, 3). None when no joint moved a node of this surface to the common
+    # line of its edges (see _close_joints).
+    edge_le_given: np.ndarray | None = None
+    edge_te_given: np.ndarray | None = None
 
 
 def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface: np.ndarray,
@@ -856,6 +861,8 @@ JOIN_MIN_ANGLE_DEG = 15.0           # least angle between the strips of the two 
 # width. The edge then lies between the strip edges, near the control points. In 90 random joints without a strip
 # edge at the line, a join over a larger distance gave worse loads than the cross-surface core.
 JOIN_TOL_INSIDE_FRACTION = 0.1
+# A joint closes the gap of its edges (see _close_joints). A gap above this fraction of the shortest chord there gives a note.
+CLOSED_GAP_NOTE_FRACTION = 0.005
 NEAR_MISS_MAX_ANGLE_DEG = 10.0      # edges closer to parallel than this can be a near miss
 NEAR_MISS_MAX_GAP_CHORDS = 2.0      # largest gap that is a near miss, in local chords
 
@@ -950,6 +957,7 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
     ``(edge of si, edge of sj)``, and ``"partial"`` those with different chords.
     """
     info: dict = {"grid_mismatch": False, "distance": np.inf, "interior": [], "edges": [], "partial": []}
+    si, sj = _given_edges(si), _given_edges(sj)
     wi, wj = _edge_strip_widths(si), _edge_strip_widths(sj)
     a0_all, b0_all = np.asarray(si.edge_le, dtype=float), np.asarray(sj.edge_le, dtype=float)
     va, vb = np.asarray(si.edge_te, dtype=float) - a0_all, np.asarray(sj.edge_te, dtype=float) - b0_all
@@ -1220,10 +1228,33 @@ def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> n
     *pairs* are the joined edges of :func:`_mark_joins`. The join tolerance
     is about one strip width. So it can also accept the strip edges next to
     the joint, on a swept surface and on surfaces with a small angle between
-    them. A pair counts only when it is closer than the pairs of the next
-    edges of the same two surfaces (the first one of pairs with one gap). An
+    them. Only the pairs of :func:`_closest_pairs` count. An
     interior edge has a strip on both sides.
     """
+    joint = np.full((n_strips, 2), -1, dtype=np.int64)
+    for number, _ in _closest_pairs(surfaces, pairs):
+        # The edge is on the right of the strip before it and on the left of the strip after it.
+        at = tuple(np.transpose([
+            (surfaces[i].strips.start + e - side, side) for i, e in pairs[number] for side in (0, 1)
+            if 0 <= e - side < surfaces[i].strips.stop - surfaces[i].strips.start]))
+        joint[np.isin(joint, joint[at][joint[at] >= 0])] = number
+        joint[at] = number
+    return joint
+
+
+def _closest_pairs(surfaces: list[SurfaceSlice], pairs: list) -> list[tuple[int, tuple]]:
+    """Return the number and the gap of each pair that is closer than the pairs of the next edges of the same two surfaces.
+
+    Of pairs with one gap the first one counts. The gap has three numbers over
+    the chord: the distance of the pair from its common line
+    (:func:`ventorum.geometry.joint_lines.pair_distance`), the largest distance
+    of the lines over the common part, and the largest distance of the end
+    points. The first one counts at a fold. A wing tip that goes a little past
+    the root of a winglet belongs to this root, where the two planes meet. An
+    edge of the winglet farther out can be nearer to the tip.
+    """
+    surfaces = [_given_edges(sf) for sf in surfaces]
+    le_all, te_all = [np.asarray(sf.edge_le) for sf in surfaces], [np.asarray(sf.edge_te) for sf in surfaces]
     gaps = []
     for a, b in pairs:
         (le, te), (le_b, te_b) = ((surfaces[i].edge_le[e], surfaces[i].edge_te[e]) for i, e in (a, b))
@@ -1234,20 +1265,101 @@ def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> n
             gap = (common_part(le, te, le_b, te_b)[1], gap)
         else:
             gap = (gap, gap)
-        gaps.append(tuple(round(float(g / np.linalg.norm(te - le)), 9) for g in gap))
-    joint = np.full((n_strips, 2), -1, dtype=np.int64)
+        gaps.append(tuple(round(float(g / np.linalg.norm(te - le)), 9) for g in (pair_distance(le_all, te_all, [a, b]), *gap)))
+    closest = []
     for number, (a, b) in enumerate(pairs):
         near = [k for k, (p, q) in enumerate(pairs) if p[0] == a[0] and q[0] == b[0]
                 and abs(p[1] - a[1]) <= 1 and abs(q[1] - b[1]) <= 1]
-        if min(near, key=gaps.__getitem__) != number:
+        if min(near, key=gaps.__getitem__) == number:
+            closest.append((number, gaps[number]))
+    return closest
+
+
+def joint_lines(surfaces: list[SurfaceSlice]) -> list[list[tuple[int, int]]]:
+    """Return the edges (surface, edge) that belong on one line, for each joint (:mod:`ventorum.geometry.joint_lines`).
+
+    A line has at most one edge of each surface. The closest pairs come first.
+    A tailplane can meet a fin close to the end of this fin, where a second
+    fin starts. The two fins then have a line of their own.
+    """
+    if len(surfaces) < 2 or not all(isinstance(sf, SurfaceSlice) for sf in surfaces):
+        return []
+    pairs = _mark_joins(surfaces, mark=False)[2]
+    lines: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for number, _ in sorted(_closest_pairs(surfaces, pairs), key=lambda item: item[1]):
+        one, two = (lines.get(edge, [edge]) for edge in pairs[number])
+        if one is two or {s for s, _ in one} & {s for s, _ in two}:
             continue
-        # The edge is on the right of the strip before it and on the left of the strip after it.
-        at = tuple(np.transpose([
-            (surfaces[i].strips.start + e - side, side) for i, e in (a, b) for side in (0, 1)
-            if 0 <= e - side < surfaces[i].strips.stop - surfaces[i].strips.start]))
-        joint[np.isin(joint, joint[at][joint[at] >= 0])] = number
-        joint[at] = number
-    return joint
+        line = sorted(one + two)
+        lines.update((edge, line) for edge in line)
+    return [line for edge, line in sorted(lines.items()) if edge == line[0]]
+
+
+def _given_edges(surface: SurfaceSlice) -> SurfaceSlice:
+    """Return *surface* with the edge nodes of the definition, without the moves of :func:`_close_joints`.
+
+    The join rule compares these nodes. So it finds the same joints before and
+    after the edges are on one line.
+    """
+    if surface.edge_le_given is None:
+        return surface
+    return replace(surface, edge_le=surface.edge_le_given, edge_te=surface.edge_te_given)
+
+
+def _close_joints(surfaces: list[SurfaceSlice], strips: dict) -> str | None:
+    """Put the edges of the surfaces at each joint on one line (:mod:`ventorum.geometry.joint_lines`).
+
+    The nodes of the definition stay in ``edge_le_given`` and
+    ``edge_te_given``. Edges on one line keep their nodes, bit for bit.
+
+    Parameters
+    ----------
+    surfaces : list of SurfaceSlice
+        The surfaces. The function changes their edge nodes and chords.
+    strips : dict
+        Edge nodes of the strips ``le_l``, ``le_r``, ``te_l``, ``te_r`` [m] and
+        their ``chord`` [m], to change in place.
+
+    Returns
+    -------
+    str or None
+        The note on the largest gap that this step closed, above
+        ``CLOSED_GAP_NOTE_FRACTION`` of the chord.
+    """
+    joints = joint_lines(surfaces)
+    if not joints:
+        return None
+    given = [sf.edge_le for sf in surfaces], [sf.edge_te for sf in surfaces]
+    le, te, moved = close_edges(np, *given, joints)
+    gaps = []
+    for members in moved:
+        lengths = [float(np.linalg.norm(given[1][s][e] - given[0][s][e])) for s, e in members]
+        gap = max(float(common_part(given[0][s][e], given[1][s][e], given[0][r][f], given[1][r][f])[1])
+                  for (s, e), (r, f) in itertools.combinations(members, 2) if s != r)
+        gaps.append((gap / min(lengths), gap, sorted({surfaces[s].name for s, _ in members})))
+    for s in sorted({s for members in moved for s, _ in members}):
+        sf = surfaces[s]
+        sf.edge_le_given, sf.edge_te_given = given[0][s], given[1][s]
+        sf.edge_le, sf.edge_te, sf.edge_chord = le[s], te[s], np.array(sf.edge_chord)
+        sf.edge_le_chord, sf.edge_te_chord = le[s].copy(), te[s].copy()
+        changed = np.any((sf.edge_le != sf.edge_le_given) | (sf.edge_te != sf.edge_te_given), axis=1)
+        sf.edge_chord[changed] = np.linalg.norm(sf.edge_te - sf.edge_le, axis=1)[changed]
+        k = np.flatnonzero(changed[:-1] | changed[1:])
+        at = sf.strips.start + k
+        strips["le_l"][at], strips["le_r"][at] = sf.edge_le[k], sf.edge_le[k + 1]
+        strips["te_l"][at], strips["te_r"][at] = sf.edge_te[k], sf.edge_te[k + 1]
+        strips["chord"][at] = 0.5 * (sf.edge_chord[k] + sf.edge_chord[k + 1])
+    large = [gap for gap in gaps if gap[0] > CLOSED_GAP_NOTE_FRACTION]
+    if not large:
+        return None
+    # Mirrored joints have the same gap to round-off: take the last one, on the right half.
+    ratio, gap, names = max(reversed(large), key=lambda item: round(item[0], 6))
+    more = "" if len(large) == 1 else f" {len(large)} joints have a gap like this."
+    return (
+        f"The edges of surfaces {', '.join(repr(name) for name in names)} are up to {1e3 * gap:.1f} mm apart at their "
+        f"joint ({100.0 * ratio:.1f} % of the chord). The lattice closes this gap: it trims or extends each surface in its own "
+        f"plane, so that the edges are on one line.{more}"
+    )
 
 
 def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -4338,6 +4450,8 @@ def _build_lattice(
 
     cat = {k: np.concatenate(v) if k not in ("le_l", "le_r", "te_l", "te_r") else np.vstack(v)
            for k, v in strip_parts.items()}
+    # The edges of the surfaces at a joint go to one line before all other steps. A control turns its edges later.
+    closed_note = _close_joints(surfaces, cat) if match_joints and len(surfaces) > 1 else None
     le_l, le_r, te_l, te_r = cat["le_l"], cat["le_r"], cat["te_l"], cat["te_r"]
     chord = cat["chord"]
 
@@ -4883,7 +4997,8 @@ def _build_lattice(
         fixed_control_points=fixed,
         surfaces=surfaces,
         strip_core_group=strip_core_group,
-        join_warnings=near_miss_warnings(surfaces) + camber_warnings + offset_warnings,
+        join_warnings=(near_miss_warnings(surfaces) + ([] if closed_note is None else [closed_note])
+                       + camber_warnings + offset_warnings),
         mesh_warnings=mesh_warnings,
         control_info=control_info,
         geometric_camber=geometric_camber,

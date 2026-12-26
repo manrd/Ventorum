@@ -484,8 +484,11 @@ keeps the edge line. These line ids are the masks of the aft segments.
 The two edges at a flat joint of two surfaces have one line id. Their legs act on each
 other as one vortex ([Legs at a joint of two
 surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)), so the mask is a part
-of the rule for the loads. It also removes the pair when the joint is slightly off. The
-reference copy adds the other terms of the rule: the wake legs, the bound vortices and the
+of the rule for the loads. The inputs of the copy are the nodes as the surfaces define
+them. The copy puts the edges of each joint [on one
+line](vortex_lattice.md#edges-of-a-joint-on-one-line), as the lattice does. So a node of
+one surface also moves the edge of the other surface, also where the edges are on one line
+at the base point. The reference copy adds the other terms of the rule: the wake legs, the bound vortices and the
 leg segments that the masks do not cover.
 
 Over the segment (the foot of the perpendicular on the segment), the segment kernel uses

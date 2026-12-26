@@ -124,20 +124,24 @@ def test_equal_chords_have_no_part_of_the_rules():
         assert lattice.wake_left is lattice.te_left
 
 
-def test_an_incidence_step_at_equal_chords_has_no_step_of_the_loads(monkeypatch):
-    """The chord lines of two equal chords with different incidence differ a little. Surfaces in two core groups have no rule."""
-    def split(step):
+def test_a_small_difference_at_equal_chords_has_no_step_of_the_loads(monkeypatch):
+    """A shift of 1 mm along the chord makes the edges of two equal chords a little uneven. Surfaces in two core groups have no rule.
+
+    An incidence step does not make them uneven: the lattice puts both edges on one line, with the same ends.
+    """
+    def split(step, shift=0.0):
         inner = L("inner", semi_span=2.0, n_panels=12, spacing="uniform", sections=[W(0.0, 1.0), W(1.0, 1.0)])
-        outer = L("outer", semi_span=2.0, n_panels=6, spacing="uniform", is_symmetric=False, position=np.array([0.0, 2.0, 0.0]),
+        outer = L("outer", semi_span=2.0, n_panels=6, spacing="uniform", is_symmetric=False, position=np.array([shift, 2.0, 0.0]),
                   dihedral=8.0 * RAD, incidence=step * RAD, sections=[W(0.0, 1.0), W(1.0, 1.0)])
         return vt.Aircraft(surfaces=[inner, outer, outer.mirrored()], S_ref=8.0, b_ref=8.0, c_ref=1.0)
 
-    equal, step = _solve(split(0.0), 4).totals, _solve(split(0.01), 4).totals
+    equal, step, shifted = (_solve(aircraft, 4).totals for aircraft in (split(0.0), split(0.01), split(0.0, 1e-4)))
     assert step.CL == pytest.approx(equal.CL, rel=2e-3) and step.CL > equal.CL
-    lattice = _lattice(split(2.0), 4)
-    assert chord_joints.uneven_edges(lattice).fade.max() < 2e-3
-    monkeypatch.setattr(lattice_module, "core_groups", lambda surfaces: np.arange(len(surfaces)))
+    assert shifted.CL == pytest.approx(equal.CL, rel=1e-4) and shifted.CDi == pytest.approx(equal.CDi, rel=1e-4)
     assert chord_joints.uneven_edges(_lattice(split(2.0), 4)) is None
+    assert 0.0 < chord_joints.uneven_edges(_lattice(split(0.0, 1e-3), 4)).fade.max() < 8e-3
+    monkeypatch.setattr(lattice_module, "core_groups", lambda surfaces: np.arange(len(surfaces)))
+    assert chord_joints.uneven_edges(_lattice(split(0.0, 1e-3), 4)) is None
 
 
 def test_the_circulation_continues_in_the_other_surface():

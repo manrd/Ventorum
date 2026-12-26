@@ -109,7 +109,7 @@ With a cambered section on one side of the joint and a flat section on the other
 
 The join has the same limits as inside one surface, also on the other surface: it is not longer than a control, and it shares the room to the next control edge. A control that goes on across the joint, with one name, one hinge fraction and one deflection, needs no join.
 
-The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. The rule uses the edges with their node displacements. At all other joints the control holds its edge.
+The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold. The lattice first puts the two edges [on one line](vortex_lattice.md#edges-of-a-joint-on-one-line), with their node displacements. Then the control turns its edge. At all other joints the control holds its edge.
 
 ### Held edge at an inner edge or at a joint of three surfaces
 

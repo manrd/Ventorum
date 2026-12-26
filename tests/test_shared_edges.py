@@ -209,7 +209,8 @@ def test_the_incidence_of_a_tailplane_keeps_the_join(incidence):
     fin = _surface("fin", 1.5, 8, dihedral=np.radians(90.0), is_symmetric=False)
     tail = _surface("tail", 1.5, 8, chord=0.7, position=np.array([0.2, 0.0, 1.5]), incidence=np.radians(incidence))
     groups, lat = _groups(_aircraft([fin, tail]))
-    assert groups["fin"] == groups["tail"] and not lat.join_warnings
+    assert groups["fin"] == groups["tail"] and len(lat.join_warnings) == (incidence != 0.0)
+    assert all("The lattice closes this gap" in note for note in lat.join_warnings)
 
 
 def _away(surface, k):
@@ -281,7 +282,7 @@ def _random_edges(rng, n, y0, dy, gap_z=0.0, tilt=0.0):
     y = y0 + dy * np.sort(rng.random(n))
     le = np.column_stack([0.1 * rng.random(n), y, gap_z + tilt * y])
     te = le + np.column_stack([0.5 + rng.random(n), 0.01 * rng.standard_normal(n), 0.01 * rng.standard_normal(n)])
-    return SimpleNamespace(edge_le=le, edge_te=te)
+    return SimpleNamespace(edge_le=le, edge_te=te, edge_le_given=None, edge_te_given=None)
 
 
 def test_vectorised_edge_relation_equals_the_double_loop():
@@ -314,9 +315,10 @@ def test_dihedral_break_with_incidence_legs_are_shared_for_every_mesh():
     """The junction legs of a dihedral break with an incidence step are never free, and CY is smooth in n.
 
     The incidence step opens a gap between the trailing-edge nodes of the
-    two edges. The legs match by the join measure and tolerance, so the
-    junction is a kink edge for every mesh (with a stricter leg tolerance
-    some meshes had free junction legs, and CY jumped with n).
+    two edges, and the lattice puts them on one line. The junction is a kink
+    edge for every mesh. With a stricter leg tolerance some meshes had free
+    junction legs, and CY jumped with n. With each edge on its own line, CY
+    changed by 2 % from mesh to mesh.
     """
     from ventorum.aero import loads as L
 
@@ -337,8 +339,7 @@ def test_dihedral_break_with_incidence_legs_are_shared_for_every_mesh():
         assert junction.sum() == 4 * lat.n_chord
         assert np.all(kind[junction] == L.LEG_KINK)
         cy.append(res.totals.CY)
-    d = np.diff(cy)
-    assert np.all(d > 0.0) or np.all(d < 0.0)
+    assert np.max(np.abs(np.diff(cy))) < 2e-3 * abs(cy[0])
 
 
 def test_unmatched_legs_on_a_joined_edge_keep_the_tangential_rule(monkeypatch, open_slit):

@@ -17,9 +17,12 @@ legs on both sides have the same cores, the same force points and the same
 chordwise distribution of the circulation. At a distance of one core radius
 ``rc`` [m] a leg with the circulation ``Gamma`` [m^2/s] induces about
 ``Gamma / (4 pi rc)`` [m/s], which is many times the flight speed on a usual
-mesh. Therefore an offset of a fraction of a millimetre between the edges
-(joint coordinates with few digits), or a flap that ends at the joint, gave
-a large false force on each of the two strips and a false total force.
+mesh. Therefore two legs that part by a fraction of a millimetre can have a
+large false force on each of the two strips and a false total force. The
+lattice puts the edges of a joint on one line
+(:mod:`ventorum.geometry.joint_lines`). But the legs can still part where
+the rows of the two strips do not match: at a flat joint of different chords,
+and where two controls have different hinge lines.
 
 Rule
 ----

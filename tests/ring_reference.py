@@ -17,7 +17,9 @@ flap that ends at a fin on the wing.
 :func:`wing_with_winglets` and :func:`tail_on_fin` build surfaces that meet
 along a part of a chord line. All rows have one length, so the mesh points of
 the two surfaces on this line coincide. The wake of a surface that ends first
-stays on the edge of the other one up to its trailing edge.
+stays on the edge of the other one up to its trailing edge. A tailplane with an
+incidence and a wing with washout keep their chord lines there. The edge of the
+fin or of the plate follows this line in its own plane, so the joint is closed.
 """
 
 from __future__ import annotations
@@ -243,33 +245,62 @@ def _ends(grids: list[np.ndarray], joints: list[tuple]) -> list[np.ndarray]:
     """Return the points where the wakes leave the *grids*: at each joint ``(grid, column)`` the last trailing edge [m]."""
     ends = [grid[-1].copy() for grid in grids]
     for joint in joints:
-        last = max(grids[g][-1, k, 0] for g, k in joint)
+        last = max((grids[g][-1, k] for g, k in joint), key=lambda point: point[0]).copy()
         for g, k in joint:
-            ends[g][k, 0] = last
+            ends[g][k] = last
     return ends
 
 
-def wing_with_winglets(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 12, rows: int = 8) -> dict[str, float]:
+def _turn(grid: np.ndarray, angles: np.ndarray, quarter: np.ndarray, height: float = 0.0) -> None:
+    """Turn the chord line of each column nose up by *angles* [rad] about its point at x = *quarter* [m], and move the grid up [m]."""
+    s = grid[..., 0] - quarter
+    grid[..., 0], grid[..., 2] = quarter + s * np.cos(angles), grid[..., 2] - s * np.sin(angles) + height
+
+
+def _follow(grid: np.ndarray, column: int, angle: float, quarter: float, z: float) -> None:
+    """Move an edge of a vertical grid to a chord line at the height *z* [m] with the *angle* [rad] about x = *quarter* [m].
+
+    The other columns move less, down to zero at the other edge.
+    """
+    s = grid[:, column, 0] - quarter
+    move = np.stack([quarter + s * np.cos(angle), grid[:, column, 1], z - s * np.sin(angle)], axis=-1) - grid[:, column]
+    share = np.linspace(1.0, 0.0, grid.shape[1])
+    grid += move[:, None] * (share if column == 0 else share[::-1])[None, :, None]
+
+
+def wing_with_winglets(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 12, rows: int = 8,
+                       washout: float = 0.0, height: float = 0.0) -> dict[str, float]:
     """Return the loads of a wing (span 6 m, chord 1 m) with a vertical plate of 0.6 m at each tip.
 
     The plate has the root chord *chord* from the station *start* on the tip chord [m] and a tip chord of
     half of it at its middle. The wing has 2 *strips* strips and each plate *strips* / 3. Angles in deg, reference area 6 m^2.
+    The twist of the wing falls from zero at the root to minus *washout* [deg] at the tip, about the quarter chord. The
+    plate starts *height* [m] above the wing plane, and its lower edge is on the wing.
     """
     row, alpha, beta = 1.0 / rows, *np.radians([incidence, sideslip])
     wing = _plate((0.0, -3.0, 0.0, 1.0), (0.0, 3.0, 0.0, 1.0), 2 * strips, row)
     root, tip = (start, 0.0, chord), (start + 0.25 * chord, 0.6, 0.5 * chord)
-    right, left = (_plate((root[0], y, 0.0, chord), (tip[0], y, tip[1], tip[2]), strips // 3, row) for y in (3.0, -3.0))
+    right, left = (_plate((root[0], y, height, chord), (tip[0], y, tip[1] + height, tip[2]), strips // 3, row) for y in (3.0, -3.0))
+    if washout or height:
+        _turn(wing, -np.radians(washout) * np.abs(wing[0, :, 1]) / 3.0, 0.25)
+        for plate in (right, left):
+            _follow(plate, 0, -np.radians(washout), 0.25, 0.0)
     grids = [wing, right, left]
     return _loads(grids, alpha, beta, 6.0, _ends(grids, [[(0, -1), (1, 0)], [(0, 0), (2, 0)]]))
 
 
-def tail_on_fin(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 8, rows: int = 8) -> dict[str, float]:
+def tail_on_fin(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 8, rows: int = 8,
+                tail_incidence: float = 0.0, height: float = 0.0) -> dict[str, float]:
     """Return the loads of a fin (chord 1 m, span 1.5 m) with a tailplane (semi-span 1.5 m) on its top edge.
 
     The tailplane has the constant chord *chord* from the station *start* on the top edge [m]. The fin has *strips* strips
-    and the tailplane 2 *strips*. Angles in deg, reference area 3 m^2.
+    and the tailplane 2 *strips*. Angles in deg, reference area 3 m^2. The tailplane has its own incidence
+    *tail_incidence* [deg] about its quarter chord, and it is *height* [m] above the top edge. The fin ends at the tailplane.
     """
     row, alpha, beta = 1.0 / rows, *np.radians([incidence, sideslip])
     grids = [_plate((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.5, 1.0), strips, row),
              _plate((start, -1.5, 1.5, chord), (start, 1.5, 1.5, chord), 2 * strips, row)]
+    if tail_incidence or height:
+        _turn(grids[1], np.radians(tail_incidence), start + 0.25 * chord, height)
+        _follow(grids[0], -1, np.radians(tail_incidence), start + 0.25 * chord, 1.5 + height)
     return _loads(grids, alpha, beta, 3.0, _ends(grids, [[(0, -1), (1, strips)]]))

@@ -23,6 +23,10 @@ The checks:
   the GPU and the gradients use the rule,
 * also with a chord step, a moved flap and a wing in roll,
 * a lattice without a joint stores nothing for the rule.
+
+The lattice puts the edges of a joint on one line before it makes the strips
+(tests/test_joint_lines.py). The rule stays necessary where two legs part for
+another reason. So these tests leave the edges where the wing has them.
 """
 
 from __future__ import annotations
@@ -40,10 +44,18 @@ import ventorum as vt
 from ventorum import gpu
 from ventorum.aero import joint_legs, loads, vortex
 from ventorum.aero.system import build_sources, make_unknown_map
+from ventorum.geometry import lattice as lattice_module
 from ventorum.geometry.lattice import build_lattice
 from ventorum.solvers.factory import make_solver
 
 COEFFICIENTS = ("CL", "CDi_nearfield", "Cm", "CY", "Cl", "Cn")
+
+
+@pytest.fixture(autouse=True)
+def _edges_apart(monkeypatch):
+    """Do not put the edges of a joint on one line."""
+    monkeypatch.setattr(lattice_module, "joint_lines", lambda surfaces: [])
+
 
 #: Wings in parts: strips of the two parts, and the other arguments of :func:`_wing`.
 WINGS = {

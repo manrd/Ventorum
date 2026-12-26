@@ -347,8 +347,13 @@ def test_the_near_field_and_the_trefftz_plane_use_one_core(gap, solver):
 
 
 @pytest.mark.parametrize("gap", [0.0, 0.1])
-def test_the_wake_nodes_of_the_lattice_change_only_at_a_joint_with_a_gap(gap):
-    """The strips at a joint without a gap share a wake node, which already has the core of the narrowest one."""
+def test_the_wake_nodes_of_the_lattice_change_only_at_a_joint_with_a_gap(gap, monkeypatch):
+    """The strips at a joint without a gap share a wake node, which already has the core of the narrowest one.
+
+    The lattice closes a gap of the definition (tests/test_joint_lines.py). Here it stays open, as the gap at a deflected control.
+    """
+    if gap:
+        monkeypatch.setattr(L, "joint_lines", lambda surfaces: [])
     lattice = _build(_cut_wing(4, 40, gap=gap * 3.0 / 40))
     prepared = np.sqrt(loads._trefftz_core_data(lattice, False)[0])
     expected = _own_wake_cores(lattice)

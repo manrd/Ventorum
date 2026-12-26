@@ -1675,6 +1675,12 @@ class TorchReference:
                 full_le, full_te = le, te
             le_parts.append(full_le)
             te_parts.append(full_te)
+        if b.get("joint_lines"):
+            # The edges of each joint go to one line (production: geometry.lattice._close_joints). Edges that are on one
+            # line have no move, but a derivative.
+            from ventorum.geometry.joint_lines import close_edges
+
+            le_parts, te_parts, _ = close_edges(torch, le_parts, te_parts, b["joint_lines"])
         leg_scale = b["leg_scale"]
         for edge, ends, rows in b["leg_blends"]:
             from ventorum.geometry.lattice import _interior_leg_weight
@@ -2201,15 +2207,20 @@ class TorchReference:
             joint = self.b["joint_cores"]
             if joint is not None:
                 end_width = torch.where(joint[-1], end_width, torch.cat((width, width)))
-            # A symmetric pair of widths [m] can differ by round-off.
-            # Split the derivative at such a tie as in a central difference.
+            # A symmetric pair of widths [m] can differ by round-off. Split the derivative at such a tie as in a
+            # central difference when one surface moves (see joint_core_layout): the surfaces with a tied strip share
+            # it equally, and so do the strips of one surface.
             initial = torch.full_like(end_width, torch.inf)
             minimum = initial.scatter_reduce(0, node, end_width.detach(), reduce="amin")[node]
-            tied = end_width <= minimum + 16 * torch.finfo(width.dtype).eps * width.max()
-            # Remove only the rounding offset. The derivative of each
-            # input stays one before the minimum distributes the weights.
-            roundoff = torch.where(tied, end_width.detach() - minimum, 0.0)
-            end_width = initial.scatter_reduce(0, node, end_width - roundoff, reduce="amin")[node]
+            tied = (end_width <= minimum + 16 * torch.finfo(width.dtype).eps * width.max()).to(width.dtype)
+            surface = self.b["strip_surface"]
+            surfaces = int(surface.max()) + 1
+            part = node * surfaces + torch.cat((surface, surface))
+            count = torch.zeros(node.numel() * surfaces, dtype=width.dtype, device=width.device).index_add(0, part, tied)
+            parts = (count.reshape(-1, surfaces) > 0).sum(1)[node]
+            share = tied / torch.clamp_min(count[part] * parts, 1.0)
+            change = share * (end_width - end_width.detach())
+            end_width = minimum + torch.zeros_like(end_width).index_add(0, node, change)[node]
         rc_vort = CORE_RADIUS_FRACTION * end_width
         if normal_g is not None:
             def _refl(p: torch.Tensor) -> torch.Tensor:

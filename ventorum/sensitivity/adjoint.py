@@ -1146,7 +1146,7 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
     from ventorum.aero.system import make_unknown_map
-    from ventorum.geometry.lattice import _wake_nodes
+    from ventorum.geometry.lattice import _wake_nodes, joint_lines
 
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
@@ -1180,8 +1180,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     strip_edges = np.zeros((int(lattice.n_strips), 2), dtype=np.int64)
     offset = 0
     for sl in lattice.surfaces:
-        full_le = np.asarray(sl.edge_le_chord if sl.edge_le_chord is not None else sl.edge_le, dtype=float)
-        full_te = np.asarray(sl.edge_te_chord if sl.edge_te_chord is not None else sl.edge_te, dtype=float)
+        # The inputs are the nodes of the definition. The reference copy puts the edges of a joint on one line itself.
+        full_le, full_te = (
+            np.asarray(next(nodes for nodes in choice if nodes is not None), dtype=float) for choice in (
+                (sl.edge_le_given, sl.edge_le_chord, sl.edge_le), (sl.edge_te_given, sl.edge_te_chord, sl.edge_te)))
         name = sl.name
         # Find the aircraft surface for the mirror flag.
         ac_s = next((s for s in aircraft.surfaces if s.name == name), None)
@@ -1215,6 +1217,7 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     out["leg_keep_normal"] = (leg_kind != LEG_FREE).astype(float)
     out["leg_scale"] = np.asarray(leg_scale, dtype=float)
     out["uneven"] = _uneven_layout(lattice)
+    out["joint_lines"] = joint_lines(lattice.surfaces)
     out["wake_nodes"] = (_wake_nodes(lattice.wake_right, lattice.wake_left, strip_groups, lattice.strip_surface,
                                      lattice.width)
                          if collocation == "vlm" else None)
@@ -1350,6 +1353,7 @@ def build_reference(
         "frac": _t("frac", frac),
         "wake_frac": _t("wfrac", wake_frac),
         "uneven": layout["uneven"],
+        "joint_lines": layout["joint_lines"],
         "panel_strip": _l(panel_strip),
         "unknown_panels": _l(unknown_panels),
         "column": _l(col_real),
@@ -1357,6 +1361,7 @@ def build_reference(
         "strip_of_unknown": _l(strip_of_unknown),
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
+        "strip_surface": _l(np.asarray(lattice.strip_surface, dtype=np.int64)),
         "wake_nodes": None if layout["wake_nodes"] is None else _l(layout["wake_nodes"]),
         "joint_cores": (None if layout["joint_cores"] is None else tuple(
             torch.as_tensor(x, dtype=dtype if x.dtype.kind == "f" else None, device=device)

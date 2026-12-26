@@ -355,7 +355,7 @@ def test_a_flap_that_ends_at_fins_above_and_below(parts):
 def test_a_fin_beside_the_end_of_a_flap(width, offset, angles, parts):
     """The lattice joins the root of the fin with the nearest strip edge of the wing, and only this edge must stay in its place.
 
-    The fin stands *offset* [m] outboard of the end of the flap at 2 m. *angles* [deg] are those of this edge and of the edges
+    The strip edge goes to the fin, except for a small part of the distance, because the edges of a joint are on one line. The fin stands *offset* [m] outboard of the end of the flap at 2 m. *angles* [deg] are those of this edge and of the edges
     one strip *width* [m] before and behind it. The join of the flap has a length of 0.1 m on each side. With strips of 0.05 m
     and an offset of 0.07 m it ends at the edge of the fin, after 0.05 m.
     """
@@ -363,7 +363,9 @@ def test_a_fin_beside_the_end_of_a_flap(width, offset, angles, parts):
     lattice = result.details["lattice"]
     field, edges = lattice.geom_cache["flap_field"], np.stack([lattice.le_left, lattice.le_right], axis=1)
     for y, angle in zip((2.0 - width, 2.0, 2.0 + width), angles):
-        at = np.argwhere((np.abs(np.abs(edges[:, :, 1]) - y) < 1e-6) & (np.abs(edges[:, :, 2]) < 1e-6))
+        gap = abs(y - 2.0 - offset)
+        place, limit = (2.0 + offset, 0.2 * gap + 1e-6) if gap < 0.5 * width else (y, 1e-6)
+        at = np.argwhere((np.abs(np.abs(edges[:, :, 1]) - place) < limit) & (np.abs(edges[:, :, 2]) < 1e-6))
         assert len(at) >= 4, y
         np.testing.assert_allclose(field["angle"][at[:, 0], at[:, 1]], angle * RAD, atol=1e-12, err_msg=str(y))
     assert not field["slits"] and "joint_slit" not in result.totals.trust.factors
@@ -460,6 +462,7 @@ def test_the_control_gradients(options, float64_gradients):
 
 
 def test_the_node_gradients(float64_gradients):
+    """The strips at the joint have one width, and this width is also the length of a panel. The adjoint splits such ties as a central difference."""
     aircraft, step = _tail(6.0, -8.0, strips=6), 1e-5
     jacobian = _gradients(aircraft, ("nodes",))
     # The last edge of the fin and the root edge of the tailplane are at the joint.
@@ -474,7 +477,7 @@ def test_the_node_gradients(float64_gradients):
             totals.append(_solve(moved, sideslip=4.0, incidence=2.0, rows=4).totals)
         for key in ("CL", "CY", "CDi"):
             adjoint = sum(float(np.dot(jacobian[key]["nodes"][surface][end][edge], direction)) for end in ("le", "te"))
-            assert adjoint == pytest.approx((getattr(totals[0], key) - getattr(totals[1], key)) / (2.0 * step), rel=1e-5, abs=1e-7), (surface, edge, key)
+            assert adjoint == pytest.approx((getattr(totals[0], key) - getattr(totals[1], key)) / (2.0 * step), rel=1e-5, abs=2e-8), (surface, edge, key)
 
 
 def test_a_commanded_deflection_equals_a_built_one_in_the_march():

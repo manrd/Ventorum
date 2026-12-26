@@ -280,6 +280,8 @@ def transform_lattice(
                 edge_joined=None if s.edge_joined is None else s.edge_joined.copy(),
                 edge_le_chord=None if s.edge_le_chord is None else _transform_points(s.edge_le_chord),
                 edge_te_chord=None if s.edge_te_chord is None else _transform_points(s.edge_te_chord),
+                edge_le_given=None if s.edge_le_given is None else _transform_points(s.edge_le_given),
+                edge_te_given=None if s.edge_te_given is None else _transform_points(s.edge_te_given),
             ))
         elif hasattr(s, "nodes_qc"):
             from ventorum.core.datatypes import DiscretizedSurface

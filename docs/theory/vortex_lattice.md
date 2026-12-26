@@ -51,6 +51,38 @@ The table gives the error of a rectangular wing of aspect ratio 6 in three parts
 
 With `half-cosine` spacing on all parts, the width ratio at the joint is about $4n/\pi$ for $n$ strips on each part. The error falls about with $1/n$, although the ratio increases. The `auto` rule removes the step, and the error falls about with $1/n^2$. The lattice gives a mesh warning, which is also a note of the trust score without a penalty, when the ratio of the two widths at a joint is above `ventorum.geometry.lattice.JOINT_WIDTH_RATIO_MAX` (4). This can occur with an explicit spacing, or with very different strip counts. The limit is a Ventorum setting with no published source.
 
+### Edges of a joint on one line
+
+The [join rule](vortex_kernels.md#cross-surface-core) accepts two edges that are up to one strip width apart. Real aircraft need this: a tailplane has an incidence on its fin, a wing has washout at its winglet, and coordinates are rounded. But the legs of the strips at a joint cancel only on one line. Let the strips there have the circulation $\Gamma$ [m$^2$/s] and the width $w$ [m], and let two edges be $d$ [m] apart, normal to one of the strips. By the Biot-Savart law the control point in the middle of this strip then has the false normal velocity
+
+$$
+\Delta v = \frac{\Gamma}{\pi w}\;\frac{(2d/w)^2}{1+(2d/w)^2} .
+$$
+
+The first factor is large, because $\Gamma$ is the full circulation of a strip and $w$ is small. So a small part of a strip width is sufficient for a large error, and narrow strips make it worse. The wakes have the same error in the Trefftz plane.
+
+So the lattice puts all edges of a joint on one line before it makes the strips (`ventorum.geometry.joint_lines`). Let $\hat{\mathbf u}$ be the direction of the line, $x$ [m] the station on it and $\mathbf p(x)$ its points. The strip $k$ at the joint has the edge $\mathbf L_k(x)$. It leaves this edge in the direction $\hat{\mathbf s}_k$, at right angles to $\hat{\mathbf u}$, and has the normal $\hat{\mathbf n}_k=\hat{\mathbf u}\times\hat{\mathbf s}_k$. The line is straight and gives the least value of
+
+$$
+\sum_k \int_{\text{chord }k} \left[\big(\hat{\mathbf n}_k\cdot(\mathbf p-\mathbf L_k)\big)^2
++ e^2\,\big(\hat{\mathbf s}_k\cdot(\mathbf p-\mathbf L_k)\big)^2\right]\mathrm dx .
+$$
+
+- The first term is the distance of the line from each surface. It is zero on the intersection of the surfaces. So each surface is trimmed or extended in its own plane, and it keeps its incidence. A fin ends at the root chord line of its tailplane. The root of a winglet follows the tip chord line of a wing with washout. The second term moves the line a little away from the intersection. At a right angle this is 4 % of $d$ for a tailplane on a fin, 8 % for a winglet on a wing tip and 15 % for a fin on an inner edge of a wing.
+- At a flat joint the surfaces have no intersection. The line is then the mean of the edges, and the two strips beside it close the step as a rib does.
+- The second term makes the problem regular and continuous between these two cases. With the weight $e$ = `SPAN_WEIGHT` = 0.3 the line can move along the span by at most $d/(4e)$ = 0.83 $d$ at a small fold. At a large fold the move is less than $d$. A smaller weight keeps the incidence of wide strips a little better, and it gives longer moves at a small fold. The weight is a Ventorum setting with no published source.
+
+The line does not depend on the order of the surfaces, and it is symmetric for mirrored surfaces. The leading-edge and trailing-edge nodes at the joint move to the line, each at its own station. When a move is longer than half of the strip width, the next nodes take a part of it. This part falls linearly to zero over two times the length of the move. So no strip loses more than half of its width. A strip between two joints can be an exception, for example when the root of a tailplane crosses the first strip of a fin. The bound vortices, the legs, the control points and the wake follow these nodes, and all other nodes stay. When two edges of one surface are near a joint, only one of them goes to the line: the one with the smaller mean value of the integrand above, over the chord and over the strips at each edge. Edges that are on one line keep every bit. The step comes before the turn of the controls. So it closes the joint of the surfaces at rest, and the [slit of a deflected control](control_surfaces.md#open-slit-at-a-joint) stays as it is.
+
+The table compares the lattice with closed vortex rings (`tests/ring_reference.py`), in which the fin ends at the tailplane and the winglet starts on the wing. The fin has a span of 1.5 m, the tailplane 3 m and the wing 6 m, with a chord of 1 m. The strips have a width of 62.5 mm. The angle of attack is 4 deg and the sideslip 5 deg. The incidence and the washout turn the chord lines about the quarter chord. The differences of $C_L$ and $C_Y$ are in percent of the force. The last columns show the lattice with each edge on its own line. The script `validation/document_numbers.py` writes the table.
+
+:::{include} ../_measured.inc
+:start-after: <!-- joint-lines:start -->
+:end-before: <!-- joint-lines:end -->
+:::
+
+The join has an end. Two edges join up to a distance of one strip width, and at most 10 % of the chord. With the automatic mesh this is an incidence of about 1.4 deg for a T-tail with a chord of 1 m and a fin of 1.5 m. Beyond it each surface is separate, and the loads have a step. Fewer strips move the end of the join to a larger incidence. The rule is a Ventorum rule with no published source.
+
 ### Vortex core at a joint
 
 The trailing vorticity is the change of the circulation across the span (Katz and Plotkin 2001, chapter 12). The circulation continues across a joint. So the trailing legs of the two strips there must cancel, except for the change of the circulation. The code adds the velocity of each leg with the full circulation of its strip. The [core model](vortex_kernels.md#core-model) multiplies the exact velocity of a leg at the distance $d$ [m] by $d^2/(d^2+r^2)$, with $r$ [m] the core radius. Let the narrow strip have the circulation $\Gamma_1$ [m$^2$/s] and the core $r_1$, and the wide strip $\Gamma_2$ and $r_2$. The two legs on one line then give a velocity in proportion to
@@ -76,9 +108,9 @@ This is the first-order error of the width step. Most of it is there at a ratio 
 
 A strip has one core for its bound vortex and its two legs. So the other leg of a wide strip at a joint also gets the small core, and the next strip keeps its own core. The nearest control points are half of a wide strip away from this edge. There the false vortex has only about the fraction $4f_c^2$ of the circulation, as between any two strips of different width in one surface. So a fin without load can change the loads of the tail on it a little when the strips of the fin are narrower.
 
-The Trefftz plane must use the same core as the near field. On a straight lifting line with the wake in its plane, a leg with the circulation $\Gamma$ and the core $r$ induces the velocity $\Gamma d/(4\pi(d^2+r^2))$ [m/s] at the bound vortex and two times this value in the Trefftz plane. So the drag of the near field and the drag of the Trefftz plane agree, vortex by vortex, when the cores are the same. With different cores the false vortex acts in only one of the two. The numerical lifting line thus uses the core of each strip also in the Trefftz plane. The vortex lattice uses [one core for each wake node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so the two legs at a joint also cancel there. With a small gap between the two edges there are two nodes, and both have the core of the joint.
+The Trefftz plane must use the same core as the near field. On a straight lifting line with the wake in its plane, a leg with the circulation $\Gamma$ and the core $r$ induces the velocity $\Gamma d/(4\pi(d^2+r^2))$ [m/s] at the bound vortex and two times this value in the Trefftz plane. So the drag of the near field and the drag of the Trefftz plane agree, vortex by vortex, when the cores are the same. With different cores the false vortex acts in only one of the two. The numerical lifting line thus uses the core of each strip also in the Trefftz plane. The vortex lattice uses [one core for each wake node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane), so the two legs at a joint also cancel there. When a deflected control opens a gap at the joint there are two nodes, and both have the core of the joint.
 
-Strips whose widths differ by less than 1 % (`ventorum.geometry.lattice.JOINT_WIDTH_RTOL`) keep the core of their own width. The smallest of two equal widths has a kink when one of them changes. With this limit the loads and the gradients stay smooth when a small motion of the mesh, for example the deflection of a flexible wing, makes equal strips unequal. The equation above gives a false vortex of at most about $0.02\,(r_1/d)^2$ of the circulation at the control points. The force between the two legs does not depend on their cores, also when the joint is slightly off (see [Legs at a joint of two surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)). So the step of the loads at the limit is far below the error of the mesh. The limit is a Ventorum setting with no published source. The gradients differentiate the smallest width at all other joints.
+Strips whose widths differ by less than 1 % (`ventorum.geometry.lattice.JOINT_WIDTH_RTOL`) keep the core of their own width. The smallest of two equal widths has a kink when one of them changes. With this limit the loads and the gradients stay smooth when a small motion of the mesh, for example the deflection of a flexible wing, makes equal strips unequal. The equation above gives a false vortex of at most about $0.02\,(r_1/d)^2$ of the circulation at the control points. The force between the two legs does not depend on their cores (see [Legs at a joint of two surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)). So the step of the loads at the limit is far below the error of the mesh. The limit is a Ventorum setting with no published source. The gradients differentiate the smallest width at all other joints.
 
 ### Joints of surfaces with different chords
 
@@ -98,7 +130,7 @@ with $s_k=+1$ for a sheet on the right of the line and $-1$ on the left. The edg
 
 **Lattice.** Three rules give this condition (`ventorum.geometry.chord_joints`):
 
-1. All legs at the joint are on one line with one [core](#vortex-core-at-a-joint). The strips there have [one width](#strip-widths-at-a-joint).
+1. All legs at the joint are [on one line](#edges-of-a-joint-on-one-line) with one [core](#vortex-core-at-a-joint). The strips there have [one width](#strip-widths-at-a-joint).
 2. The wake leg of a shorter edge runs along the line up to the last trailing edge of the joint. All wakes leave the surface there, from one point (`VortexLattice.wake_run`).
 3. The legs ahead of the first other surface have the force rule of their own surface. All other legs at the joint have the rule of the joint (see [Forces and moments](forces_and_moments.md#legs-at-a-joint-of-different-chords)).
 
@@ -124,7 +156,7 @@ At $\theta=\pi$ it is $(1-2g)(1+g)^2$, so it is zero at $g=1/2$. For each larger
 
 **Controls.** The hinge lines of the two surfaces do not meet. So a control [holds its edge](control_surfaces.md#held-edge-at-an-inner-edge-or-at-a-joint-of-three-surfaces) at the joint. With matching chords the join of a control that ends there goes on over the other surface. The loads of a deflected control thus have a small step where the edges stop to match, at a chord difference of about one strip width.
 
-**Next to equal chords.** Equal chords keep the lattice without these rules. For a small difference of the chord lines the rules fade in with the smooth step $3t^2-2t^3$, where $t$ is the difference over `CHORD_FADE` (2 %) of the shortest chord. This holds for the height of the mean lines and the points of the leg rule. The last trailing edge of a joint is a maximum, which has a kink where two trailing edges are on one point. So the wakes leave the joint at a weighted mean of the trailing edges. The weight of a trailing edge falls with the same step from 1 at the last trailing edge to 0 at a distance of 2 % of the shortest chord. The loads and the gradients are thus continuous, and all wake legs of a joint always leave the line at one point.
+**Next to equal chords.** Equal chords keep the lattice without these rules. For a small difference of the chord lines the rules fade in with the smooth step $3t^2-2t^3$, where $t$ is the difference over `CHORD_FADE` (2 %) of the shortest chord. This holds for the height of the mean lines and the points of the leg rule. The last trailing edge of a joint is a maximum, which has a kink where two trailing edges are on one point. So the wakes leave the joint at a weighted mean of the trailing edges. The weight of a trailing edge falls with the same step from 1 at the last trailing edge to 0 at a distance of 2 % of the shortest chord. The common part starts at the first leading edge of the other surfaces. This is a minimum, which has the same kink, and it has the same weighted mean. The loads and the gradients are thus continuous, and all wake legs of a joint always leave the line at one point.
 
 The table compares the lattice with closed vortex rings (`tests/ring_reference.py`). They have no core and no join rule, and their mesh points on the joint line coincide. The wing has a chord of 1 m and a span of 6 m, the fin a chord of 1 m and a span of 1.5 m. The chord and the start of the winglet or the tailplane are on the chord line of the wing tip or the fin tip. The angle of attack is 4 deg and the sideslip 5 deg. The differences of $C_L$ and $C_Y$ are in percent of the force. The last columns show the lattice without the join. The script `validation/document_numbers.py` writes the table.
 
@@ -135,7 +167,8 @@ The table compares the lattice with closed vortex rings (`tests/ring_reference.p
 
 The rules are Ventorum rules. We found no published statement of them for a lattice. The limits are:
 
-- The two edges must be on one line within the [join tolerance](vortex_kernels.md#cross-surface-core), and the common part must be at least 2 % of the shorter chord. A surface that passes through the joint needs a strip edge there, within 0.1 strip widths along its span. A fin on a wing without a section at its root is not joined, and the result gets a note.
+- The two edges must be near each other within the [join tolerance](vortex_kernels.md#cross-surface-core), and the common part must be at least 2 % of the shorter chord. A surface that passes through the joint needs a strip edge there, within 0.1 strip widths along its span. A fin on a wing without a section at its root is not joined, and the result gets a note.
+- The wake of a shorter surface follows the joint line up to the last trailing edge, and the wakes of its next strips leave along the free stream. With an angle between these two directions the first wake strips can cross in the Trefftz plane. The induced drag then changes a little from mesh to mesh.
 - A lifting line has one row. When the quarter-chord points of the two surfaces are far from each other, one surface sees the other only in part. In our tests this starts at a chord ratio below about 0.5 with the leading edges or the trailing edges on one point.
 - With [camber](#camber) and a fold of more than 30 deg at the joint, the rating is at most MODERATE, because we have no reference for the loads of this joint approximation.
 - The [relaxed wake](#experimental-steady-wake) refuses joined surfaces.
@@ -154,16 +187,17 @@ The vortex positions stay on their respective edges. Wakes that only
 cross in projection keep separate nodes.
 
 Each end uses the [core of its node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane).
-The shortest adjacent strip sets this core. When a small gap leaves two
+The shortest adjacent strip sets this core. When a deflected control leaves two
 nodes at a joint, both have the [core of the joint](#vortex-core-at-a-joint).
 The two signed terms then
 give the circulation jump of J. Katz and A. Plotkin (2001, chapters 8
 and 12). A ground image keeps the radius of its source and reverses
 the circulation. A symmetry fold reduces only the set of targets.
 The adjoint keeps the node connections fixed and differentiates the
-minimum width. At a tie to round-off it distributes the derivative
-equally among the shortest strips. A change of the shortest strip can
-give a kink. Check the mesh again if a perturbation opens a join.
+minimum width. At a tie to round-off the surfaces with a
+shortest strip share the derivative equally, and so do the strips of one
+surface. This is the central difference when one surface moves. A change
+of the shortest strip can give a kink. Check the mesh again if a perturbation opens a join.
 
 ### Twist axis at the symmetry plane
 

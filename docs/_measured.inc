@@ -55,18 +55,18 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | 230 | 30.0 | -0.375 % | +0.199 % | -0.428 % | +0.121 % |
 <!-- joint-ratios:end -->
 
-<!-- joint-offsets:start -->
-| wing | joint | lift of the circulation | $C_L$ | $C_L$ without the rule | strips at the joint without the rule |
-| --- | --- | --- | --- | --- | --- |
-| rectangular | 0.1 mm normal | 0.00 % | 0.00 % | 0.00 % | 19 times their lift |
-| rectangular | 1 mm normal | -0.02 % | -0.02 % | -0.01 % | 90 times their lift |
-| rectangular | gap of 1 mm | -0.90 % | -0.91 % | -0.91 % | 1 times their lift |
-| rectangular | gap of 10 mm | -6.51 % | -6.53 % | -6.53 % | 1 times their lift |
-| taper ratio 0.5 | 0.1 mm normal | 0.00 % | 0.00 % | +1.05 % | 13 times their lift |
-| taper ratio 0.5 | 1 mm normal | -0.01 % | -0.02 % | +2.34 % | 58 times their lift |
-| sections NACA 4412 and 0012 | 0.1 mm normal | +0.01 % | +0.01 % | +0.01 % | 23 times their lift |
-| sections NACA 4412 and 0012 | 1 mm normal | +0.07 % | +0.07 % | +0.07 % | 118 times their lift |
-<!-- joint-offsets:end -->
+<!-- joint-lines:start -->
+| joint | edges apart, over the strip width | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ | $C_L$, edges of the definition | $C_Y$, edges of the definition | $C_{Di}$, edges of the definition |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tailplane with +0.3 deg | 0.06 | 0.2331 | -0.1252 | -0.1 % | 0.0 % | 0.0 % | -0.3 % | -2.2 % | -1.0 % |
+| tailplane with +1 deg | 0.21 | 0.2717 | -0.1234 | -0.1 % | 0.0 % | 0.0 % | -1.6 % | -9.7 % | -9.6 % |
+| tailplane with -1 deg | 0.21 | 0.1614 | -0.1285 | -0.1 % | 0.0 % | 0.0 % | +0.2 % | +6.3 % | +0.5 % |
+| tailplane 10 mm too low | 0.16 | 0.2166 | -0.1247 | -0.1 % | +0.1 % | 0.0 % | -3.1 % | -12.6 % | +0.2 % |
+| winglet, washout 0.3 deg | 0.06 | 0.3108 | -0.0242 | +0.4 % | +0.3 % | 0.0 % | +2.0 % | -0.4 % | -1.9 % |
+| winglet, washout 1 deg | 0.21 | 0.2841 | -0.0238 | +0.4 % | +0.2 % | 0.0 % | +18.2 % | -9.7 % | -121.7 % |
+| winglet, washout 2 deg | 0.42 | 0.2460 | -0.0231 | +0.3 % | +0.2 % | 0.0 % | +75.9 % | +23.3 % | +27.9 % |
+| winglet 10 mm too high | 0.16 | 0.3226 | -0.0251 | +0.4 % | +0.3 % | +0.1 % | -2.8 % | +1.5 % | -1.3 % |
+<!-- joint-lines:end -->
 
 <!-- fold-loads:start -->
 | strips on each part | 1 chordwise panel | 4 chordwise panels | 16 chordwise panels |
