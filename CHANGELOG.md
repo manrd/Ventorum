@@ -1382,9 +1382,10 @@ a minor version can change a public interface.
   factor `near_field`). Where the legs of two parts come close, the near-field
   force can be many times the right one, and the result could be rated HIGH.
   One case is a cambered T-tail with thin strips at the joint. Another is two
-  controls with different hinge fractions on a cambered wing. The rule reads the
-  whole lattice and the legs at strip edges whose two sides have other bound
-  points. Only the trust score and its notes change.
+  controls with different hinge fractions on a cambered wing. The rule reads
+  each group of joined surfaces: its near field and the legs at its strip edges
+  whose two sides have other bound points. So a wrong tail behind a large right
+  wing is also rated. Only the trust score and its notes change.
 - The vortex lattice gives the right loads for a T-tail with a deflected rudder.
   The trailing edge of the rudder left the root edge of the tailplane, and its
   trailing vortex lay on the tailplane next to the control points or on them. With

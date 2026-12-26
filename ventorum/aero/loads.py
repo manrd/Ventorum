@@ -658,6 +658,10 @@ LEG_FREE, LEG_SHARED, LEG_KINK = 0, 1, 2
 
 # Largest difference of two bound points that counts as the same point, over the chord [-].
 _SAME_POINT_REL = 1e-9
+#: :func:`near_field_shares`: the least reference force of a group of joined surfaces, as a force coefficient on
+#: its strip area, and as a part of the reference force of the whole lattice [-].
+_SHARE_CF_FLOOR = 0.1
+_SHARE_WHOLE_FLOOR = 0.05
 
 
 def _leg_edge_data(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -795,16 +799,23 @@ def mixed_edge_leg_rows(lattice: VortexLattice) -> np.ndarray:
 
 def near_field_shares(lattice: VortexLattice, condition: FlightCondition,
                       loads: LoadsResult) -> tuple[float, float] | None:
-    """Return how far the near field is from the circulation: the whole wing and the legs on mixed edges [-].
+    """Return how far the near field is from the circulation, for the strips and for the legs on mixed edges [-].
 
-    The first value is the near-field force of the strips minus the
-    Kutta-Joukowski force of their circulation at the onset velocity (the
+    Each value is the largest share of the groups of joined surfaces
+    (``lattice.strip_core_group``). A share of the whole lattice would hide a
+    wrong part behind a large right one, for example a tail behind a wing.
+    The first value is the near-field force of the strips of a group minus
+    the Kutta-Joukowski force of their circulation at the onset velocity (the
     free stream, the body rates and the body wash). The second value is the
-    induced-velocity force of the legs on the mixed edges
+    induced-velocity force of the legs on the mixed edges of the group
     (:func:`mixed_edge_leg_rows`). Both use the components across the free
     stream, so the induced drag does not enter. Both are over the force of
-    the circulation, which is not smaller than that of a force coefficient of
-    0.1 on the strip area. The trust score reads both
+    the circulation of the group. This reference is not smaller than the
+    force of a force coefficient of 0.1 on the strip area of the group (a
+    tail at zero lift has almost no force), and not smaller than 5 % of the
+    reference of the whole lattice, which has the same coefficient floor (the
+    induced flow of a wing acts on a very small part, and its own force says
+    little there). The trust score reads both values
     (:mod:`ventorum.core.trust`).
 
     Parameters
@@ -819,21 +830,33 @@ def near_field_shares(lattice: VortexLattice, condition: FlightCondition,
     Returns
     -------
     tuple of float or None
-        ``(whole wing, mixed-edge legs)``, or None when the loads have no
+        ``(near field, mixed-edge legs)``, or None when the loads have no
         circulation force (a lifting line).
     """
-    circulation = loads.extras.get("circulation_force")
+    circulation = loads.extras.get("circulation_force")  # per strip [N]
     if circulation is None:
         return None
     wind = freestream_direction(condition.alpha, condition.beta)
 
-    def across(force: np.ndarray) -> float:
-        return float(np.linalg.norm(force - (force @ wind) * wind))
+    def across(force: np.ndarray) -> np.ndarray:
+        return force - np.outer(force @ wind, wind)
 
-    floor = 0.1 * 0.5 * condition.rho * condition.V_inf**2 * float(lattice.area.sum())
-    scale = max(across(circulation), floor)
+    circulation = across(circulation)
+    difference = across(loads.strip_force) - circulation
     edge = loads.extras.get("mixed_edge_force")
-    return across(loads.strip_force.sum(axis=0) - circulation) / scale, 0.0 if edge is None else across(edge) / scale
+    edge = np.zeros_like(circulation) if edge is None else across(edge)
+    pressure = 0.5 * condition.rho * condition.V_inf**2
+    whole = max(float(np.linalg.norm(circulation.sum(axis=0))),
+                _SHARE_CF_FLOOR * pressure * float(lattice.area.sum()))
+    group = lattice.strip_surface if lattice.strip_core_group is None else lattice.strip_core_group
+    near = legs = 0.0
+    for number in np.unique(group):
+        own = group == number
+        scale = max(float(np.linalg.norm(circulation[own].sum(axis=0))),
+                    _SHARE_CF_FLOOR * pressure * float(lattice.area[own].sum()), _SHARE_WHOLE_FLOOR * whole)
+        near = max(near, float(np.linalg.norm(difference[own].sum(axis=0))) / scale)
+        legs = max(legs, float(np.linalg.norm(edge[own].sum(axis=0))) / scale)
+    return near, legs
 
 
 def leg_strength(lattice: VortexLattice, gamma_panel: np.ndarray) -> np.ndarray:
@@ -1399,20 +1422,21 @@ def compute_loads_batch(
         M_geo += np.sum(_cross(leg_mid - rp, F_leg), axis=1)
         for r in range(0, F_leg.shape[1], n_p):
             F_panel = F_panel + F_leg[:, r:r + n_p]
-    # For the trust score (see near_field_shares): the force of the
+    # For the trust score (see near_field_shares): per strip, the force of the
     # circulation at the onset velocity, and the induced-velocity force of the
     # legs on the mixed strip edges [N].
     F_circulation = F_mixed = None
     if use_leg:
         te_span = (lattice.te_right - lattice.te_left)[lattice.panel_strip]
-        F_circulation = rho[:, None] * np.sum(G[:, :, None] * _cross(U_mid, te_span), axis=1)
+        F_circulation = (rho[:, None, None] * G[:, :, None] * _cross(U_mid, te_span)).reshape(K, n_s, n_c, 3).sum(axis=2)
     rows = mixed_edge_leg_rows(lattice) if use_leg else np.empty(0, dtype=int)
     if rows.size:
         normal = leg_normal[rows]
         v_edge = v_leg[:, rows]
         v_edge = v_edge - np.sum(v_edge * normal, axis=-1)[:, :, None] * normal
-        F_mixed = (rho[:, None, None] * (g_leg[:, rows] * leg_scale[rows])[:, :, None]
-                   * _cross(v_edge, leg_vec[rows])).sum(axis=1)
+        F_rows = rho[:, None, None] * (g_leg[:, rows] * leg_scale[rows])[:, :, None] * _cross(v_edge, leg_vec[rows])
+        F_mixed = np.zeros((K, n_s, 3))
+        np.add.at(F_mixed, (slice(None), (rows % n_p) // n_c), F_rows)
     F_strip = F_panel.reshape(K, n_s, n_c, 3).sum(axis=2)
     F_near = F_panel.sum(axis=1)
 

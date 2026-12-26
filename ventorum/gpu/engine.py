@@ -2212,7 +2212,7 @@ def check_polars(dl: DeviceLattice, lattice) -> tuple:
 def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
                        V: torch.Tensor, rho: torch.Tensor, omega: torch.Tensor | None, rp: np.ndarray,
                        body_flow, geo: dict) -> dict:
-    """Return the forces [N] of the near-field check of the trust score, shape (K, 3) each.
+    """Return the forces [N] of the near-field check of the trust score, shape (K, n_strips, 3) each.
 
     These are the forces that :func:`ventorum.aero.loads.compute_loads_batch`
     gives to :func:`ventorum.aero.loads.near_field_shares`: the force of the
@@ -2233,10 +2233,12 @@ def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: lis
         onset = onset + body_flow.wash(lattice.force_points, lattice.panel_strip)
     span = _f64((lattice.te_right - lattice.te_left)[lattice.panel_strip])[None].expand(K, n_p, 3)
     g = G.to(_F64)
-    out = {"circulation_force": rho[:, None] * (g[:, :, None] * torch.linalg.cross(onset, span, dim=-1)).sum(dim=1)}
+    n_s, n_c = lattice.n_strips, lattice.n_chord
+    circulation = rho[:, None, None] * g[:, :, None] * torch.linalg.cross(onset, span, dim=-1)
+    out = {"circulation_force": circulation.reshape(K, n_s, n_c, 3).sum(dim=2)}
     rows = mixed_edge_leg_rows(lattice)
     if rows.size:
-        force = torch.zeros((K, 3), dtype=_F64, device=_dev())
+        force = torch.zeros((K, n_s, 3), dtype=_F64, device=_dev())
         for k, c in enumerate("abcd"[:geo["n_sets"]]):
             panels = torch.as_tensor(rows[rows // n_p == k] % n_p, dtype=torch.int64, device=_dev())
             if not panels.numel():
@@ -2245,8 +2247,8 @@ def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: lis
             v = v_points[1 + k][:, panels]
             v = v - (v * normal).sum(dim=-1, keepdim=True) * normal
             legs = geo["leg" + c][panels][None].expand_as(v)
-            force += (GL.to(_F64)[:, panels, None] * torch.linalg.cross(v, legs, dim=-1)).sum(dim=1)
-        out["mixed_edge_force"] = rho[:, None] * force
+            force.index_add_(1, panels // n_c, GL.to(_F64)[:, panels, None] * torch.linalg.cross(v, legs, dim=-1))
+        out["mixed_edge_force"] = rho[:, None, None] * force
     return out
 
 
@@ -2522,4 +2524,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     out["stats"] = tot_h[:, 18:22]
     out["span"] = out["span"].reshape(K, 8, n_s)
     out["strip_force"] = out["strip_force"].reshape(K, n_s, 3)
+    for name in ("circulation_force", "mixed_edge_force"):
+        if name in out:
+            out[name] = out[name].reshape(K, n_s, 3)
     return out

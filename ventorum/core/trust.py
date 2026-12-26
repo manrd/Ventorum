@@ -1131,7 +1131,7 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
     return error
 
 
-#: Near field against circulation (:func:`ventorum.aero.loads.near_field_shares`) [-]. The whole wing: the limit
+#: Near field against circulation (:func:`ventorum.aero.loads.near_field_shares`) [-]. The near field: the limit
 #: of a main wing with an aspect ratio of at least _NEAR_FIELD_AR that is one chord or more above the ground, and the
 #: limit elsewhere (tip and side-edge loads of a low aspect ratio and ground images are real). The legs on the
 #: mixed edges: the same two cases by aspect ratio, and not below _EDGE_LEG_CLEARANCE chords above the ground.
@@ -1167,9 +1167,9 @@ def _near_field_outcome(shares: tuple[float, float], AR: float,
     error, start = max(found)
     size = "more than 100 %" if error > 1.0 else f"{100.0 * error:.2g} %"
     warning = (
-        f"{start} {size} of the force of the circulation across the free stream ({error_band(error)}). "
-        "The near-field CL, CY, moments and strip loads can be wrong by about that fraction. The Trefftz-plane "
-        "induced drag does not use the near field.")
+        f"{start} {size} of the force of the circulation across the free stream, on a group of joined surfaces "
+        f"({error_band(error)}). The near-field strip loads of that group can be wrong by about that fraction, and "
+        "CL, CY and the moments by its part of them. The Trefftz-plane induced drag does not use the near field.")
     return 1.0 - error_score(error), [warning], [
         "Change the chordwise panel count or the spanwise strips and compare the loads."]
 
