@@ -97,6 +97,9 @@ SAME = {
     # The join has a length of 0.1 m on each side of the joint. A part of 0.08 m limits it.
     "short outer part": dict(inner=FLAP, inner_span=2.0, outer_span=0.08, strips=(100, 4)),
     "short inner part": dict(outer=FLAP, inner_span=0.08, outer_span=2.0, strips=(4, 100)),
+    # The aileron starts 0.2 m behind the joint, and one or two strips between the controls are in the joins of both.
+    "gap strip and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)]),
+    "two gap strips and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)], strips=(20, 20)),
 }
 
 
@@ -249,6 +252,57 @@ def test_two_hinges_at_a_joint():
     # One surface has the two hinge rows on all its strips.
     assert parts.totals.CL == pytest.approx(one.totals.CL, rel=5e-3)
     assert parts.totals.CDi == pytest.approx(one.totals.CDi, rel=5e-3)
+
+
+@pytest.mark.parametrize("deflections", [(0.0, 0.0), (10.0, -5.0)])
+@pytest.mark.parametrize("n_chord", [6, 10, 16])
+@pytest.mark.parametrize("hinges", [(0.70, 0.75), (0.75, 0.80), (0.65, 0.75)])
+@pytest.mark.parametrize("shape", ["2412", "4412"])
+def test_two_hinges_on_a_cambered_section(shape, hinges, n_chord, deflections):
+    """Away from the joint each control keeps its chord rows, so its legs coincide with those of the clean strip.
+
+    The mean hinge of the joint was a row of the whole control. It moved the rows at the other end of the control,
+    and the near-field lift there was far off the lift of the circulation, also without a deflection.
+    """
+    flap, aileron = deflections
+    options = dict(inner=[("flap", flap, 0.2, 1.0, hinges[0])], outer=[("aileron", aileron, 0.0, 0.8, hinges[1], False)], shape=shape)
+    parts, one = (_solve(_wing(k, **options), n_chord) for k in (2, 1))
+    assert _lift_over_circulation(parts) == pytest.approx(1.0, abs=3e-3)
+    # On coarse chord grids one surface with the hinges 0.65 and 0.75 has an error of its own at these two hinge lines.
+    if hinges[0] != 0.65 or n_chord == 16:
+        _assert_same_loads(parts, one, 1)
+        for key in ("CL", "Cm"):
+            assert getattr(parts.totals, key) == pytest.approx(getattr(one.totals, key), rel=1e-9, abs=1e-12), key
+
+
+@pytest.mark.parametrize("hinges, shape", [((0.70, 0.75), None), ((0.75, 0.60), "2412")])
+@pytest.mark.parametrize("gap", [0.005, 0.01, 0.02, 0.03, 0.04])
+@pytest.mark.parametrize("side", ["inner", "outer"])
+def test_one_clean_strip_beside_the_joint(side, gap, hinges, shape):
+    """Each edge of the strip takes the hinge of the control on its side, as for a gap strip inside one surface.
+
+    The strip had one hinge at both edges, so one edge was an open slit. The lift was far off, with no penalty
+    in most cases.
+    """
+    span = 20 * gap  # strips as wide as the gap: both models have the same strips
+    ends = (1.0 - gap / span, 0.0) if side == "inner" else (1.0, gap / span)
+    options = dict(inner=[("flap", 10.0, 0.2, ends[0], hinges[0])], outer=[("aileron", -5.0, ends[1], 0.8, hinges[1], False)],
+                   inner_span=span, outer_span=span, strips=(20, 20), shape=shape)
+    parts, one = (_solve(_wing(k, **options), 16) for k in (2, 1))
+    field = parts.details["lattice"].geom_cache["flap_field"]
+    assert field["slits"] == []
+    assert "joint_slit" not in parts.totals.trust.factors
+    assert not any("open slit" in text for text in parts.totals.trust.warnings)
+    # The strip in the gap on each half: the hinge of the flap on the flap side, that of the aileron on the other.
+    y = parts.details["lattice"].qc_mid[:, 1]
+    low = span - gap if side == "inner" else span
+    strips = np.flatnonzero((np.abs(y) > low) & (np.abs(y) < low + gap))
+    assert strips.size == 2
+    np.testing.assert_allclose(field["edge_hinge"][strips], np.where(y[strips, None] > 0.0, hinges, hinges[::-1]))
+    # Round-off decides which control gives the gap strip its chord row, also inside one surface.
+    for key, rel in (("CL", 5e-3), ("CDi", 5e-3), ("Cm", 1e-2)):
+        assert getattr(parts.totals, key) == pytest.approx(getattr(one.totals, key), rel=rel), key
+    assert _lift_over_circulation(parts) == pytest.approx(_lift_over_circulation(one), abs=5e-3)
 
 
 # ---------------------------------------------------------------------------
@@ -524,17 +578,74 @@ def test_the_unsteady_solvers_equal_one_surface():
     np.testing.assert_allclose(results[0], results[1], rtol=1e-8, atol=1e-10)
 
 
+def _polar():
+    """Return a section polar with a soft stall for the viscous coupling."""
+    angle = np.radians(np.linspace(-14.0, 18.0, 33))
+    return vt.TabulatedAirfoil(alpha=angle, Cl_data=6.0 * angle - 12.0 * angle**3, Cd_data=0.008 + 0.05 * angle**2)
+
+
 def test_the_viscous_coupling_equals_one_surface():
     from ventorum.viscous.alpha_correction import solve_viscous
 
-    angle = np.radians(np.linspace(-14.0, 18.0, 33))
-    polar = vt.TabulatedAirfoil(alpha=angle, Cl_data=6.0 * angle - 12.0 * angle**3, Cd_data=0.008 + 0.05 * angle**2)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        parts, one = (solve_viscous(_wing(k, inner=FLAP), vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), _settings(4), polar, model="vlm").totals
+        parts, one = (solve_viscous(_wing(k, inner=FLAP), vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), _settings(4), _polar(), model="vlm").totals
                       for k in (2, 1))
     for key in ("CL", "CD_total", "Cm"):
         assert getattr(parts, key) == pytest.approx(getattr(one, key), rel=1e-7), key
+
+
+#: Two controls with different hinge fractions, meeting at the joint or one strip apart: the arguments of _wing and the
+#: chordwise count. The sections are cambered, so the legs run through the mean line.
+TWO_HINGES = {
+    "at the joint": (dict(inner=[("flap", 6.0, 0.2, 1.0, 0.70)], outer=[("aileron", -4.0, 0.0, 0.8, 0.75, False)],
+                          shape="2412", strips=(5, 5)), 10),
+    "one strip apart": (dict(inner=[("flap", 6.0, 0.2, 0.8, 0.75)], outer=[("aileron", -4.0, 0.0, 0.8, 0.60, False)],
+                             inner_span=0.2, outer_span=0.2, shape="2412", strips=(5, 5)), 8),
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("name", TWO_HINGES)
+def test_two_hinges_in_the_other_solvers(name):
+    """The march, the harmonic solver and the viscous coupling give the values of one surface."""
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    options, n_chord = TWO_HINGES[name]
+    condition, results = vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for k in (2, 1):
+            aircraft, settings = _wing(k, **options), _settings(n_chord)
+            march = vt.unsteady.time_response(aircraft, condition, settings, n_steps=4,
+                                              controls={"flap": lambda t: 8.0 * RAD * np.sin(20.0 * t)})
+            harmonic = vt.unsteady.dynamic_derivatives(aircraft, condition, settings, k=(0.2,)).derivatives
+            viscous = solve_viscous(aircraft, condition, settings, _polar(), model="vlm").totals
+            results.append(np.concatenate([march.CL, march.CD, march.Cm, [viscous.CL, viscous.CD_total, viscous.Cm],
+                                           *(np.ravel(harmonic[key]) for key in ("CL_alpha", "Cm_alpha", "CL_q", "Cm_q"))]))
+    np.testing.assert_allclose(results[0], results[1], rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+def test_two_hinges_on_the_gpu(backend):
+    """The GPU pipelines give the strip forces of one surface."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    before = gpu.get_device(), gpu._precision, gpu._kernels
+    try:
+        gpu.set_kernel_backend(backend)
+        gpu.set_device("gpu")
+        for options, n_chord in TWO_HINGES.values():
+            for precision, tolerance in (("float64", 1e-10), ("float32", 2e-3)):
+                gpu.set_precision(precision)
+                parts, one = (_solve(_wing(k, **options), n_chord, beta=0.05) for k in (2, 1))
+                force, expected = (r.details["loads"].strip_force[_by_span(r)[0]] for r in (parts, one))
+                np.testing.assert_allclose(force, expected, atol=tolerance * np.max(np.abs(expected)))
+    finally:
+        gpu.set_device(before[0])
+        gpu.set_precision(before[1])
+        gpu.set_kernel_backend(before[2])
 
 
 @pytest.mark.gpu
