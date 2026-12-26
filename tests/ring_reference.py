@@ -73,6 +73,25 @@ class RingLattice:
         velocity[:, self.last] += _ray(points, c[self.last], self.wake) - _ray(points, d[self.last], self.wake)
         return velocity
 
+    def induced_drag(self) -> float:
+        """Return the induced drag over the density [m^4/s^2] from the wake in the Trefftz plane (Katz and Plotkin 2001, chapter 8).
+
+        The near field of the rings has a larger mesh error in the drag.
+        """
+        _, _, right, left = (corner[self.last] for corner in self.corners)
+        gamma = self.circulation[self.last]
+
+        def flat(points: np.ndarray) -> np.ndarray:
+            return points - np.outer(points @ self.wake, self.wake)
+
+        right, left = flat(right), flat(left)
+        middle, velocity = 0.5 * (left + right), np.zeros((len(gamma), 3))
+        for vortex, strength in ((right, gamma), (left, -gamma)):
+            r = middle[:, None] - vortex[None]
+            square = np.maximum(np.sum(r * r, axis=-1), 1e-20)
+            velocity += np.sum(np.cross(self.wake, r) * (strength[None, :] / (2.0 * np.pi * square))[..., None], axis=1)
+        return float(-0.5 * np.sum(gamma * np.sum(velocity * np.cross(self.wake, right - left), axis=1)))
+
     def force(self) -> np.ndarray:
         """Return the force over the density [m^4/s^2]: the Kutta-Joukowski law on each segment of the rings."""
         a, b, c, d = self.corners
@@ -85,11 +104,15 @@ class RingLattice:
 
 
 def _loads(grids: list[np.ndarray], alpha: float, beta: float, area: float = 3.0) -> dict[str, float]:
-    """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s (angles in rad, reference *area* in m^2)."""
+    """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s (angles in rad, reference *area* in m^2).
+
+    ``CL`` and ``CY`` come from the near field, ``CDi`` from the Trefftz plane.
+    """
     velocity = np.array([np.cos(alpha) * np.cos(beta), -np.sin(beta), np.sin(alpha) * np.cos(beta)])
-    force = RingLattice(grids, velocity).force() / (0.5 * area)
+    lattice = RingLattice(grids, velocity)
+    force = lattice.force() / (0.5 * area)
     lift, side = np.array([-np.sin(alpha), 0.0, np.cos(alpha)]), np.array([np.cos(alpha) * np.sin(beta), np.cos(beta), np.sin(alpha) * np.sin(beta)])
-    return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": float(force @ velocity)}
+    return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": lattice.induced_drag() / (0.5 * area)}
 
 
 def tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0.0, incidence: float = 0.0, strips: int = 8, rows: int = 10,
@@ -153,14 +176,16 @@ def twin_tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0
     return _loads([plane, *fins], 0.0, beta)
 
 
-def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2, rows: int = 8, hinge: float = 0.75) -> dict[str, float]:
+def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2, rows: int = 8, hinge: float = 0.75,
+                   below: bool = False) -> dict[str, float]:
     """Return the loads of a flat wing of 8 m x 1 m at 4 deg. A flap goes from the root to 2 m on each half, and it turns by *flap* [deg] down.
 
     With *fins*, a fin of 0.4 m stands on each half at this distance [m] from
-    the root. A flap that ends at a fin and turns towards it keeps its full
-    angle, and its edge slides along the fin. In all other cases the sheet of
-    the wing goes on past the end of the flap: the angle falls to zero over
-    0.1 m on each side, and the root of the fin follows the sheet.
+    the root. With *below*, a second fin of the same size hangs under each half.
+    A flap that ends at a fin and turns towards it keeps its full angle, and its
+    edge slides along the fin. In all other cases the sheet of the wing goes on
+    past the end of the flap: the angle falls to zero over 0.1 m on each side,
+    and the root of the fin follows the sheet.
     """
     angle, x = np.radians(flap), np.linspace(0.0, 1.0, rows + 1)
     aft = np.maximum(x - hinge, 0.0)
@@ -172,7 +197,7 @@ def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2
         return np.stack([line(y, turn(y)) for y in stations], axis=1)
 
     y = np.linspace(-4.0, 4.0, round(8.0 / width) + 1)
-    if fins is None or flap >= 0.0 or fins != 2.0:
+    if fins != 2.0 or (flap >= 0.0 and not below):
         def turn(at: float) -> float:
             return angle * float(np.clip((2.1 - abs(at)) / 0.2, 0.0, 1.0))
         grids = [sheet(y, turn)]
@@ -184,6 +209,9 @@ def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2
         grids += [np.stack([line(at, 0.0), line(at, angle)], axis=1)[np.searchsorted(x, hinge):] for at in (-2.0, 2.0)]
     if fins is not None:
         for at in (-fins, fins):
-            upper = [np.stack([x, np.full_like(x, at), np.full_like(x, z)], axis=-1) for z in np.linspace(0.0, 0.4, 5)[1:]]
-            grids.append(np.stack([line(at, turn(at)), *upper], axis=1))
+            for side in (1.0, -1.0) if below else (1.0,):
+                # The fin on the side that the flap turns to stands on the edge of the flap, the other on the wing.
+                edge = turn(at) if not below or side * flap < 0.0 else 0.0
+                rest = [np.stack([x, np.full_like(x, at), np.full_like(x, side * z)], axis=-1) for z in np.linspace(0.0, 0.4, 5)[1:]]
+                grids.append(np.stack([line(at, edge), *rest], axis=1))
     return _loads(grids, np.radians(4.0), 0.0, 8.0)

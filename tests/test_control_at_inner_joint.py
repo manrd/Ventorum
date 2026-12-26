@@ -304,8 +304,11 @@ def test_a_control_that_ends_at_the_tailplane(part):
         assert getattr(a, key) == pytest.approx(getattr(b, key), rel=1e-9), key
 
 
-def _wing_with_fins(flap, fins=None, *, parts=2, width=0.2):
-    """Return the wing of the reference as one surface or in parts that meet at 2 m. *fins* is the place [m] of a fin on each half."""
+def _wing_with_fins(flap, fins=None, *, parts=2, width=0.2, below=False):
+    """Return the wing of the reference as one surface or in parts that meet at 2 m. *fins* is the place [m] of a fin on each half.
+
+    With *below*, a second fin hangs under each half.
+    """
     ends, count = [vt.WingSection(0.0, 1.0, x_le=0.0), vt.WingSection(1.0, 1.0, x_le=0.0)], round(2.0 / width)
 
     def surface(name, span, strips, **options):
@@ -317,13 +320,14 @@ def _wing_with_fins(flap, fins=None, *, parts=2, width=0.2):
         outer = surface("outer", 2.0, count, position=np.array([0.0, 2.0, 0.0]), is_symmetric=False)
         surfaces += [outer, outer.mirrored()]
     if fins is not None:
-        fin = surface("fin", 0.4, 4, dihedral=0.5 * math.pi, position=np.array([0.0, fins, 0.0]), is_symmetric=False)
-        surfaces += [fin, fin.mirrored()]
+        for name, up in (("fin", 1.0), ("lower fin", -1.0))[: 2 if below else 1]:
+            fin = surface(name, 0.4, 4, dihedral=up * 0.5 * math.pi, position=np.array([0.0, fins, 0.0]), is_symmetric=False)
+            surfaces += [fin, fin.mirrored()]
     return vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0)
 
 
 @pytest.mark.parametrize("parts", [1, 2])
-@pytest.mark.parametrize("flap, fins, lift, drag", [(8.0, None, 1e-3, 5e-3), (8.0, 3.0, 1e-3, 5e-3), (8.0, 2.0, 5e-3, 0.02), (-8.0, 2.0, 1e-3, 0.04)])
+@pytest.mark.parametrize("flap, fins, lift, drag", [(8.0, None, 1e-3, 5e-3), (8.0, 3.0, 1e-3, 5e-3), (8.0, 2.0, 5e-3, 0.02), (-8.0, 2.0, 1e-3, 5e-3)])
 def test_a_flap_that_ends_at_a_fin(flap, fins, lift, drag, parts):
     """The loads follow the reference with a fin at the end of the flap, with the fin moved away and without a fin.
 
@@ -331,6 +335,17 @@ def test_a_flap_that_ends_at_a_fin(flap, fins, lift, drag, parts):
     """
     totals, exact = _solve(_wing_with_fins(flap, fins, parts=parts), incidence=4.0, rows=8).totals, wing_reference(flap, fins)
     assert totals.CL == pytest.approx(exact["CL"], rel=lift) and totals.CDi == pytest.approx(exact["CDi"], rel=drag)
+    assert "joint_slit" not in totals.trust.factors
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+def test_a_flap_that_ends_at_fins_above_and_below(parts):
+    """The flap holds its edge at a joint with fins above and below it, and the lift follows the closed reference.
+
+    Before the control held this edge, the lift was 5 % too low with these strips.
+    """
+    totals = _solve(_wing_with_fins(8.0, 2.0, parts=parts, below=True), incidence=4.0, rows=8).totals
+    assert totals.CL == pytest.approx(wing_reference(8.0, 2.0, below=True)["CL"], rel=1e-3)
     assert "joint_slit" not in totals.trust.factors
 
 

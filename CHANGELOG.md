@@ -1391,14 +1391,17 @@ a minor version can change a public interface.
   elevator between two fins (`CDi` 41 % too low at 10 deg) and to a control at a
   joint of three or more surfaces. The control now holds its edge there: the edge
   nodes go back to the other surface over 0.1 chord, and the flow condition keeps the
-  full deflection. A flap that ends at a fin on the wing does the same. The loads
-  agree with an independent vortex-ring lattice to about
-  1 % up to 15 deg and to 2.5 % at 20 deg. This holds in all solvers, for the
-  viscous coupling, moving controls, the gradients and the GPU. An elevator above a
-  fin without a load changes by 0.1 % at 10 deg and by 0.5 % at 20 deg. Undeflected
-  controls keep their results, with one exception: two controls with different hinge
-  fractions that meet at a tailplane now keep their own hinges. The forces change by
-  less than 1 % there.
+  full deflection. A flap that ends at a fin on the wing does the same. The right
+  loads need chords at the joint that agree within one strip width. The loads
+  agree with an independent vortex-ring lattice to about 1 % up to 15 deg and,
+  for unswept tails, to 2.5 % at 20 deg. With a swept fin and tail the error at
+  20 deg is 5.4 to 5.9 %, rated LOW. This holds in all solvers, for the viscous
+  coupling, moving controls, the gradients and the GPU. An elevator above a fin
+  without a load changes by 0.1 % at 10 deg and by 0.5 % at 20 deg. Undeflected
+  controls keep their results, with one exception: two controls with different
+  hinge fractions that meet at a tailplane now keep their own hinges. The forces
+  change by less than 1 % there. A flap that ends at a fin on a wing in one piece
+  also changes at rest, `CL` by up to 0.006 %.
 - A rudder and an elevator with the same hinge fraction keep their own hinge axes
   when the tailplane has two halves. The fin tip took a mean of the two axes.
 - The trust score has the penalty `joint_slit` for a deflected edge at a joint that
