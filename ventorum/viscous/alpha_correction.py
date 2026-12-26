@@ -4249,8 +4249,9 @@ def _solve_condition(
             # The lift of the result is the force on the vortices with the local velocity. Near the ground, the
             # images change the speed along the chord with the circulation, so the change of the circulation lift
             # is not the change of this force. Compute the loads at the new circulation (see _held_lift_change).
-            trial_delta = sol["delta"] + step
-            trial = loads_of({"delta": trial_delta, "alpha_v": evaluate(trial_delta)[2]})
+            # The loads keep the section angles of the state: the lift needs no section data at new angles, and a
+            # read there could give a gap warning of a polar that no strip of the result reads.
+            trial = loads_of({"delta": sol["delta"] + step, "alpha_v": sol["alpha_v"]})
             return (trial[0].totals.CL - CL) / per_area
 
         return _wrong_held_lift(state, polars, lift_area, sol["turn"] if two_variable else sol["delta"], CL,

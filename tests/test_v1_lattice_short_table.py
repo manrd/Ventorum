@@ -273,6 +273,26 @@ def test_the_estimate_is_close_to_the_continued_table_near_the_ground(monkeypatc
     assert estimated - CL == pytest.approx(continued.totals.CL - CL, rel=0.02)
 
 
+def test_the_estimate_near_the_ground_reads_no_new_section_data():
+    """The loads of the estimate keep the section angles of the state, so they give no gap warning of their own.
+
+    The polar bridges the interval at 3.25 deg, and no strip of the result reads there.
+    Regression: a read at the angles of the estimate gave the gap warning of the polar.
+    """
+    deg = np.unique(np.r_[np.arange(-20.0, 5.5), 3.25, 3.5])
+    deg = deg[deg <= 5.0]
+    lift = study.section_polar(-20.0, 20.0).Cl(np.radians(deg))
+    polar = vt.TabulatedAirfoil(name="gap", alpha=np.radians(deg), Cl_data=lift, Cd_data=0.008 + 0.01 * lift**2,
+                                Cl_circulation_data=lift.copy(), h_over_c=0.5, Re=1.0e6,
+                                gap_mask=np.abs(deg[:-1] - 3.25) < 1e-6)
+    wing, settings = _wing(), vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = solve_viscous(wing, vt.FlightCondition(V_inf=30.0, alpha=math.radians(8.0), h=0.5), settings, polar)
+    assert result.converged and _notes(result) and not result.details["polar_gap_strips"].any()
+    assert not any("a lookup is inside an angle interval" in str(w.message) for w in caught)
+
+
 def test_a_right_lift_near_the_ground_keeps_the_rating(monkeypatch):
     """The lift error is 4.4 %, below the limit of the rule.
 
