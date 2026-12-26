@@ -311,6 +311,21 @@ def test_one_clean_strip_beside_the_joint(side, gap, hinges, shape):
     assert _lift_over_circulation(parts) == pytest.approx(_lift_over_circulation(one), abs=5e-3)
 
 
+def test_a_gap_that_closes_on_the_mesh_is_rated():
+    """A gap below a quarter of the strip width closes. With two hinge fractions the deflected surfaces stay open there."""
+    result = _solve(_wing(2, inner=[("flap", 10.0, 0.2, 1.0, 0.75)], outer=[("aileron", -5.0, 0.01, 0.8, 0.6, False)]), 8)
+    assert result.details["lattice"].geom_cache["flap_field"]["slits"]
+    assert result.totals.trust.factors["joint_slit"] > 0.0
+    assert any("is an open slit" in text for text in result.totals.trust.warnings)
+
+
+def test_one_gap_strip_gets_the_note_of_the_seal():
+    """One clean strip between two controls with other hinge fractions is a transition strip, as inside one surface."""
+    result = _solve(_wing(2, inner=[("flap", 10.0, 0.2, 1.0, 0.75)], outer=[("aileron", -5.0, 0.1, 0.8, 0.6, False)]), 8)
+    assert not result.details["lattice"].geom_cache["flap_field"]["slits"]
+    assert sum("is sealed by a transition strip" in text for text in result.totals.trust.warnings) == 2
+
+
 # ---------------------------------------------------------------------------
 # What does not change
 # ---------------------------------------------------------------------------

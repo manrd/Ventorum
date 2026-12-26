@@ -4920,7 +4920,8 @@ def _slit_notes(
     """Add a note for each deflected strip edge that is an open slit.
 
     The edge is an open slit of about 2e-2 to 4e-2 chord. The flap increment
-    does not converge with the spanwise mesh at that edge. The note names
+    does not converge with the spanwise mesh at that edge, unless narrower
+    strips give a gap between two controls a strip of its own. The note names
     the edge. The trust score of a result has the penalty ``joint_slit`` for
     the slits at the joints of two surfaces
     (:func:`ventorum.core.trust._joint_slit_error`). The side edges of a control
@@ -4963,7 +4964,8 @@ def _slit_notes(
         msg = (f"[{where}] the deflected {place} between {first} and {second} at y = {at} m is an open "
                "slit: the two sides turn about different hinge lines or by different angles, so the "
                "deflected surfaces do not meet there. The flap increment does not converge with the "
-               "spanwise mesh at that edge.")
+               "spanwise mesh at that edge, unless narrower strips give a gap between two controls a "
+               "strip of its own.")
         notes.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=3)
 

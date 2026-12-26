@@ -1349,13 +1349,16 @@ a minor version can change a public interface.
   chordwise rows of its own controls. With one hinge fraction, a wing in parts
   and one surface with the same strips agree to round-off, when each control ends
   at the joint or at least 0.1 chord from it: loads, hinge moments, gradients,
-  viscous coupling, march and harmonic solver. With a sealed edge inside one part,
+  viscous coupling, march and harmonic solver. When a join ends exactly on a
+  strip edge (for example strips of 25 mm on a chord of 1 m), round-off decides
+  whether the next strip is in the join, and `CL` can differ by up to 0.05 %.
+  With a sealed edge inside one part,
   the march and the harmonic solver differ a little. With two hinge fractions the
   chordwise rows of the two models can differ, and the loads then differ by the
   mesh error.
   The results change for each lattice with a chordwise control that ends at a
   joint of two surfaces. At zero deflection the strips of the other surface get
-  the hinge row, and the lift changes by less than 0.001 %. One exception is a
+  the hinge row, and the lift changes by less than 0.02 %. One exception is a
   cambered section on one side of the joint and a flat section on the other. The
   two strips there divided their common leg line in different ways, and the
   near-field lift was up to 2 % off the lift of the circulation. They now use

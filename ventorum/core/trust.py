@@ -1196,10 +1196,12 @@ def _joint_slit_outcome(error: float) -> tuple[float, list[str], list[str]]:
     warning = (
         f"Open slit at a joint of surfaces: a deflected control ends there, so the trailing edges do not meet. "
         f"The predicted error is {100.0 * error:.2g} % of CL or {200.0 * error:.2g} % of CDi ({error_band(error)}). "
-        "The change of the loads with the deflection has a larger relative error, and more strips make it worse."
+        "The change of the loads with the deflection has a larger relative error. More strips make it worse, "
+        "unless they give a gap between two controls a strip of its own."
     )
     return 1.0 - error_score(error), [warning], [
-        "End the control 0.05 chord before the joint: the loads then converge, with a control that is a little shorter."]
+        "End the control 0.05 chord before the joint: the loads then converge, with a control that is a little shorter.",
+        "Strips narrower than four times the gap between two controls at the joint give that gap a strip of its own."]
 
 
 def error_band(k_error: float) -> str:
