@@ -203,8 +203,9 @@ def test_mirror_rule_needs_a_pair():
     offset = 0.1 * ROOT_PLANE_RTOL * right.semi_span
     right.position = np.array([0.0, offset, 0.0])
     lat = build_lattice(vt.Aircraft(surfaces=[right, right.mirrored(name="Wing_L")]), _settings(12))
-    # The gap [m] is only the offset of the two copies, without a twist shift.
-    assert lat.te_left[0, 1] - lat.te_right[-1, 1] == pytest.approx(2.0 * offset, abs=1e-14)
+    # The two edges are on one line in the plane of symmetry, without a twist
+    # shift: the lattice closes the gap [m] of the two copies.
+    np.testing.assert_allclose([lat.te_left[0, 1], lat.te_right[-1, 1]], 0.0, atol=1e-14)
 
 
 def test_no_blend_for_negative_cosine():

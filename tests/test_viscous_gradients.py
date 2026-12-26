@@ -597,12 +597,12 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
                          polars=polar, tol=1e-13)
         check(g.jacobian["CL"]["alpha"], 4.1147749806121094)
         check(g.jacobian["CL"]["beta"], -0.025670791154930254)
-        check(g.jacobian["Cm"]["alpha"], 0.24961123740034544)
-        check(g.jacobian["Cl"]["beta"], -0.009671011661388784)
-        check(g.jacobian["Cn"]["alpha"], 0.0007088778903911284)
+        check(g.jacobian["Cm"]["alpha"], 0.2496112374003456)
+        check(g.jacobian["Cl"]["beta"], -0.00967101166138879)
+        check(g.jacobian["Cn"]["alpha"], 0.0007088778903911307)
         ref = g.jacobian["Cm"]["reference"]
-        check(ref["S_ref"], 0.010183046944616032)
-        check(ref["c_ref"], 0.08146437555692826)
+        check(ref["S_ref"], 0.010183046944616036)
+        check(ref["c_ref"], 0.08146437555692829)
         for got, want in zip(ref["ref_point"], [0.3597327760624254, 0.0, 0.016073272572357],
                              strict=True):
             check(got, want)
@@ -614,8 +614,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         check(l.jacobian["CL"]["alpha"], 4.0948442290150755)
         check(l.jacobian["CL"]["beta"], -0.026547613573933076)
         lref = l.jacobian["Cm"]["reference"]
-        check(lref["S_ref"], 0.010453540840805874)
-        check(lref["c_ref"], 0.08362832672644699)
+        check(lref["S_ref"], 0.010453540840805872)
+        check(lref["c_ref"], 0.08362832672644697)
         for got, want in zip(lref["ref_point"], [0.358174225073093, 0.0, 0.015998093916495055],
                              strict=True):
             check(got, want)
@@ -627,8 +627,8 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
         check(gl.jacobian["CL"]["alpha"], 4.224104072096915)
         check(gl.jacobian["CL"]["h"], -0.010196774625190095)
         glref = gl.jacobian["Cm"]["reference"]
-        check(glref["S_ref"], 0.01035202716905419)
-        for got, want in zip(glref["ref_point"], [0.3729566769169427, 0.0, 0.018785755784818545],
+        check(glref["S_ref"], 0.010352027169054187)
+        for got, want in zip(glref["ref_point"], [0.37295667691694273, 0.0, 0.018785755784818548],
                              strict=True):
             check(got, want)
 
@@ -637,7 +637,7 @@ def test_v1_gradients_without_rates_stay_bit_identical() -> None:
                          wrt=("alpha", "beta", "reference"), coupling="v1",
                          polars=table, tol=1e-13)
         check(t.jacobian["CL"]["alpha"], 4.691043746124897)
-        check(t.jacobian["Cl"]["beta"], -0.011409779202515565)
+        check(t.jacobian["Cl"]["beta"], -0.011409779202515567)
         tref = t.jacobian["Cl"]["reference"]
         for got, want in zip(tref["ref_point"], [0.0, 0.051306810737516986, 4.9285631381996924e-05],
                              strict=True):
