@@ -20,9 +20,9 @@ $\mathbf v$ is the velocity that all horseshoes (and their images) induce at the
   - *Kink edge* (a shared edge where the strips meet with a fold about the edge line: the root of a wing with dihedral, a dihedral break, a fin on a tail tip, a winglet). The velocity is projected on the edge line, so the legs of the edge carry no force and the coincident legs carry no net force. With the strip normal of each leg, the normal velocity at the kink, which is tangential to the other strip, does not cancel between the coincident legs. Their force is then spurious and grows with the number of spanwise panels: at the root of a dihedral wing in sideslip it gave a false side force, and at a fin on a tail tip a `CY_beta` that did not converge with the panels (`tests/test_farfield_lateral.py`, `tests/test_junction_legs.py`). The kinks come from the geometry definition, not from the strip normals: a change of dihedral between the sections of one surface, the root of a symmetric surface with dihedral, or the angle between two joined surfaces. Each strip has the spanwise direction of its untwisted reference line, without node displacements, in the plane normal to the untwisted chord (`SurfaceSlice.strip_span_def`); the fold of an edge is the angle between the strips that meet there. Twist, taper and sweep do not change these directions, so they never make a kink (the piecewise-flat strips of a swept, twisted wing fold slightly about every edge, by an amount that falls with the mesh size, and a rule on the strip normals made these edges kinks on fine meshes). For a fold below `LEG_KINK_BLEND_RAD` the leg keeps the tangential rule with its force scaled by one minus the fold divided by `LEG_KINK_BLEND_RAD`, so the loads are continuous in the dihedral angle, also through zero. The interior leg weight next to a joined end moves continuously with the gap, the strip width and the chord. The gradient model and its adjoint differentiate this joint weight. The leg kinds stay a property of the mesh.
   - *Free edge* (no other leg of the core group lies on the edge: a tip, or the root of a surface that is not mirrored or joined). The full velocity acts. Its in-plane component gives the side-edge force of the edge, the discrete form of the force on the chordwise vortex of a free edge in the Kutta-Joukowski law (Katz and Plotkin 2001, chapter 12). With it, the near-field side force of a dihedral wing in sideslip agrees with the Trefftz-plane value (`tests/test_farfield_lateral.py`).
 
-  Two legs of different strips share an edge when they lie on each other by the measure and the tolerance of the join rule of the core groups (see [Vortex filaments](vortex_kernels.md)): the end points of each leg are near the line of the other, and the offset of the end points along that line is small. The strips of one surface share their nodes, so legs of one surface use the lower limit of the join tolerance only. A leg that matches no other leg is free only on a boundary edge of its surface that is not joined. On an interior edge (for example at the end of a control, where the chordwise panels of the two strips differ) it keeps the tangential rule; on a joined edge it keeps the tangential rule too, and the result gets a note that the model does not resolve this junction. The GPU loads use the same rules, and the gradient model (`ventorum.sensitivity.reference`) and its adjoint follow them. The lifting line has no chordwise extent, so it uses the bound vortex only, as in Phillips and Snyder (2000), and it gives almost no rolling moment due to sideslip on a flat wing.
+  Two legs of different strips share an edge when they lie on each other by the measure and the tolerance of the join rule of the core groups (see [Vortex filaments](vortex_kernels.md)): the end points of each leg are near the line of the other, and the offset of the end points along that line is small. The strips of one surface share their nodes, so legs of one surface use the lower limit of the join tolerance only. At a joint of surfaces with different chords the legs do not match, and they have [their own rule](#legs-at-a-joint-of-different-chords). A leg that matches no other leg is free only on a boundary edge of its surface that is not joined. On an interior edge (for example at the end of a control, where the chordwise panels of the two strips differ) it keeps the tangential rule; on a joined edge it keeps the tangential rule too, and the result gets a note that the model does not resolve this junction. The GPU loads use the same rules, and the gradient model (`ventorum.sensitivity.reference`) and its adjoint follow them. The lifting line has no chordwise extent, so it uses the bound vortex only, as in Phillips and Snyder (2000), and it gives almost no rolling moment due to sideslip on a flat wing.
 - **Legs with hinge nodes.** In chordwise control mode the legs of a panel ahead of the hinge have a node at the hinge point of the strip edge (see [Control surfaces](control_surfaces.md)). Each leg is then two straight segments, and each segment gets its own force at its mid-point (`ventorum.aero.loads.leg_segments`). Both segments get the rule of the whole leg, found without the node. The rules of a lattice with a chordwise control come from the lattice before the flap turn (same topology) and stay fixed for every deflection; only the normal of the shared-edge rule turns with the edge node on the leg segments aft of the hinge (the legs of the panels aft of the hinge, and the segments from the hinge node to the trailing edge or, on a leg chain, to the next bound point), so the velocity tangent to the deflected surface acts there. On a leg chain the segments of the panels ahead of the last panel ahead of the hinge stay on the fixed surface, and their rule normal does not turn. In the joins at the side edges of a control the warped surface tilts the bound vortices, which gives a small side force, as a dihedral does. In the matching of legs, the copies of the shared aft segment of one strip are not a fold.
-- **Legs on a mean surface.** On a strip with geometric camber the legs of the panels form chains (see [Vortex kernels](vortex_kernels.md)): the own segments of a panel (from its bound point to the next node, and from there to the bound point of the next panel) are on the legs of every panel ahead of it on the strip edge. Their force uses the sum of the circulations of these panels (`ventorum.aero.loads.leg_strength`) and the induced velocity at the segment mid-point, and it is added to the panel that owns the segments. The rule of each segment is the rule of the whole straight leg of its panel, found without the nodes, as for the hinge nodes.
+- **Legs on a mean surface.** On a strip with geometric camber the legs of the panels form chains (see [Vortex kernels](vortex_kernels.md)): the own segments of a panel (from its bound point to the next node, and from there to the bound point of the next panel) are on the legs of every panel ahead of it on the strip edge. Their force uses the sum of the circulations of these panels (`ventorum.aero.loads.leg_strength`) and the induced velocity at the segment mid-point, and it is added to the panel that owns the segments. The rule of each segment is the rule of the whole straight leg of its panel, found without the nodes, as for the hinge nodes. A strip without camber that shares edges with a cambered strip also takes the chain. The two sides of each edge then divide the leg line in the same way.
 - **In-plane edge forces.** The free edges carry their side-edge force through the leg rule above. In chordwise control mode, flap points and trailing edges turn about the hinge axes of the edge nodes, and a join of 0.2 local chords seals each control side edge, so neighbouring strips share their edge points. External free edges retain their full velocity. The flat rectangular wing test gives a finite positive near-field side force for right flap down at positive incidence; the force changes sign with the deflection. The Trefftz plane uses the moved trailing edges; with the joins the trace of an aileron has a continuous step at its inboard end, which gives a positive far-field side force too. DATCOM (section 6.2.3) neglects this side force for plain wings. The reported induced drag is the Trefftz-plane value; the in-plane edge forces affect only the diagnostic `CDi_nearfield`.
 
 The total near-field force $\mathbf F_\text{near}$ is the sum over all panels. The lift and side-force coefficients use the total force with the profile drag:
@@ -112,6 +112,89 @@ Aft of a flap hinge the surface is the deflected surface, and the impermeability
 - *Free edge.* See item 4.
 
 Open point: on a cambered mean-line wing in sideslip the near-field side force differs from the Trefftz value, also without leg forces. The leg rule does not explain this difference, and it is not resolved.
+
+### Legs at a joint of two surfaces
+
+The strips of two surfaces that share an edge have their legs [on one line](vortex_lattice.md#edges-of-a-joint-on-one-line). Together these legs are one vortex with the circulation $\Gamma^A - \Gamma^B$. The force between two parts of one vortex is internal. For two straight vortices at the distance $d$ [m] the Biot-Savart law gives equal and opposite forces, so their sum is zero.
+
+The lattice does not keep this balance when two such legs part. This can occur when the chord grids of the two sides do not match, for example at a flat joint of [different chords](#legs-at-a-joint-of-different-chords) or between two controls with other hinge fractions. The lattice takes the force of each leg segment at one point. Let $\Gamma^A_i$ and $\Gamma^B_j$ [m$^2$/s] be the circulations of the chordwise rows on the two sides, and $l_i$ [m] the length of the leg of the row $i$. The leg of the row $j$ induces the velocity $\Gamma_j k_j$ beside itself, with
+
+```{math}
+k_j = \frac{1}{2\pi}\,\frac{d}{d^2 + r_j^2}
+```
+
+and the core radius $r_j$ [m]. It induces almost no velocity ahead of its bound point. Let $h_{ij}$ be 1 when the force point of the row $i$ is aft of the bound point of the row $j$, and 0 otherwise. The sum of the internal forces is then
+
+```{math}
+F = \rho \sum_{i,j} h_{ij}\, l_i \left(\Gamma^A_i \Gamma^B_j k^B_j - \Gamma^B_i \Gamma^A_j k^A_j\right) .
+```
+
+It is zero when the two edges coincide ($d = 0$). With an offset it is zero only when the two sides have the same cores, the same force points and the same chordwise distribution of the circulation. The velocity is large: at $d = r$ it is $\Gamma/(4\pi r)$, many times the flight speed on a usual mesh. An offset normal to the surface turns this velocity along the span, and the force on each leg is then a lift. So each of the two strips has a large false lift, also with equal cores. The total lift is wrong when one of the three conditions fails: strips of different width, a tapered wing (the panel length sets the core), or a flap that ends at the joint (the legs have a hinge node on one side only). Two different sections change the chordwise distribution too, but the error of the total lift is then small.
+
+The rule (`ventorum.aero.joint_legs`) leaves out the internal part of the velocity. A strip of another surface at the joint acts on a leg at the joint with its velocity at the corresponding point of its own edge:
+
+```{math}
+\mathbf W(\mathbf x_r) = \mathbf V_\infty + \mathbf v(\mathbf x_r)
+- \sum_j \Gamma_j \left[\mathbf u_j(\mathbf x_r) - \mathbf u_j(\mathbf x'_r)\right] .
+```
+
+Here $\mathbf x_r$ is the force point of a leg segment. $\mathbf x'_r$ is the point on the leg line of the other strip at the same fraction of the length of the line. (At a [joint of different chords](#legs-at-a-joint-of-different-chords) it is another point.) $\mathbf u_j$ [1/m] is the velocity for unit circulation of the vortices of the row $j$ of the other strip that touch the joint: its leg there, its wake leg there and its bound vortex. The rule has these properties:
+
+- A leg induces no velocity on its own line. So the rule removes the singular part of the velocity, and it keeps the regular part, for example of a leg with a bend.
+- With equal rows on both sides, the two legs get the same velocity. The sum of their forces is $\rho(\Gamma^A - \Gamma^B)\,\mathbf W\times\mathbf l$, the force on one vortex.
+- When the two edges coincide, the two points are the same, and the rule changes nothing. A joint with an offset below the round-off of the coordinates, a fold (its legs carry no force) and a single surface keep every bit.
+- It needs no equal cores and no equal leg nodes.
+
+The same rule acts at a strip edge inside a surface where the chord grids of the two strips need more than one intermediate node on a common leg segment (`geom_cache["leg_split"]`). An example is the edge where two controls with other hinge fractions meet on a cambered wing. The two legs then stay apart, and without the rule their forces on each other did not cancel: the near-field lift could be many times the right one. A deflected flap that ends at an edge with equal chord grids keeps its legs, and the rule does not act there.
+
+The rule is a Ventorum rule. We found no published statement of it. It applies to the steady loads on the CPU and on the GPU, to the viscous coupling on the lattice, to the march in time and to the harmonic solver. The unsteady solvers use the straight wake leg with the circulation of the last ring for the wake part of the rule. The gradients differentiate the rule. A lifting line has no leg forces.
+
+The rule concerns the force only, on the two legs at the joint. The legs on the next lines still see two parted legs. At the distance $w$ [m] from two opposite vortices at the distance $d$ [m] from each other, the velocity is about $\Gamma d/(2\pi w^2)$, so it is large when the strips are narrow. A deflected control does not open the two legs of a joint: its edge is closed at each joint (see [A control that ends at a joint of two surfaces](control_surfaces.md#a-control-that-ends-at-a-joint-of-two-surfaces)).
+
+### Legs at a joint of different chords
+
+At a [joint of surfaces with different chords](vortex_lattice.md#joints-of-surfaces-with-different-chords) the edge of the longer surface can have a free part ahead of the other surface. The force on the leg line is
+
+```{math}
+\mathbf F = \rho \int \mu(x)\, \mathbf W(x) \times \mathrm d\mathbf x ,
+```
+
+with the circulation $\mu(x)$ [m$^2$/s] of the strip ahead of the station $x$ [m]. The free part has the rule of its own surface, for example the full velocity of a free edge. The rest of the line has the rule of the joint, which comes from the largest fold between the strips there: no force at a fold, and the tangential velocity at a flat joint. The velocity changes much at the leading edge of the other surface, so one force point for each leg is not sufficient. The leg gets a node that divides it into a forward and an aft segment (`ventorum.geometry.chord_joints`).
+
+The place of the force point matters. Discrete bound vortices with the distance $h$ [m] and the density $\gamma$ [m/s] give at the position $u$ between two of them ($0<u<1$) a velocity with the error
+
+```{math}
+\Delta w = \frac{\gamma}{4}\cot(\pi u)
+```
+
+at the edge of the sheet. It is zero in the middle, $u = 1/2$. So the node is a bound point of the own strip an odd number of rows behind the leg, the one nearest to the start of the common part. The middle of the forward segment is then in the middle between two bound points. A force scale gives the segment the length of the free part of the leg. A segment to the next bound point takes part only when its middle is ahead of the other surface, and its share grows linearly from there. So the force is continuous in the chords. On a leg chain (a cambered strip) the segments between the bound points already have their force points in this way, and the scales give the same lengths.
+
+The wake leg of a shorter edge along the longer one also has a force at a flat joint in sideslip. This force belongs to the longer surface. With a constant velocity $\mathbf W$ along the sheet, the pressure difference is $\rho\,\mathbf W\cdot\nabla\mu$, and its integral over the longer surface behind the shorter one has the term $\rho W_y \Gamma\, l$ at this edge, with $\Gamma$ the circulation of the wake there and $l$ [m] the length. In the table of the strips this force is at the strip of the shorter surface, so in sideslip its strip load is not exact. The total force and the moments have it at the right place.
+
+At a flat joint the bound vortices of the other surface end between the force points, and next to such an end the velocity is very large. A camber or a small offset turns it into the strip. The [rule above](#legs-at-a-joint-of-two-surfaces) therefore takes the corresponding point $\mathbf x'_r$ in the middle of the interval between the two bound points of the other strip that contains the station of $\mathbf x_r$. There the discrete sum has no error.
+
+### Loads at a fold
+
+At a fold the bound vortex has a corner. The part on the other side of the fold induces a velocity on the bound vortex near the corner. For a fold angle $\theta$ (zero for a flat joint) and the distance $s$ [m] from the corner it is
+
+```{math}
+v = \frac{\Gamma \tan(\theta/2)}{4\pi s} .
+```
+
+The force on the strips next to the fold thus grows with the logarithm of the smallest strip width $w$ [m]. For chordwise rows with the circulations $\Gamma_i$ the change of the normal force on each side of the fold is
+
+```{math}
+\Delta N = \frac{\rho \tan(\theta/2)}{4\pi} \sum_i \Gamma_i^2 \, \ln\frac{w_1}{w_2}
+```
+
+between two meshes with the widths $w_1$ and $w_2$. This is a limit of bound vortices without a chordwise extent. The near-field lift, side force and lateral moments do not converge when only the strips become narrower: each halving of the width adds the same step. With $n$ chordwise panels the sum of the squares falls about with $1/n$. So more chordwise panels make the step smaller, and narrower strips at the fold do not help. The leg force does not cause this, because the legs at a fold carry no force. The induced drag of the Trefftz plane and `CY_farfield` converge.
+
+The table gives the near-field side force divided by the far-field value for a wing with vertical winglets in a sideslip of 5 deg. The spacing is `cosine` on all parts.
+
+:::{include} ../_measured.inc
+:start-after: <!-- fold-loads:start -->
+:end-before: <!-- fold-loads:end -->
+:::
 
 ## Trefftz-plane induced drag
 

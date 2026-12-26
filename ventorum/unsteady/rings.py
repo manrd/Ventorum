@@ -48,12 +48,14 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import JointLegs, LegLines, has_leg_rule, open_pairs, uneven_weights
 from ventorum.aero.section_slope import check_ground, lattice_rows
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
     make_unknown_map,
 )
+from ventorum.aero.vortex import chain_ends, ray_velocity, segment_velocity
 from ventorum.aero.vortex_ring import (
     _ring_velocity_sum,
     ring_normal_influence,
@@ -62,6 +64,7 @@ from ventorum.aero.vortex_ring import (
 )
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
+from ventorum.geometry.chord_joints import uneven_edges
 from ventorum.geometry.lattice import (
     CROSS_SURFACE_CORE_FRACTION,
     VortexLattice,
@@ -352,6 +355,8 @@ def _seal_core_paths(
     j = p + 1
     strips = rings.panel_strip[j]
     te = rings.te_indices[strips]
+    te_left, te_right = wake_start_points(lattice, te_left, te_right)
+    a_kink, b_kink = _straight_joint_nodes(lattice, a_kink, b_kink, te_left[rings.panel_strip], te_right[rings.panel_strip])
     paths = corners[j].copy()
     paths[:, 2:] = corners[te, 2:]
     # The last bend can still be the hinge. Use the physical trailing
@@ -369,6 +374,60 @@ def _seal_core_paths(
         if rings.te_extension_fraction == 0.0:
             nodes[last, 1, 0] = a_kink[j[last]]
     return _SealCorePaths(p, paths, nodes, counts)
+
+
+def _straight_joint_nodes(
+    lattice: VortexLattice, a_kink: np.ndarray, b_kink: np.ndarray, a_start: np.ndarray, b_start: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the leg nodes of the panels [m] without those on the straight legs at a joint of different chords.
+
+    There the nodes only divide the straight legs for their forces
+    (:func:`ventorum.geometry.chord_joints.free_leg_rows`), so the sides of
+    the rings do not need them. *a_start* and *b_start* are the starts of the
+    wake legs of the panels [m].
+    """
+    edges = uneven_edges(lattice)
+    if edges is None or lattice.a_kink is None:
+        return a_kink, b_kink
+    nodes = [a_kink.copy(), b_kink.copy()]
+    for strip, side in zip(edges.strip, edges.side):
+        rows = slice(strip * lattice.n_chord, (strip + 1) * lattice.n_chord)
+        if lattice.leg_next is None or not np.any(lattice.leg_next[rows]):
+            nodes[side][rows] = (a_start, b_start)[side][rows]
+    return nodes[0], nodes[1]
+
+
+def wake_start_points(lattice: VortexLattice, te_left: np.ndarray, te_right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the points where the wake leaves the strips [m] for the trailing-edge points *te_left* and *te_right* [m].
+
+    They differ from the trailing edge only at a joint of different chords
+    (``VortexLattice.wake_run``). A control holds its edge there, so this part
+    does not move with the controls.
+    """
+    run = lattice.wake_run
+    return (te_left, te_right) if run is None else (te_left + run[:, 0], te_right + run[:, 1])
+
+
+def _joint_extensions(lattice: VortexLattice, extension: np.ndarray) -> np.ndarray:
+    """Return the closures of the last rings [m] with one length at each joint of different chords.
+
+    *extension* holds the vectors behind the trailing edge at the left and the
+    right edge of the strips [m], shape (n_strips, 2, 3). The rows of the
+    surfaces at such a joint have different lengths. The wakes there start at
+    one point, so all edges take the length of an edge with the last trailing
+    edge.
+    """
+    edges = uneven_edges(lattice)
+    if edges is None:
+        return extension
+    out = extension.copy()
+    length = np.linalg.norm(extension, axis=2)
+    for number in np.unique(edges.joint):
+        at = np.flatnonzero(edges.joint == number)
+        last = at[np.argmin(edges.aft[at])]
+        s, k = edges.strip[at], edges.side[at]
+        out[s, k] *= (length[edges.strip[last], edges.side[last]] / np.maximum(length[s, k], 1e-300))[:, None]
+    return out
 
 
 def _build_side_polylines(
@@ -404,6 +463,7 @@ def _build_side_polylines(
     b_te = np.asarray(lattice.b_te, dtype=np.float64)
     a_kink = a_te if lattice.a_kink is None else np.asarray(lattice.a_kink, dtype=np.float64)
     b_kink = b_te if lattice.b_kink is None else np.asarray(lattice.b_kink, dtype=np.float64)
+    a_kink, b_kink = _straight_joint_nodes(lattice, a_kink, b_kink, a_te, b_te)
     leg_next = (
         np.zeros(n_panels, dtype=bool)
         if lattice.leg_next is None
@@ -580,12 +640,18 @@ def build_ring_lattice(
     # of the last panel length. Extending by (te_ext / 0.75) * (te - bound)
     # places the trailing corners te_ext panel lengths aft of the TE along
     # each strip edge. Joined surface edges share their bound and TE nodes,
-    # so their trailing-edge closures stay continuous across junctions.
+    # so their trailing-edge closures stay continuous across junctions. At a
+    # joint of different chords all closures end at one point.
     te_l_geom = np.asarray(lattice.te_left, dtype=np.float64)
     te_r_geom = np.asarray(lattice.te_right, dtype=np.float64)
     scale = te_ext / 0.75
-    te_left = te_l_geom + scale * (te_l_geom - a[te_idx])
-    te_right = te_r_geom + scale * (te_r_geom - b[te_idx])
+    if uneven_edges(lattice) is None:
+        te_left = te_l_geom + scale * (te_l_geom - a[te_idx])
+        te_right = te_r_geom + scale * (te_r_geom - b[te_idx])
+    else:
+        closure = _joint_extensions(lattice, scale * np.stack([te_l_geom - a[te_idx], te_r_geom - b[te_idx]], axis=1))
+        start_left, start_right = wake_start_points(lattice, te_l_geom, te_r_geom)
+        te_left, te_right = start_left + closure[:, 0], start_right + closure[:, 1]
     corners[te_idx, 2, :] = te_right
     corners[te_idx, 3, :] = te_left
 
@@ -661,6 +727,86 @@ def ground_image_rings(
         side_nodes=None if rings.side_nodes is None else ground.reflect_points(rings.side_nodes),
         side_counts=None if rings.side_counts is None else rings.side_counts.copy(),
     )
+
+
+def ring_joint_legs(
+    lattice: VortexLattice,
+    rings: RingLattice,
+    geometry: tuple | None = None,
+    *,
+    wake_dir: np.ndarray | None = None,
+    rc: np.ndarray | float | None = None,
+) -> JointLegs | None:
+    """Return the rule of the legs at the joints of two surfaces for ring circulations.
+
+    The rule is the one of :mod:`ventorum.aero.joint_legs`. The vortices of
+    a strip that touch its edge are the front and rear segments of its
+    rings, their side segments at the edge, and the wake leg at the edge.
+    The wake leg is the straight leg of the steady wake with the
+    circulation of the last ring. This is an approximation in an unsteady
+    flow: the rule uses only the change of its velocity between two points
+    at the distance of the offset of the joint.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of *rings*.
+    rings : RingLattice
+        The rings.
+    geometry : tuple or None
+        Body-axes arrays [m] after a motion of the controls, as
+        ``_deform_body_geometry`` returns them. None uses the arrays of
+        *lattice* and *rings*.
+    wake_dir : numpy.ndarray or None
+        Unit direction of the wake legs, shape (3,) or (n_strips, 3). None
+        uses ``rings.wake_dir``.
+    rc : numpy.ndarray, float or None
+        Core radius of the rings [m] in place of ``rings.rc``.
+
+    Returns
+    -------
+    JointLegs or None
+        The velocity to leave out for circulations of the rings [m^2/s], or
+        None when the leg lines at all joints coincide.
+    """
+    if not has_leg_rule(lattice):
+        return None
+    if geometry is None:
+        geometry = (lattice.a, lattice.b, None, None, rings.corners, rings.te_left, rings.te_right,
+                    lattice.te_left, lattice.te_right, rings.side_nodes, lattice.a_kink, lattice.b_kink)
+    a, b, _, _, corners, tail_left, tail_right, te_left, te_right, side_nodes, a_kink, b_kink = geometry[:12]
+    end = tuple(points[rings.panel_strip] for points in wake_start_points(lattice, te_left, te_right))
+    node = end
+    if a_kink is not None:
+        node = (a_kink, b_kink)
+        if lattice.leg_next is not None:
+            end = chain_ends(a, b, *end, lattice.leg_next)
+    legs = LegLines((a, b), node, end, lattice.leg_next, rings.n_chord, 1 if a_kink is None else 2, uneven_weights(lattice))
+    pairs = open_pairs(lattice, legs)
+    if not len(pairs):
+        return None
+    core = np.broadcast_to(np.asarray(rings.rc if rc is None else rc, dtype=np.float64), (rings.n_panels,))
+    wake = np.broadcast_to(rings.wake_dir if wake_dir is None else wake_dir, (rings.n_strips, 3))
+
+    def tensor(strip: int, side: int, points: np.ndarray) -> np.ndarray:
+        p = legs.panels(strip)
+        ring, rc_p = corners[p], core[p]
+        v = segment_velocity(points, ring[:, 0], ring[:, 1], rc_p)
+        # The rear segment of the last ring and the front of the wake cancel in the steady wake.
+        if rings.n_chord > 1:
+            v[:, :-1] += segment_velocity(points, ring[:-1, 2], ring[:-1, 3], rc_p[:-1])
+        first, last = (1, 2) if side else (3, 0)
+        line = [ring[:, first], ring[:, last]]
+        if side_nodes is not None:
+            line[1:1] = list(side_nodes[p, 1 - side].swapaxes(0, 1))
+        for start, stop in zip(line, line[1:]):
+            v += segment_velocity(points, start, stop, rc_p)
+        tail = (tail_left, tail_right)[side][strip]
+        leg = ray_velocity(points, tail[None], wake[strip][None], rc_p[-1:])[:, 0]
+        v[:, -1] += leg if side else -leg
+        return v
+
+    return JointLegs(pairs, legs, 2 * legs.sets * rings.n_panels, tensor)
 
 
 def _rings_to_horseshoe_gamma(gamma_rings: np.ndarray, n_chord: int) -> np.ndarray:

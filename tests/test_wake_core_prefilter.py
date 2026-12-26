@@ -38,7 +38,7 @@ def _reference_rows(lattice, forward, groups):
     target2 = (CROSS_SURFACE_CORE_FRACTION * lattice.width)**2
     batches = []
     if forward:
-        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        gap = min(lattice.wake_left[:, 0].min(), lattice.wake_right[:, 0].min()) - lattice.cp[:, 0].max()
         limit2 = source2.max()
         if (groups != groups[0]).any():
             limit2 += target2.max()
@@ -51,7 +51,7 @@ def _reference_rows(lattice, forward, groups):
             strips = lattice.panel_strip[rows]
             radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
             points = lattice.cp[rows]
-        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+        for side, origins in enumerate((lattice.wake_left, lattice.wake_right)):
             if forward:
                 dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
                 dy = points[:, None, 1] - origins[:, 1]
@@ -70,7 +70,7 @@ def _reference_warning(lattice, direction):
     if groups is None:
         groups = lattice.strip_surface
     source2, target2, batches = _reference_rows(lattice, forward, groups)
-    edges = (lattice.te_left, lattice.te_right)
+    edges = (lattice.wake_left, lattice.wake_right)
     for rows, side in batches:
         strips = lattice.panel_strip[rows]
         rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]

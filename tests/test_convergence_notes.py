@@ -80,9 +80,63 @@ def _assert_score_unchanged(result, prefixes):
 def test_vlm_winglet_junction_note():
     res = _solve(_winglet_aircraft(), "vlm")
     assert _has(res, JUNCTION)
+    text = next(w for w in res.totals.trust.warnings if w.startswith(JUNCTION))
+    assert "More chordwise panels make the step smaller" in text and "CY_farfield" in text
     assert not _has(res, KINK)
     _assert_score_unchanged(res, (JUNCTION,))
     assert not _has(_solve(_wing(), "vlm"), JUNCTION)
+
+
+def _folded_wing(fold_deg, n_panels, spacing="cosine"):
+    """Return a wing with a semi-span of 3 m and tips of 1 m at a fold. Each part has *n_panels* strips."""
+    ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+    wing = vt.LiftingSurface(name="wing", semi_span=3.0, sections=ends, n_panels=n_panels, spacing=spacing)
+    tip = vt.LiftingSurface(name="tip", semi_span=1.0, sections=ends, n_panels=n_panels, spacing=spacing,
+                            dihedral=math.radians(fold_deg), position=np.array([0.0, 3.0, 0.0]), is_symmetric=False)
+    return vt.Aircraft(surfaces=[wing, tip, tip.mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+
+def _solve_folded(aircraft, solver="vlm", n_chord=None, **cond):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=math.radians(5.0), **cond),
+                          vt.SolverSettings(solver_type=solver, n_chord=n_chord))
+
+
+def test_the_lift_at_a_fold_changes_with_the_logarithm_of_the_strip_width():
+    """The corner of the bound vortex gives the step, and more chordwise panels make it smaller."""
+    fold, steps = math.radians(40.0), []
+    for n_chord, tolerance in ((1, 0.1), (4, 0.2)):
+        results = [_solve_folded(_folded_wing(40.0, n), n_chord=n_chord) for n in (24, 48)]
+        lattice = results[1].details["lattice"]
+        at_joint = np.any(lattice.strip_joint >= 0, axis=1)
+        gamma = np.asarray(results[1].details["gamma"]).reshape(-1, n_chord)[at_joint] / 30.0
+        widths = [r.details["lattice"].width[np.any(r.details["lattice"].strip_joint >= 0, axis=1)].min() for r in results]
+        normal = math.tan(0.5 * fold) / (4.0 * math.pi) * np.mean(np.sum(gamma**2, axis=1)) * math.log(widths[0] / widths[1])
+        steps.append(results[1].totals.CL - results[0].totals.CL)
+        # Two folds, and at each one the normal forces of the wing and of the tip.
+        assert steps[-1] == pytest.approx(2.0 / 3.0 * normal * (1.0 + math.cos(fold)), rel=tolerance)
+    assert steps[1] < 0.5 * steps[0]
+
+
+def test_the_side_force_of_winglets_needs_chordwise_panels_not_more_strips():
+    ratio = {}
+    for n_panels, n_chord in ((16, 1), (32, 1), (16, 8)):
+        totals = _solve_folded(_folded_wing(90.0, n_panels), n_chord=n_chord, beta=math.radians(5.0)).totals
+        ratio[n_panels, n_chord] = totals.CY / totals.CY_farfield
+    assert ratio[32, 1] > ratio[16, 1] > 1.1
+    assert ratio[16, 8] == pytest.approx(1.0, abs=0.03)
+
+
+def test_the_induced_drag_of_the_lifting_line_at_a_winglet_converges_for_all_spacings():
+    """The largest difference between the spacings is 1.0 % with 20 strips on each part and 0.4 % with 80."""
+    spread = []
+    for n_panels in (20, 80):
+        drag = [_solve_folded(_folded_wing(90.0, n_panels, spacing), "linear").totals.CDi
+                for spacing in ("half-cosine", "cosine", "uniform")]
+        spread.append((max(drag) - min(drag)) / min(drag))
+    assert spread[1] < 0.5 * spread[0]
+    assert spread[1] < 5e-3
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear"])

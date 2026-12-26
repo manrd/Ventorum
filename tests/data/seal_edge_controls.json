@@ -420,6 +420,16 @@
         "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
       },
       {
+        "path": "lattice.strip_joint",
+        "shape": [
+          24,
+          2
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "a292bc4a1d8d3caa7dd32d1858f7d642a27373526b84cde7df8634faad708d2a"
+      },
+      {
         "path": "gamma",
         "shape": [
           384
@@ -1065,6 +1075,16 @@
         "dtype": "|b1",
         "nonfinite": 0,
         "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
+      },
+      {
+        "path": "lattice.strip_joint",
+        "shape": [
+          24,
+          2
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "a292bc4a1d8d3caa7dd32d1858f7d642a27373526b84cde7df8634faad708d2a"
       },
       {
         "path": "gamma",

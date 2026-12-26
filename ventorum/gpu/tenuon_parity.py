@@ -266,8 +266,8 @@ def _check_trefftz(vt, V, ops, device) -> dict:
         tgroup_g = _torus(np.ascontiguousarray(tgroup.astype(np.int32)), dtype=torch.int32, device=device)
         trc2_g = _torus(np.ascontiguousarray(trc2, dtype=float), dtype=torch.float64, device=device)
         tg_strip = Targets(group=np.asarray(tgroup), rc=np.sqrt(np.asarray(trc2, dtype=float)))
-        te_l = np.asarray(lat.te_left, dtype=float)
-        te_r = np.asarray(lat.te_right, dtype=float)
+        te_l = np.asarray(lat.wake_left, dtype=float)
+        te_r = np.asarray(lat.wake_right, dtype=float)
         cp_frac = np.asarray(lat.cp_frac, dtype=float)
         for kk in range(K):
             w = WD[kk]

@@ -3,12 +3,12 @@
 
 The half-cosine spacing makes narrow strips at each tip, also where another
 surface starts there. The wide first strip of the other surface then meets a
-strip that is up to about 100 times narrower. The leg of each strip has the
-core radius of its own strip, so the two legs at the common edge do not cancel
-at the control points of the narrow strips, and the lift is too low. The
-lattice gives a mesh warning, and each solver puts it into its trust notes.
-The automatic spacing gives the strips at a joint one width
-(``tests/test_joint_spacing.py``), so these cases set the spacing.
+strip that is up to about 100 times narrower. All strips at the joint have one
+vortex core (``tests/test_joint_core.py``), but the step of the width makes the
+error of the lattice first order in the strip width. The lattice gives a mesh
+warning, and each solver puts it into its trust notes. The automatic spacing
+gives the strips at a joint one width (``tests/test_joint_spacing.py``), so
+these cases set the spacing.
 """
 
 from __future__ import annotations
@@ -144,19 +144,20 @@ def test_a_cached_and_a_moved_lattice_keep_the_note():
 
 
 def test_the_statements_of_the_note():
-    """The lift is several percent too low and the drag at one lift more than 10 % too low, also with more panels.
+    """The error of the lift and of the drag at one lift is first order in the strip width.
 
-    Strips of about the same width at the joint remove the error.
+    Strips of one width at the joint remove most of the error.
     """
-    one = _quiet(_one_wing(), n_panels=64).totals
-    factor = one.CDi / one.CL**2
-    for count in (16, 32):
-        parts = _quiet(_three_parts(), n_panels=count).totals
-        assert -0.06 < parts.CL / one.CL - 1.0 < -0.03
-        assert parts.CDi / parts.CL**2 < 0.9 * factor
-        even = _quiet(_three_parts("uniform"), n_panels=count).totals
-        assert even.CL == pytest.approx(one.CL, rel=2e-3)
-        assert even.CDi / even.CL**2 == pytest.approx(factor, rel=5e-3)
+    one = _quiet(_one_wing(), n_panels=128).totals
+
+    def errors(aircraft, count):
+        parts = _quiet(aircraft, n_panels=count).totals
+        return parts.CL / one.CL - 1.0, parts.CDi / parts.CL**2 / (one.CDi / one.CL**2) - 1.0
+
+    step = np.abs([errors(_three_parts(), count) for count in (8, 16, 32)])
+    even = np.abs([errors(_three_parts("auto", "auto"), count) for count in (8, 16, 32)])
+    np.testing.assert_allclose(np.log2(step[:-1] / step[1:]), 1.0, atol=0.2)
+    assert np.all(even < 0.2 * step)
 
 
 @pytest.mark.gpu

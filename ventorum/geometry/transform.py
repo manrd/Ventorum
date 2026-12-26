@@ -126,7 +126,8 @@ def _transformed_cache(lattice: VortexLattice, points, directions) -> dict:
     frames = _transformed_camber_frames(lattice.geom_cache.get("camber_frames"), points, directions)
     if frames is not None:
         cache["camber_frames"] = frames
-    for key in ("main_aspect_ratio", "thick_main_wing", "mean_surfaces", "leg_mid_frac", "leg_mid_end"):
+    for key in ("main_aspect_ratio", "thick_main_wing", "mean_surfaces", "leg_mid_frac", "leg_mid_end",
+                "leg_split", "uneven_edges"):
         if key in lattice.geom_cache:
             cache[key] = lattice.geom_cache[key]
     return cache
@@ -279,6 +280,8 @@ def transform_lattice(
                 edge_joined=None if s.edge_joined is None else s.edge_joined.copy(),
                 edge_le_chord=None if s.edge_le_chord is None else _transform_points(s.edge_le_chord),
                 edge_te_chord=None if s.edge_te_chord is None else _transform_points(s.edge_te_chord),
+                edge_le_given=None if s.edge_le_given is None else _transform_points(s.edge_le_given),
+                edge_te_given=None if s.edge_te_given is None else _transform_points(s.edge_te_given),
             ))
         elif hasattr(s, "nodes_qc"):
             from ventorum.core.datatypes import DiscretizedSurface
@@ -361,4 +364,7 @@ def transform_lattice(
         control_edge_step=(None if getattr(lattice, "control_edge_step", None) is None
                            else lattice.control_edge_step.copy()),
         fixed_control_points=lattice.fixed_control_points,
+        strip_joint=lattice.strip_joint.copy(),
+        flow_frac=None if lattice.flow_frac is None else lattice.flow_frac.copy(),
+        wake_run=None if lattice.wake_run is None else _transform_directions(lattice.wake_run),
     )

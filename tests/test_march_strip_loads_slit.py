@@ -9,6 +9,8 @@ import ventorum as vt
 from ventorum.geometry.lattice import build_lattice
 from ventorum.unsteady import derivatives, flight, response
 
+pytestmark = pytest.mark.usefixtures("open_slit")
+
 
 def _aircraft(*, slit=True):
     controls = [vt.ControlSurface(
@@ -93,7 +95,11 @@ def test_strong_gust_on_slit_wing_still_lowers_trust():
     # A longer gust gives the pressure time to reach the stall limit.
     field = vt.one_minus_cosine(18.0, length=4.0)
     early = _run(surface_joint=True, gust=field)
-    assert np.max(np.abs(early.strip_cl)) > 1.55
+    # The two strips at the joint (3 and 4) have loads between those of their
+    # neighbours, or a little above. A false force of their legs gave the
+    # strip 3 a coefficient of 2.2 here, in place of 1.4.
+    np.testing.assert_allclose(early.strip_cl[:, 3], early.strip_cl[:, 2], rtol=0.05)
+    assert np.all((early.strip_cl[:, 5] < early.strip_cl[:, 4]) & (early.strip_cl[:, 4] < early.strip_cl[:, 3]))
     assert early.trust.factors["stall_proximity"] == held.trust.factors["stall_proximity"]
     _slit_note(early)
     gust = _run(surface_joint=True, gust=field, n_steps=12)

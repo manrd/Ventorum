@@ -213,14 +213,14 @@ def test_surfaces_without_a_joint_keep_their_strips_bit_for_bit(monkeypatch):
 
 @pytest.mark.parametrize("gap, joined", [(0.0, True), (0.02, True), (0.09, False)])
 def test_the_rule_needs_ends_that_join_on_the_mesh(gap, joined):
-    """The strips at the joint are 0.075 m wide. A larger gap leaves two free tips with narrow strips."""
+    """The strips at the joint are 0.075 m wide, and each of them closes a half of the gap. A larger gap leaves two free tips with narrow strips."""
     aircraft = _wing_in_parts()
     for surface in aircraft.surfaces[1:]:
         surface.position = surface.position + np.array([0.0, gap, 0.0])
     lattice = _build(aircraft)
     inner = lattice.width[lattice.surfaces[0].strips]
     assert bool(lattice.surfaces[0].edge_joined[-1]) is joined
-    assert (inner[-1] == pytest.approx(0.075)) if joined else (inner[-1] < 0.01)
+    assert (inner[-1] == pytest.approx(0.075 + 0.5 * gap)) if joined else (inner[-1] < 0.01)
 
 
 def test_a_joint_outside_the_range_of_the_strips_uses_the_cosine_rule():
@@ -304,11 +304,22 @@ def test_loads_of_folded_joints_converge(case):
         assert errors[0] < 0.75 * errors[1] + 1e-3, name
 
 
+@pytest.fixture
+def float64_precision():
+    before = gpu._precision
+    gpu.set_precision("float64")
+    yield
+    gpu.set_precision(before)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
 @pytest.mark.parametrize("case", ["straight", "winglets with section heights", "five parts"])
-def test_the_span_gradients_follow_the_strips_of_the_joint(case, solver):
-    """A change of one span moves the strips of its neighbours. The adjoint includes that motion."""
+def test_the_span_gradients_follow_the_strips_of_the_joint(case, solver, float64_precision):
+    """A change of one span moves the strips of its neighbours. The adjoint includes that motion.
+
+    The joint stays closed, so this slope is small against the other slopes of the lift. It needs the precision float64.
+    """
     pytest.importorskip("torch")
     aircraft = CASES[case].clone()
     if case == "five parts":

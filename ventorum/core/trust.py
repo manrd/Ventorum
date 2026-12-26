@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ventorum.aero.system import GroundPlane
-    from ventorum.geometry.lattice import VortexLattice
+    from ventorum.geometry.lattice import _OpenSlit, VortexLattice
     from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
@@ -1034,6 +1034,16 @@ _ERROR_SCORE_POINTS = (
 )
 
 
+#: Fit of the error of an open slit at a joint (:func:`_joint_slit_error`) [-].
+_JOINT_SLIT_A = 1.9
+_JOINT_SLIT_B = 16.5
+_JOINT_SLIT_K = 1.55
+_JOINT_SLIT_OVER = 40.0
+#: The same at an inner edge of a surface: an edge that moves over the other surface, and any other edge.
+_INNER_SLIT_OVER = 2.5
+_INNER_SLIT = 0.8
+
+
 def error_score(k_error: float) -> float:
     """Return the trust score of a predicted error.
 
@@ -1066,6 +1076,181 @@ def error_score(k_error: float) -> float:
     (e0, s0), (e1, s1) = pts[i - 1], pts[i]
     x0, x1 = math.log(e0), math.log(e1)
     return float(min(1.0, max(0.0, s0 + (s1 - s0) * (x - x0) / (x1 - x0))))
+
+
+def _slit_error(slit: _OpenSlit) -> float:
+    """Return the predicted error ``k E`` of one slit between two loaded surfaces [-] (see :func:`_joint_slit_error`).
+
+    At an inner edge it is the error per unit of the ratio of the loads.
+    """
+    if slit.inner:
+        return (_INNER_SLIT_OVER if slit.over else _INNER_SLIT) * slit.gap
+    square = slit.gap**2
+    error = _JOINT_SLIT_K * _JOINT_SLIT_A * square / (1.0 + _JOINT_SLIT_B * square)
+    return min(1.0, max(error, _JOINT_SLIT_OVER * square**2)) if slit.over else error
+
+
+def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: list[_OpenSlit] | None = None) -> float:
+    """Return the predicted error ``k E`` of the loads with an open slit at a joint of two surfaces [-].
+
+    A deflected control that ends at a joint opens a slit between the
+    trailing edges of the two surfaces. The two trailing vortices there are
+    a pair with the full circulation and opposite signs. At the distance d
+    of the next control point their velocity goes with ``(gap / d)^2`` for a
+    small gap, and it does not grow further for a large one. So the error is
+    ``E = A q^2 / (1 + B q^2)``, with q the gap over the least strip width.
+
+    A slit at a surface without a load has no pair of vortices. So the error
+    falls linearly to zero when the largest strip circulation of the less
+    loaded surface is below one third of the largest one of the lattice (a
+    setting).
+
+    ``A``, ``B`` and the factor k (the 90th percentile of the true error over
+    E) are a fit to 219 lattices with a flat joint against the same wing as
+    one surface: aspect ratios of 4 to 16, taper, sweep, camber, flaps and
+    ailerons on 25 % to 75 % of the semi-span with hinges at 0.6 to 0.9 of
+    the chord, 10 to 40 strips on each part and 1 to 20 deg. The error
+    measure is that of :func:`predicted_error`:
+    ``max(e_CL, e_CDi / 2, e_Cm)``.
+
+    The deflected edge can move along the span of the other surface, for
+    example a flap that goes down next to a winglet that points down. Its
+    trailing vortex then lies on this surface. It passes the control points
+    when the gap is about half of a strip width, and the velocity there is
+    almost singular. So the bound is at least ``C q^4`` in this case. With
+    this term the prediction covers 93 % of 252 cases of a flap up to one or
+    two winglets, against the same flap with its edge sealed just before the
+    joint.
+
+    At an inner edge, for example of a tail above a fin, there are strips on
+    both sides of the vortex pair. Its velocity on the two strips has one
+    sign, so it does not cancel, and it goes with the first power of the gap:
+    ``Gamma d / w^2`` for the trailing circulation Gamma of the edge, the gap d
+    and the width w of the strip. The error of the force of this strip over
+    the load of the lattice is then ``k E = C (d / w) Gamma c / sum(|Gamma_s| w_s)``
+    with the chord c and the sum over all strips. C has one value for an edge
+    that moves over the other surface and one for any other edge. They are a
+    fit to 330 tails with a rudder or an elevator of 0.2 to 20 deg against a
+    vortex-ring lattice on the same strips whose mesh lines follow the
+    deflected edges (87 % of the cases are covered, one has a rating that is
+    one band too good). The error measure uses the resultant of the lift and
+    the side force there.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice.
+    gamma : numpy.ndarray or None
+        Circulation of every panel [m^2/s], shape (n_panels,). None takes all
+        surfaces as loaded.
+    slits : list of _OpenSlit or None
+        The slits (:func:`ventorum.geometry.lattice._joint_slits`). None uses the
+        slits of the deflections of *lattice*.
+
+    Returns
+    -------
+    float
+        ``k E`` of the worst slit [-, fraction], 0 without a slit.
+    """
+    owner = np.asarray(lattice.strip_surface)
+    if slits is None:
+        slits = lattice.geom_cache.get("flap_field", {}).get("slits", ())
+    slits = [slit for slit in slits if owner[slit.strip] != owner[slit.other]]
+    if not slits:
+        return 0.0
+    signed = np.ones(owner.size) if gamma is None else np.asarray(gamma, dtype=float).reshape(-1, lattice.n_chord).sum(axis=1)
+    strip = np.abs(signed)
+    largest = float(strip.max())
+    if not largest > 0.0:
+        return 0.0
+
+    def trailing(number: int) -> float:
+        # Largest trailing circulation that one surface has at this joint.
+        at, side = np.nonzero(lattice.strip_joint == number)
+        parts = signed[at] * np.where(side == 1, 1.0, -1.0)
+        return 1.0 if gamma is None else max(abs(float(parts[owner[at] == k].sum())) for k in np.unique(owner[at]))
+
+    error = 0.0
+    for slit in slits:
+        if slit.inner:
+            share = trailing(int(lattice.strip_joint[slit.strip, slit.side])) * float(lattice.chord[slit.other]) / float(strip @ lattice.width)
+        else:
+            share = min(1.0, 3.0 * min(float(strip[owner == owner[k]].max()) for k in (slit.strip, slit.other)) / largest)
+        error = max(error, min(1.0, _slit_error(slit) * share))
+    return error
+
+
+#: Near field against circulation (:func:`ventorum.aero.loads.near_field_shares`) [-]. The near field: the limit
+#: of a main wing with an aspect ratio of at least _NEAR_FIELD_AR that is one chord or more above the ground, and the
+#: limit elsewhere (tip and side-edge loads of a low aspect ratio and ground images are real). The legs on the
+#: mixed edges: the same two cases by aspect ratio, and not below _EDGE_LEG_CLEARANCE chords above the ground.
+_NEAR_FIELD_LIMIT = 0.15
+_NEAR_FIELD_LOOSE_LIMIT = 0.3
+_NEAR_FIELD_AR = 2.0
+_EDGE_LEG_LIMIT = 0.05
+_EDGE_LEG_LOOSE_LIMIT = 0.25
+_EDGE_LEG_CLEARANCE = 0.15
+
+
+def _near_field_outcome(shares: tuple[float, float], AR: float,
+                        h_over_c: float | None) -> tuple[float, list[str], list[str]]:
+    """Return the penalty [-], the warnings and the recommendations of a near field off the circulation.
+
+    *shares* is the result of :func:`ventorum.aero.loads.near_field_shares` [-],
+    *AR* the main-wing aspect ratio [-] and *h_over_c* the ground clearance over
+    the chord [-] (None in free air). A share above its limit gets the penalty
+    of an error of that size: one minus :func:`error_score`.
+    """
+    wing, legs = shares
+    regular = AR >= _NEAR_FIELD_AR
+    clearance = math.inf if h_over_c is None else h_over_c
+    wing_limit = _NEAR_FIELD_LIMIT if regular and clearance >= 1.0 else _NEAR_FIELD_LOOSE_LIMIT
+    leg_limit = _EDGE_LEG_LIMIT if regular else _EDGE_LEG_LOOSE_LIMIT
+    found = []
+    if not wing <= wing_limit:
+        found.append((wing, "The near-field force differs from the force of the circulation by"))
+    if not legs <= leg_limit and clearance >= _EDGE_LEG_CLEARANCE:
+        found.append((legs, "The legs at strip edges where the two sides have other bound points carry"))
+    if not found:
+        return 0.0, [], []
+    error, start = max(found)
+    size = "more than 100 %" if error > 1.0 else f"{100.0 * error:.2g} %"
+    warning = (
+        f"{start} {size} of the force of the circulation across the free stream, on a group of joined surfaces "
+        f"({error_band(error)}). The near-field strip loads of that group can be wrong by about that fraction, and "
+        "CL, CY and the moments by its part of them. The Trefftz-plane induced drag does not use the near field.")
+    return 1.0 - error_score(error), [warning], [
+        "Change the chordwise panel count or the spanwise strips and compare the loads."]
+
+
+def _near_field_input(shares: tuple[float, float] | None, AR: float,
+                      h_over_c: float | None) -> tuple[float, float] | None:
+    """Return *shares* [-] when :func:`_near_field_outcome` gives them a penalty, else None.
+
+    The solvers pass the private input only then, as for an open slit.
+    """
+    if shares is None or not _near_field_outcome(shares, AR, h_over_c)[0]:
+        return None
+    return shares
+
+
+def _joint_slit_outcome(error: float) -> tuple[float, list[str], list[str]]:
+    """Return the penalty [-], the warnings and the recommendations of an open slit at a joint.
+
+    *error* is the result of :func:`_joint_slit_error` [-]. The penalty is one
+    minus the score of this error, so the rating follows the error bands.
+    """
+    if error < ERROR_BAND_HIGH:
+        return 1.0 - error_score(error), [], []
+    warning = (
+        f"Open slit at a joint of surfaces: a deflected control ends there, so the trailing edges do not meet. "
+        f"The predicted error is {100.0 * error:.2g} % of CL or {200.0 * error:.2g} % of CDi ({error_band(error)}). "
+        "The change of the loads with the deflection has a larger relative error. More strips make it worse, "
+        "unless they give a gap between two controls a strip of its own."
+    )
+    return 1.0 - error_score(error), [warning], [
+        "End the control 0.05 chord before the joint: the loads then converge, with a control that is a little shorter.",
+        "Strips narrower than four times the gap between two controls at the joint give that gap a strip of its own."]
 
 
 def error_band(k_error: float) -> str:
@@ -1597,7 +1782,7 @@ def near_far_lateral_warnings(
 _WAKE_CORE_PREFIX = "VLM wake ray from strip "
 
 _CAMBER_JOINT_NOTE = (
-    "At a folded joint with one-sided camber, the VLM reduces the mean-line height to zero "
+    "At a folded joint with one-sided camber or with different chords, the VLM reduces the mean-line height to zero "
     "at the shared chord. This joint approximation is unverified. The VLM rating is at most MODERATE."
 )
 
@@ -1639,7 +1824,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
     batches = []
     if forward:
         # A straight wing often needs no pair tests at all.
-        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        gap = min(lattice.wake_left[:, 0].min(), lattice.wake_right[:, 0].min()) - lattice.cp[:, 0].max()
         limit2 = source2.max()
         if (groups != groups[0]).any():
             limit2 += target2.max()
@@ -1654,7 +1839,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
             strips = lattice.panel_strip[rows]
             radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
             points = lattice.cp[rows]
-        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+        for side, origins in enumerate((lattice.wake_left, lattice.wake_right)):
             if forward:
                 dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
                 dy = points[:, None, 1] - origins[:, 1]
@@ -1676,8 +1861,8 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
 
     # The owner of a read-only view can still edit its storage. Compare
     # exact bytes in logical order, including the type and shape of each array.
-    inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
-              lattice.panel_length, lattice.width, groups)
+    inputs = (lattice.cp, lattice.wake_left, lattice.wake_right, lattice.panel_strip,
+              lattice.panel_length, lattice.width, lattice.core_width, groups)
     # The source core radii (lattice.rc) and the target core radii use the
     # module core fractions when this function runs. Keep them in the key.
     geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,
@@ -1763,7 +1948,7 @@ def _wake_core_band(lattice: VortexLattice, groups: np.ndarray, selection: tuple
         radius.
     """
     source2, target2, _ = selection
-    arrays = (lattice.cp, lattice.te_left, lattice.te_right)
+    arrays = (lattice.cp, lattice.wake_left, lattice.wake_right)
     if any(a.dtype != np.float64 for a in arrays + (source2, target2)):
         return None
     # Bounds of every offset length and of every point distance from the origin [m].
@@ -1811,7 +1996,7 @@ def _wake_core_frame(lattice: VortexLattice, axis: np.ndarray, half: np.ndarray)
         and the sorted components [m], each shape (n_strips,).
     """
     sides = []
-    for edge in (lattice.te_left, lattice.te_right):
+    for edge in (lattice.wake_left, lattice.wake_right):
         keys = edge @ axis
         order = np.argsort(keys, kind="stable")
         sides.append((order, keys[order]))
@@ -1945,7 +2130,7 @@ def _wake_core_pairs(lattice: VortexLattice, groups: np.ndarray, selection: tupl
         pair_rows = np.repeat(rows, counts)
         cand = order[np.arange(total) - np.repeat(np.cumsum(counts) - counts - lo, counts)]
         strips = lattice.panel_strip[pair_rows]
-        offset = lattice.cp[pair_rows] - (lattice.te_left, lattice.te_right)[side][cand]
+        offset = lattice.cp[pair_rows] - (lattice.wake_left, lattice.wake_right)[side][cand]
         result = offset, source2[cand] + (groups[cand] != groups[strips]) * target2[strips]
     if store is not None:
         # Other threads can insert into the store of a shared lattice, and a loop over the
@@ -2002,7 +2187,7 @@ def _wake_core_scan(lattice: VortexLattice, direction: np.ndarray, groups: np.nd
     Distances [m] and squared core radii [m^2] use the full projection
     on each row and strip, so the note gives the exact gap.
     """
-    edges = (lattice.te_left, lattice.te_right)
+    edges = (lattice.wake_left, lattice.wake_right)
     for rows, side in batches:
         strips = lattice.panel_strip[rows]
         rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
@@ -2277,6 +2462,11 @@ def mean_line_strip_jump(lattice: VortexLattice | None, spanwise_list: Sequence 
         lo = float(info.get("eta_start_eff", 0.0)) - 0.05
         hi = float(info.get("eta_end_eff", 1.0)) + 0.05
         control[idx[(eta[idx] >= lo) & (eta[idx] <= hi)]] = True
+    field = getattr(lattice, "geom_cache", {}).get("flap_field", {})
+    if "crossing" in field:
+        # The join of a control of another surface turns these strips.
+        turned = field["crossing"] & np.any(field["angle"] != 0.0, axis=1)
+        control |= turned | np.r_[turned[1:], False] | np.r_[False, turned[:-1]]
     jump = 0.0
     for sf, sw in zip(lattice.surfaces, spanwise_list):
         cl = np.asarray(getattr(sw, "Cl", []), dtype=float)
@@ -3423,9 +3613,11 @@ def lattice_convergence_notes(
     rating.
 
     * Vortex lattice, a joined junction with a fold above
-      ``WINGLET_KINK_NOTE_DEG`` (a winglet): the junction legs make the
-      near-field CL not monotone with the spanwise panel count and the
-      sideslip rolling moment drift.
+      ``WINGLET_KINK_NOTE_DEG`` (a winglet): the corner of the bound vortex
+      makes the near-field lift and lateral loads change by about the same
+      step at each halving of the strip width. More chordwise panels make
+      the step smaller (docs/theory/forces_and_moments.md, "Loads at a
+      fold").
     * Both solvers, a root fold above ``DIHEDRAL_BREAK_NOTE_DEG`` (a flat
       wing with root dihedral): the near-field CL drifts by a constant step
       per doubling of the spanwise panels.
@@ -3464,10 +3656,10 @@ def lattice_convergence_notes(
     if not lifting_line and folds["junction"] > WINGLET_KINK_NOTE_DEG:
         notes.append(
             f"Joined surfaces with a fold of {folds['junction']:.0f} deg (a winglet or a fin on a tip): the "
-            "near-field lateral loads converge slowly with the spanwise panel count. In a measured case (a wing "
-            "with 90 deg winglets and narrow strips at the junction) CL was not monotone with the panel count "
-            "and the sideslip rolling moment Cl drifted; without the force on the chordwise legs at the junction "
-            "the loads converged. Compare two spanwise panel counts before you use the lateral values."
+            "near-field lift and lateral loads do not converge with more strips. The bound vortex has a corner "
+            "at the fold, so each halving of the strip width adds about the same step. More chordwise panels "
+            "make the step smaller; narrower strips at the fold do not help. The Trefftz-plane CDi and "
+            "CY_farfield converge: compare CY with CY_farfield before you use the lateral values."
         )
     if folds["root"] > DIHEDRAL_BREAK_NOTE_DEG:
         notes.append(
@@ -3482,8 +3674,9 @@ def lattice_convergence_notes(
         if kink > WINGLET_KINK_NOTE_DEG:
             warns.append(
                 f"Lifting line at a winglet kink (fold of {kink:.0f} deg): the lifting line is not verified "
-                "at a kink of the lifting line. In a measured case the induced drag depended on the "
-                "spanwise spacing and did not converge. For a winglet use the VLM solver."
+                "at a kink of the lifting line. The Trefftz-plane CDi converges, but the near-field lift and "
+                "lateral loads change by about the same step at each halving of the strip width. For a "
+                "winglet use the VLM solver with several chordwise panels."
             )
         ratio = lattice_tip_chord_ratio(lattice, main_surface)
         if ratio is not None and ratio > FINITE_TIP_CHORD_RATIO:
@@ -5591,11 +5784,13 @@ def _evaluate_aerodynamic_trust_case(
     thick_wing: dict | None = None,
     short_table: bool = False,
     inflow_wake: dict | None = None,
+    joint_slit: float = 0.0,
+    near_field: tuple[float, float] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The solvers give five inputs that the public entry does not take. The
+    The solvers give seven inputs that the public entry does not take. The
     viscous coupling gives *strip_spike_strips* (the strip indices of a strip
     spike) and *uses_height* (one flag [-] per strip: the section polar or the
     boundary layer is at the height of the strip). The second one selects only
@@ -5605,7 +5800,9 @@ def _evaluate_aerodynamic_trust_case(
     True for a viscous coupling whose polar table is too short: held tip strips
     need a correction of 90 deg or more, or the held strips make the lift wrong.
     *inflow_wake* is the result of :func:`_inflow_wake_load` for a lattice with a
-    wake over one of its surfaces.
+    wake over one of its surfaces. *joint_slit*
+    is the result of :func:`_joint_slit_error` [-]. *near_field* is the result of
+    :func:`ventorum.aero.loads.near_field_shares` [-].
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5793,6 +5990,20 @@ def _evaluate_aerodynamic_trust_case(
             "so CL is under-predicted (Polhamus 1966; Lamar 1974)."
         )
     penalties["side_edge_vortex"] = side_pen
+
+    # 3d. Open slit of a deflected control at a joint of two surfaces ---------------------
+    if joint_slit:
+        penalties["joint_slit"], slit_warnings, slit_advice = _joint_slit_outcome(joint_slit)
+        warnings.extend(slit_warnings)
+        recommendations.extend(slit_advice)
+
+    # 3e. Near field off the circulation --------------------------------------------------
+    if near_field is not None:
+        penalty, near_warnings, near_advice = _near_field_outcome(near_field, AR, h_over_c)
+        if penalty:
+            penalties["near_field"] = penalty
+            warnings.extend(near_warnings)
+            recommendations.extend(near_advice)
 
     # 4. Compressibility (outside the valid envelope) ---------------------------------
     # A stated Mach number that does not agree with V_inf/a gets the penalty of

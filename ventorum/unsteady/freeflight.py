@@ -408,6 +408,7 @@ class _FreeFlightResponse:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    joint_slits: list = field(default_factory=list)
     viscous_notes: list[str] = field(default_factory=list)
     viscous_alpha: np.ndarray | None = None
     viscous_airfoils: list[Any] | None = None
@@ -1986,4 +1987,5 @@ def _run_free_flight_march(
         initial_wake_length=stepper.initial_wake_length,
         peak_local_mach=float(np.max(stepper.local_mach[:end_idx])),
         peak_local_mach_time=float(time[np.argmax(stepper.local_mach[:end_idx])]),
+        joint_slits=[] if is_panel else stepper.joint_slits,
     )

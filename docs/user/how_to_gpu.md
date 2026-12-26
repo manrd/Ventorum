@@ -183,7 +183,7 @@ The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`)
 
 The float64 throughput differs much between GPU generations. A consumer GPU (for example a GeForce) calculates float64 at a small fraction of its float32 rate, so a float64 solve there can be many times slower than the same solve in float32. A data-centre GPU runs float64 at half its float32 rate. Use `float32` for speed and `float64` when you need the CPU results to round-off.
 
-An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
+An individual coefficient can have a larger relative difference than the test tolerance. This can also occur at a joint of two surfaces with very different [strip widths](../theory/vortex_lattice.md#strip-widths-at-a-joint): the difference of the Warp kernels grows with the ratio of the widths. Use `float64` when you need to compare a sweep with the CPU results to round-off.
 
 For Ventorum-2D, float32 has a further limit at a closed sharp trailing edge. A float32 sweep there can follow the other of the two solution branches and lose its two-solution flag. The 2D polar source and the V1 coupling request float64. Ventorum does not force float64; select it for polars at closed sharp trailing edges.
 

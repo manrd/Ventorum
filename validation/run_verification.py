@@ -489,7 +489,8 @@ def case_split_surfaces() -> str:
         lat = build_lattice(ac, sett, collocation="vlm")
         group = lat.strip_core_group
         joined = group[lat.surfaces[0].strips][0] == group[lat.surfaces[1].strips][0]
-        gap = float(np.linalg.norm(lat.surfaces[1].edge_te[0] - lat.surfaces[0].edge_te[-1]))
+        first, second = (sf.edge_te if sf.edge_te_given is None else sf.edge_te_given for sf in lat.surfaces[:2])
+        gap = float(np.linalg.norm(second[0] - first[-1]))
         width = 4.0 / n
         rows2.append([f"{inc:g}", f"{1e3 * gap:.1f}", f"{gap / width:.2f}", "yes" if joined else "no",
                       pct(totals(ac).CL / totals(ac, force=0).CL - 1.0),
@@ -501,7 +502,8 @@ def case_split_surfaces() -> str:
          "against the one-piece surface.", "",
          table(["configuration", "CL difference", "CDi difference"], rows), "",
          "Dihedral break of 8 deg at y = 2 m with an incidence step of the outer panel. The gap is the "
-         "distance between the two trailing-edge nodes at the break, and the strip width is 0.1 m. The "
+         "distance between the two trailing-edge points of the surfaces at the break, and the strip width is "
+         "0.1 m. Where the surfaces join, the lattice puts the two edges on one line and closes the gap. The "
          "reference is the same geometry with the two surfaces forced into one core group. \"Separate\" "
          "is the same geometry with every surface in its own group: it shows what the cross-surface core "
          "costs at the join. The join tolerance is 0.999 times the smaller local strip width, with limits "

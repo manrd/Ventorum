@@ -759,7 +759,7 @@ def _lattice_tensors(lattice) -> dict:
     """Return the lattice arrays of the loads on the GPU (float64)."""
     t = {name: _f64(getattr(lattice, name)) for name in (
         "chord", "width", "area", "dl", "normal", "chord_dir", "qc_mid", "a0", "alpha_L0",
-        "te_left", "te_right", "cp_frac")}
+        "wake_left", "wake_right", "cp_frac")}
     t["l_vec"] = _f64(lattice.b - lattice.a)
     t["mid"] = _f64(lattice.force_points)
     t["a_te"] = _f64(lattice.a_te)
@@ -1917,7 +1917,7 @@ def vlm_system(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, latt
         else:
             # The stretched section has the incompressible target a0, as
             # in the CPU assembly (ventorum.solvers.core.assemble_vlm).
-            host = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+            host = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.control_frac,
                                   lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np,
                                   mt.to_s, mt.transform_normal, np.array([mt.beta * mt.beta, 1.0, 1.0]))
         rows = md["slope_rows"] = _f64(host)
@@ -2063,6 +2063,61 @@ def load_points(dl: DeviceLattice, lattice, fold: bool) -> dict:
     return data
 
 
+def _leave_out_joint_legs(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tensor, out: torch.Tensor,
+                          lp: dict) -> None:
+    """Apply the rule of the legs at the joints of two surfaces to the load velocities *out* [m/s], in place.
+
+    The rule and its data are those of :mod:`ventorum.aero.joint_legs`. The
+    part of the bound vortices and of the legs is a constant tensor per
+    lattice. The part of the wake legs uses the wake direction of each case.
+    *out* has the points of :func:`load_points`, shape (K, m, 3), in the axes
+    of the solver, and *G* the circulations [m^2/s], shape (K, n_panels).
+    """
+    key = ("joint_legs", lp["folded"])
+    data = dl._cache.get(key)
+    if data is None:
+        from ventorum.aero.joint_legs import joint_legs
+
+        mt = dl.mach_transform
+        legs = joint_legs(lattice, None if mt is None else mt.to_s)
+        data = []
+        position = np.full(dl.n_panels, -1)
+        position[lp["eval"].cpu().numpy()] = np.arange(lp["n_e"])
+        for k in range(0 if legs is None else len(legs.pairs)):
+            sets, panels = np.divmod(legs.rows[k], dl.n_panels)
+            used = np.flatnonzero(position[panels] >= 0)
+            if not used.size:
+                continue   # the mirror image of an evaluated edge
+            half = legs.rows[k].size
+            source = legs.panels[k]
+            side = int(legs.pairs[k, 3])
+            data.append({
+                "rows": _tensor((1 + sets[used]) * lp["n_e"] + position[panels[used]]),
+                "panels": source,
+                "fixed": _f64(legs.tensors[k][used]),
+                "points": _f64(legs.points[k][np.concatenate([used, half + used])]),
+                "start": _f64(legs.aft[side][source]),
+                "rc2": _f64(np.asarray(legs.rc[source]) ** 2),
+                "sign": 1.0 if side else -1.0,
+            })
+        dl._cache[key] = data
+    if not data:
+        return
+    from ventorum.sensitivity.reference import ray_vel
+
+    n_c = lattice.n_chord
+    for pair in data:
+        m = pair["fixed"].shape[0]
+        for k0, k1 in _chunks(G.shape[0], 2 * m * n_c * 8 * 64):
+            n = k1 - k0
+            g = G[k0:k1, pair["panels"]]
+            v = torch.einsum("rjx,kj->krx", pair["fixed"], g)
+            wake = ray_vel(pair["points"], pair["start"].repeat(n, 1), cs.D[k0:k1].repeat_interleave(n_c, dim=0),
+                           pair["rc2"].repeat(n)).reshape(2 * m, n, n_c, 3)
+            v += pair["sign"] * torch.einsum("rkjx,kj->krx", wake[:m] - wake[m:], g)
+            out[k0:k1, pair["rows"]] -= v
+
+
 # Largest cached tensor of the fixed legs at the load points [bytes] (float64).
 FIXED_POINTS_BYTES = 768 * 1024 ** 2
 
@@ -2122,6 +2177,8 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
     * the ground images (bound vortices and chordwise legs) per panel.
 
     Without the cache (too large), one kernel computes all parts per panel.
+    The legs at the joints of two surfaces act on each other as one vortex
+    (:func:`_leave_out_joint_legs`).
     """
     k = dl.k
     ki = influence_kernels(k, cs)
@@ -2159,6 +2216,7 @@ def vlm_load_velocities(dl: DeviceLattice, lattice, cs: CaseData, G: torch.Tenso
                 o = out[k0:k1]
                 launch(ki.induced, (k1 - k0, pts.m), [dl.sources, pts.struct, sub.struct(pts),
                                                      view(G[k0:k1].contiguous(), wp.float64), view(o, wp.vec3d)])
+    _leave_out_joint_legs(dl, lattice, cs, G, out, lp)
     n_e, n_p = lp["n_e"], lattice.n_panels
     sets = []
     for j in range(len(lp["swap"])):
@@ -2255,7 +2313,7 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
     pv, pvh, pvl = view(PV, wp.vec3d), view(PVh, wp.vec3f), view(PVl, wp.vec3f)
     gv, dn = view(GV, wp.float64), view(Dn, k.vec)
     launch(k.trefftz_prep, (K, n_s), [
-        view(WD.contiguous(), wp.vec3d), cview(lt, "te_left", wp.vec3d), cview(lt, "te_right", wp.vec3d),
+        view(WD.contiguous(), wp.vec3d), cview(lt, "wake_left", wp.vec3d), cview(lt, "wake_right", wp.vec3d),
         cview(lt, "cp_frac", wp.float64), view(GK, wp.vec3d), view(GO, wp.float64), 1 if with_img else 0,
         view(strip_gamma.contiguous(), wp.float64), cview(tc, "eval_right" if half else "eval_all", wp.int32),
         q, qh, ql, qn, view(seg_len, wp.float64), pv, pvh, pvl, gv, dn])
@@ -2316,6 +2374,49 @@ def _line_angle(dl: DeviceLattice, U: torch.Tensor, speed: torch.Tensor, G: torc
         cview(lt, "chord_dir", v3), cview(lt, "a0", f64), cview(lt, "alpha_L0", f64), cview(lt, "chord", f64),
         float(pg_beta), view(alpha, f64)])
     return alpha
+
+
+def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
+                       V: torch.Tensor, rho: torch.Tensor, omega: torch.Tensor | None, rp: np.ndarray,
+                       body_flow, geo: dict) -> dict:
+    """Return the forces [N] of the near-field check of the trust score, shape (K, n_strips, 3) each.
+
+    These are the forces that :func:`ventorum.aero.loads.compute_loads_batch`
+    gives to :func:`ventorum.aero.loads.near_field_shares`: the force of the
+    circulation at the onset velocity, and the induced force of the legs on
+    the mixed edges. *v_points* are the induced velocities without a body
+    wash, *GL* the circulations of the leg segments and *body_flow* the body
+    model when it washes the lattice, else None.
+    """
+    from ventorum.aero.loads import mixed_edge_leg_rows
+
+    n_p = lattice.n_panels
+    K = G.shape[0]
+    onset = (V[:, None, None] * Dfs[:, None, :]).expand(K, n_p, 3)
+    if omega is not None:
+        arm = _f64(lattice.force_points - rp)[None].expand(K, n_p, 3)
+        onset = onset - torch.linalg.cross(omega[:, None, :].expand(K, n_p, 3), arm, dim=-1)
+    if body_flow is not None:
+        onset = onset + body_flow.wash(lattice.force_points, lattice.panel_strip)
+    span = _f64((lattice.wake_right - lattice.wake_left)[lattice.panel_strip])[None].expand(K, n_p, 3)
+    g = G.to(_F64)
+    n_s, n_c = lattice.n_strips, lattice.n_chord
+    circulation = rho[:, None, None] * g[:, :, None] * torch.linalg.cross(onset, span, dim=-1)
+    out = {"circulation_force": circulation.reshape(K, n_s, n_c, 3).sum(dim=2)}
+    rows = mixed_edge_leg_rows(lattice)
+    if rows.size:
+        force = torch.zeros((K, n_s, 3), dtype=_F64, device=_dev())
+        for k, c in enumerate("abcd"[:geo["n_sets"]]):
+            panels = torch.as_tensor(rows[rows // n_p == k] % n_p, dtype=torch.int64, device=_dev())
+            if not panels.numel():
+                continue
+            normal = geo["nleg" + c][panels]
+            v = v_points[1 + k][:, panels]
+            v = v - (v * normal).sum(dim=-1, keepdim=True) * normal
+            legs = geo["leg" + c][panels][None].expand_as(v)
+            force.index_add_(1, panels // n_c, GL.to(_F64)[:, panels, None] * torch.linalg.cross(v, legs, dim=-1))
+        out["mixed_edge_force"] = rho[:, None, None] * force
+    return out
 
 
 def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
@@ -2446,6 +2547,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)
     washed = body_flow is not None and body_flow.model.tail.any()
+    induced = v_points  # the induced velocities, before a body wash [m/s]
     if washed:
         from ventorum.aero.loads import leg_segments
 
@@ -2490,6 +2592,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             j = torch.as_tensor(np.flatnonzero(pos == t), device=dev)
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
+    if use_leg:
+        extra = {**(extra or {}), **_near_field_forces(lattice, G, GL, induced, Dfs, V, rho, omega, rp,
+                                                      body_flow if washed else None, geo)}
     line = lattice.collocation == "llt"
     # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
     # of a lattice and of a lifting line (another chord axis of alpha_i). 3: the
@@ -2590,4 +2695,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     out["stats"] = tot_h[:, 18:22]
     out["span"] = out["span"].reshape(K, 8, n_s)
     out["strip_force"] = out["strip_force"].reshape(K, n_s, 3)
+    for name in ("circulation_force", "mixed_edge_force"):
+        if name in out:
+            out[name] = out[name].reshape(K, n_s, 3)
     return out

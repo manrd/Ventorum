@@ -20,6 +20,7 @@ from scipy.spatial import cKDTree
 import ventorum as vt
 from ventorum.aero import loads
 from ventorum.agent.schemas import build_aircraft_from_spec
+from ventorum.geometry import lattice as lattice_module
 from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import (
     JOIN_TOL_CHORD_FRACTION,
@@ -140,8 +141,11 @@ def _winglet_with_gap(gap: float):
                          n_chord=1, collocation="vlm")
 
 
-def test_join_measure_uses_the_full_join_tolerance():
+def test_join_measure_uses_the_full_join_tolerance(monkeypatch):
     """Legs at a gap between half and the full join tolerance still join.
+
+    The lattice closes such a gap (tests/test_joint_lines.py). Here the edges
+    stay apart to test the measure of the legs.
 
     The winglet root legs at a gap of 0.03 m have a gap of about 0.70 of
     their join tolerance (0.0427 m). They still share their edge and the
@@ -149,6 +153,7 @@ def test_join_measure_uses_the_full_join_tolerance():
     would fail. At a gap above the tolerance the legs do not join and no
     kink appears.
     """
+    monkeypatch.setattr(lattice_module, "joint_lines", lambda surfaces: [])
     gap = 0.03
     lattice = _winglet_with_gap(gap)
     _, _, kind = loads.leg_force_rules(lattice)
@@ -232,10 +237,11 @@ def _pin_lattices() -> dict:
 
 #: Pinned array digests of ``(normal, scale, kind)`` and the counts ``(n_legs, n_kink, n_free)``
 #: on the lattices of :func:`_pin_lattices`, recorded before the candidate pairs got row blocks.
+#: The tail and the fin of the third lattice have different chords. Its values are from their join.
 _PINNED_RULES = {
     "controls_vlm": (("38b8c8bba0cff3ef", "530f4875487dff76", "a373b911f47f7ef3"), (384, 0, 16)),
     "controls_llt": (("bcdd6e66be7be649", "556ade379f13745e", "9392c22c6b05eead"), (48, 0, 2)),
-    "wing_tail_fin_vlm": (("20cb93f5defc5578", "d7d46f706300d903", "98b10d57017ba092"), (480, 8, 24)),
+    "wing_tail_fin_vlm": (("5dc206e80d60e666", "4439f2e78ab1e726", "2ed97f5ea26f26c6"), (480, 20, 20)),
     "fin_tail_joined": (("f74f4f29d77873d9", "18aaf25726fac0e8", "e04f1156319af735"), (432, 12, 12)),
     "winglet": (("ba92789f0a8c16ae", "29f46b02ec8cfb4b", "0f1215b45a18589c"), (288, 12, 6)),
     "dihedral_sym": (("7f4d39e07e660784", "9b1c7cd467153b34", "09563f795fdcb88a"), (144, 6, 6)),

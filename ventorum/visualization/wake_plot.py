@@ -92,7 +92,7 @@ def plot_vortex_wake(
         idx = np.arange(surf.strips.start, surf.strips.stop)
         g = strip_gamma[idx]
         shed = np.concatenate([[g[0]], np.diff(g) * -1.0, [-g[-1]]]) if len(g) else np.array([])
-        te_nodes = np.vstack([lattice.te_left[idx], lattice.te_right[idx][-1:]])
+        te_nodes = np.vstack([lattice.wake_left[idx], lattice.wake_right[idx][-1:]])
         for p, s_val in zip(te_nodes, shed):
             edges.append(p)
             strengths.append(s_val)

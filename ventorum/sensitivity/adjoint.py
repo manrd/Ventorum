@@ -38,8 +38,9 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import leg_rule_pairs
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401 (re-export)
-from ventorum.sensitivity.reference import TorchReference, require_torch
+from ventorum.sensitivity.reference import TorchReference, joint_core_layout, require_torch
 from ventorum.core.datatypes import SolverSettings as _SolverSettings
 
 SCALAR_OUTPUTS = ("CL", "CY", "CDi", "CDp", "CD", "Cl", "Cm", "Cn")
@@ -514,6 +515,11 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     strip_coef = np.zeros((strips.size, len(names)))
     for name, arr in field["strip_coef"].items():
         strip_coef[:, index[name]] = arr[strips]
+    # Next to a held edge the control point turns less than its normal.
+    point = field.get("point", {"angle": field["strip_angle"], "coef": field["strip_coef"]})
+    point_coef = np.zeros((strips.size, len(names)))
+    for name, arr in point["coef"].items():
+        point_coef[:, index[name]] = arr[strips]
     claf = _lattice_claf(lattice)
     panels, pstrip = [], []
     for row, k in enumerate(strips):
@@ -529,7 +535,7 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
         # The seal can put the local hinge inside a panel. Use the same
         # control point fraction for the point and its normal as the mesh.
         h_l, h_r = edge_hinge[row]
-        h_f = h_l + float(lattice.cp_frac[k]) * (h_r - h_l)
+        h_f = h_l + float(lattice.control_frac[k]) * (h_r - h_l)
         dx = np.diff(xi[k])
         xc = xi[k, :-1] + 0.25 * dx + 0.5 * dx * claf[k]
         for j in np.flatnonzero(xc > h_f):
@@ -543,6 +549,8 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
              "coef": torch.as_tensor(coef, dtype=dtype, device=device),
              "strip_angle0": _t(field["strip_angle"][strips]),
              "strip_coef": _t(strip_coef),
+             "point_angle0": _t(point["angle"][strips]),
+             "point_coef": _t(point_coef),
              "far": _t(_far_nodes(field, strips), True),
              "panels": _t(panels, True), "panel_strip": _t(pstrip, True)}
     return None, chord
@@ -888,7 +896,27 @@ def _camber_matrices(
                 peak = _mean_at(s, edge_eta[s][e], knots).abs().max()
             members.append((s, e, peak))
         moving = dict(fold, members=members)
-        if "joint_height" in fold:
+        if "uneven" in fold:
+            # The reference applies the fade of the chords to these values (_uneven_camber_fold).
+            rule, s, e = fold["uneven"], fold["surface"], fold["node"]
+            knots = _joint_profile(camber_frames[s], e, physical=True).x
+            height = _mean_at(s, edge_eta[s][e], knots, physical=True).abs().max()
+            difference = rule["difference"]
+            if difference:
+                target = 0.
+                if rule["target"] is not None:
+                    r, j = rule["target"]
+                    knots = np.union1d(knots, _joint_profile(camber_frames[r], j, physical=True).x)
+                    target = _mean_at(r, edge_eta[r][j], knots, physical=True)
+                difference = (_mean_at(s, edge_eta[s][e], knots, physical=True) - target).abs().max()
+            peaks = []
+            for r, j, peak in rule["members"]:
+                if peak:
+                    lines = camber_frames[r]["lines"]
+                    peak = _mean_at(r, edge_eta[r][j], np.unique(np.concatenate([[0., 1.], *[q.x for q in lines]]))).abs().max()
+                peaks.append((r, j, peak))
+            moving["uneven"] = dict(rule, height=height, difference=difference, members=peaks)
+        elif "joint_height" in fold:
             # The height transition uses physical profiles before the
             # tip correction. Sample the same knots as _camber_folds.
             s, e = fold["surface"], fold["node"]
@@ -1051,6 +1079,45 @@ def _camber_matrices(
     }
 
 
+def _uneven_layout(lattice: Any) -> dict | None:
+    """Return the fixed data of the joints of different chords for the reference copy, or None without a joint.
+
+    The keys are ``"wakes"`` (strip and side of the edges of each joint),
+    ``"mask"`` (True at the edges of joints of different chords, shape
+    (n_strips, 2)), ``"joints"`` (side and strip of the edges of each one)
+    and ``"free"``. At a joint of equal chords all wake legs leave the line at
+    one point too, and a motion of one trailing edge moves this point. The
+    last key lists for each edge with a free part its
+    ``FreeLegs``, the strip and side of the edge, those of all edges at the
+    joint with a flag for the other surfaces, and the leg-force scales without
+    the free part [-].
+    ``"follow"`` holds the joints where the control points move
+    (:func:`ventorum.geometry.chord_joints.follow_joints`).
+    """
+    from ventorum.aero.loads import uneven_rule_scales
+    from ventorum.geometry.chord_joints import follow_joints, free_joint_legs, turned_joints, uneven_edges
+
+    if lattice.strip_joint.max(initial=-1) < 0:
+        return None
+    joint = turned_joints(lattice.strip_joint, lattice.geom_cache.get("flap_field"))
+    surface = np.asarray(lattice.strip_surface)
+    wakes = [np.argwhere(joint == number) for number in np.unique(joint[joint >= 0])]
+    wakes = [edges for edges in wakes if len(np.unique(surface[edges[:, 0]])) > 1]
+    mask, edges = np.zeros((lattice.n_strips, 2), dtype=bool), uneven_edges(lattice)
+    if edges is None:
+        return {"wakes": wakes, "mask": mask, "joints": [], "free": [], "follow": []} if wakes else None
+    at = np.stack([edges.strip, edges.side], axis=1)
+    own, joint = uneven_rule_scales(lattice, edges)
+    free = [{"legs": legs, "edge": tuple(int(q) for q in at[legs.edge]),
+             "joint": [(int(s), int(k), bool(surface[s] != surface[at[legs.edge][0]])) for s, k in at[edges.joint == edges.joint[legs.edge]]],
+             "own": own[legs.rows % (2 * lattice.n_panels)], "scale": float(joint[legs.edge])}
+            for legs in free_joint_legs(lattice, edges)]
+    mask[edges.strip, edges.side] = True
+    joints = [[(int(k), int(s)) for s, k in part] for part in edges.joints()]
+    return {"wakes": wakes, "mask": mask, "joints": joints, "free": free,
+            "follow": [] if lattice.flow_frac is None else follow_joints(edges, surface)}
+
+
 def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: bool) -> dict:
     """Return the numpy data of the reference copy that do not depend on the precision or the device.
 
@@ -1085,7 +1152,7 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     """
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
     from ventorum.aero.system import make_unknown_map
-    from ventorum.geometry.lattice import _wake_nodes
+    from ventorum.geometry.lattice import _wake_nodes, joint_lines
 
     panel_strip = np.asarray(lattice.panel_strip, dtype=np.int64)
     collocation = str(lattice.collocation)
@@ -1119,8 +1186,10 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     strip_edges = np.zeros((int(lattice.n_strips), 2), dtype=np.int64)
     offset = 0
     for sl in lattice.surfaces:
-        full_le = np.asarray(sl.edge_le_chord if sl.edge_le_chord is not None else sl.edge_le, dtype=float)
-        full_te = np.asarray(sl.edge_te_chord if sl.edge_te_chord is not None else sl.edge_te, dtype=float)
+        # The inputs are the nodes of the definition. The reference copy puts the edges of a joint on one line itself.
+        full_le, full_te = (
+            np.asarray(next(nodes for nodes in choice if nodes is not None), dtype=float) for choice in (
+                (sl.edge_le_given, sl.edge_le_chord, sl.edge_le), (sl.edge_te_given, sl.edge_te_chord, sl.edge_te)))
         name = sl.name
         # Find the aircraft surface for the mirror flag.
         ac_s = next((s for s in aircraft.surfaces if s.name == name), None)
@@ -1153,9 +1222,21 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     _, leg_scale, leg_kind = leg_force_rules(lattice)
     out["leg_keep_normal"] = (leg_kind != LEG_FREE).astype(float)
     out["leg_scale"] = np.asarray(leg_scale, dtype=float)
-    out["wake_nodes"] = (_wake_nodes(lattice.te_right, lattice.te_left, strip_groups, lattice.strip_surface,
+    out["uneven"] = _uneven_layout(lattice)
+    out["joint_lines"] = joint_lines(lattice.surfaces)
+    out["wake_nodes"] = (_wake_nodes(lattice.wake_right, lattice.wake_left, strip_groups, lattice.strip_surface,
                                      lattice.width)
                          if collocation == "vlm" else None)
+    out["joint_cores"] = joint_core_layout(lattice.width, lattice.strip_joint, lattice.strip_surface)
+    # The legs at a joint of two surfaces act on each other as one vortex
+    # (ventorum.aero.joint_legs). So the two edges have one line id: the
+    # kernels leave out a leg segment that holds the target.
+    out["joint_pairs"] = leg_rule_pairs(lattice, leg_scale)
+    line = np.arange(offset)
+    for strip, side, other, other_side in out["joint_pairs"]:
+        ids = line[strip_edges[[strip, other], [side, other_side]]]
+        line[np.isin(line, ids)] = ids.min()
+    out["edge_lines"] = line[strip_edges]
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -1247,8 +1328,9 @@ def build_reference(
     strip_groups = layout["strip_groups"]
     src_group = layout["src_group"]
     xi = layout["xi"].copy()
-    frac = np.asarray(lattice.cp_frac, dtype=float)
-    cp_frac_panel = frac[panel_strip]
+    frac = np.asarray(lattice.control_frac, dtype=float)
+    wake_frac = np.asarray(lattice.cp_frac, dtype=float)
+    cp_frac_panel = wake_frac[panel_strip]
     surfaces = [dict(s, base_le=s["base_le"].copy(), base_te=s["base_te"].copy()) for s in layout["surfaces"]]
     strip_edges = layout["strip_edges"].copy()
 
@@ -1276,8 +1358,13 @@ def build_reference(
                       and condition.h is None),
         "surfaces": surfaces,
         "strip_edges": _l(strip_edges),
+        "edge_lines": _l(layout["edge_lines"]),
+        "joint_pairs": layout["joint_pairs"],
         "xi": _t("xi", xi),
         "frac": _t("frac", frac),
+        "wake_frac": _t("wfrac", wake_frac),
+        "uneven": layout["uneven"],
+        "joint_lines": layout["joint_lines"],
         "panel_strip": _l(panel_strip),
         "unknown_panels": _l(unknown_panels),
         "column": _l(col_real),
@@ -1285,7 +1372,11 @@ def build_reference(
         "strip_of_unknown": _l(strip_of_unknown),
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
+        "strip_surface": _l(np.asarray(lattice.strip_surface, dtype=np.int64)),
         "wake_nodes": None if layout["wake_nodes"] is None else _l(layout["wake_nodes"]),
+        "joint_cores": (None if layout["joint_cores"] is None else tuple(
+            torch.as_tensor(x, dtype=dtype if x.dtype.kind == "f" else None, device=device)
+            for x in layout["joint_cores"])),
         "tgt_group_unknown": _l(layout["tg_u_group"]),
         "tgt_group_panels": _l(layout["tg_p_group"]),
         "cp_frac_panel": _t("cpf", cp_frac_panel),
@@ -1339,7 +1430,7 @@ def build_reference(
     build["rates"] = any(v != 0.0 for v in rates.values())
     names = list(layout["control_names"])
     build["control_names"] = names
-    sec_map, chord_map = _control_maps(aircraft, lattice, xi, names, device, dtype, strip_edges)
+    sec_map, chord_map = _control_maps(aircraft, lattice, xi, names, device, dtype, layout["edge_lines"])
     build["ctrl_section"] = sec_map
     build["ctrl_chord"] = chord_map
     camber_data = _camber_matrices(lattice, xi, chord_map, device, dtype)
@@ -1539,7 +1630,7 @@ def _attach_planform(model: TorchReference, t: dict, prep: dict, wrt: tuple[str,
     frac_full = PF.full_frac_tensor(geom, {n: pt.strips[n]["frac"] for n in geom.order})
     if frac_full.shape != model.b["frac"].shape:
         raise RuntimeError("The planform port gives a fraction array of a wrong shape.")
-    model.b["frac"] = frac_full
+    model.b["frac"] = model.b["wake_frac"] = frac_full
     model.b["cp_frac_panel"] = frac_full[model.b["panel_strip"]]
     if model.b.get("camber_data") is not None:
         t["camber_data"] = _camber_matrices(

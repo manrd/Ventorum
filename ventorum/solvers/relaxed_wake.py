@@ -158,7 +158,8 @@ class _Iteration:
         self.ref = np.zeros(3) if data.get("ref_point") is None else data["ref_point"]
         # Keep mesh data only. The leg normals turn with the flap and
         # cannot be recovered from the deflected segments alone.
-        cache = {key: lat.geom_cache[key] for key in ("llt_section_point", "leg_force_rules") if key in lat.geom_cache}
+        cache = {key: lat.geom_cache[key] for key in ("llt_section_point", "leg_force_rules", "leg_split")
+                 if key in lat.geom_cache}
         self.lat = lat = replace(lat, kernel_cache=None, geom_cache=cache)
         self.paths = Paths(lat, self.e, self.ground)
         self.umap = system.make_unknown_map(lat, False)

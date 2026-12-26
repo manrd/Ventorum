@@ -17,12 +17,15 @@ University Press, 2001.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
+import math
 
 import numpy as np
 
 from ventorum.core.datatypes import (
     AirfoilType,
+    ControlSurface,
     LiftingSurface,
     LinearAirfoil,
     TabulatedAirfoil,
@@ -37,6 +40,7 @@ __all__ = [
     "CONTROL_JOIN",
     "MAX_CONTROL_DEFLECTION_DEG",
     "ControlJoinField",
+    "JoinEnd",
 ]
 
 #: Spanwise width of the join of a chordwise control at its side edge, as a
@@ -370,6 +374,27 @@ def validate_controls(surface: LiftingSurface) -> None:
                 )
 
 
+@dataclasses.dataclass(frozen=True)
+class JoinEnd:
+    """What a join meets past one end of a surface, at a joint with another surface.
+
+    Attributes
+    ----------
+    control : ControlSurface or None
+        The control that the other surface has at the joint, or None.
+    sign : float
+        Factor of its deflection in the axes of this surface [-]: the side
+        sign, times -1 when the span directions of the two surfaces are
+        opposite.
+    room : float
+        Length that a join can take on the other surface [m].
+    """
+
+    control: ControlSurface | None
+    sign: float
+    room: float
+
+
 class ControlJoinField:
     """Spanwise deflection field of the chordwise controls of one surface.
 
@@ -392,11 +417,29 @@ class ControlJoinField:
     right). The deflection is linear in the control deflections, so its
     derivative is a fixed coefficient per control.
 
+    A join continues across a joint of two surfaces (*ends*). Each surface
+    has its half of the join, so the two edges at the joint have one
+    deflection, the mean of the two sides. A wing in two parts then has the
+    deflected surface of the same wing as one surface.
+
+    An edge on an inner edge of another surface is *held* there, for example
+    the top edge of the rudder of a T-tail. The other surface cannot follow
+    the deflection. So the nodes of the control go back to the undeflected
+    edge over half of a join length, and the surfaces stay closed. The flow
+    condition of the strips keeps the full deflection up to the edge: the
+    rudder of a T-tail slides along the lower side of the tailplane, and it
+    has its full angle there. This moves the vortices of the control by a
+    small distance off its surface, as in the theory of small disturbances,
+    where the flow condition of a surface holds on a plane near it (Katz and
+    Plotkin 2001, chapter 4). A held edge without a control next to it only
+    ends the joins beside it, so that they do not move it.
+
     At a shared mesh edge between two controls, the lattice uses the
     mean of their effective hinge fractions. A single gap strip uses
     the hinge of each neighbour at its corresponding endpoint. These
     hinges and their rotation axes do not depend on the deflections,
-    also when one or both controls are neutral. The lattice keeps each
+    also when one or both controls are neutral. The same rules hold across
+    a joint of two surfaces (:meth:`seal_ends`). The lattice keeps each
     control's chordwise nodes and blends the angle across the join. This
     sealed-gap approximation is a Ventorum modelling choice, not a
     published method. It does not model the flow through a physical slot.
@@ -415,11 +458,18 @@ class ControlJoinField:
         Length of the reference line [m] per unit span parameter.
     width : float
         Join length over the local chord [-].
+    ends : tuple
+        The :class:`JoinEnd` past the left and past the right end of the
+        surface, or None where no join continues.
+    held : sequence of float
+        Signed span parameters [-] of the edges that the lattice joins with
+        an edge of another surface, without the ends in *ends*.
     """
 
     _TOL = 1e-9
 
-    def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN) -> None:
+    def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN,
+                 ends: tuple = (None, None), held: Sequence[float] = ()) -> None:
         self._chord_of = chord_of
         self._rate_of = rate_of
         self._width = width
@@ -434,16 +484,31 @@ class ControlJoinField:
         self.lo = 0.0 if kind == "plain" else -1.0
         self.hi = 0.0 if kind == "mirror" else 1.0
         tol = self._TOL
-        cuts = sorted({b for p in self.pieces for b in p[:2] if self.lo + tol < b < self.hi - tol})
+        held = [float(b) for b in held]
+        cuts = sorted({b for b in [*held, *(b for p in self.pieces for b in p[:2])] if self.lo + tol < b < self.hi - tol})
         merged: list[float] = []
         for b in cuts:
             if not merged or b - merged[-1] > tol:
                 merged.append(b)
-        joins = []
+        self._cuts = list(merged)
+        # Held edges without a control next to them: a join beside such an edge can take the whole room up to it.
+        self._free = {b for b in [self.lo, *merged, self.hi] if any(abs(b - at) <= tol for at in held)
+                      and self.piece(b - 10.0 * tol) is None and self.piece(b + 10.0 * tol) is None}
+        # An end where a join continues on another surface is an edge as the others.
+        beyond = [None if end is None or end.control is None else (0.0, math.inf, end.control, end.sign) for end in ends]
+        open_ends = [end is not None or any(abs(b - at) <= tol for b in held) for end, at in zip(ends, (self.lo, self.hi))]
+        if open_ends[0]:
+            merged.insert(0, self.lo)
+        if open_ends[1]:
+            merged.append(self.hi)
+        joins, self.holds = [], []
         for i, b in enumerate(merged):
-            left, right = self.piece(b - 10.0 * tol), self.piece(b + 10.0 * tol)
-            if (left is None and right is None) or (
-                    left is not None and right is not None and left[2] is right[2] and left[3] == right[3]):
+            at_lo, at_hi = open_ends[0] and i == 0, open_ends[1] and i == len(merged) - 1
+            left = beyond[0] if at_lo else self.piece(b - 10.0 * tol)
+            right = beyond[1] if at_hi else self.piece(b + 10.0 * tol)
+            hold = any(abs(b - at) <= tol for at in held)
+            if (left is None and right is None) or (not hold and (
+                    left is not None and right is not None and left[2] is right[2] and left[3] == right[3])):
                 continue
             w = float(width) * float(chord_of(abs(b))) / max(float(rate_of(abs(b))), 1e-300)
             half = 0.5 * w
@@ -451,15 +516,108 @@ class ControlJoinField:
             for side in (left, right):
                 if side is not None:
                     half = min(half, 0.5 * (side[1] - side[0]))
-            # Up to the root or the tip the whole room is free; the room to
-            # another edge is shared with the join of that edge.
+            # Up to the root or the tip the whole room is free, as up to a held
+            # edge without a control; the room to another edge is shared with
+            # the join of that edge.
             prev = merged[i - 1] if i > 0 else None
             nxt = merged[i + 1] if i + 1 < len(merged) else None
-            half = min(half, (b - self.lo) if prev is None else 0.5 * (b - prev))
-            half = min(half, (self.hi - b) if nxt is None else 0.5 * (nxt - b))
+            if (at_lo or at_hi) and not hold:
+                half = min(half, ends[1 if at_hi else 0].room / max(float(rate_of(abs(b))), 1e-300))
+            if not at_lo:
+                half = min(half, (b - self.lo) if prev is None else self._share(prev) * (b - prev))
+            if not at_hi:
+                half = min(half, (self.hi - b) if nxt is None else self._share(nxt) * (nxt - b))
             if half > tol:
-                joins.append((b, half, left, right))
+                (self.holds if hold else joins).append((b, half, left, right))
         self.joins = joins
+
+    def _share(self, edge: float) -> float:
+        """Return the share [-] of the room up to *edge* that a join can take."""
+        return 1.0 if edge in self._free else 0.5
+
+    def end_piece(self, side: int):
+        """Return the piece of :meth:`piece` at the left (0) or the right (1) end of the surface, or None."""
+        return self.piece(self.hi if side else self.lo)
+
+    def end_room(self, side: int, other_end: bool) -> float:
+        """Return the length [m] that a join at the left (0) or the right (1) end can take on this surface.
+
+        The limits are those of the joins inside a surface. *other_end* is
+        True when a join also continues across the other end.
+        """
+        end, far = (self.hi, self.lo) if side else (self.lo, self.hi)
+        if self._cuts:
+            near = self._cuts[-1] if side else self._cuts[0]
+            room = self._share(near) * abs(end - near)
+        else:
+            room = abs(end - far) * (0.5 if other_end else 1.0)
+        piece = self.end_piece(side)
+        if piece is not None:
+            room = min(room, 0.5 * (piece[1] - piece[0]))
+        return room * float(self._rate_of(abs(end)))
+
+    def crosses(self, eta: float) -> bool:
+        """Return True when the signed span parameter *eta* is in a join that continues across a joint."""
+        return any(b - half < eta < b + half for b, half, _, _ in self.joins if b in (self.lo, self.hi))
+
+    def seal_ends(self, eta: np.ndarray, controls: list, edge_hinge: np.ndarray) -> list[tuple[str, str]]:
+        """Give the nodes of each join across a joint one hinge fraction [-].
+
+        As at an edge between two controls inside a surface, the nodes of the
+        join take the mean of the two fractions. With a control on one side
+        only, the strips without a control take its fraction, also when
+        they have the hinge of another control. So a clean strip between the
+        joint and an own control turns its edge at the joint about the hinge
+        of the other surface, as a gap strip inside a surface does. A strip
+        with a control keeps its hinge: a gap that is too narrow for its own
+        strip stays an open slit, which the trust score rates.
+
+        These fractions turn the edge nodes only. Do not fit the chord grids
+        to them. A row at a fraction from a joint goes through all strips of
+        the connected control. It moves the rows at the other end of the
+        control, where the control meets a strip with other rows. The legs
+        there then do not coincide, and the loads need the rule of the legs at
+        a joint there (:mod:`ventorum.aero.joint_legs`).
+
+        Parameters
+        ----------
+        eta : numpy.ndarray
+            Signed span nodes [-] in strip order, shape (n_strips + 1,).
+        controls : list of ControlSurface or None
+            The control of each strip, or None for a strip without one.
+        edge_hinge : numpy.ndarray
+            Hinge fraction [-] at the left and the right edge of each strip,
+            NaN for no hinge, shape (n_strips, 2). The method changes it in
+            place.
+
+        Returns
+        -------
+        list of tuple
+            The names of the two controls at each end where their hinge
+            fractions differ. A single clean strip between the joint and an
+            own control counts, as inside a surface.
+        """
+        pairs = []
+        for b, half, left, right in self.joins:
+            if b not in (self.lo, self.hi):
+                continue
+            sides = [side for side in (left, right) if side is not None]
+            h = 0.5 * (float(sides[0][2].hinge_x_c) + float(sides[-1][2].hinge_x_c))
+            for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
+                if j > 0 and (len(sides) == 2 or controls[j - 1] is None):
+                    edge_hinge[j - 1, 1] = h
+                if j < len(controls) and (len(sides) == 2 or controls[j] is None):
+                    edge_hinge[j, 0] = h
+            # For the note: the own control behind a single clean strip at this end.
+            at_lo = b == self.lo
+            step = 10.0 * self._TOL if at_lo else -10.0 * self._TOL
+            node = float(eta[1 if at_lo else -2])
+            near = self.piece(node + step)
+            if self.piece(b + step) is None and near is not None and abs(near[0 if at_lo else 1] - node) <= self._TOL:
+                sides.append(near)
+            if float(sides[0][2].hinge_x_c) != float(sides[-1][2].hinge_x_c):
+                pairs.append((sides[0][2].name, sides[-1][2].name))
+        return pairs
 
     def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):
         """Blend hinge fractions [-] and angle terms at shared mesh edges.
@@ -494,9 +652,9 @@ class ControlJoinField:
                 pairs.append((left.name, right.name))
         for k in range(1, len(eta) - 1):
             left, right = controls[k - 1], controls[k]
-            if left is None or right is None or left is right:
-                continue
             b = float(eta[k])
+            if left is None or right is None or left is right or any(abs(b - at) <= self._TOL for at, *_ in self.holds):
+                continue
             end_left = spans[id(left)][1] if b >= 0.0 else -spans[id(left)][0]
             start_right = spans[id(right)][0] if b >= 0.0 else -spans[id(right)][1]
             # Controls that overlap one mesh strip do not share a mesh
@@ -532,13 +690,16 @@ class ControlJoinField:
                 return p
         return None
 
-    def at(self, eta: float) -> tuple[list, object]:
+    def at(self, eta: float, *, flow: bool = False) -> tuple[list, object]:
         """Return the deflection terms and the hinge control at signed span parameter *eta*.
 
         Parameters
         ----------
         eta : float
             Signed span parameter [-] (negative on the left half).
+        flow : bool
+            True for the angle of the flow condition, which has its full
+            value up to a held edge. False for the angle of the nodes.
 
         Returns
         -------
@@ -550,6 +711,13 @@ class ControlJoinField:
             geometry at *eta*).
         """
         eta = float(eta)
+        for b, half, left, right in () if flow else self.holds:
+            if abs(eta - b) < half:
+                side = left if eta < b else right
+                # The held node itself belongs to no control.
+                if side is None or abs(eta - b) <= self._TOL:
+                    return [], None
+                return [(side[2], side[3] * abs(eta - b) / half)], side[2]
         for b, half, left, right in self.joins:
             if b - half < eta < b + half:
                 t = (eta - (b - half)) / (2.0 * half)

@@ -123,6 +123,7 @@ from ventorum.unsteady.rings import (
     _seal_core_paths,
     build_ring_lattice,
     ground_image_rings,
+    ring_joint_legs,
 )
 from ventorum.unsteady.tail import (
     _DisplacedTailPlan,
@@ -869,7 +870,7 @@ class _HarmonicRingSystem:
                 self._flap_modes[cname] = _FlapModeState(
                     name=cname,
                     rig=None,
-                    unit_edges=np.zeros((n_s, 3), dtype=np.float64),
+                    unit_edges=np.zeros((n_s, 4), dtype=np.float64),
                     rhs_onset=np.zeros(n_p, dtype=np.float64),
                     rhs_rate_coeff=np.zeros(n_p, dtype=np.float64),
                     v_load_unit=np.zeros_like(self.P_load),
@@ -893,7 +894,6 @@ class _HarmonicRingSystem:
                 c_r = float(unit_edges[s, 1])
                 c_f = float(unit_edges[s, 2])
                 if c_f != 0.0:
-                    # The control point and its normal turn together.
                     p_aft = st_map.cp_rot_panels
                     dn_bc[p_aft] = cross3(
                         np.broadcast_to((c_f * st_map.ax_f)[None, :], (p_aft.size, 3)),
@@ -1208,6 +1208,7 @@ class _HarmonicRingSystem:
         else:
             self.v_ind_load_0 = np.zeros_like(self.P_load)
             self.v_ind_te_0 = np.zeros_like(self.p_te)
+        self._leave_out_joint_legs(self.v_ind_load_0, self._joint_legs)
 
         self.V_tot_0_all = self.V_0[None, :] + self.v_ind_load_0
         self.V_eff_0_all = (
@@ -1296,6 +1297,7 @@ class _HarmonicRingSystem:
 
         self.FM_bound_mat = FM_bound_g.cpu().numpy()
         self.SL_bound_mat = SL_bound_g.cpu().numpy()
+        self._leave_out_joint_leg_loads()
         self.FM_steady_wake_mat = FM_sw_g.cpu().numpy()
         self.SL_steady_wake_mat = SL_sw_g.cpu().numpy()
 
@@ -1698,6 +1700,9 @@ class _HarmonicRingSystem:
             v_ind_u_g[i0:i1] = torch.einsum("mni,n->mi", vr, Gamma_0_g) + torch.einsum("msi,s->mi", vw, g_te_g)
 
         v_ind_d = v_ind_u_g.cpu().numpy()[load_inv_idx]
+        self._leave_out_joint_legs(v_ind_d, ring_joint_legs(self.lattice, rings, (
+            a_d, b_d, cp_d, nbc_d, corners_d, te_l_d, te_r_d, te_lp_d, te_rp_d, sn_d, ak_d, bk_d,
+        ), rc=self.rc_override))
         V_tot_d = self.V_0[None, :] + v_ind_d
         V_eff_d = V_tot_d - np.sum(V_tot_d * seg_normal_d, axis=1, keepdims=True) * seg_normal_d
         F_seg_d = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(V_eff_d, seg_vec_d)
@@ -1812,6 +1817,10 @@ class _HarmonicRingSystem:
 
             vp_th = self._varying_steady_load_vel_gpu(g_tp, wd_tp)
             vm_th = self._varying_steady_load_vel_gpu(g_tm, wd_tm)
+            if self._joint_legs is not None:
+                for v_th, wd_th in ((vp_th, wd_tp), (vm_th, wd_tm)):
+                    self._leave_out_joint_legs(v_th, ring_joint_legs(self.lattice, rings, wake_dir=wd_th,
+                                                                     rc=self.rc_override))
             self.dv_load_pitch_geo = (vp_th - vm_th) / (2.0 * eps_th)
 
         self.dA_wake_heave, self.dFM_wake_heave, self.dSL_wake_heave = (
@@ -2166,6 +2175,8 @@ class _HarmonicRingSystem:
         self.seg_normal_all = np.vstack([np.zeros((n_p, 3), dtype=np.float64), self.leg_normal])
         self.seg_scale_all = np.concatenate([np.ones(n_p, dtype=np.float64), self.leg_scale])
         self.arm_all = self.P_load - self.ref_point[None, :]
+        # The legs at a joint of two surfaces act on each other as one vortex.
+        self._joint_legs = ring_joint_legs(lat, rings, rc=self.rc_override)
 
         self.rc_load_ring, self.rc_load_wake = _eval_pair_cores(
             rings, self.eval_panels, self.rc_override, self.use_cross_surface_core,
@@ -2178,10 +2189,10 @@ class _HarmonicRingSystem:
         )
 
         # Physical trailing-edge segment for the trailing-edge boundary load correction.
-        te_l_phys = np.asarray(lat.te_left, dtype=np.float64)
-        te_r_phys = np.asarray(lat.te_right, dtype=np.float64)
-        self.l_te = te_r_phys - te_l_phys
-        self.p_te = te_l_phys + np.asarray(lat.cp_frac, dtype=np.float64)[:, None] * self.l_te
+        start_l = np.asarray(lat.wake_left, dtype=np.float64)
+        start_r = np.asarray(lat.wake_right, dtype=np.float64)
+        self.l_te = start_r - start_l
+        self.p_te = start_l + np.asarray(lat.cp_frac, dtype=np.float64)[:, None] * self.l_te
         self.arm_te = self.p_te - self.ref_point[None, :]
         self.rc_te_ring, self.rc_te_wake = _eval_pair_cores(
             rings, rings.te_indices, self.rc_override, self.use_cross_surface_core,
@@ -2196,6 +2207,21 @@ class _HarmonicRingSystem:
         # Strip reference areas [m^2] for strip lift coefficient normalisation.
         self.strip_area = np.asarray(lat.chord, dtype=np.float64) * np.asarray(lat.width, dtype=np.float64)
         self._n_strips = n_s
+
+    def _leave_out_joint_legs(self, velocity: np.ndarray, legs: Any) -> None:
+        """Apply the rule of :mod:`ventorum.aero.joint_legs` to the mean load velocities [m/s], in place."""
+        if legs is not None:
+            velocity[self.rings.n_panels:] -= legs.velocity(self.Gamma_0)
+
+    def _leave_out_joint_leg_loads(self) -> None:
+        """Apply the rule of :mod:`ventorum.aero.joint_legs` to the loads per ring circulation."""
+        if self._joint_legs is None:
+            return
+        rows, panels, tensor = self._joint_legs.matrix()
+        rows = self.rings.n_panels + rows
+        np.subtract.at(self.FM_bound_mat, (slice(None), panels), np.einsum("cri,rji->cj", self.W_fm[:, rows], tensor))
+        lift = np.einsum("ri,rji->rj", self.W_lift[rows], tensor)
+        np.subtract.at(self.SL_bound_mat, (self.eval_strips[rows][:, None], panels[None, :]), lift)
 
     def _solve_mean_state(self) -> None:
         umap = make_unknown_map(self.lattice, False)
@@ -2219,6 +2245,7 @@ class _HarmonicRingSystem:
         else:
             self.v_ind_load_0 = np.zeros_like(self.P_load)
             self.v_ind_te_0 = np.zeros_like(self.p_te)
+        self._leave_out_joint_legs(self.v_ind_load_0, self._joint_legs)
 
         # Mean total local velocities on all KJ segments and physical TE segments.
         self.V_tot_0_all = self.V_0[None, :] + self.v_ind_load_0
@@ -2554,6 +2581,9 @@ class _HarmonicRingSystem:
                 v_ind_u[i0:i1] -= np.einsum("msi,s->mi", vw_i, g_te)
 
         v_ind_d = v_ind_u[load_inv_idx]
+        self._leave_out_joint_legs(v_ind_d, ring_joint_legs(self.lattice, rings, (
+            a_d, b_d, cp_d, nbc_d, corners_d, te_l_d, te_r_d, te_lp_d, te_rp_d, sn_d, ak_d, bk_d,
+        ), rc=self.rc_override))
         V_tot_d = self.V_0[None, :] + v_ind_d
         V_eff_d = V_tot_d - np.sum(V_tot_d * seg_normal_d, axis=1, keepdims=True) * seg_normal_d
         F_seg_d = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(V_eff_d, seg_vec_d)
@@ -2690,6 +2720,10 @@ class _HarmonicRingSystem:
 
             vp_th = self._varying_steady_load_vel(g_tp, wd_tp)
             vm_th = self._varying_steady_load_vel(g_tm, wd_tm)
+            if self._joint_legs is not None:
+                for v_th, wd_th in ((vp_th, wd_tp), (vm_th, wd_tm)):
+                    self._leave_out_joint_legs(v_th, ring_joint_legs(self.lattice, rings, wake_dir=wd_th,
+                                                                     rc=self.rc_override))
             self.dv_load_pitch_geo = (vp_th - vm_th) / (2.0 * eps_th)
 
         # 3. Precompute per-station travelling-wave discrete wake derivatives for heave and pitch.
@@ -2859,6 +2893,7 @@ class _HarmonicRingSystem:
 
         self.FM_bound_mat = FM_bound
         self.SL_bound_mat = SL_bound
+        self._leave_out_joint_leg_loads()
         self.FM_steady_wake_mat = FM_sw
         self.SL_steady_wake_mat = SL_sw
 

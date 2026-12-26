@@ -188,7 +188,7 @@ import scipy.linalg
 from scipy.interpolate import PPoly
 from scipy.optimize import brentq
 
-from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_beta
+from ventorum.aero.loads import compute_loads, max_onset_speed, near_field_shares, prandtl_glauert_beta
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
@@ -228,6 +228,8 @@ from ventorum.core.trust import (
     _llt_sweep_notes,
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
+    _joint_slit_error,
+    _near_field_input,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -1446,7 +1448,7 @@ def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     cut = np.full_like(le, np.nan)
     for surface in lattice.surfaces:
         strips = surface.strips
-        f = lattice.cp_frac[strips, None]
+        f = lattice.control_frac[strips, None]
         # Interpolate the clean chord vectors. Twist changes their direction.
         start = surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le
         end = surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te
@@ -1589,7 +1591,7 @@ def _section_line_key(
     add(images)
     add(polar_lines)
     add(np.array(outputs, dtype=bool))
-    for name in ("panel_strip", "cp_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
+    for name in ("panel_strip", "control_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
                  "qc_mid", "normal_bc_clean", "geometric_camber"):
         add(getattr(lattice, name))
     for data in arrays:
@@ -1696,7 +1698,7 @@ def _section_line_values(
         # A swept strip has a different leading edge at each span station.
         # Take both offsets at the control station, then scale them together
         # to the reference section of the strip polar and its ground images.
-        bound = pa[pidx] + lattice.cp_frac[s] * (pb[pidx] - pa[pidx])
+        bound = pa[pidx] + lattice.control_frac[s] * (pb[pidx] - pa[pidx])
         chord = float(lattice.chord[s])
         scale = chord / chord_at_cp[s]
         # Measure camber from the clean cut. Its tilt relative to the
@@ -4170,7 +4172,7 @@ def _solve_condition(
     # The leg-force rules of a lattice with chordwise
     # controls come from the lattice before the flap turn and cannot be
     # found again from its points.
-    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point")
+    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point", "leg_split")
     loads_lattice = dataclasses.replace(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
@@ -4424,11 +4426,18 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these five inputs. The height flags
+        # The public trust entry does not take these seven inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
         if inflow is not None:
             private_inputs["inflow_wake"] = inflow
+        slit = _joint_slit_error(lattice, gamma_unk[umap.panel_column]) if model == "vlm" else 0.0
+        if slit:
+            private_inputs["joint_slit"] = slit
+        near = _near_field_input(near_field_shares(loads_lattice, condition, loads), trust_inputs["AR"],
+                                 trust_inputs["h_over_c"])
+        if near is not None:
+            private_inputs["near_field"] = near
         if "short_table" in sol:
             private_inputs["short_table"] = True
         if spike_strips:

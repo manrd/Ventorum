@@ -24,7 +24,7 @@ from typing import Literal
 import numpy as np
 
 from ventorum.aero import vortex
-from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
+from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed, near_field_shares
 from ventorum.aero.section_speed import (
     _GROUND_LINE_SLOPE_FLOOR,
     STEEP_STRIP_LIMIT_DEG,
@@ -69,6 +69,8 @@ from ventorum.core.trust import (
     _camber_chord_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
+    _joint_slit_error,
+    _near_field_input,
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
@@ -1417,12 +1419,20 @@ class LatticeSolver(BaseSolver):
         )
         evaluate = evaluate_aerodynamic_trust
         thick = _thick_wing_input(lattice, ground, h_over_c, totals, b_ref) if self.collocation == "vlm" else None
-        # The public trust entry does not take these two inputs.
+        # The public trust entry does not take these inputs.
         if thick is not None:
             trust_inputs["thick_wing"] = thick
             evaluate = _evaluate_aerodynamic_trust_case
         if inflow is not None:
             trust_inputs["inflow_wake"] = inflow
+            evaluate = _evaluate_aerodynamic_trust_case
+        slit = _joint_slit_error(lattice, gamma)
+        if slit:
+            trust_inputs["joint_slit"] = slit
+            evaluate = _evaluate_aerodynamic_trust_case
+        near = _near_field_input(near_field_shares(lattice, condition, loads), trust_inputs["AR"], h_over_c)
+        if near is not None:
+            trust_inputs["near_field"] = near
             evaluate = _evaluate_aerodynamic_trust_case
         if _trust_inputs is None:
             totals.trust = evaluate(**trust_inputs)

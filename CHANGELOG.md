@@ -869,6 +869,28 @@ a minor version can change a public interface.
   old strips of a joined surface no longer fit the mesh: make them again with
   `undeformed_nodes`. The planform gradients include the motion of the strips
   with the spans of the neighbours. The 3D panel method does not change.
+- All strips at a joint of two surfaces have the vortex core of the narrowest
+  strip there. Before, each strip had the core of its own width. With strips of
+  different width the two trailing legs at the joint then did not cancel. The
+  lift was too low and the induced drag was wrong, also with more strips. The new
+  core applies to the near field and to the Trefftz plane of the vortex lattice
+  and of the numerical lifting lines, on the CPU and on the GPU, and to the
+  viscous coupling, the unsteady solvers and the gradients. The error of the
+  loads now falls with the strip width. The results change for joints with
+  strips of different width: an explicit spacing, very different strip counts,
+  or a strip edge that moved to a section or to a control limit. A single
+  surface, strips with widths equal to 1 % at a joint, and surfaces that do not
+  meet keep their results bit for bit. A lattice that has no data of its joints
+  (`VortexLattice.strip_joint`) finds them. The theory manual gives the reason
+  and a table.
+- The notes on folds are right. The near-field lift and lateral loads at a fold
+  (a winglet, a fin on a tip) change by about the same step at each halving of the
+  strip width, because the bound vortex has a corner there. More chordwise panels
+  make the step smaller, and narrower strips do not help. The old note named the
+  force on the chordwise legs, which is zero at a fold. The note of the lifting
+  line no longer says that the induced drag does not converge at a winglet: it
+  converges to one value for all spacings. The mesh warning about the strip widths
+  at a joint names the side force, the roll and the yaw.
 - The linear and nonlinear lifting lines rate their height derivative of `Cm`,
   their height centre `x_h` and their Irodov margin UNRELIABLE at every height,
   with and without a tail and under the viscous coupling. These solvers keep the
@@ -1454,6 +1476,151 @@ a minor version can change a public interface.
   low-memory path, the GPU solves (the CPU solves such cases again), ground
   effect and the gradients have the same rule. The lifting-line page gives the
   cause and a table.
+- The edges of the surfaces at a joint are on one line. The join accepts edges up to
+  one strip width apart: a tailplane with an incidence on its fin, a winglet on a
+  wing with washout, or rounded coordinates. Each edge stayed on its own chord line,
+  so the large circulations at the joint did not cancel. This also happened with
+  equal chords. With the default mesh a T-tail with a tail incidence of 0.3 deg had
+  38 % too much side force, and with 0.5 deg a negative induced drag. A tailplane
+  3 mm too low lost 36 % of its lift. A winglet on a wing with 0.3 deg of washout had
+  a third of its induced drag. Most of these results had the rating HIGH and no note.
+  Now each surface is trimmed or extended in its own plane up to one common line, and
+  all wakes of the joint leave it at one point. The loads agree with closed vortex
+  rings as well as those of a joint without an offset. This holds for equal and
+  different chords, in all lattice solvers, the lifting lines, the gradients and on
+  the GPU. **The loads change for each aircraft whose edges part at a joint.** Edges
+  on one line keep every bit. A small gap between two parts of a wing is closed too:
+  a gap of 10 mm at strips of 0.1 m cost 6.5 % of the lift. The slit of a deflected
+  flap stays. The result gets a note when the gap was more than 0.5 % of the chord.
+  The join still ends at a distance of one strip width, and at most 10 % of the
+  chord. The loads have a step there.
+- Two surfaces with different chords at their common edge are joined: a winglet with
+  a shorter root chord, a tailplane on a fin with a longer tip, a chord step in a
+  wing. The join needed equal chords. Above a chord difference of about one strip
+  width the surfaces were separate. The end-plate effect was lost, and the loads had
+  a step there, with the rating HIGH: a wing with winglets of half of its tip chord
+  lost 4 to 5 % of its lift, and the side force of a T-tail was 12 to 16 % too small.
+  Now the circulation continues in the other surface on the common part, the wake of
+  the shorter surface stays on the edge of the longer one, and the part ahead of it
+  is a free edge. The loads agree with closed vortex rings as well as those of equal
+  chords, and they are smooth from a chord ratio of 0.3 to 3. This holds for all
+  lattice solvers, three or more surfaces at one joint, the ground effect, the
+  viscous coupling, the unsteady solvers, the gradients and the GPU. The lifting
+  lines join such surfaces too. **The loads of most aircraft with winglets or a T-tail
+  change, also without a deflected control.** The loads of joints of equal chords keep
+  every bit. Their derivatives with respect to the chords and to the nodes at the
+  joint change, because the wakes now leave the joint at one point. The automatic
+  spacing gives the strips at such a joint one width. The mean lines go to the chord
+  line there. When a cambered surface is at the joint and the fold is above 30 deg,
+  the rating is at most MODERATE, as for one-sided camber. A control holds its edge at
+  the joint. The relaxed wake refuses these aircraft, as it does for equal chords.
+  With three or more different chords at one joint the control points on narrow strips
+  move away from it. The loads are less accurate there, and the result gets a note. A
+  surface that goes on past the joint needs a strip edge there. A fin on a wing in one
+  piece stays separate, and the result gets a note: make two surfaces of the wing that
+  end at the fin.
+- A control that ends at a joint of two surfaces gives the loads of the same wing
+  as one surface. There were two errors. The strip of the control has a hinge node
+  on its legs and the strip of the other surface had none, so the forces of these
+  legs on each other did not cancel. A rectangular wing with a flap up to the
+  joint had a `CL` of 0.59 in place of 0.33 at 0.5 deg of flap, and the gradient
+  gave a `dCL/ddelta` of 44 per rad in place of 1.44, with the rating HIGH. The
+  rule for the legs at a joint removes this error in all solvers. The deflected
+  control also opened a slit between the two trailing edges. At 15 deg of flap the
+  lift was up to 10 % too low and the induced drag up to 24 % too high, and more
+  strips made it worse. The sealed edge of a control, a join of 0.2 chord, now
+  continues across the joint, as at an edge inside one surface. Two controls with
+  different hinge fractions turn the nodes at the joint about the mean fraction.
+  With one clean strip between a control and the joint, each edge of the strip
+  turns about the fraction of the control on its side. Each surface keeps the
+  chordwise rows of its own controls. With one hinge fraction, a wing in parts
+  and one surface with the same strips agree to round-off, when each control ends
+  at the joint or at least 0.1 chord from it: loads, hinge moments, gradients,
+  viscous coupling, march and harmonic solver. When a join ends exactly on a
+  strip edge (for example strips of 25 mm on a chord of 1 m), round-off decides
+  whether the next strip is in the join, and `CL` can differ by up to 0.05 %.
+  With a sealed edge inside one part,
+  the march and the harmonic solver differ a little. With two hinge fractions the
+  chordwise rows of the two models can differ, and the loads then differ by the
+  mesh error.
+  The results change for each lattice with a chordwise control that ends at a
+  joint of two surfaces. At zero deflection the strips of the other surface get
+  the hinge row, and the lift changes by less than 0.02 %. One exception is a
+  cambered section on one side of the joint and a flat section on the other. The
+  two strips there divided their common leg line in different ways, and the
+  near-field lift was up to 2 % off the lift of the circulation. They now use
+  the same leg nodes. So `CL` changes by up to 2 %, to the lift of the
+  circulation, and `CDi` stays. One control that goes on across a joint keeps its
+  results.
+- The vortex lattice gives the right lift where two controls with different
+  hinge fractions meet on a cambered wing. Where the chord grids of two
+  neighbour strips need two leg nodes on one segment, their legs stayed apart
+  and pushed on each other. An undeflected NACA 2412 wing with the hinges 0.65
+  and 0.75 had a `CL` of 0.87 with 6 chordwise panels in place of 0.49, rated
+  HIGH. A wing in two parts with one or two clean strips between the controls
+  had the same error. The rule for the legs at a joint now acts at these edges,
+  in all solvers. Also, a strip without camber that shares edges with a
+  cambered strip now takes the leg chain. The near-field lift at such an edge
+  was up to 1 % off the lift of the circulation. A flat fin on a cambered
+  tailplane now has a side force closer to a closed reference lattice. The
+  change grows with the camber of the tailplane and as the strips get narrower.
+  In sideslip it is up to 13 % with strips 0.023 chord wide on an NACA 4412
+  tailplane. Other lattices keep every bit.
+- The vortex lattice rates a near field that is far from its circulation (trust
+  factor `near_field`). Where the legs of two parts come close, the near-field
+  force can be many times the right one, and the result could be rated HIGH.
+  One case is a cambered T-tail with thin strips at the joint. Another is two
+  controls with different hinge fractions on a cambered wing. The rule reads
+  each group of joined surfaces: its near field and the legs at its strip edges
+  whose two sides have other bound points. So a wrong tail behind a large right
+  wing is also rated. Only the trust score and its notes change.
+- The vortex lattice gives the right loads for a T-tail with a deflected rudder.
+  The trailing edge of the rudder left the root edge of the tailplane, and its
+  trailing vortex lay on the tailplane next to the control points or on them. With
+  the default mesh a rudder of 1 deg in a sideslip of 5 deg gave a `CL` of +0.045
+  in place of -0.007, with the rating HIGH. A rudder of 5 deg gave a negative
+  induced drag. The same happened to an elevator above a fin in sideslip, to an
+  elevator between two fins (`CDi` 41 % too low at 10 deg) and to a control at a
+  joint of three or more surfaces. The control now holds its edge there: the edge
+  nodes go back to the other surface over 0.1 chord, and the flow condition keeps the
+  full deflection. A flap that ends at a fin on the wing does the same. The loads
+  agree with an independent vortex-ring lattice to about 1 % up to 15 deg and,
+  for unswept tails, to 2.5 % at 20 deg. With a swept fin and tail the error at
+  20 deg is 5.4 to 5.9 %, rated LOW. This holds in all solvers, for the viscous
+  coupling, moving controls, the gradients and the GPU. An elevator above a fin
+  without a load changes by 0.1 % at 10 deg and by 0.5 % at 20 deg. Undeflected
+  controls keep their results, with one exception: two controls with different
+  hinge fractions that meet at a tailplane now keep their own hinges. The forces
+  change by less than 1 % there. A flap that ends at a fin on a wing in one piece
+  also changes at rest, `CL` by up to 0.006 %.
+- A rudder and an elevator with the same hinge fraction keep their own hinge axes
+  when the tailplane has two halves. The fin tip took a mean of the two axes.
+- The trust score has the penalty `joint_slit` for a deflected edge at a joint that
+  nothing closes, also in the viscous coupling and for a control that moves in a
+  time history. The lattice now closes the joints that it finds. A slit stays only
+  where the gap between two controls with different hinge fractions is too narrow
+  for a strip of its own. The theory manual gives the error of an open edge.
+- The vortex lattice gives the right total load for two surfaces with a joint
+  that is slightly off, for example with joint coordinates of three decimals.
+  The chordwise legs of the strips at a joint are one vortex, so the forces
+  between them cancel. The code took these forces with different cores and at different
+  points. An offset of a fraction of a millimetre then gave a large false lift,
+  with the rating HIGH and without a note. Cases of the last release: a wing in
+  two parts with a dihedral of 2 deg and strips of 50 mm and 100 mm had a `CL` of
+  -0.26 in place of +0.32 (the wrong sign), and +0.91 with the strips the other
+  way round. With equal strips a tapered wing had up to 36 % too much lift. Two
+  parts with the sections NACA 4412 and 0012 and an offset of 0.2 mm lost up to
+  44 %. The two strips next to such a joint had up to 200 times their lift, also
+  when the total was right. The circulation, the Trefftz-plane drag and the
+  lifting lines did not have this error. The rule now also covers a flap that
+  ends at a joint, the viscous coupling, the march in time, the harmonic solver,
+  the GPU and the gradients. A joint without an offset, a fold and a single
+  surface keep their loads bit for bit. The derivatives of the loads with respect
+  to the nodes of a flat joint change, because the false force had a slope there.
+- A control that goes on across the roots of two surfaces, for example a rudder on
+  an upper and a lower fin, got a note about an open slit. The strips of the two
+  surfaces run in opposite directions there, and the rule compared the signs of
+  their angles. Now the gap of the trailing edges decides. No load changes.
 - A slender body whose centre line is on or below the ground filled the host
   memory without an end when the device was "auto" (the default) or "gpu", and
   also in the agent tools. The work estimate divided the centre line into ever

@@ -76,6 +76,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.joint_legs import leave_out_joint_legs
 from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
 from ventorum.aero.system import (
     GroundPlane,
@@ -105,6 +106,13 @@ from ventorum.core.datatypes import (
     IntegratedResult,
     LinearAirfoil,
     SpanwiseResult,
+)
+from ventorum.geometry.chord_joints import (
+    UnevenEdges,
+    free_joint_legs,
+    free_leg_scales,
+    free_leg_stations,
+    uneven_edges,
 )
 from ventorum.geometry.lattice import (
     CORE_RADIUS_FRACTION,
@@ -233,7 +241,7 @@ def trefftz_induced_drag_batch(
     if np.any(np.asarray(rho) <= 0.0):
         raise ValueError("rho [kg/m^3] must be > 0.")
     K, n_s = strip_gammas.shape
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     d, pl, pr, seg, seg_len, q = _trefftz_trace(lattice, wake_dirs)
     qn = _cross(d[:, None, :], seg)
     qn /= np.maximum(np.linalg.norm(qn, axis=-1, keepdims=True), 1e-300)
@@ -305,16 +313,16 @@ def _trefftz_trace(lattice: VortexLattice, wake_dirs: np.ndarray) -> tuple:
     -------
     tuple
         ``(d, pl, pr, seg, seg_len, q)``: the unit plane normals (K, 3), the
-        left and right trailing-edge points projected on the plane
+        left and right start points of the wake legs projected on the plane
         (K, n_strips, 3) [m], the trace segment ``pr - pl`` of each strip
         (K, n_strips, 3) [m], its length (K, n_strips) [m], and the
-        evaluation point of each strip at the span fraction of its control
-        point (K, n_strips, 3) [m].
+        evaluation point of each strip at the span fraction ``cp_frac``
+        (K, n_strips, 3) [m].
     """
     wake_dirs = np.asarray(wake_dirs, dtype=float)
     K = wake_dirs.shape[0]
     n_s = lattice.n_strips
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     d = np.empty((K, 3))
     for k in range(K):
         dk = np.asarray(wake_dirs[k], dtype=float)
@@ -329,7 +337,6 @@ def _trefftz_trace(lattice: VortexLattice, wake_dirs: np.ndarray) -> tuple:
     pr = te_r - dot_r[:, :, None] * d[:, None, :]
     seg = pr - pl
     seg_len = np.linalg.norm(seg, axis=-1)
-    # Evaluation point at the same span fraction as the control point.
     q = pl + lattice.cp_frac[:, None] * seg
     return d, pl, pr, seg, seg_len, q
 
@@ -445,7 +452,7 @@ def trefftz_lateral_batch(
     # Projection on the plane: p - (p . d) d. The two sums use the triple
     # product: (u x ds) . y = ds . (y x u), and (a x D' u) . z = D' a . (u x z).
     d = WD / np.linalg.norm(WD, axis=1, keepdims=True)
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     dte = te_r - te_l                                              # (n_s, 3)
     p_cp = te_l + lattice.cp_frac[:, None] * dte                   # evaluation points before the projection
     V = np.array([float(c.V_inf) for c in conditions])
@@ -494,7 +501,12 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
     The VLM uses the narrowest adjacent strip width [m] to set one
     core radius [m] per physical wake node. The signed terms then give
     the circulation jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
-    The lifting line uses each strip's own width at both ends. Ground
+    The lifting line uses the core of each strip in the near field at both
+    ends of the strip. Then the wash is two times the downwash of the
+    trailing legs at the bound vortex of a straight lifting line, and the
+    two drags agree. In both models the ends at a joint have one core
+    (:attr:`~ventorum.geometry.lattice.VortexLattice.core_width`), also
+    when a small gap gives the VLM two wake nodes there. Ground
     images repeat the source cores. The cross-surface core at each
     target follows the near-field rule of :func:`panel_targets`.
 
@@ -529,12 +541,14 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
         targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
         # Match the source order in trefftz_induced_drag_batch, right ends first.
         if lattice.collocation == "vlm":
-            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
+            node = _wake_nodes(lattice.wake_right, lattice.wake_left, group, lattice.strip_surface, width)
+            core = lattice.core_width
+            ends = np.where(lattice.strip_joint[:, ::-1].T.ravel() >= 0, np.tile(core, 2), np.tile(width, 2))
             shortest = np.full(node.max() + 1, np.inf)
-            np.minimum.at(shortest, node, np.tile(width, 2))
+            np.minimum.at(shortest, node, ends)
             rc_vort = CORE_RADIUS_FRACTION * shortest[node]
         else:
-            rc_vort = np.tile(CORE_RADIUS_FRACTION * width, 2)
+            rc_vort = np.tile(CORE_RADIUS_FRACTION * lattice.core_width, 2)
         if with_images:
             rc_vort = np.tile(rc_vort, 2)
         g_src = np.tile(group, 4 if with_images else 2)
@@ -648,6 +662,13 @@ LEG_RULE_PAIR_BLOCK = 8192
 #: Leg kinds of :func:`leg_force_rules`.
 LEG_FREE, LEG_SHARED, LEG_KINK = 0, 1, 2
 
+# Largest difference of two bound points that counts as the same point, over the chord [-].
+_SAME_POINT_REL = 1e-9
+#: :func:`near_field_shares`: the least reference force of a group of joined surfaces, as a force coefficient on
+#: its strip area, and as a part of the reference force of the whole lattice [-].
+_SHARE_CF_FLOOR = 0.1
+_SHARE_WHOLE_FLOOR = 0.05
+
 
 def _leg_edge_data(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return per leg the surface, the edge in the surface, the direction into the strip and a width.
@@ -733,6 +754,121 @@ def leg_ends(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray]:
     return chain_ends(lattice.a, lattice.b, lattice.a_te, lattice.b_te, lattice.leg_next)
 
 
+def mixed_edge_leg_rows(lattice: VortexLattice) -> np.ndarray:
+    """Return the rows of :func:`leg_segments` on the strip edges whose two sides have other bound points.
+
+    The legs of the two sides of a strip edge are one vortex. With the same
+    bound points on both sides they lie on the same points, so the forces of
+    the two sides add up to the force of the difference of their
+    circulations. Other bound points on the two sides (other chord rows, for
+    example of two controls with other hinge fractions) divide the legs in
+    two ways. Only there can the legs keep a false force on each other. The
+    edges inside a surface and the edges at a joint of surfaces count.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice. Lengths in metres.
+
+    Returns
+    -------
+    numpy.ndarray
+        Row indices of :func:`leg_segments`, shape (m,) int. Empty for most
+        lattices.
+    """
+    key = ("joint_legs", "mixed_rows")
+    cached = lattice.geom_cache.get(key)
+    if cached is not None:
+        return cached
+    n_s, n_c, n_p = lattice.n_strips, lattice.n_chord, lattice.n_panels
+    # Bound points of the left and of the right edge of each strip.
+    bound = np.stack((lattice.a.reshape(n_s, n_c, 3), lattice.b.reshape(n_s, n_c, 3)))
+    mixed = np.zeros((2, n_s), dtype=bool)
+    surface = np.asarray(lattice.strip_surface)
+    inner = np.flatnonzero(surface[:-1] == surface[1:])
+    gap = np.max(np.abs(bound[1, inner] - bound[0, inner + 1]), axis=(1, 2))
+    other = inner[gap > _SAME_POINT_REL * lattice.chord[inner]]
+    mixed[1, other] = mixed[0, other + 1] = True
+    joint = lattice.strip_joint
+    for number in np.unique(joint[joint >= 0]):
+        strips, sides = np.nonzero(joint == number)
+        points = bound[sides, strips]
+        if np.max(np.abs(points - points[0])) > _SAME_POINT_REL * float(np.max(lattice.chord[strips])):
+            mixed[sides, strips] = True
+    # The row sets of leg_segments alternate between the left and the right legs.
+    sets = 2 if lattice.a_kink is None else 4
+    rows = np.concatenate([k * n_p + np.flatnonzero(np.repeat(mixed[k % 2], n_c)) for k in range(sets)])
+    edges = uneven_edges(lattice)
+    if edges is not None:
+        # The force on the free part of an edge is not a force between two divisions of one vortex.
+        rows = np.setdiff1d(rows, np.concatenate([np.empty(0, dtype=int), *(q.rows for q in free_joint_legs(lattice, edges))]))
+    if rows.size:
+        lattice.geom_cache[key] = rows
+    return rows
+
+
+def near_field_shares(lattice: VortexLattice, condition: FlightCondition,
+                      loads: LoadsResult) -> tuple[float, float] | None:
+    """Return how far the near field is from the circulation, for the strips and for the legs on mixed edges [-].
+
+    Each value is the largest share of the groups of joined surfaces
+    (``lattice.strip_core_group``). A share of the whole lattice would hide a
+    wrong part behind a large right one, for example a tail behind a wing.
+    The first value is the near-field force of the strips of a group minus
+    the Kutta-Joukowski force of their circulation at the onset velocity (the
+    free stream, the body rates and the body wash). The second value is the
+    induced-velocity force of the legs on the mixed edges of the group
+    (:func:`mixed_edge_leg_rows`). Both use the components across the free
+    stream, so the induced drag does not enter. Both are over the force of
+    the circulation of the group. This reference is not smaller than the
+    force of a force coefficient of 0.1 on the strip area of the group (a
+    tail at zero lift has almost no force), and not smaller than 5 % of the
+    reference of the whole lattice, which has the same coefficient floor (the
+    induced flow of a wing acts on a very small part, and its own force says
+    little there). The trust score reads both values
+    (:mod:`ventorum.core.trust`).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the loads.
+    condition : FlightCondition
+        The flight condition of the loads.
+    loads : LoadsResult
+        The loads of one case.
+
+    Returns
+    -------
+    tuple of float or None
+        ``(near field, mixed-edge legs)``, or None when the loads have no
+        circulation force (a lifting line).
+    """
+    circulation = loads.extras.get("circulation_force")  # per strip [N]
+    if circulation is None:
+        return None
+    wind = freestream_direction(condition.alpha, condition.beta)
+
+    def across(force: np.ndarray) -> np.ndarray:
+        return force - np.outer(force @ wind, wind)
+
+    circulation = across(circulation)
+    difference = across(loads.strip_force) - circulation
+    edge = loads.extras.get("mixed_edge_force")
+    edge = np.zeros_like(circulation) if edge is None else across(edge)
+    pressure = 0.5 * condition.rho * condition.V_inf**2
+    whole = max(float(np.linalg.norm(circulation.sum(axis=0))),
+                _SHARE_CF_FLOOR * pressure * float(lattice.area.sum()))
+    group = lattice.strip_surface if lattice.strip_core_group is None else lattice.strip_core_group
+    near = legs = 0.0
+    for number in np.unique(group):
+        own = group == number
+        scale = max(float(np.linalg.norm(circulation[own].sum(axis=0))),
+                    _SHARE_CF_FLOOR * pressure * float(lattice.area[own].sum()), _SHARE_WHOLE_FLOOR * whole)
+        near = max(near, float(np.linalg.norm(difference[own].sum(axis=0))) / scale)
+        legs = max(legs, float(np.linalg.norm(edge[own].sum(axis=0))) / scale)
+    return near, legs
+
+
 def leg_strength(lattice: VortexLattice, gamma_panel: np.ndarray) -> np.ndarray:
     """Return the circulation [m^2/s] of the own leg segments of every panel.
 
@@ -793,6 +929,12 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
       joined). The full velocity acts on the leg. This in-plane force is
       the discrete form of the side-edge force of the free edge (an
       approximation that is smaller than the edge-singularity estimate).
+
+    At a joint of surfaces with different chords the legs of the surfaces do
+    not match. All legs there get the rule of the largest fold at the joint.
+    Only the part of a leg ahead of all other surfaces keeps the rule of the
+    own surface, for example that of a free edge
+    (:func:`_uneven_joint_rules`).
 
     A leg that matches no other leg on an interior strip edge of its surface
     (for example at the end of a control, where the chordwise panels of the
@@ -859,6 +1001,7 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     cached = lattice.geom_cache.get("leg_force_rules")
     if cached is not None:
         return cached
+    edges = uneven_edges(lattice)
     if lattice.a_kink is not None:
         # A leg with a hinge node keeps the rule of the whole leg: the rule
         # comes from the legs without the nodes, and both segments of a leg
@@ -866,17 +1009,81 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
         from dataclasses import replace
 
         normal, scale, kind = _leg_force_rules_geometric(
-            replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={}))
+            replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={}), edges)
         out = (np.vstack([normal, normal]), np.concatenate([scale, scale]), np.concatenate([kind, kind]))
-        lattice.geom_cache["leg_force_rules"] = out
-        return out
-    out = _leg_force_rules_geometric(lattice)
+    else:
+        out = _leg_force_rules_geometric(lattice, edges)
+    if edges is not None:
+        out = _uneven_joint_rules(lattice, edges, *out)
     lattice.geom_cache["leg_force_rules"] = out
     return out
 
 
-def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the leg-force rules of :func:`leg_force_rules` from the leg segments of *lattice* (no cache)."""
+def _joint_fold_scales(lattice: VortexLattice, edges: UnevenEdges) -> np.ndarray:
+    """Return the leg-force scale of equal chords [-] at the joint of each edge, from the largest fold between its strips."""
+    into = _leg_edge_data(lattice)[2][edges.side * lattice.n_panels + edges.strip * lattice.n_chord]
+    fold = np.zeros(len(edges.strip))
+    for number in np.unique(edges.joint):
+        at = np.flatnonzero(edges.joint == number)
+        i, j = np.triu_indices(len(at), 1)
+        other = edges.strip[at[i]] != edges.strip[at[j]]
+        u, v = into[at[i[other]]], into[at[j[other]]]
+        fold[at] = np.max(np.arctan2(np.linalg.norm(np.cross(u, v), axis=1), -np.einsum("ij,ij->i", u, v)))
+    return np.where(fold > LEG_KINK_ROUNDOFF_RAD, np.maximum(0.0, 1.0 - fold / LEG_KINK_BLEND_RAD), 1.0)
+
+
+def uneven_rule_scales(lattice: VortexLattice, edges: UnevenEdges) -> tuple[np.ndarray, np.ndarray]:
+    """Return the leg-force scales at the joints of different chords without those of the free parts [-].
+
+    The first array holds the scale of the rule of the own surface for the
+    legs ``a_te -> a`` and ``b -> b_te`` of every panel, shape
+    (2 n_panels,). The second one holds the scale of the joint for equal
+    chords for each entry of *edges*. The gradient reference multiplies them
+    by the scales of :func:`ventorum.geometry.chord_joints.free_leg_scales`.
+    """
+    from dataclasses import replace
+
+    plain = replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={})
+    return _leg_force_rules_geometric(plain, edges)[1], _joint_fold_scales(lattice, edges)
+
+
+def _uneven_joint_rules(lattice: VortexLattice, edges: UnevenEdges, normal: np.ndarray, scale: np.ndarray,
+                        kind: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the leg-force rules with those of the joints of different chords (:mod:`ventorum.geometry.chord_joints`).
+
+    *normal*, *scale* and *kind* are the rules of each surface alone. The
+    sheets at such a joint are one vortex line, as at a joint of equal
+    chords, so the rule comes from the largest fold between the strips there.
+    With a fold the legs have no force. At a flat joint the bound vortices of
+    the other surface end between the force points. The legs there take the
+    velocity of these vortices midway between two of them
+    (:mod:`ventorum.aero.joint_legs`).
+    """
+    n_p, n_c = lattice.n_panels, lattice.n_chord
+    own_normal, own_scale, own_kind = normal, scale, kind
+    normal, scale, kind = normal.copy(), scale.copy(), kind.copy()
+    first = edges.side * n_p + edges.strip * n_c
+    sets = np.arange(0, normal.shape[0], 2 * n_p)
+    rows = (first[:, None, None] + sets[:, None] + np.arange(n_c)).reshape(len(first), -1)
+    joint_scale = _joint_fold_scales(lattice, edges)
+    kind[rows] = np.where(joint_scale == 1.0, LEG_SHARED, LEG_KINK)[:, None]
+    scale[rows] = joint_scale[:, None]
+    normal[rows] = lattice.normal[edges.strip][:, None]
+    for legs in free_joint_legs(lattice, edges):
+        own, joint = free_leg_scales(legs, *free_leg_stations(np, lattice, edges, legs))
+        kind[legs.rows], normal[legs.rows] = own_kind[legs.rows], own_normal[legs.rows]
+        scale[legs.rows] = own_scale[legs.rows] * own
+        scale[legs.joint_rows] = joint_scale[legs.edge] * joint
+    return normal, scale, kind
+
+
+def _leg_force_rules_geometric(lattice: VortexLattice,
+                               edges: UnevenEdges | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the leg-force rules of :func:`leg_force_rules` from the leg segments of *lattice* (no cache).
+
+    The legs on *edges* (joints of different chords) match only legs of their
+    own surface. The other rules there come from :func:`_uneven_joint_rules`.
+    """
     from scipy.spatial import cKDTree
 
     from ventorum.geometry.lattice import (
@@ -895,6 +1102,10 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
     group = _core_group_of(lattice)[strip]
     chord = np.asarray(lattice.chord, dtype=float)[strip]
     surf, edge, into, narrow = (np.tile(x, (n_rep,) + (1,) * (x.ndim - 1)) for x in _leg_edge_data(lattice))
+    uneven = np.zeros((2, lattice.n_strips), dtype=bool)
+    if edges is not None:
+        uneven[edges.side, edges.strip] = True
+    uneven = np.tile(np.repeat(uneven, lattice.n_chord, axis=1).ravel(), n_rep)
     tol_join = np.clip(JOIN_TOL_STRIP_FRACTION * narrow, JOIN_TOL_CHORD_FRACTION * chord,
                        JOIN_TOL_CHORD_MAX_FRACTION * chord)
     mid = 0.5 * (start + end)
@@ -922,7 +1133,8 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
                 block = pq[b0:b0 + LEG_RULE_PAIR_BLOCK]
                 i = idx[block[:, 0]]
                 j = idx[block[:, 1]]
-                keep = (strip[i] != strip[j]) & (group[i] == group[j])
+                keep = (strip[i] != strip[j]) & (group[i] == group[j]) & (
+                    (surf[i] == surf[j]) | ~(uneven[i] | uneven[j]))
                 i, j = i[keep], j[keep]
                 if i.size == 0:
                     continue
@@ -1000,7 +1212,7 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
         kind[free[interior]] = LEG_SHARED
         joined = getattr(sf, "edge_joined", None)
         if joined is not None:
-            on_join = ~interior & joined[e]
+            on_join = ~interior & joined[e] & ~uneven[free]
             if np.any(on_join):
                 kind[free[on_join]] = LEG_SHARED
                 unmatched.append(sf.name)
@@ -1296,6 +1508,21 @@ def compute_loads_batch(
         M_geo += np.sum(_cross(leg_mid - rp, F_leg), axis=1)
         for r in range(0, F_leg.shape[1], n_p):
             F_panel = F_panel + F_leg[:, r:r + n_p]
+    # For the trust score (see near_field_shares): per strip, the force of the
+    # circulation at the onset velocity, and the induced-velocity force of the
+    # legs on the mixed strip edges [N].
+    F_circulation = F_mixed = None
+    if use_leg:
+        te_span = (lattice.wake_right - lattice.wake_left)[lattice.panel_strip]
+        F_circulation = (rho[:, None, None] * G[:, :, None] * _cross(U_mid, te_span)).reshape(K, n_s, n_c, 3).sum(axis=2)
+    rows = mixed_edge_leg_rows(lattice) if use_leg else np.empty(0, dtype=int)
+    if rows.size:
+        normal = leg_normal[rows]
+        v_edge = v_leg[:, rows]
+        v_edge = v_edge - np.sum(v_edge * normal, axis=-1)[:, :, None] * normal
+        F_rows = rho[:, None, None] * (g_leg[:, rows] * leg_scale[rows])[:, :, None] * _cross(v_edge, leg_vec[rows])
+        F_mixed = np.zeros((K, n_s, 3))
+        np.add.at(F_mixed, (slice(None), (rows % n_p) // n_c), F_rows)
     F_strip = F_panel.reshape(K, n_s, n_c, 3).sum(axis=2)
     F_near = F_panel.sum(axis=1)
 
@@ -1444,6 +1671,10 @@ def compute_loads_batch(
             force_total=F_total, moment_total=M,
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
+        if F_circulation is not None:
+            out[-1].extras["circulation_force"] = F_circulation[k]
+        if F_mixed is not None:
+            out[-1].extras["mixed_edge_force"] = F_mixed[k]
         if models is not None:
             models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp, G[k])
     return out
@@ -1732,7 +1963,9 @@ def _near_field_velocity(
     get the mirror image of their mirror panel. *cache* is the kernel cache of
     the call: None uses ``lattice.kernel_cache``. In ground effect the fixed
     part of the real sources is cached there (see
-    :func:`ventorum.aero.vortex.induced_velocity`).
+    :func:`ventorum.aero.vortex.induced_velocity`). With *leg_forces* the
+    legs at the joints of two surfaces act on each other as one vortex
+    (:mod:`ventorum.aero.joint_legs`).
     """
     n_p = lattice.n_panels
     if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -1779,6 +2012,8 @@ def _near_field_velocity(
         points_s = [to_s(pk) for pk in points]
         P_s, tgt, repeat = _load_points(lattice, eval_panels, points_s)
         v_eval_s = induced_velocity(P_s, src_s, gamma_panel, tgt, repeat=repeat)
+        if leg_forces:
+            leave_out_joint_legs(lattice, v_eval_s, eval_panels, gamma_panel, w_fs, to_s)
         v_phys_fs = v_eval_s.copy()
         v_phys_fs[:, 0] /= beta
         v_phys_geo = v_phys_fs @ R
@@ -1802,6 +2037,8 @@ def _near_field_velocity(
     v_eval = induced_velocity(P, src, gamma_panel, tgt, cache=cache,
                               cache_key=("loads", fold is not None, bool(leg_forces)), repeat=repeat,
                               split=ground is not None)
+    if leg_forces:
+        leave_out_joint_legs(lattice, v_eval, eval_panels, gamma_panel, wake_dir)
     _write_near_field(lattice, v_eval, eval_panels, fold, swap, out)
 
 
@@ -1913,4 +2150,6 @@ def _near_field_velocity_batch(
                                      cache=local if grounds[k] is not None else None)
             else:
                 eval_panels = np.arange(lattice.n_panels) if fold is None else fold[0]
+                if leg_forces:
+                    leave_out_joint_legs(lattice, v_eval[j], eval_panels, G[k], WD[k])
                 _write_near_field(lattice, v_eval[j], eval_panels, fold, swap, [vk[k] for vk in v_all])

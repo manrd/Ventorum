@@ -138,9 +138,18 @@ from ventorum.aero.vortex_ring import (
 )
 from ventorum.core.datatypes import Aircraft, FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
-from ventorum.core.trust import isa_speed_of_sound
+from ventorum.core.trust import isa_speed_of_sound, _slit_error
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, _chordwise_fractions, section_cd, section_cm
+from ventorum.geometry.lattice import (
+    CLAF_MAX,
+    CLAF_MIN,
+    _OpenSlit,
+    VortexLattice,
+    _chordwise_fractions,
+    _joint_slits,
+    section_cd,
+    section_cm,
+)
 from ventorum.unsteady.harmonic import (
     NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
@@ -158,6 +167,8 @@ from ventorum.unsteady.rings import (
     _ring_system,
     _seal_core_paths,
     build_ring_lattice,
+    ring_joint_legs,
+    wake_start_points,
 )
 from ventorum.utils.vec import cross3
 
@@ -943,6 +954,10 @@ class _TimeDomainResponse:
         induced velocity and includes gust and surface motion.
     peak_local_mach_time : float
         First time [s] at which the peak onset Mach number occurs.
+    joint_slits : list of _OpenSlit
+        Slits at the joints of two surfaces in their worst state of the march
+        (:func:`ventorum.geometry.lattice._joint_slits`). Empty without a motion
+        of the controls.
     viscous_notes : list of str
         Warnings from the optional strip solve.
     viscous_alpha : numpy.ndarray or None
@@ -1003,6 +1018,7 @@ class _TimeDomainResponse:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    joint_slits: list[_OpenSlit] = field(default_factory=list)
     viscous_notes: list[str] = field(default_factory=list)
     viscous_alpha: np.ndarray | None = None
     viscous_airfoils: list[Any] | None = None
@@ -1675,8 +1691,11 @@ class _ControlRig:
     """Hinge map, deflection histories and moving-block indices for controls.
 
     The last axis of each angle [rad] and rate [rad/s] array gives the
-    left edge, right edge and strip mean. The first two turn the nodes.
-    The mean turns the control point and its boundary normal.
+    left edge, the right edge, the flow condition of the strip and its
+    control point. The first two turn the nodes. The third turns the boundary
+    normal and gives the velocity of the surface. The fourth turns the
+    control point. It is smaller than the third next to a held edge (see
+    :class:`ventorum.geometry.controls.ControlJoinField`).
     """
 
     strips: list[_ControlStripMap]
@@ -1707,7 +1726,7 @@ class _ControlRig:
         ctrl_vals: Mapping[str, float],
         ctrl_rates: Mapping[str, float],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return the three increments [rad] and rates [rad/s] per strip."""
+        """Return the four increments [rad] and rates [rad/s] per strip."""
         dd_step = np.zeros(self.dd_edges.shape[1:], dtype=np.float64)
         rate_step = np.zeros_like(dd_step)
         for cname, (gain, built) in self.ctrl_strip_coefs.items():
@@ -1757,7 +1776,7 @@ def _assemble_control_rig(
         base_xi = _chordwise_fractions(n_c, flap_field["chord_spacing"])
         strip_xi = np.broadcast_to(base_xi, (rings.n_strips, n_c + 1))
     a0_arr = np.asarray(lattice.a0, dtype=np.float64)
-    cp_frac = np.asarray(lattice.cp_frac, dtype=np.float64)
+    cp_frac = np.asarray(lattice.control_frac, dtype=np.float64)
     leg_next = None if lattice.leg_next is None else np.asarray(lattice.leg_next, dtype=bool)
     sc = rings.side_counts
 
@@ -1975,10 +1994,12 @@ def _validate_control_names_and_extract_coefs(
     # commands is the sum of their means. Its time derivative therefore
     # uses the same weights as the angle (see lattice._strip_join_terms).
     ctrl_strip_coefs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    point = flap_field.get("point", {"coef": flap_field["strip_coef"], "built": flap_field.get("strip_built", {})})
     for cname in control_names:
-        gain = np.empty((n_s, 3), dtype=np.float64)
+        gain = np.empty((n_s, 4), dtype=np.float64)
         gain[:, :2] = flap_field["coef"].get(cname, 0.0)
         gain[:, 2] = flap_field["strip_coef"].get(cname, 0.0)
+        gain[:, 3] = point["coef"].get(cname, 0.0)
         built = np.zeros_like(gain)
         if not increments:
             # Subtract the weighted built angle directly. Opposite signs
@@ -1986,6 +2007,7 @@ def _validate_control_names_and_extract_coefs(
             if cname in flap_field.get("strip_built", {}):
                 built[:, :2] = flap_field["built"].get(cname, 0.0)
                 built[:, 2] = flap_field["strip_built"][cname]
+                built[:, 3] = point["built"][cname]
             else:
                 built[:] = gain * delta0_by_name[cname]
         ctrl_strip_coefs[cname] = (gain, built)
@@ -2015,7 +2037,7 @@ def _build_dynamic_control_rig(
     ]
     if not active_strip_ids:
         return None, delta0_by_name
-    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 4), dtype=np.float64)
     rate_edges = np.zeros_like(dd_edges)
     rig = _assemble_control_rig(
         lattice,
@@ -2113,7 +2135,7 @@ def _build_control_rig(
 
     n_pts = int(time.size)
     n_s = rings.n_strips
-    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 4), dtype=np.float64)
     rate_edges = np.zeros_like(dd_edges)
     for s in range(n_s):
         if not np.isfinite(hinge_of[s]):
@@ -2191,7 +2213,8 @@ def _deform_body_geometry(
         dd_l = float(dd_step[s, 0])
         dd_r = float(dd_step[s, 1])
         dd_f = float(dd_step[s, 2])
-        if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0:
+        dd_p = float(dd_step[s, 3])
+        if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0 and dd_p == 0.0:
             continue
 
         p0 = s * n_c
@@ -2218,14 +2241,18 @@ def _deform_body_geometry(
         corners_b[p_te, 2] = te_right_b[s]
         corners_b[p_te, 3] = te_left_b[s]
 
+        rows = st.cp_rot_panels
+        if dd_p != 0.0:
+            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_p)
         if dd_f != 0.0:
-            rows = st.cp_rot_panels
-            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_f)
             normal_bc_b[rows] = _rodrigues_dirs(normal_bc_b[rows], st.ax_f, dd_f)
 
         if not st.is_chain:
-            a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
-            b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
+            # An edge without a turn keeps its nodes, also those of a joint of different chords.
+            if dd_l != 0.0:
+                a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
+            if dd_r != 0.0:
+                b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
         else:
             if dd_l != 0.0:
                 for p in st.akink_rot_panels:
@@ -2882,8 +2909,9 @@ def _build_body_load_geometry(
     mid_b = a_b + f_p * (b_b - a_b)
     l_vec_b = b_b - a_b
 
-    a_te_p = te_l_phys_b[p_strip]
-    b_te_p = te_r_phys_b[p_strip]
+    start_l_b, start_r_b = wake_start_points(lattice, te_l_phys_b, te_r_phys_b)
+    a_te_p = start_l_b[p_strip]
+    b_te_p = start_r_b[p_strip]
     if a_kink_b is None:
         leg_start = np.vstack([a_te_p, b_b])
         leg_end = np.vstack([a_b, b_te_p])
@@ -2908,8 +2936,8 @@ def _build_body_load_geometry(
     rc_load_u_ring = rc_load_ring[load_unique_idx] if np.ndim(rc_load_ring) == 2 else rc_load_ring
     rc_load_u_wake = rc_load_wake[load_unique_idx] if np.ndim(rc_load_wake) == 2 else rc_load_wake
 
-    l_te_b = te_r_phys_b - te_l_phys_b
-    p_te_b = te_l_phys_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
+    l_te_b = start_r_b - start_l_b
+    p_te_b = start_l_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
     arm_te_b = p_te_b - rp[None, :]
 
     area_vec_b, ring_centroid_b, area_moment_vec_b = _physical_ring_areas_from_arrays(
@@ -3228,8 +3256,9 @@ class _TimeDomainStepper:
             arm_u_b = arm_b[load_unique_idx]
             rc_load_u_ring = rc_load_ring[load_unique_idx] if np.ndim(rc_load_ring) == 2 else rc_load_ring
             rc_load_u_wake = rc_load_wake[load_unique_idx] if np.ndim(rc_load_wake) == 2 else rc_load_wake
-            l_te_b = te_r_phys_b - te_l_phys_b
-            p_te_b = te_l_phys_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
+            start_l_b, start_r_b = wake_start_points(lattice, te_l_phys_b, te_r_phys_b)
+            l_te_b = start_r_b - start_l_b
+            p_te_b = start_l_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
             arm_te_b = p_te_b - rp[None, :]
             area_vec_b, ring_centroid_b, area_moment_vec_b = _physical_ring_areas(lattice, rings, ref_point=rp)
             arm_ring_b = ring_centroid_b - rp[None, :]
@@ -3388,6 +3417,9 @@ class _TimeDomainStepper:
         self.b_kink_b = b_kink_b
         self.leg_normal_b = leg_normal_b
         self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b, te_l_phys_b, te_r_phys_b)
+        self._rc_given = rc
+        self.joint_slits: list[_OpenSlit] = []
+        self._update_joint_legs()
 
         self.P_load_u_b = P_load_u_b
         self.arm_b = arm_b
@@ -3456,6 +3488,17 @@ class _TimeDomainStepper:
             self._init_with_gpu_fallback()
         else:
             self._init_cpu_matrices()
+
+    def _update_joint_legs(self) -> None:
+        """Find the rule of the legs at the joints of two surfaces for the body geometry of this step."""
+        self._joint_legs = ring_joint_legs(self.lattice, self.rings, (
+            self.a_b, self.b_b, self.cp_b, self.normal_bc_b, self.corners_b, self.te_left_b, self.te_right_b,
+            self.te_l_phys_b, self.te_r_phys_b, self.side_nodes_b, self.a_kink_b, self.b_kink_b,
+        ), rc=self._rc_given)
+        if self.ctrl_rig is not None:
+            # Keep the worst state of each slit for the trust score.
+            slits = _joint_slits(self.lattice, self.te_l_phys_b, self.te_r_phys_b)
+            self.joint_slits = [max(pair, key=_slit_error) for pair in zip(slits, self.joint_slits or slits)]
 
     def _init_cpu_matrices(self) -> None:
         """Assemble CPU bound influence matrix, caches and wake buffers."""
@@ -3648,6 +3691,11 @@ class _TimeDomainStepper:
         st["rc_load_u_ring"] = _to_gpu_rc(self.rc_load_u_ring)
         st["rc_load_u_wake"] = _to_gpu_rc(self.rc_load_u_wake)
         st["p_te_b"] = engine._f64(self.p_te_b)
+        st["joint_legs"] = None
+        if self._joint_legs is not None:
+            rows, panels, tensor = self._joint_legs.matrix()
+            st["joint_legs"] = (torch.as_tensor(self.n_panels + rows, device=dev),
+                                torch.as_tensor(panels, device=dev), engine._f64(tensor))
 
         # All load vectors use the same rotation. Split the buffers once
         # so a moving step needs only one matrix product.
@@ -4724,6 +4772,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self._update_joint_legs()
                 self.rc_load_u_wake = self._wake_core_cache.reuse(old_rc_load_u_wake, self.rc_load_u_wake)
                 _update_bound_influence_blocks(
                     self.A_bb_real,
@@ -5001,6 +5050,8 @@ class _TimeDomainStepper:
         if seal is not None:
             seal.add(v_ind_u, P_load_u, self.rc_load_u_ring, gamma=gamma_n, ground=ground, backend=backend)
         v_ind_load = v_ind_u[self.load_inv_idx]
+        if self._joint_legs is not None:
+            v_ind_load[self.n_panels:] -= _rotate_vecs(self._joint_legs.velocity(gamma_n), R, pitch_only)
 
         v_surf_load = v_trans[None, :] + cross3(omega_g[None, :], arm_all)
         if v_fl_load is not None:
@@ -5271,6 +5322,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self._update_joint_legs()
                 self._upload_body_geometry_gpu()
                 _update_bound_influence_blocks_gpu(
                     st["A_bb_real"],
@@ -5555,6 +5607,10 @@ class _TimeDomainStepper:
         if seal is not None:
             seal.add(v_ind_u_g, P_load_u_g, self.rc_load_u_ring, gamma=gamma_n_g, ground=ground, precision=prec)
         v_ind_load_g = v_ind_u_g[st["load_inv_idx"]]
+        if st["joint_legs"] is not None:
+            rows_g, panels_g, tensor_g = st["joint_legs"]
+            left_out_g = torch.einsum("rjx,j->rx", tensor_g, gamma_n_g[panels_g])
+            v_ind_load_g.index_add_(0, rows_g, _rotate_vecs_gpu(left_out_g, R_g), alpha=-1.0)
 
         v_surf_load_g = v_trans_g[None, :] + torch.linalg.cross(
             omega_g_g[None, :].expand_as(arm_all_g), arm_all_g, dim=-1,
@@ -6057,6 +6113,7 @@ def _solve_time_rings(
         initial_wake_length=stepper.initial_wake_length,
         peak_local_mach=float(np.max(stepper.local_mach)),
         peak_local_mach_time=float(stepper.time[np.argmax(stepper.local_mach)]),
+        joint_slits=stepper.joint_slits,
         viscous_notes=stepper.viscous_notes(n_steps_int),
         viscous_alpha=stepper.viscous_alpha,
         viscous_airfoils=stepper.viscous_airfoils,

@@ -98,7 +98,7 @@ def stretched_rows(a, b, cp, normal_bc, frac, chord, chord_dir, normal, a0, xp, 
 
 def lattice_rows(lattice) -> np.ndarray:
     """Compute the correction [1/m] from the current geometry, including flap turns."""
-    return correction_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+    return correction_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.control_frac,
                            lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np)
 
 

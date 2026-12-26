@@ -369,9 +369,10 @@ def test_joined_mean_lines_with_deflected_flap():
     )
     ac = Aircraft(surfaces=[inner, outer, outer.mirrored()],
                   ref_point=np.array([0.25, 0.0, 0.0]))
+    # The joint stays closed when a node moves, so the slopes are small, and a larger step is above the noise of the solve.
     report = check_gradients(
         ac, FlightCondition(V_inf=30.0, alpha=0.05), SolverSettings(n_panels=4, n_chord=4),
-        wrt=("alpha", "nodes", "controls"), outputs=("CL", "CDi", "Cm"),
+        wrt=("alpha", "nodes", "controls"), outputs=("CL", "CDi", "Cm"), node_step=1e-4,
     )
     assert report["pass"], report
 
@@ -425,6 +426,7 @@ def test_camber_fold_blend_check_gradients(make):
     cond = FlightCondition(V_inf=30.0, alpha=0.05, beta=0.03)
     st = SolverSettings(n_panels=8, n_chord=4)
     for wrt in (("alpha", "nodes"), ("planform",)):
-        report = check_gradients(ac, cond, st, wrt=wrt, outputs=("CL", "CDi", "Cm", "CY", "Cl"))
+        # See test_joined_mean_lines_with_deflected_flap for the step.
+        report = check_gradients(ac, cond, st, wrt=wrt, outputs=("CL", "CDi", "Cm", "CY", "Cl"), node_step=2e-5)
         assert report["pass"], report.get("reasons")
         assert report["groups"][wrt[-1]]["compared"] > 0

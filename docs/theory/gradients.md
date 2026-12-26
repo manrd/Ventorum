@@ -491,6 +491,16 @@ about the line of the edge node, so they keep a common line; two flap strips wit
 same hinge fraction share it. A node that never turns (the outer end of a control join)
 keeps the edge line. These line ids are the masks of the aft segments.
 
+The two edges at a flat joint of two surfaces have one line id. Their legs act on each
+other as one vortex ([Legs at a joint of two
+surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)), so the mask is a part
+of the rule for the loads. The inputs of the copy are the nodes as the surfaces define
+them. The copy puts the edges of each joint [on one
+line](vortex_lattice.md#edges-of-a-joint-on-one-line), as the lattice does. So a node of
+one surface also moves the edge of the other surface, also where the edges are on one line
+at the base point. The reference copy adds the other terms of the rule: the wake legs, the bound vortices and the
+leg segments that the masks do not cover.
+
 Over the segment (the foot of the perpendicular on the segment), the segment kernel uses
 the projection `r0 . (t1 - t2)` where `r1 . r2 <= 0`, and the equal value `|r1 x r2|^2
 (n1 + n2) / (n1 n2 (n1 n2 + r1 . r2))` elsewhere (Katz and Plotkin 2001, the two forms of
@@ -590,7 +600,14 @@ for every source of the chain. The derivatives of the
 corners add the end-point derivatives of the filaments that share them. The pair core is
 `rc2 = rc_src^2 + rc_tg^2` for a target and a source of different core groups, else
 `rc_src^2`; `g_rc2` goes to the source core and, for the pairs of different groups, to
-the target core. The pairs that the mesh topology puts on a segment (see above) have zero
+the target core. A wide strip at a joint of two surfaces has the core of the narrowest
+strip there ([Vortex core at a joint](vortex_lattice.md#vortex-core-at-a-joint)), so its
+core derivative goes to that strip. When two surfaces have the narrowest strip, each one
+gets one half, as a central difference gives. The two strips at the root of a symmetric
+surface move together and count as one surface. The smallest width has a kink there. With
+three or more such surfaces and a wider strip, the equal shares are not the value of a
+central difference.
+The pairs that the mesh topology puts on a segment (see above) have zero
 velocity and zero derivatives on both paths.
 
 The products use the kernel with the source weights `s_j` (sign, or sign times
@@ -1152,17 +1169,21 @@ check fails when a component fails and when an input group has no compared compo
 
 Before each finite-difference evaluation, `check_gradients` compares the shared-hinge
 topology of the perturbed lattice with the base configuration. The adjoint gradients
-with node inputs are defined at a fixed shared-hinge topology. When an independent node
-move separates the shared hinge across joined surfaces, the production lattice loses the
-shared neighbor. If a perturbation changes the shared-hinge topology, `check_gradients`
-raises `GradientScopeError` naming the surfaces, the input and the step, and advises a
-smaller finite-difference step.
+with node inputs are defined at a fixed shared-hinge topology. At a joint of two surfaces
+the two edges turn about one hinge axis because the lattice joins them. So a node move
+does not change the topology there. At a joint of three or more surfaces only the place
+of the edges links the hinges of a surface and its mirror copy. An independent node move
+can separate them, and the
+production lattice then loses the shared neighbor. If a perturbation changes the
+shared-hinge topology, `check_gradients` raises `GradientScopeError` naming the surfaces,
+the input and the step, and advises a smaller finite-difference step.
 
 ## Verification
 
 * `tests/test_gradients_hinge_topology.py`: shared-hinge topology matching with the
-  production lattice, `GradientScopeError` when a node perturbation breaks the shared
-  hinge, passing check when topology is preserved, and bit-identical parity on existing fixtures.
+  production lattice, node steps at a joint of two surfaces, `GradientScopeError` when a
+  node perturbation breaks the shared hinge, passing check when topology is preserved, and
+  bit-identical parity on existing fixtures.
 * `tests/test_gradients.py`: forward parity to 1e-12 (float64), also with the fold in
   the production solve and in the adjoint, adjoint against Richardson references (1e-6
   float64, 1e-3 float32, node directions included), translation and rotation

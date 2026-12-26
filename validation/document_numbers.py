@@ -20,6 +20,7 @@ import io
 import math
 import os
 import warnings
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -198,13 +199,14 @@ def _tip_lift() -> str:
     )
 
 
-def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
+def _wing_parts(spacing: str | None, count: int, solver: str, even: int | None = None) -> tuple:
     """Return CL [-], CDi over CL squared [-] and the lattice of a rectangular wing.
 
     The wing has the chord 1 m and the semi-span 3 m. It is one surface when
     *spacing* is None. Otherwise it has three parts that meet at half of the
     semi-span, with *count* strips on each part of one side and the spacing
-    *spacing* on all parts.
+    *spacing* on all parts. *even* gives the middle part this number of even
+    strips on each side.
     """
     def part(name: str, semi_span: float, **options) -> vt.LiftingSurface:
         return vt.LiftingSurface(name=name, semi_span=semi_span, **options,
@@ -214,7 +216,8 @@ def _wing_parts(spacing: str | None, count: int, solver: str) -> tuple:
         surfaces = [part("wing", 3.0)]
     else:
         outer = part("outer", 1.5, position=np.array([0.0, 1.5, 0.0]), is_symmetric=False)
-        surfaces = [part("middle", 1.5), outer, outer.mirrored()]
+        middle = part("middle", 1.5) if even is None else part("middle", 1.5, spacing="uniform", n_panels=even)
+        surfaces = [middle, outer, outer.mirrored()]
     aircraft = vt.Aircraft(surfaces=surfaces, S_ref=6.0, b_ref=6.0, c_ref=1.0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -228,12 +231,14 @@ def _joint_widths() -> str:
     """Compare a wing in three parts with the same wing as one surface [%]."""
     lattice, line = _wing_parts(None, 160, "vlm"), _wing_parts(None, 160, "linear")
     rows = ["| spacing of the parts | strips on each part | width ratio at the joint | $C_L$, lattice "
-            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+            "| $C_{Di}/C_L^2$, lattice | $C_L$, lifting line | $C_{Di}/C_L^2$, lifting line |",
+            "| --- | --- | --- | --- | --- | --- | --- |"]
     for spacing in ("half-cosine", "auto"):
         for count in (8, 16, 32, 80):
             lift, drag, mesh = _wing_parts(spacing, count, "vlm")
             middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
-            values = [lift / lattice[0], drag / lattice[1], _wing_parts(spacing, count, "linear")[0] / line[0]]
+            parts = _wing_parts(spacing, count, "linear")
+            values = [lift / lattice[0], drag / lattice[1], parts[0] / line[0], parts[1] / line[1]]
             rows.append(f"| `{spacing}` | {count} | {outer[0] / middle[-1]:.1f} | "
                         + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in values) + " |")
     return "\n".join(rows)
@@ -262,6 +267,263 @@ def _inflow_wake() -> str:
             totals = vt.analyze(wing, condition=condition, settings=settings).totals
             cells += [f"{totals.CL:.3f}", totals.trust.rating][: 1 if wake == "body" else 2]
         rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+def _joint_ratios() -> str:
+    """Compare the wing in three parts with the wing as one surface for several width ratios at the joint [%]."""
+    solvers = ("vlm", "linear")
+    one = {solver: _wing_parts(None, 160, solver) for solver in solvers}
+    rows = ["| even strips on the middle part | width ratio at the joint | $C_L$, lattice | $C_{Di}$, lattice "
+            "| $C_L$, lifting line | $C_{Di}$, lifting line |", "| --- | --- | --- | --- | --- | --- |"]
+    for even in (8, 15, 31, 77, 230):
+        cells = []
+        for solver in solvers:
+            lift, drag, mesh = _wing_parts("half-cosine", 12, solver, even)
+            middle, outer = (mesh.width[surface.strips] for surface in mesh.surfaces[:2])
+            cells += [lift / one[solver][0], drag * lift**2 / (one[solver][1] * one[solver][0]**2)]
+        rows.append(f"| {even} | {outer[0] / middle[-1]:.1f} | "
+                    + " | ".join(f"{100.0 * (value - 1.0):+.3f} %" for value in cells) + " |")
+    return "\n".join(rows)
+
+
+@contextlib.contextmanager
+def _separate_edges() -> Iterator[None]:
+    """Leave the edges of the surfaces at a joint where the definition puts them."""
+    from unittest import mock
+
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
+
+    with mock.patch.object(lattice_module, "_close_joints", lambda *args: None):
+        lattice_cache.clear()
+        yield
+    lattice_cache.clear()
+
+
+def _ring_reference():
+    """Return the module tests/ring_reference.py: closed vortex rings without a core and without a join rule."""
+    from importlib import util
+
+    spec = util.spec_from_file_location("ring_reference", ROOT / "tests" / "ring_reference.py")
+    rings = util.module_from_spec(spec)
+    spec.loader.exec_module(rings)
+    return rings
+
+
+def _joint_lines() -> str:
+    """Compare joints whose edges part with closed vortex rings, with the edges on one line and with the edges of the definition.
+
+    The differences are in percent of the force and of the induced drag. The
+    strips have one width, and the rings have the same strips and rows.
+    """
+    rings, strips = _ring_reference(), 24
+    upright = {"is_symmetric": False, "dihedral": 0.5 * math.pi, "spacing": "uniform"}
+    flat = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+
+    def tail(angle: float, height: float) -> vt.Aircraft:
+        fin = vt.LiftingSurface("fin", semi_span=1.5, n_panels=strips, sections=flat, **upright)
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, n_panels=strips, spacing="uniform", sections=flat,
+                                  position=np.array([0.0, 0.0, 1.5 + height]), incidence=math.radians(angle))
+        return vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+
+    def wing(angle: float, height: float) -> vt.Aircraft:
+        main = vt.LiftingSurface("wing", semi_span=3.0, n_panels=2 * strips, spacing="uniform",
+                                 sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0, twist=-math.radians(angle))])
+        plate = vt.LiftingSurface("winglet", semi_span=0.6, n_panels=2 * strips // 3, position=np.array([0.0, 3.0, height]),
+                                  sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 0.5, x_le=0.25)], **upright)
+        return vt.Aircraft(surfaces=[main, plate, plate.mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+    def solve(aircraft: vt.Aircraft) -> vt.IntegratedResult:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0), beta=math.radians(5.0)),
+                              vt.SolverSettings(solver_type="vlm", n_chord=8)).totals
+
+    rows = ["| joint | edges apart, over the strip width | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ "
+            "| $C_L$, edges of the definition | $C_Y$, edges of the definition | $C_{Di}$, edges of the definition |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    cases = [(f"tailplane with {angle:+g} deg" if angle else f"tailplane {1e3 * abs(height):g} mm too low", tail, rings.tail_on_fin,
+              "tail_incidence", strips, angle, height) for angle, height in ((0.3, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, -0.01))]
+    cases += [(f"winglet, washout {angle:g} deg" if angle else f"winglet {1e3 * height:g} mm too high", wing, rings.wing_with_winglets,
+               "washout", 2 * strips, angle, height) for angle, height in ((0.3, 0.0), (1.0, 0.0), (2.0, 0.0), (0.0, 0.01))]
+    for name, make, reference, key, count, angle, height in cases:
+        closed = reference(1.0, 0.0, incidence=4.0, sideslip=5.0, strips=count, **{key: angle, "height": height})
+        joined = solve(make(angle, height))
+        with _separate_edges():
+            apart = solve(make(angle, height))
+        force, cells = math.hypot(closed["CL"], closed["CY"]), []
+        for totals in (joined, apart):
+            cells += [100.0 * (totals.CL - closed["CL"]) / force, 100.0 * (totals.CY - closed["CY"]) / force, 100.0 * (totals.CDi / closed["CDi"] - 1.0)]
+        text = " | ".join(f"{value:+.1f} %".replace("-0.0", "0.0").replace("+0.0", "0.0") for value in cells)
+        gap = max(abs(height), 0.75 * math.sin(math.radians(abs(angle)))) * strips / 1.5
+        rows.append(f"| {name} | {gap:.2f} | {closed['CL']:.4f} | {closed['CY']:.4f} | {text} |")
+    return "\n".join(rows)
+
+
+def _fold_loads() -> str:
+    """Compare the near-field and the far-field side force of a wing with vertical winglets [-]."""
+    rows = ["| strips on each part | 1 chordwise panel | 4 chordwise panels | 16 chordwise panels |",
+            "| --- | --- | --- | --- |"]
+    for count in (8, 16, 32):
+        parts = [vt.LiftingSurface(name=name, semi_span=span, spacing="cosine", **options, sections=[
+            vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]) for name, span, options in (
+                ("wing", 3.0, {}),
+                ("winglet", 1.0, {"position": np.array([0.0, 3.0, 0.0]), "is_symmetric": False, "dihedral": 0.5 * math.pi}))]
+        aircraft = vt.Aircraft(surfaces=[*parts, parts[1].mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+        cells = []
+        for n_chord in (1, 4, 16):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                totals = vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(5.0), beta=math.radians(5.0)),
+                                    vt.SolverSettings(solver_type="vlm", n_panels=count, n_chord=n_chord)).totals
+            cells.append(f"{totals.CY / totals.CY_farfield:.3f}")
+        rows.append(f"| {count} | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+@contextlib.contextmanager
+def _open_edges() -> Iterator[None]:
+    """Leave the edges of the controls at the joints of the lattice open."""
+    from unittest import mock
+
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
+
+    def no_joins(surfaces: list, *args: object) -> tuple[list, dict, list]:
+        return [(None, None)] * len(surfaces), {}, [[] for _ in surfaces]
+
+    with mock.patch.object(lattice_module, "_joins_across_joints", no_joins):
+        lattice_cache.clear()
+        yield
+    lattice_cache.clear()
+
+
+def _held_edges() -> str:
+    """Compare a T-tail with a deflected rudder with and without the held edge of the rudder.
+
+    The fin has a span of 1.5 m and the tailplane a span of 3 m. The chord is
+    1 m, the hinge is at 0.7 of it, and the reference area is 3 m^2.
+    """
+    def solve(deflection: float, count: int) -> vt.SolverResult:
+        ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+        fin = vt.LiftingSurface("fin", semi_span=1.5, is_symmetric=False, dihedral=0.5 * math.pi, sections=ends, n_panels=count, spacing="uniform",
+                                controls=[vt.ControlSurface("rudder", 0.0, 1.0, hinge_x_c=0.7, deflection=math.radians(deflection))])
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, position=np.array([0.0, 0.0, 1.5]), sections=ends, n_panels=count, spacing="uniform")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0), vt.FlightCondition(alpha=0.0),
+                              vt.SolverSettings(solver_type="vlm", n_chord=10))
+
+    rows = ["| rudder | strips on each part | $C_L$, open | $C_Y$, open | $C_{Di}$, open | $C_L$ | $C_Y$ | $C_{Di}$ |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for deflection in (1.0, 5.0, 10.0, 20.0):
+        for count in (8, 16, 32):
+            with _open_edges():
+                free = solve(deflection, count).totals
+            held = solve(deflection, count).totals
+            values = " | ".join(f"{t.CL:+.4f} | {t.CY:+.4f} | {t.CDi:.5f}" for t in (free, held))
+            rows.append(f"| {deflection:.0f} deg | {count} | {values} |")
+    return "\n".join(rows)
+
+
+def _joint_chords() -> str:
+    """Compare joints of different chords with a closed vortex-ring lattice, with and without the join of the two surfaces.
+
+    The rings are those of tests/ring_reference.py, which has no vortex core
+    and no join rule. The differences are in percent of the force.
+    """
+    from unittest import mock
+
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
+
+    rings = _ring_reference()
+    upright = {"is_symmetric": False, "dihedral": 0.5 * math.pi, "spacing": "uniform"}
+
+    def section(place: float, chord: float, start: float = 0.0) -> vt.WingSection:
+        return vt.WingSection(place, chord, x_le=start)
+
+    def wing(chord: float, start: float) -> vt.Aircraft:
+        main = vt.LiftingSurface("wing", semi_span=3.0, n_panels=24, spacing="uniform", sections=[section(0.0, 1.0), section(1.0, 1.0)])
+        plate = vt.LiftingSurface("winglet", semi_span=0.6, n_panels=4, position=np.array([start, 3.0, 0.0]),
+                                  sections=[section(0.0, chord), section(1.0, 0.5 * chord, 0.25 * chord)], **upright)
+        return vt.Aircraft(surfaces=[main, plate, plate.mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+    def tail(chord: float, start: float) -> vt.Aircraft:
+        fin = vt.LiftingSurface("fin", semi_span=1.5, n_panels=8, sections=[section(0.0, 1.0), section(1.0, 1.0)], **upright)
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, n_panels=16, spacing="uniform", position=np.array([start, 0.0, 1.5]),
+                                  sections=[section(0.0, chord), section(1.0, chord)])
+        return vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+
+    def solve(aircraft: vt.Aircraft) -> vt.IntegratedResult:
+        lattice_cache.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0), beta=math.radians(5.0)),
+                              vt.SolverSettings(solver_type="vlm", n_chord=8)).totals
+
+    rows = ["| surfaces | chord | start | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ | $C_L$, not joined | $C_Y$, not joined | $C_{Di}$, not joined |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for name, make, reference in (("wing and winglets", wing, rings.wing_with_winglets), ("tailplane on a fin", tail, rings.tail_on_fin)):
+        for chord, start in ((0.5, 0.0), (0.5, 0.25), (0.5, 0.5), (1.0, 0.0), (2.0, -0.5)):
+            closed = reference(chord, start, incidence=4.0, sideslip=5.0)
+            joined = solve(make(chord, start))
+            with mock.patch.object(lattice_module, "JOIN_MIN_COMMON", 2.0):
+                apart = solve(make(chord, start))
+            force, cells = math.hypot(closed["CL"], closed["CY"]), []
+            for totals in (joined, apart):
+                cells += [100.0 * (totals.CL - closed["CL"]) / force, 100.0 * (totals.CY - closed["CY"]) / force,
+                          100.0 * (totals.CDi / closed["CDi"] - 1.0)]
+            text = [f"{value:+.1f} %".replace("-0.0", "0.0").replace("+0.0", "0.0") for value in cells]
+            if chord == 1.0:
+                text[3:] = ["-"] * 3
+            rows.append(f"| {name} | {chord:g} m | {start:g} m | {closed['CL']:.4f} | {closed['CY']:.4f} | {' | '.join(text)} |")
+    lattice_cache.clear()
+    return "\n".join(rows)
+
+
+def _joint_slits() -> str:
+    """Compare a wing with a flap that ends at a joint with the wing as one surface [%].
+
+    The wing has the chord 1 m and the semi-span 4 m. The flap is on the inner
+    half, with the hinge at 0.75 of the chord. The slit is open when the join
+    of the flap does not continue across the joint.
+    """
+    from ventorum.core.trust import _joint_slit_error, error_band
+
+    def solve(parts: int, deflection: float, count: int) -> vt.SolverResult:
+        ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+        flap = vt.ControlSurface("flap", 0.0, 0.5 if parts == 1 else 1.0, hinge_x_c=0.75, deflection=math.radians(deflection))
+        if parts == 1:
+            surfaces = [vt.LiftingSurface("wing", semi_span=4.0, sections=ends, controls=[flap])]
+        else:
+            outer = vt.LiftingSurface("outer", semi_span=2.0, sections=ends, position=np.array([0.0, 2.0, 0.0]), is_symmetric=False)
+            surfaces = [vt.LiftingSurface("inner", semi_span=2.0, sections=ends, controls=[flap]), outer, outer.mirrored()]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0), vt.FlightCondition(alpha=math.radians(4.0)),
+                              vt.SolverSettings(solver_type="vlm", n_panels=count * (3 - parts), n_chord=4))
+
+    def percent(value: float, reference: float) -> str:
+        text = f"{100.0 * (value / reference - 1.0):+.1f} %"
+        return "0.0 %" if text[1:] == "0.0 %" else text
+
+    rows = ["| flap | strips on each part | gap over strip width | $C_L$, slit | $C_{Di}$, slit | change of $C_L$ with the flap, slit "
+            "| predicted error of $C_L$, slit | band | $C_L$, join | $C_{Di}$, join |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for deflection in (1.0, 5.0, 15.0):
+        for count in (12, 24, 48):
+            one, rest_one, closed = solve(1, deflection, count), solve(1, 0.0, count), solve(2, deflection, count)
+            with _open_edges():
+                parts, rest = solve(2, deflection, count), solve(2, 0.0, count)
+            mesh = parts.details["lattice"]
+            gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
+            error = _joint_slit_error(mesh, parts.details["gamma"])
+            a, b, c = parts.totals, one.totals, closed.totals
+            rows.append(f"| {deflection:.0f} deg | {count} | {gap:.2f} | {percent(a.CL, b.CL)} | {percent(a.CDi, b.CDi)} | "
+                        f"{percent(a.CL - rest.totals.CL, b.CL - rest_one.totals.CL)} | {100.0 * error:.1f} % | "
+                        f"{error_band(error)} | {percent(c.CL, b.CL)} | {percent(c.CDi, b.CDi)} |")
     return "\n".join(rows)
 
 
@@ -1196,6 +1458,12 @@ def measurements() -> dict[str, str]:
         "span-convergence": _span_convergence(),
         "joint-widths": _joint_widths(),
         "inflow-wake": _inflow_wake(),
+        "joint-ratios": _joint_ratios(),
+        "joint-lines": _joint_lines(),
+        "fold-loads": _fold_loads(),
+        "joint-slits": _joint_slits(),
+        "held-edges": _held_edges(),
+        "joint-chords": _joint_chords(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

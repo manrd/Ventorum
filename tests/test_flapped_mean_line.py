@@ -328,10 +328,16 @@ def test_legs_coincide_between_different_hinges(d1, d2):
     assert int(lat.geom_cache["flap_field"]["hinge_off"].sum()) == 8
 
 
-@pytest.mark.parametrize("outer", ["clean", "other_hinge"])
-def test_legs_coincide_at_a_joined_surface_end(outer):
-    """A flap at the end of a surface shares the leg nodes with the joined surface of a different hinge."""
-    outer_controls = [] if outer == "clean" else [vt.ControlSurface("f", 0.0, 0.5, 0.625, 0.0)]
+@pytest.mark.parametrize("outer", ["clean", "other_hinge", "no_join"])
+def test_legs_coincide_at_a_joined_surface_end(outer, request):
+    """A flap at the end of a surface shares the leg nodes with the joined surface of a different hinge.
+
+    The strip of a clean surface in the join of the flap has the hinge row of the flap. Without this join (at a
+    joint of three surfaces, where the flap holds its edge) it has no hinge.
+    """
+    if outer == "no_join":
+        request.getfixturevalue("open_slit")
+    outer_controls = [vt.ControlSurface("f", 0.0, 0.5, 0.625, 0.0)] if outer == "other_hinge" else []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         lat = mesh_mod.build_lattice(_joined("6409", outer_controls),
@@ -341,8 +347,14 @@ def test_legs_coincide_at_a_joined_surface_end(outer):
     assert _assert_legs_coincide(lat) == 19 + 2 * 9 + 2
     off = lat.geom_cache["flap_field"]["hinge_off"]
     inner = lat.surfaces[0].strips
-    # Both tips of the inner surface (the joints) and the outer edges of the
-    # two joins at the inboard ends of the flap.
+    # The outer edges of the two joins at the inboard ends of the flap.
+    assert int(off[inner][1:-1].sum()) == 2
+    if outer == "clean":
+        # The hinge point is a common node at the joints. The outer end of the join is on the clean surface.
+        assert not off[inner.start, 0] and not off[inner.stop - 1, 1]
+        assert int(off.sum()) == 4
+        return
+    # Both tips of the inner surface (the joints).
     assert bool(off[inner.start, 0]) and bool(off[inner.stop - 1, 1])
     assert int(off[inner].sum()) == 4
 

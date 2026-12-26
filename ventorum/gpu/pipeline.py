@@ -937,6 +937,9 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
             force_total=arrays["F_total"][k], moment_total=arrays["M"][k],
             CY_farfield=cy_ff[k], Cn_trefftz=cn_tr[k],
         )
+        for name in ("circulation_force", "mixed_edge_force"):
+            if name in arrays:
+                ld.extras[name] = arrays[name][k].copy()
         if "body_loads" in arrays:
             ld.extras["body_loads"] = [
                 BodyLoads(row[:3].copy(), row[3:6].copy(), *row[6:].tolist()) for row in body_rows[k]

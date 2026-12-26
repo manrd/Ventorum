@@ -12,6 +12,7 @@ from ventorum.core.datatypes import (
     FlightCondition,
     LiftingSurface,
     LinearAirfoil,
+    NodeDisplacements,
     SolverSettings,
     WingSection,
 )
@@ -86,8 +87,28 @@ def test_shared_hinge_topology_matches_lattice():
     assert len(topo_single.shared_surfaces) == 0
 
 
+def test_a_node_step_at_a_joint_keeps_the_hinge_topology():
+    """Two surfaces at a joint turn their edges about one hinge axis, also when a node step moves the edges apart."""
+    ac = _joined_flap_aircraft()
+    st = SolverSettings(n_panels=4, n_chord=4)
+    base = shared_hinge_topology(build_lattice(ac, st, collocation="vlm", n_chord=4))
+    for name, edge in (("inner", -1), ("outer", 0)):
+        moved = ac.clone()
+        surface = next(s for s in moved.surfaces if s.name == name)
+        step = np.zeros((5, 3))
+        step[edge] = (0.0, 0.0, 1e-4)
+        surface.node_displacements = NodeDisplacements(le=step, te=step.copy())
+        assert shared_hinge_topology(build_lattice(moved, st, collocation="vlm", n_chord=4)) == base
+    report = check_gradients(ac, FlightCondition(V_inf=30.0, alpha=0.05), st, wrt=("nodes",), node_step=1e-4, outputs=("CL",))
+    assert report["pass"], report.get("reasons")
+
+
+@pytest.mark.usefixtures("open_slit")
 def test_check_gradients_raises_when_node_step_separates_hinge():
-    """check_gradients raises GradientScopeError when a perturbation separates a shared hinge."""
+    """check_gradients raises GradientScopeError when a perturbation separates a shared hinge.
+
+    Without a joint of exactly two surfaces only the place of the edges links their hinges.
+    """
     ac = _joined_flap_aircraft()
     cond = FlightCondition(V_inf=30.0, alpha=0.05)
     st = SolverSettings(n_panels=4, n_chord=4)
