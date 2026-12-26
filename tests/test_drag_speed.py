@@ -127,6 +127,20 @@ def test_speed_converges_with_the_mesh(sweep, dihedral) -> None:
     assert factors[1] == pytest.approx(factors[0], abs=1.5e-3)
 
 
+@pytest.mark.parametrize("h", [None, 1.0])
+def test_no_step_at_zero_dihedral(h) -> None:
+    """A swept, twisted vortex lattice has no step of CDp at zero dihedral: the strip normal keeps the sweep."""
+    af = vt.LinearAirfoil(Cd0=0.01, alpha_L0=math.radians(-2.0))
+    values = []
+    for dihedral in (0.0, 1e-7):
+        surface = vt.LiftingSurface(name="Wing", semi_span=4.0, sweep_le=math.radians(30.0), dihedral=dihedral,
+                                    sections=[vt.WingSection(0.0, 1.0, airfoil=af),
+                                              vt.WingSection(1.0, 1.0, twist=math.radians(4.0), airfoil=af)])
+        r = _solve(vt.Aircraft(surfaces=[surface]), alpha=6.0, beta=10.0, h=h, n=10, n_chord=2)
+        values.append(r.totals.CDp)
+    assert values[1] == pytest.approx(values[0], rel=1e-7)
+
+
 @pytest.mark.parametrize("h", [None, 1.2])
 def test_lattice_and_lifting_lines_agree(h) -> None:
     """A lifting line and a vortex lattice of one wing give about the same speed."""

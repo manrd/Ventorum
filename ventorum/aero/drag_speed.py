@@ -53,7 +53,7 @@ from ventorum.aero.system import (
     panel_targets,
 )
 from ventorum.aero.vortex import induced_velocity
-from ventorum.geometry.lattice import VortexLattice
+from ventorum.geometry.lattice import VortexLattice, _strip_frame
 
 
 def section_lattice(lattice: VortexLattice) -> VortexLattice:
@@ -74,10 +74,14 @@ def section_lattice(lattice: VortexLattice) -> VortexLattice:
     # point lies on the plane of the legs also on a mean-line lattice.
     axis = lattice.te_left + f * (lattice.te_right - lattice.te_left) - cp
     axis /= np.linalg.norm(axis, axis=1, keepdims=True)
+    # The strip normal of a lifting line, with the sweep of the bound vortex.
+    # A vortex lattice can hold the normal without it for its section values
+    # (a planar surface), and that normal has a step at zero dihedral.
+    _, normal = _strip_frame(lattice.chord_dir, lattice.dl)
     n_strips = lattice.n_strips
     return replace(
         lattice, collocation="llt", n_chord=1, a=a, b=b, a_te=lattice.te_left, b_te=lattice.te_right, cp=cp,
-        normal_bc=lattice.normal, panel_strip=np.arange(n_strips), panel_mirror=lattice.strip_mirror,
+        normal=normal, normal_bc=normal, panel_strip=np.arange(n_strips), panel_mirror=lattice.strip_mirror,
         panel_length=lattice.chord, chord_dir=axis, a_kink=None, b_kink=None, leg_next=None,
         normal_bc_clean=None, camber_frames=None, has_camber_offset=False, geometric_camber=None,
         control_edge_step=None, fixed_control_points=False, kernel_cache=None,
