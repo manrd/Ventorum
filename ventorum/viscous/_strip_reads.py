@@ -39,6 +39,8 @@ def _pack(polars, components):
     has_min, has_max = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
     has_cm = np.ones(n, dtype=bool)
     slope, zero = np.empty(n), np.empty(n)
+    # Moment at the zero-lift angle of each polar [-] (ventorum.aero.section_couple).
+    cm_zero = np.zeros(n)
     for i, p in enumerate(polars):
         line = replace(p, Cl_data=p.Cl_circulation_data) if use_circ[i] else p
         slope[i], zero[i] = line.a0, line.alpha_L0
@@ -46,6 +48,7 @@ def _pack(polars, components):
             starts[i, 0] = p.alpha_L0
             coeff[i, 0, 2, 0] = p.a0
             coeff[i, 0, 3] = (0.0, p.Cd0, p.Cm0)
+            cm_zero[i] = p.Cm0
             continue
         knots, cl = _polar_lift_table(p, use_circ[i])
         m = len(knots) - 1
@@ -59,6 +62,7 @@ def _pack(polars, components):
         has_cm[i] = "Cm" in curves
         if has_cm[i]:
             coeff[i, :m, :, 2] = curves["Cm"].c.T
+            cm_zero[i] = float(p.Cm(p.alpha_L0))
 
     # A knot of a blend can be inside a gap of one source polar.
     # Keep the open intervals of each source, as in _StripPolars.gap_flags.
@@ -77,7 +81,7 @@ def _pack(polars, components):
         starts=starts, coeff=coeff, rows=np.arange(n, dtype=np.int64), lo=lo, hi=hi,
         has_min=has_min, has_max=has_max, has_cm=has_cm, use_circ=use_circ,
         gaps=intervals, has_gaps=np.array([bool(g) for g in gaps]),
-        polar_slope=slope, polar_zero=zero,
+        polar_slope=slope, polar_zero=zero, cm_zero=cm_zero,
     )
 
 

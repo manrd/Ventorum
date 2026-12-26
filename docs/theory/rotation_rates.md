@@ -67,7 +67,7 @@ This term is the two-dimensional value at every aspect ratio. A vortex lattice w
 
 ### Profile drag and section moment
 
-With rates, the profile drag of a strip acts along the local onset at its quarter chord, with the local dynamic pressure, and the section moment uses the same onset.
+With rates, the profile drag of a strip acts along the local onset at its quarter chord, with the local dynamic pressure. The section moment uses the part of this onset in the section plane (see [Section couple of a strip](forces_and_moments.md#section-couple-of-a-strip)).
 
 The section lift coefficient uses the same local dynamic pressure. Let U_qc [m/s] be the onset at the quarter-chord mid-point of the strip: the free stream plus the velocity of the body rates, without the induced velocity. Then
 

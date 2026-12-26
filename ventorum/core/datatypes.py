@@ -2139,8 +2139,12 @@ class SpanwiseResult:
         where the panel forces already give the camber moment. So on a
         lattice it is not the full physical moment of the strip; for a
         strip torsion, add the moment of the panel forces of the strip.
-        It uses the local onset ``U_qc`` of ``Cl`` (direction and
-        dynamic pressure) with body rates. On a 3D panel strip it is the
+        On a lattice strip the moment acts about the span axis of the strip
+        and the coefficient is on the dynamic pressure of ``Cl`` (the local
+        one with body rates). It holds the sweep factor and the speed in the
+        section plane of :mod:`ventorum.aero.section_couple`, so on a swept
+        or sideslipping strip it differs from the ``Cm`` of the polar.
+        On a 3D panel strip it is the
         strip pressure moment about the strip quarter-chord point over
         ``q S c``, with ``S`` [m^2] the strip area, ``c`` [m] the strip
         chord and ``q`` the dynamic pressure of ``Cl``: the local

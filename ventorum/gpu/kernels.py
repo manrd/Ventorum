@@ -236,7 +236,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
     class Polars:
         """Section polars of the strips of the unknowns (the nonlinear lifting line).
 
-        ``kind`` is 0 for a linear airfoil (``a0``, ``aL0``) and 1 for a
+        ``aL0`` is the zero-lift angle [rad] of each strip. ``kind`` is 0 for
+        a linear airfoil (``a0``, ``aL0``) and 1 for a
         tabulated polar (table ``tab``): breakpoints ``x`` (padded), their
         count ``npts``, and the cubic pieces of Cl and of dCl/dalpha
         (highest power first; the pieces of the slope have a leading zero).
@@ -1069,6 +1070,22 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         return wp.vec2d(cd, cm)
 
     @wp.func(module=module)
+    def section_couple(cm: wp.float64, cm0: wp.float64, linear: wp.bool, pgb: wp.float64, kc: wp.float64,
+                       kf: wp.float64, U: wp.vec3d, cdv: wp.vec3d, dlv: wp.vec3d):
+        # Couple coefficient of a strip on the dynamic pressure of its Cl
+        # (ventorum.aero.section_couple): the moment cm at the section angle and
+        # cm0 at zero lift, the factor kc = 1 - cos of the mid-chord sweep, the
+        # flap term kf, and |U_s|^2 / |U|^2 of the onset U. The moment of a
+        # linear airfoil scales by 1 / beta (Glauert 1928), with its flap part.
+        beta = wp.float64(1.0)
+        if linear:
+            beta = pgb
+        across = dlv - wp.dot(dlv, cdv) * cdv
+        plane = U - dlv * (wp.dot(U, across) / wp.dot(across, across))
+        ratio2 = wp.max(wp.dot(plane, plane) / wp.max(wp.dot(U, U), wp.float64(1e-300)), wp.float64(1e-18))
+        return (cm / beta - kc * (cm0 / beta) + kf / beta) * ratio2
+
+    @wp.func(module=module)
     def nl_residual(W: wp.vec3d, g: wp.float64, c: wp.float64, nv: wp.vec3d, sv: wp.vec3d, pol: Polars, i: int):
         # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of one strip (the equations
         # of ventorum.aero.section_speed) with the normal nv and the axis sv.
@@ -1359,7 +1376,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     legc: wp.array(dtype=wp.vec3d), legd: wp.array(dtype=wp.vec3d),
                     nlc: wp.array(dtype=wp.vec3d), nld: wp.array(dtype=wp.vec3d),
                     lmidc: wp.array(dtype=wp.vec3d), lmidd: wp.array(dtype=wp.vec3d),
-                    GL: wp.array2d(dtype=wp.float64)):
+                    GL: wp.array2d(dtype=wp.float64), cax: wp.array(dtype=wp.vec3d),
+                    ckc: wp.array(dtype=wp.float64), ckf: wp.array(dtype=wp.float64)):
         # The loads of strip s of case k (the equations of compute_loads_batch):
         # Kutta-Joukowski forces on the bound vortices (and on the chordwise
         # legs with use_leg), their moments about rp, the section values, the
@@ -1422,17 +1440,12 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         elif has_ae != 0:
             ae = ae_in[k, s]
         cdm = polar_cd_cm(pol, s, ae)
-        cm_sec = cdm[1]
-        if pol.kind[s] == 0:
-            cm_sec = cm_sec / pgb
+        cm_sec = section_couple(cdm[1], polar_cd_cm(pol, s, pol.aL0[s])[1], pol.kind[s] == 0, pgb, ckc[s], ckf[s],
+                                d, cdir[s], dl[s])
         Dp = q * c * w * cdm[0]
         Fprof = Dp * d
         M = M + wp.cross(qc[s] - rp, Fprof)
-        nl = wp.cross(d, dl[s])
-        nl = nl / wp.max(wp.length(nl), wp.float64(1e-300))
-        ax = wp.cross(nl, d)
-        ax = ax / wp.max(wp.length(ax), wp.float64(1e-300))
-        M = M + (q * c * c * w * cm_sec) * ax
+        M = M + (q * c * c * w * cm_sec) * cax[s]
         di = sg * wn[k, s] * segl[k, s]
         span[k, 0, s] = sg
         span[k, 1, s] = cl
@@ -1475,7 +1488,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                           nlc: wp.array(dtype=wp.vec3d), nld: wp.array(dtype=wp.vec3d),
                           lmidc: wp.array(dtype=wp.vec3d), lmidd: wp.array(dtype=wp.vec3d),
                           GL: wp.array2d(dtype=wp.float64), washed: int,
-                          qc_wash: wp.array2d(dtype=wp.vec3d), aft_wash: wp.array2d(dtype=wp.vec3d)):
+                          qc_wash: wp.array2d(dtype=wp.vec3d), aft_wash: wp.array2d(dtype=wp.vec3d),
+                          cax: wp.array(dtype=wp.vec3d), ckc: wp.array(dtype=wp.float64),
+                          ckf: wp.array(dtype=wp.float64)):
         # The loads of strip s of case k with body rates (the equations of compute_loads_batch).
         k, s = wp.tid()
         d = D[k]
@@ -1537,22 +1552,24 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         if has_ae != 0:
             ae = ae_in[k, s]
         cdm = polar_cd_cm(pol, s, ae)
-        cm_strip = cdm[1]
-        if pol.kind[s] == 0:
-            cm_strip = cm_strip / pgb
-        if n_c == 1:
-            slope = -wp.dot(nrm[s], wp.cross(om, cdir[s]))
-            cm_strip = cm_strip - wp.float64(0.39269908169872414) * slope * c / (pgb * wp.length(u34))
+        cm_strip = section_couple(cdm[1], polar_cd_cm(pol, s, pol.aL0[s])[1], pol.kind[s] == 0, pgb, ckc[s], ckf[s],
+                                  u_qc, cdir[s], dl[s])
         d_loc = u_qc / wp.max(speed, wp.float64(1e-300))
         q_loc = wp.float64(0.5) * rk * speed * speed
         Dp = q_loc * c * w * cdm[0]
         Fprof = Dp * d_loc
         M = M + wp.cross(qc[s] - rp, Fprof)
-        nl = wp.cross(d_loc, dl[s])
-        nl = nl / wp.max(wp.length(nl), wp.float64(1e-300))
-        ax = wp.cross(nl, d_loc)
-        ax = ax / wp.max(wp.length(ax), wp.float64(1e-300))
-        M = M + (q_loc * c * c * w * cm_strip) * ax
+        M = M + (q_loc * c * c * w * cm_strip) * cax[s]
+        if n_c == 1:
+            # The pitch damping of one chordwise panel acts about the axis normal to the onset.
+            slope = -wp.dot(nrm[s], wp.cross(om, cdir[s]))
+            damp = -wp.float64(0.39269908169872414) * slope * c / (pgb * wp.length(u34))
+            nl = wp.cross(d_loc, dl[s])
+            nl = nl / wp.max(wp.length(nl), wp.float64(1e-300))
+            ax = wp.cross(nl, d_loc)
+            ax = ax / wp.max(wp.length(ax), wp.float64(1e-300))
+            M = M + (q_loc * c * c * w * damp) * ax
+            cm_strip = cm_strip + damp
         di = sg * wn[k, s] * segl[k, s]
         span[k, 0, s] = sg
         span[k, 1, s] = cl

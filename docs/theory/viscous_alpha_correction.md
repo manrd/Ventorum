@@ -843,11 +843,14 @@ $$
 $$
 
 Here $q_j$ [Pa] is the local onset dynamic pressure, $S_j$ [m$^2$]
-is the strip area and $c_j$ [m] is the reporting chord. The panel
-method uses the local span axis. The lattice uses its original
-section-couple axis, the direction of the bound segment projected
-normal to the local onset. All force arms, the wake, the induced
-drag and the profile drag stay fixed.
+is the strip area, $c_j$ [m] is the reporting chord and
+$\mathbf e_j$ is the span axis of the strip. Both methods add the
+section couples with the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip):
+the pressure of the onset in the section plane, and the sweep factor
+on the part at zero lift. `delta_cm` holds the applied increments.
+All force arms, the wake, the induced drag and the profile drag stay
+fixed.
 
 **Limit of the check.** In 2D the reference plus the increment gives
 the polar moment at the same lift. If the polar and the inviscid
@@ -891,6 +894,9 @@ Check `details["alpha_polar"]` [rad] for the lookup angle
 section angle is their difference. The section relation has no
 compressibility correction at nonzero Mach. The fields
 `cm_section_inviscid` and `delta_cm` give the reference and increment.
+`delta_cm` is the applied increment: on a swept or sideslipping strip, it
+has the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip).
 Missing or nonfinite moment data, a held end value, a gap, an
 unavailable lift or a failed panel reference prevent the correction.
 A measured zero is valid. Check `moment_applied` and `strip_flags`
@@ -2050,7 +2056,9 @@ C_{l,\mathrm{mesh},j}(\alpha_{e,j})=C_{l,\mathrm{pressure},j},\qquad
               -C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}).
 $$
 
-Add $\Delta C_{m,j}$ to `Cm_section`. The change in body moment [N m] is
+Add $\Delta C_{m,j}$ to `Cm_section`, with the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip) on a
+swept or sideslipping strip. The change in body moment [N m] is
 
 $$
 \Delta\mathbf M=\sum_j q_j S_j c_j\,\Delta C_{m,j}\,\mathbf e_{s,j}.

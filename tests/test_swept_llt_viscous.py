@@ -1,5 +1,7 @@
 """Section and force velocities of the swept viscous lifting line."""
 
+import math
+
 import numpy as np
 import pytest
 
@@ -66,9 +68,16 @@ def test_swept_viscous_section_and_force_points(monkeypatch):
     np.testing.assert_allclose(strip.alpha_eff, angle, rtol=1e-12)
     reynolds = case.rho * speed * lattice.chord / MU_SL
     sections = [polar.at(re, 0.0) for re in reynolds]
-    for key, values in (("Cl_circulation", cl), ("Cd", strip.Cd_profile), ("Cm", strip.Cm_section)):
+    for key, values in (("Cl_circulation", cl), ("Cd", strip.Cd_profile)):
         expected = [getattr(p, key)(a) for p, a in zip(sections, angle)]
         np.testing.assert_allclose(values, expected, rtol=1e-12, atol=1e-14)
+    # The couple of the polar has the dynamic pressure of the onset in the section
+    # plane. Its part at zero lift has the cosine of the mid-chord sweep: the chords
+    # are 1.2 m and 0.6 m at the ends of the semi-span of 6 m.
+    cos_mid = 1.0 / math.hypot(1.0, math.tan(math.radians(35.0)) + 0.5 * (0.6 - 1.2) / 6.0)
+    expected = [p.Cm(a) - (1.0 - cos_mid) * p.Cm(p.alpha_L0) for p, a in zip(sections, angle)]
+    ratio = np.linalg.norm(plane, axis=1) / speed
+    np.testing.assert_allclose(strip.Cm_section, ratio**2 * np.array(expected), rtol=1e-12, atol=1e-14)
 
     # Reconstruct the corrected normal velocity [m/s] with the ground images.
     umap = make_unknown_map(lattice, False)

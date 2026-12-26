@@ -52,6 +52,7 @@ import weakref
 import numpy as np
 import torch
 
+from ventorum.aero.section_couple import couple_geometry
 from ventorum.aero.section_speed import image_velocity, polar_ground_heights, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
@@ -1548,6 +1549,7 @@ def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: b
             cd0[i], cm0[i] = float(af.Cd0), float(af.Cm0)
         elif isinstance(af, TabulatedAirfoil):
             kind[i] = 1
+            aL0[i] = float(af.alpha_L0)  # where the strip couple reads its zero-lift moment
             if id(af) not in tabs:
                 tabs[id(af)] = len(tab_objs)
                 tab_objs.append(af)
@@ -2409,11 +2411,22 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             geo["leg" + c] = _f64(leg_v[rows])
             geo["nleg" + c] = _f64(leg_n[rows])
             geo["lmid" + c] = _f64(leg_mid[rows])
+        # The strip couples of the section polars (ventorum.aero.section_couple): the span axis
+        # and 1 - cos of the mid-chord sweep.
+        couple = couple_geometry(lattice)
+        geo["couple_e"] = _f64(np.array(couple.axis))
+        geo["couple_kc"] = _f64(1.0 - couple.cos_mid)
         dl._cache["loads_geo"] = geo
     airfoils = lattice.airfoils
     solve_token = polar_token[1] if polar_token is not None and polar_token[0] is airfoils else None
     airfoil_token = solve_token
     geometric = lattice.geometric_camber
+    # The flap term of the couple, without the strips on a mean line.
+    key = ("couple_kf", None if geometric is None else geometric.tobytes())
+    if key not in geo:
+        couple = couple_geometry(lattice)
+        flap = (couple.cos_hinge - couple.cos_mid) * couple.flap_cm
+        geo[key] = _f64(flap if geometric is None else np.where(geometric, 0.0, flap))
     if geometric is not None and np.any(geometric):
         # CPU loads exclude the polar moment on the mean surface. Keep the
         # solve polars and any fallback strip that shares a polar unchanged.
@@ -2517,6 +2530,8 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     w_rho = view(rho.contiguous(), wp.float64)
     w_span = view(span, wp.float64)
     w_part = view(part, wp.float64)
+    couple_args = [cview(geo, "couple_e", v3), cview(geo, "couple_kc", wp.float64),
+                   cview(geo, ("couple_kf", None if geometric is None else geometric.tobytes()), wp.float64)]
     has_rates = omega is not None
     if has_rates:
         wash_args = [int(washed), view(qc_wash if washed else vm, v3), view(aft_wash if washed else vm, v3)]
@@ -2530,7 +2545,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             cview(lt, "chord_dir", v3), cview(lt, "dl", v3), cview(lt, "qc_mid", v3), cview(lt, "a0", wp.float64),
             cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), has_ae, pol, float(pg_beta),
             view(w_n.contiguous(), wp.float64), view(seg_len.contiguous(), wp.float64),
-            w_span, view(sforce, v3), w_part] + aft_args + wash_args)
+            w_span, view(sforce, v3), w_part] + aft_args + wash_args + couple_args)
     else:
         launch(k.loads_strip, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
@@ -2542,7 +2557,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             cview(lt, "chord_dir", v3), cview(lt, "dl", v3), cview(lt, "qc_mid", v3), cview(lt, "a0", wp.float64),
             cview(lt, "alpha_L0", wp.float64), view(ae, wp.float64), has_ae, pol, float(pg_beta),
             view(w_n.contiguous(), wp.float64), view(seg_len.contiguous(), wp.float64),
-            w_span, view(sforce, v3), w_part] + aft_args)
+            w_span, view(sforce, v3), w_part] + aft_args + couple_args)
     tot = torch.empty((K, 22), dtype=_F64, device=dev)
     launch(k.loads_totals, (K,), [w_part, w_D, w_V, w_rho, view(alpha.contiguous(), wp.float64), float(S_ref),
                                   float(b_ref), float(c_ref), w_span, cview(geo, "surf0", wp.int32),

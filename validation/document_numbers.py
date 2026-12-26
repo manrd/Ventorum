@@ -1182,6 +1182,60 @@ def _lifting_line_irodov() -> str:
     )
 
 
+def _section_couple() -> dict[str, str]:
+    """Return the errors and limits of the section couple of the lifting lines (Markdown)."""
+    from validation import section_couple as measurement
+
+    previous = vt.gpu.get_device()
+    vt.gpu.set_device("cpu")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            rows = measurement.measure()
+            position = measurement.load_position_rows()
+            basic = measurement.basic_load_rows()
+            lateral = measurement.lateral_rows()
+            damping = measurement.pitch_damping_rows()
+            mach = measurement.mach_rows()
+    finally:
+        vt.gpu.set_device(previous)
+    worse = sum(abs(measurement.errors(row, "now")[1]) > abs(measurement.errors(row, "former")[1]) + 1e-4
+                for row in rows)
+    worst = measurement.worst_cancellation(rows)
+    case = worst["case"]
+    former, now = (abs(measurement.errors(worst, rule)[1]) for rule in ("former", "now"))
+    errors = (
+        f"{measurement.summary_table(rows)}\n\n"
+        "The table gives the error of Cm at zero lift against the vortex lattice on the mean line, as median, "
+        "90th percentile and largest absolute value of the wings of a class. \"Couple\" is the moment of the "
+        "strip couples. \"Total\" adds the moment of the spanwise load on the quarter-chord line. The lifting "
+        f"line is the nonlinear one. The total is worse in {worse} of {len(rows)} wings. There the former couple "
+        "was too large and hid the basic load that a lifting line does not have. For example, on the cambered wing "
+        f"of aspect ratio {case['ar']} with {case['sweep']} deg of sweep, the error of the total changes from "
+        f"{former:.4f} to {now:.4f}. The meshes have {measurement.STRIPS} strips per semi-span (twice as many above "
+        f"the aspect ratio 16) and {measurement.CHORDWISE} chordwise panels in the lattice."
+    )
+    limits = (
+        f"{measurement.load_position_table(position)}\n\n"
+        "The table gives the load position x/c - 1/4 of strips of flat wings (lattice at 4 deg, aft positive). The "
+        "shift is large at the centre and at the tips of a swept wing, and small at mid-span.\n\n"
+        f"{measurement.basic_load_table(basic)}\n\n"
+        "The table gives Cm at zero lift of the forces of the cambered wing on its quarter-chord line (lattice, NACA "
+        "4412 mean line): the moment of the basic load. A lifting line with one zero-lift angle per section has no "
+        "such load."
+    )
+    moments = (
+        f"{measurement.lateral_table(lateral)}\n\n"
+        "The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean line). The former rule "
+        "turned the axis of the couple with the onset. On a wing without sweep, this gave about the rolling moment "
+        "that the lattice gets from the side edges. The couple about the span axis gives none."
+    )
+    return {"section-couple-errors": errors, "section-couple-limits": limits,
+            "section-couple-lateral": moments,
+            "section-couple-damping": measurement.pitch_damping_table(damping),
+            "section-couple-mach": measurement.mach_table(mach)}
+
+
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
     from validation.panel3d_body_mesh import measure_corner_table
@@ -1224,6 +1278,7 @@ def measurements() -> dict[str, str]:
         "lifting-line-round-tips": _lifting_line_round_tips(),
         "lifting-line-ground-polar": _lifting_line_ground_polar(),
         "lifting-line-irodov": _lifting_line_irodov(),
+        **_section_couple(),
     }
 
 

@@ -192,6 +192,7 @@ from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
+from ventorum.aero.section_couple import couple_geometry, section_plane_couple, zero_lift_couple
 from ventorum.aero.section_speed import (
     STEEP_STRIP_LIMIT_DEG,
     image_velocity,
@@ -4885,9 +4886,17 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
     beta = prandtl_glauert_beta([condition])[0]
     static = np.array([af.Cm0 / beta if isinstance(af, LinearAirfoil) else float(section_cm(af, a))
                        for af, a in zip(lattice.airfoils, d["alpha_eff"] - d["delta"])])
+    # The part of the static couple at zero lift, and the flap moment in it.
+    static0 = zero_lift_couple(lattice.airfoils)
+    flap_cm = couple_geometry(lattice).flap_cm
+    linear = np.array([isinstance(af, LinearAirfoil) for af in lattice.airfoils])
+    static0[linear] /= beta
+    flap_cm = np.where(linear, flap_cm / beta, flap_cm)
     if lattice.geometric_camber is not None:
         static[lattice.geometric_camber] = 0.0
+        static0[lattice.geometric_camber] = 0.0
     inv = static.copy()
+    inv0 = static0.copy()
     onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
     if has_rates(condition):
         onset = onset + rotation_velocity(condition, lattice.qc_mid, d["ref_point"])
@@ -4897,6 +4906,7 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
         _vlm_section_lines(lattice, np.arange(len(cl)), d["ground"], height, section_moment=section,
                            polar_lines=polar_lines)
         inv += section[:, 0] + section[:, 1] * cl
+        inv0 += section[:, 0]
     else:
         # The lift of the polar is on the onset speed in the section plane.
         section_cl = cl / section_speed_ratio(onset, lattice.chord_dir, lattice.dl, np)
@@ -4907,14 +4917,20 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
         invalid_cm=resolver.last_invalid_cm,
     )
     change = full(change)
+    applied = full(flags, object) == FLAG_ATTACHED
+    polar0 = full(zero_lift_couple(polars, lattice.alpha_L0[strips]))
+    change0 = np.where(applied, polar0 - np.where(np.isfinite(inv0), inv0, 0.0), 0.0)
     couple = np.where(np.isfinite(static), static, 0.0) + change
+    couple0 = np.where(np.isfinite(static0), static0, 0.0) + change0
+    # The swept-wing factors of ventorum.aero.section_couple, on the dynamic pressure of the strip Cl.
+    applied_couple = section_plane_couple(lattice, onset, couple, couple0, flap_cm)
+    change = section_plane_couple(lattice, onset, change, change0)
     for surf, sw in zip(lattice.surfaces, result.spanwise):
-        sw.Cm_section = sw.Cm_section + couple[surf.strips]
+        sw.Cm_section = sw.Cm_section + applied_couple[surf.strips]
     speed = np.linalg.norm(onset, axis=-1)
-    axes = np.cross(np.cross(onset, lattice.dl), onset)
-    axes /= np.maximum(np.linalg.norm(axes, axis=1)[:, None], 1e-300)
+    axes = couple_geometry(lattice).axis
     area = lattice.width * lattice.chord
-    _apply_couple(result, aircraft, area, lattice.chord, axes, (speed / condition.V_inf)**2, couple)
+    _apply_couple(result, aircraft, area, lattice.chord, axes, (speed / condition.V_inf)**2, applied_couple)
     d.update(cl_inviscid=cl, strip_area=area, cm_section_inviscid=inv)
     _record_fixed_lift(result, full(angles), full(flags, object), change)
 
@@ -5140,7 +5156,10 @@ def solve_viscous(
         matching data, ``details`` gives the strip mask ``moment_applied``
         and the applied section increments ``delta_cm`` [-]. A skipped
         strip keeps its pressure moment. See ``strip_flags`` for the reason.
-        For ``"fixed_lift"``, the same mask and increments apply.
+        For ``"fixed_lift"``, the same mask and increments apply. The
+        couples take the swept-wing factors of
+        :mod:`ventorum.aero.section_couple`, and ``delta_cm`` holds the
+        applied increments.
         ``alpha_polar`` [rad] gives the polar angle at fixed lift
         (NaN if the inversion failed). The strip flag
         ``inverse unavailable`` indicates that the solver could not
@@ -6415,9 +6434,14 @@ class _PanelCoupling:
         increment = np.zeros_like(inv)
         for i in np.flatnonzero(applied):
             increment[i] = float(section_cm(polars[i], angles[i])) - inv[i]
+        # The increment at zero lift takes the sweep factor (ventorum.aero.section_couple).
+        inv0 = np.array([_section_moment(coeff, a) for coeff, a in zip(moment, zero)])
+        increment0 = np.where(applied, zero_lift_couple(polars, zero) - inv0, 0.0)
 
         area = self.full(self.area)
-        delta_cm = self.full(increment)
+        # The onset of each strip [m/s or -]: the speed ratio of the couple does not read its size.
+        couple_onset = onset if has_rates(condition) else freestream_direction(condition.alpha, condition.beta)
+        delta_cm = section_plane_couple(self.lattice, couple_onset, self.full(increment), self.full(increment0))
         pressure_cm = np.concatenate([sw.Cm_section for sw in result.spanwise])
         effective = self.full(alpha)
         for surf, sw in zip(self.lattice.surfaces, result.spanwise):
@@ -6513,13 +6537,22 @@ class _PanelCoupling:
                     reverse=res.details["panel_result"].reverse_flow_strips,
                 )
                 delta_cm = self.full(increment)
+                measured = flags == FLAG_ATTACHED
             else:
                 # Without a measured moment, keep the full pressure moment.
+                measured = np.array([not (isinstance(p, TabulatedAirfoil) and p.Cm_data is None) for p in polars])
                 cm_visc = np.array([
-                    inv if isinstance(p, TabulatedAirfoil) and p.Cm_data is None else float(section_cm(p, a))
-                    for p, a, inv in zip(polars, state["alpha_v"], cm_inv)
+                    float(section_cm(p, a)) if known else inv
+                    for p, a, inv, known in zip(polars, state["alpha_v"], cm_inv, measured)
                 ])
                 delta_cm = self.full(cm_visc - cm_inv)
+            # The increment at zero lift takes the sweep factor (ventorum.aero.section_couple).
+            co0, si0 = np.cos(zero), np.sin(zero)
+            inv0 = np.sum(state["section_moment"] * np.column_stack([np.ones_like(co0), co0**2, co0 * si0, si0**2]), axis=1)
+            couple_onset = (solver._condition_velocity(res.condition, self.lattice.qc_mid) if has_rates(res.condition)
+                            else freestream_direction(res.condition.alpha, res.condition.beta))
+            delta_cm = section_plane_couple(self.lattice, couple_onset, delta_cm,
+                                            self.full(np.where(measured, zero_lift_couple(polars, zero) - inv0, 0.0)))
             cd = np.array([float(section_cd(p, a)) for p, a in zip(polars, state["alpha_v"])])
             pressure_cm = np.concatenate([sw.Cm_section.copy() for sw in res.spanwise])
             cd_full = self.full(cd)

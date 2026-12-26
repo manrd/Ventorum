@@ -164,7 +164,13 @@ def test_couple_uses_the_reported_chord_at_a_planform_break():
     second = _correct(ac, cond, settings, LinearAirfoil(Cm0=0.03))
     chord = first.spanwise[0].chord
     assert chord[4] == pytest.approx(0.75)
-    expected = 0.03 * np.dot(first.details["strip_area"], chord) / (ac.S_ref * ac.c_ref)
+    # The couple has the cosine of the sweep of the mid-chord line of each strip. The
+    # leading edge is straight and the strips are 1 m wide, so this line has the slope of
+    # half the chord change between the strip edges [m/m].
+    edge_chord = np.interp([0.0, 1.0, 2.0, 3.0], [0.0, 1.5, 2.4, 3.0], [1.0, 0.75, 0.8, 1.0])
+    cos = 1.0 / np.hypot(1.0, 0.5 * np.diff(edge_chord))
+    strip = np.abs(first.spanwise[0].y).astype(int)
+    expected = 0.03 * np.dot(first.details["strip_area"] * cos[strip], chord) / (ac.S_ref * ac.c_ref)
     assert second.totals.Cm - first.totals.Cm == pytest.approx(expected, rel=1e-12, abs=1e-14)
 
 
@@ -179,7 +185,10 @@ def test_asymmetric_couple_follows_the_strip_axis():
     first = _correct(ac, cond, settings, zero)
     second = _correct(ac, cond, settings, {"default": right, 0: zero, 1: zero, 2: zero})
     _check_forces(second, first)
-    couple = 0.04 * np.sum(second.details["strip_area"][3:]) / ac.S_ref
+    # The dihedral puts a part of the onset along the bound vortex; the couple has the
+    # dynamic pressure of the onset in the section plane.
+    ratio2 = 1.0 - (np.sin(cond.alpha) * np.sin(angle)) ** 2
+    couple = 0.04 * ratio2 * np.sum(second.details["strip_area"][3:]) / ac.S_ref
     assert second.totals.Cm - first.totals.Cm == pytest.approx(couple * np.cos(angle) / ac.c_ref,
                                                               rel=1e-12, abs=1e-14)
     assert second.totals.Cn - first.totals.Cn == pytest.approx(-couple * np.sin(angle) / ac.b_ref,

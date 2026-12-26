@@ -150,7 +150,10 @@ def test_panel_profile_drag_and_moment_use_local_dynamic_pressure():
     assert loaded.totals.CL - clean.totals.CL == pytest.approx(np.sum(force @ lift_axis) / ac.S_ref, abs=1e-12)
     assert loaded.totals.CY - clean.totals.CY == pytest.approx(np.sum(force @ side_axis) / ac.S_ref, abs=1e-12)
     moment = np.sum(np.cross(lattice.qc_mid - ac.moment_reference(), force), axis=0)
-    moment += np.sum((area * lattice.chord * polar.Cm0 * ratio)[:, None]
+    # The couple has the dynamic pressure of the onset in the section plane, here the
+    # x-z plane of this flat wing: the yaw rate gives the onset a part along the span.
+    couple_ratio = (onset[:, 0]**2 + onset[:, 2]**2) / condition.V_inf**2
+    moment += np.sum((area * lattice.chord * polar.Cm0 * couple_ratio)[:, None]
                      * np.cross(lattice.normal, lattice.chord_dir), axis=0)
     assert loaded.totals.Cm - clean.totals.Cm == pytest.approx(moment[1] / (ac.S_ref * ac.c_ref), abs=1e-12)
     # The reported viscous angle keeps the geometric strip onset angle.

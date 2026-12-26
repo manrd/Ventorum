@@ -14,7 +14,10 @@ Forces and moments from a solved vortex lattice.
   near-field ``CY`` and ``Cn`` stay the result values.
 * Profile drag: section polar ``Cd(alpha_eff)`` on every strip.
 * Section pitching moment: ``Cm(alpha_eff)`` about the quarter chord
-  (``Cm0`` for a linear airfoil), added as a pure moment.
+  (``Cm0`` for a linear airfoil), added as a pure couple about the span axis
+  of the strip, with the dynamic pressure of the onset in the section plane.
+  The part at zero lift takes the cosine of the sweep
+  (:mod:`ventorum.aero.section_couple`).
 * Compressibility (``FlightCondition.mach > 0``, vortex lattice in free
   air): the Prandtl-Glauert rule (H. Glauert, "The effect of
   compressibility on the lift of an aerofoil", Proc. R. Soc. Lond. A 118,
@@ -38,7 +41,8 @@ Forces and moments from a solved vortex lattice.
   point is ``V_inf d - Omega x (x - x_ref)`` (rotation about the moment
   reference point). It replaces the free stream in the Kutta-Joukowski
   forces, and in the direction and the dynamic pressure of the profile drag
-  and the section moment of each strip (at the quarter chord). The
+  and in the dynamic pressure of the section moment of each strip (at the
+  quarter chord). The
   geometric angle of a strip uses the onset at its three-quarter chord.
   The section lift coefficient ``Cl`` of a strip and its effective angle
   ``alpha_L0 + Cl beta / a0`` use the dynamic pressure of the onset at the
@@ -76,6 +80,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.section_couple import couple_geometry, section_plane_couple
 from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
 from ventorum.aero.system import (
     GroundPlane,
@@ -1360,6 +1365,11 @@ def compute_loads_batch(
     lin_afs, lin_strips, lin_index, other_groups = _airfoil_split(lattice)
     Cd_p = np.zeros((K, n_s))
     Cm_s = np.zeros((K, n_s))
+    # Section moment of each polar at its zero-lift angle [-]: the part of the
+    # couple that takes the sweep factor (ventorum.aero.section_couple).
+    Cm0_s = np.zeros((K, n_s))
+    couple = couple_geometry(lattice)
+    flap_cm = couple.flap_cm
     if lin_afs:
         # Linear airfoils: constant coefficients, written for all their strips at once.
         # The values are read from the airfoil objects on every call.
@@ -1369,23 +1379,40 @@ def compute_loads_batch(
             # Prandtl-Glauert: the zero-lift section moment scales by 1 / beta,
             # as the camber lift of the stretched lattice does.
             Cm_s[:, lin_strips] = Cm_s[:, lin_strips] / pg_beta[:, None]
+            flap_cm = np.tile(flap_cm, (K, 1))
+            flap_cm[:, lin_strips] = flap_cm[:, lin_strips] / pg_beta[:, None]
+        Cm0_s[:, lin_strips] = Cm_s[:, lin_strips]
     for af, idx in other_groups:
         a_idx = alpha_eff[:, idx].ravel()
         Cd_p[:, idx] = section_cd(af, a_idx).reshape(K, idx.size)
-        Cm_s[:, idx] = section_cm(af, a_idx).reshape(K, idx.size)
+        # One read of the table for the strip angles and for the zero-lift angle of the polar. A
+        # custom section law without a zero-lift angle is read at that of the lattice strips.
+        zero = getattr(af, "alpha_L0", None)
+        cm = section_cm(af, np.append(a_idx, lattice.alpha_L0[idx] if zero is None else zero))
+        Cm_s[:, idx] = cm[:a_idx.size].reshape(K, idx.size)
+        Cm0_s[:, idx] = cm[a_idx.size:]
     if lattice.geometric_camber is not None:
         # Katz and Plotkin (2001): loads on the mean surface already give
         # the camber moment. A section moment here would count it twice.
         Cm_s[:, lattice.geometric_camber] = 0.0
+        Cm0_s[:, lattice.geometric_camber] = 0.0
+    # Couple of the polar about the span axis of the strip: the sweep factor of
+    # its zero-lift part, then the dynamic pressure of the onset in the section
+    # plane in place of that of Cl. A strip without sweep or flow along its span
+    # keeps the bits of the polar moment.
+    Cm_s = section_plane_couple(lattice, U_qc if local else Vd, Cm_s, Cm0_s, flap_cm, span)
+    Cm_damp = None
     if rated and lattice.n_chord == 1:
         # One chordwise panel has no chordwise load. Thin-airfoil theory: a
         # normal velocity that grows along the chord at the rate k [1/s]
         # gives Cm_c/4 = -(pi / 8) k c / (beta |U34|). The onset at the
-        # three-quarter chord already accounts for the lift.
+        # three-quarter chord already accounts for the lift. This pitch damping
+        # takes no sweep factor: on a swept wing it does not follow one.
+        Cm_damp = np.zeros((K, n_s))
         for k in rated:
             omega = rotation_vector(conditions[k])
             slope = -np.sum(lattice.normal * _cross(omega[None, :], lattice.chord_dir), axis=1)
-            Cm_s[k] = Cm_s[k] - (np.pi / 8.0) * slope * chord / (pg_beta[k] * np.linalg.norm(U34[k], axis=1))
+            Cm_damp[k] = -(np.pi / 8.0) * slope * chord / (pg_beta[k] * np.linalg.norm(U34[k], axis=1))
     has_profile = np.any(Cd_p != 0.0, axis=1)
 
     # Profile drag along the free stream (the local onset with body
@@ -1401,12 +1428,16 @@ def compute_loads_batch(
     F_prof = D_p[:, :, None] * D_loc
     M_geo += np.sum(_cross(lattice.qc_mid - rp, F_prof), axis=1)
 
-    # Section pitching moment about the axis n_lift x d (nose towards the lift side).
-    n_lift = _cross(D_loc, lattice.dl)
-    n_lift /= np.maximum(np.linalg.norm(n_lift, axis=-1, keepdims=True), 1e-300)
-    axis = _cross(n_lift, D_loc)
-    axis /= np.maximum(np.linalg.norm(axis, axis=-1, keepdims=True), 1e-300)
-    M_geo += np.sum((q_loc * chord ** 2 * width * Cm_s)[:, :, None] * axis, axis=1)
+    # Section couple about the span axis of the strip (nose up is positive).
+    M_geo += np.sum((q_loc * chord ** 2 * width * Cm_s)[:, :, None] * couple.axis, axis=1)
+    if Cm_damp is not None:
+        # The pitch damping acts about the axis n_lift x d (nose towards the lift side).
+        n_lift = _cross(D_loc, lattice.dl)
+        n_lift /= np.maximum(np.linalg.norm(n_lift, axis=-1, keepdims=True), 1e-300)
+        axis = _cross(n_lift, D_loc)
+        axis /= np.maximum(np.linalg.norm(axis, axis=-1, keepdims=True), 1e-300)
+        M_geo += np.sum((q_loc * chord ** 2 * width * Cm_damp)[:, :, None] * axis, axis=1)
+        Cm_s = Cm_s + Cm_damp
 
     # --- Trefftz plane ----------------------------------------------------------
     D_i, w_n, seg_len = trefftz_induced_drag_batch(lattice, strip_gamma, WD, rho, grounds)

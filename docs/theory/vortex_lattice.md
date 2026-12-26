@@ -991,6 +991,9 @@ With `SolverSettings.report_condition = True` (default False), the CPU solve use
 
 With one row the lattice cannot resolve the chordwise load distribution.
 Use thin-airfoil theory for the pitch damping and the flap hinge moment.
+The polar couple of the section takes the factors of the
+[section couple](forces_and_moments.md#section-couple-of-a-strip); the
+pitch damping takes no sweep factor.
 The [Prandtl-Glauert rule](compressibility.md) of H. Glauert (1928)
 multiplies each section pressure coefficient by $1/\beta$, where
 $\beta=\sqrt{1-M^2}$. The same factor applies to its moment integral.
