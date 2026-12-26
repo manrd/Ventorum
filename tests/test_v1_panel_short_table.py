@@ -211,7 +211,10 @@ def test_a_small_error_near_zero_lift_keeps_the_rating(monkeypatch, twist_deg, a
     former = _without_rule(monkeypatch, solve, study.section_polar(*table))
     assert result.converged and result.details["outside_table_strips"].any()
     error = abs(result.totals.CL - complete.totals.CL)
-    assert error < 0.003 and error >= 0.05 * abs(complete.totals.CL)
+    lift = abs(complete.totals.CL)
+    assert error < 0.003
+    # A limit of 5 % of the lift acts here. With no lift, the lift and its error are both round-off.
+    assert lift < 1e-12 if twist_deg == 0.0 else error >= 0.05 * lift
     assert result.totals.trust == former.totals.trust and result.totals.trust.rating == "LOW"
     assert result.details["notes"] == former.details["notes"] and not _notes(result)
 
