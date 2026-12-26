@@ -432,7 +432,7 @@ together can hide a wrong tail behind a large right wing.
 
 - The near field: the near-field force of the group minus the force of its
   circulation. The limit is 0.15 for a main-wing aspect ratio of 2 or more in
-  free air or at a ground clearance of one chord or more, else 1.0. The tip and
+  free air or at a ground clearance of one chord or more, else 0.3. The tip and
   side-edge loads of a low aspect ratio and the ground images are real
   differences.
 - The legs at strip edges whose two sides have other bound points, for example

@@ -1136,7 +1136,7 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
 #: limit elsewhere (tip and side-edge loads of a low aspect ratio and ground images are real). The legs on the
 #: mixed edges: the same two cases by aspect ratio, and not below _EDGE_LEG_CLEARANCE chords above the ground.
 _NEAR_FIELD_LIMIT = 0.15
-_NEAR_FIELD_LOOSE_LIMIT = 1.0
+_NEAR_FIELD_LOOSE_LIMIT = 0.3
 _NEAR_FIELD_AR = 2.0
 _EDGE_LEG_LIMIT = 0.05
 _EDGE_LEG_LOOSE_LIMIT = 0.25

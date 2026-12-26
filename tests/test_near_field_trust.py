@@ -63,7 +63,7 @@ def _solve(aircraft, condition, n_chord, n_panels=12):
 @pytest.mark.parametrize("wing, legs, AR, h_over_c, rated", [
     (0.15, 0.05, 8.0, None, False), (0.16, 0.0, 8.0, None, True), (0.0, 0.06, 8.0, None, True),
     (0.16, 0.0, 8.0, 0.9, False), (1.1, 0.0, 8.0, 0.1, True), (0.0, 0.06, 8.0, 0.14, False), (0.0, 0.06, 8.0, 0.15, True),
-    (0.9, 0.2, 1.5, None, False), (1.1, 0.0, 1.5, None, True), (0.0, 0.3, 1.5, None, True)])
+    (0.29, 0.2, 1.5, None, False), (0.31, 0.0, 1.5, None, True), (1.1, 0.0, 1.5, None, True), (0.0, 0.3, 1.5, None, True)])
 def test_the_limits_of_the_near_field(wing, legs, AR, h_over_c, rated):
     """A low aspect ratio and a small ground clearance have real differences, so their limits are higher."""
     penalty, notes, advice = trust._near_field_outcome((wing, legs), AR, h_over_c)
