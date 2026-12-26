@@ -17,8 +17,9 @@ calibrated):
   effects for the thin-wing methods) grow when the gap is small compared
   with the chord; the limits below are stated in h/c.
 * With tabulated section polars, the stall limits come from each polar
-  (its maximum Cl and the angle of that maximum), and a section angle
-  outside the table (where the end values are used) lowers the score.
+  (the lift and the angle of its first real lift maximum from zero lift,
+  see :func:`_stall_point`), and a section angle outside the table (where
+  the end values are used) lowers the score.
 * Sideslip above 5 deg in magnitude limits the score. The calibration
   excludes side force, roll, yaw and their derivatives, even at zero
   sideslip. See :func:`_sideslip_outcome`. A 3D panel body alone has no
@@ -63,7 +64,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from typing import Any
 
     from ventorum.aero.system import GroundPlane
@@ -4270,6 +4271,103 @@ def mach_speed_mismatch(condition) -> str | None:
     )
 
 
+#: Code settings of the stall of a tabulated section polar
+#: (:func:`_stall_point`), not calibrated. A lift maximum is a stall when the
+#: lift falls below it by at least ``_STALL_FALL`` [-] of its value, does not
+#: rise above it again within ``_STALL_SPAN`` [rad] of its angle and reaches at
+#: least the share ``_STALL_LIFT_SHARE`` [-] of the largest lift of its side. A
+#: shorter or smaller dip is the noise of digitised data or a step of a
+#: Reynolds number table: the lift comes back past it. A table of wide angles
+#: can reach a larger lift far past its stall (a flat plate near 45 deg), so the
+#: largest lift of a table is not always its stall.
+_STALL_SPAN = math.radians(2.0)
+_STALL_FALL = 0.005
+_STALL_LIFT_SHARE = 0.25
+
+
+def _lift_curve_start(alpha: np.ndarray, cl: np.ndarray, near: float) -> int:
+    """Return the index of the table point at which the lift curve of the attached flow starts.
+
+    The curve runs from the zero lift next to the angle *near*. When the lift
+    at *near* is positive, the start is the last point below *near* without
+    positive lift. Otherwise it is the first point above *near* without
+    negative lift. It is an end of the table when the table has no such point.
+    A table with reverse flow has more than one zero lift.
+
+    Parameters
+    ----------
+    alpha : numpy.ndarray
+        Angles of the table, ascending [rad].
+    cl : numpy.ndarray
+        Lift coefficient at *alpha* [-].
+    near : float
+        Angle [rad] next to the zero lift of the curve.
+
+    Returns
+    -------
+    int
+        Index of the start point.
+    """
+    if np.interp(near, alpha, cl) > 0.0:
+        points = np.flatnonzero((alpha < near) & (cl <= 0.0))
+        return int(points[-1]) if points.size else 0
+    points = np.flatnonzero((alpha > near) & (cl >= 0.0))
+    return int(points[0]) if points.size else len(alpha) - 1
+
+
+def _stall_point(alpha: np.ndarray, cl: np.ndarray, side: int) -> int:
+    """Return the index of the table point of the stall on one side.
+
+    Walk from the zero lift of the attached flow (:func:`_lift_curve_start`)
+    to larger angles (*side* 1) or to smaller angles (*side* -1). The stall is
+    the first lift maximum of this walk that is a stall by the settings
+    ``_STALL_SPAN``, ``_STALL_FALL`` and ``_STALL_LIFT_SHARE``. For *side* -1,
+    "maximum" means the largest negative lift. Without such a maximum, the
+    stall is at the largest lift of the walk. The caller does not count a point
+    at an end of the table: the table can stop before the stall.
+
+    Parameters
+    ----------
+    alpha : numpy.ndarray
+        Angles of the table, ascending [rad].
+    cl : numpy.ndarray
+        Lift coefficient at *alpha* [-].
+    side : int
+        1 for the positive stall, -1 for the negative stall.
+
+    Returns
+    -------
+    int
+        Index of the point in the table.
+    """
+    start = _lift_curve_start(alpha, cl, 0.0)
+    walk = np.arange(start, len(cl)) if side > 0 else np.arange(start, -1, -1)
+    lift, angle = side * cl[walk], alpha[walk]
+    # The points with more lift than all points before them. The dip after a
+    # maximum lies between two of these points. The first point of the walk is
+    # not a maximum: the lift does not rise to it.
+    rises = np.flatnonzero(lift > np.concatenate(([-np.inf], np.maximum.accumulate(lift)[:-1])))
+    if rises.size > 2:
+        peaks, back = rises[1:-1], rises[2:]
+        peak = lift[peaks]
+        fall = peak - np.minimum.reduceat(lift, rises)[1:-1]
+        # The angle at which the lift comes back above the maximum, between two points of the table.
+        step = (peak - lift[back - 1]) / (lift[back] - lift[back - 1])
+        span = np.abs(angle[back - 1] + step * (angle[back] - angle[back - 1]) - angle[peaks])
+        stall = ((peak > 0.0) & (peak >= _STALL_LIFT_SHARE * lift.max()) & (fall >= _STALL_FALL * peak)
+                 & (span > _STALL_SPAN))
+        if stall.any():
+            return int(walk[peaks[np.argmax(stall)]])
+    # No maximum is a stall: the largest lift of the walk, at the smallest angle on a tie.
+    first, last = sorted((start, int(walk[-1])))
+    return first + int(np.argmax(side * cl[first:last + 1]))
+
+
+def _largest_lift_point(alpha: np.ndarray, cl: np.ndarray, side: int) -> int:
+    """Return the index of the largest lift (*side* 1) or of the smallest lift (*side* -1) of a table."""
+    return int(np.argmax(side * cl))
+
+
 def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
     """Return the limits of the tabulated section data of each strip.
 
@@ -4283,14 +4381,27 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
     dict of numpy.ndarray or None
         Arrays with one value per strip: ``alpha_lo`` and ``alpha_hi``
         [rad] (the alpha range of the table), ``cl_max`` and
-        ``alpha_cl_max`` [rad] (the largest Cl of the table and its angle),
-        ``cl_min`` and ``alpha_cl_min`` [rad]. A maximum (or minimum) at an
-        end of the table is not a stall: its values are NaN. A strip with a
-        linear airfoil has NaN everywhere. With post-stall completion,
-        ``input_lo`` and ``input_hi`` [rad] bound the original data, and
-        the limits of Cl come from the input points only. A maximum (or
-        minimum) at an input end then counts as the stall limit.
-        None if no strip is tabulated.
+        ``alpha_cl_max`` [rad] (the lift and the angle of the positive
+        stall), ``cl_min`` and ``alpha_cl_min`` [rad] (the negative stall).
+        :func:`_stall_point` gives the stall. It is the first real lift
+        maximum from the zero lift of the attached flow, so it is not the
+        larger maximum that a table of wide angles can reach past its stall.
+        A maximum (or minimum) at an end of the table is not a stall: its
+        values are NaN. A strip with a linear airfoil has NaN everywhere.
+        With post-stall completion, ``input_lo`` and ``input_hi`` [rad] bound
+        the original data, and the limits of Cl come from the input points
+        only. A maximum (or minimum) at an input end then counts as the
+        stall limit. None if no strip is tabulated.
+    """
+    return _limits_at(airfoils, _stall_point)
+
+
+def _limits_at(airfoils: Sequence,
+               point: Callable[[np.ndarray, np.ndarray, int], int]) -> dict[str, np.ndarray] | None:
+    """Return the result of :func:`polar_limits` with the stall points of *point*.
+
+    *point* takes the angles [rad], the lift [-] and the side of a table and
+    returns the index of the point, as :func:`_stall_point`.
     """
     n = len(airfoils)
     keys = ("alpha_lo", "alpha_hi", "cl_max", "alpha_cl_max", "cl_min", "alpha_cl_min")
@@ -4306,14 +4417,14 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
             a, cl = af._prepare_arrays()[:2]
             completed = getattr(af, "completed", None)
             if completed is None:
-                k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+                k_max, k_min = point(a, cl, 1), point(a, cl, -1)
             else:
                 # Find the stall limits on the input points only. A model
                 # hump past the input data is never a stall limit. A
                 # maximum at an input end inside the completed table
                 # counts: the input must end near stall.
                 use = np.flatnonzero(~completed)
-                k_max, k_min = ((int(use[np.argmax(cl[use])]), int(use[np.argmin(cl[use])])) if use.size
+                k_max, k_min = ((int(use[point(a[use], cl[use], 1)]), int(use[point(a[use], cl[use], -1)])) if use.size
                                 else (0, 0))
             in_max = 0 < k_max < a.size - 1
             in_min = 0 < k_min < a.size - 1
@@ -5579,10 +5690,10 @@ def evaluate_aerodynamic_trust(
         The comparison of the section results with their tabulated polars
         (:func:`polar_stats`), or None if no strip has a tabulated polar.
         With it, a section angle outside a table gives the penalty
-        ``polar_range``, and the stall rule also uses the maximum Cl and the
-        stall angle of each polar. When every strip has a polar with a
-        stall, the fixed limits of linear sections (Cl 1.55 and 16 deg) are
-        not used.
+        ``polar_range``, and the stall rule also uses the lift and the angle
+        of the stall of each polar (:func:`polar_limits`). When every strip
+        has a polar with a stall, the fixed limits of linear sections (Cl
+        1.55 and 16 deg) are not used.
     CY, CY_farfield : float or None
         Near-field side-force coefficient and the far-field value of the
         Trefftz plane, both in wind axes [-].

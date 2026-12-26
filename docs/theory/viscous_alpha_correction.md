@@ -571,9 +571,13 @@ The rule has these limits:
 - It does not see a stall past the end of the table, because the estimate continues
   the lift curve. When the lift of the section falls soon after the last point of the
   table, the lift of the wing can be far too large without the rating of this rule.
-- It applies to a state that converged and has no strip past the stall of its
-  polar. Past a stall the estimate has no meaning. The stall rule or the rule for a
-  solve that did not converge then gives the rating UNRELIABLE.
+- It applies to a state that converged and has no strip past the largest lift of
+  its polar table. Such a strip is deep in the stall, and the estimate has no
+  meaning. The stall rule or the rule for a solve that did not converge then gives
+  the rating UNRELIABLE. The stall point of the trust score can be at a smaller
+  angle (see [Stall of a tabulated section polar](trust_score.md#stall-of-a-tabulated-section-polar)).
+  A strip between the two keeps this rule: the note then says that the lift with a
+  longer table is not known.
 - A time history with section polars solves its own strip equations and does not
   make this estimate. A note gives the number of strips outside their table, but the
   rating does not change. Check the mean state with a steady solve.
@@ -1324,7 +1328,7 @@ limit for the loaded side, the fixed limits still apply. At severe
 stall risk with linear section polars, the warning states that the
 polar has no stall and the coupling over-predicts lift.
 
-A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`. Then the solver also runs from a stalled start (every strip $5$ deg above the angle of the Cl maximum of its polar) and from an attached start (every strip $5$ deg below it). Only an interior Cl maximum of a table is a stall. A maximum at an end of the table is not a stall: the table can stop before the stall, for example a ground polar that stops where the section touches the ground. A strip with such a polar keeps its angle in the two starts.
+A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`. Then the solver also runs from a stalled start (every strip $5$ deg above the angle of the Cl maximum of its polar) and from an attached start (every strip $5$ deg below it). Only an interior Cl maximum of a table is a stall. A maximum at an end of the table is not a stall: the table can stop before the stall, for example a ground polar that stops where the section touches the ground. A strip with such a polar keeps its angle in the two starts. These starts take the largest lift of the table as the stall. The trust score takes the first real lift peak instead (see [Stall of a tabulated section polar](trust_score.md#stall-of-a-tabulated-section-polar)).
 
 A tabulated polar gives its end values outside its table, so the slope there is zero. A strip whose angle is outside its table, and that did not pass an interior Cl maximum (or minimum) of the table, has the flag `"outside polar table"`, not the post-stall flag. The minimum is the negative stall, so it must be at a smaller angle than the maximum, or the lift there must be negative. In a table that starts above its zero-lift angle, the lift past the stall can be smaller than at the first point. This minimum is not a stall of the strips below the table. `details["outside_table_strips"]` marks these strips. Such strips alone do not start the branch search. The trust score warns about them (the polar note of the trust score). Every other converged solution whose CL differs by more than $10^{-3}$ (`BRANCH_CL_DIFFERENCE`) is a branch: `details["branches"]` holds all of them (the first is the main result), `details["non_unique"]` is true, and the trust score gets the penalty `POST_STALL_BRANCH_PENALTY`.
 
