@@ -758,6 +758,14 @@ a minor version can change a public interface.
   so the rolling moment due to sideslip of a cambered wing with polar couples
   changes. The lift and both drags do not change. `Cm_section` holds the applied
   coefficient (theory manual, Forces and moments, Section couple of a strip).
+- The hinge moment of the section mode (lifting lines and the lattice with one
+  chordwise panel) has the dynamic pressure of the onset in the section plane,
+  and the sweep factors of the hinge line: one cosine on the part that follows
+  the lift, two on the part of the flap at zero lift. Before, it had the whole
+  onset speed and no sweep factor. On a swept wing or in sideslip, it is much
+  closer to that of the chordwise lattice (theory manual, Control surfaces,
+  Section mode). A wing without sweep, sideslip and dihedral does not change.
+  The chordwise lattice does not change.
 - The rating of a body mesh in the 3D panel method follows the corners of a
   body with straight lines between its stations. The predicted error of the
   Munk moment is 1.25 times the volume error of the mesh plus 0.08 times a sum

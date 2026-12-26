@@ -29,6 +29,7 @@ import ventorum as vt  # noqa: E402
 from ventorum.aero import loads  # noqa: E402
 from ventorum.aero.section_couple import couple_geometry  # noqa: E402
 from ventorum.aero.system import freestream_direction  # noqa: E402
+from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives  # noqa: E402
 
 #: Strips per semi-span (twice as many above the aspect ratio 16) and chordwise panels of the lattice.
 STRIPS = 40
@@ -417,6 +418,66 @@ def mach_table(rows: list[dict]) -> str:
     return "\n".join(text)
 
 
+def hinge_rows() -> list[dict]:
+    """Return the hinge moments of swept wings: lattice on chordwise panels, section mode now and former [N m].
+
+    The section mode gets the deflection times the cosine of the hinge sweep, the streamwise angle of the same
+    flap (see :func:`wing`). The lattice value is extrapolated from CHORDWISE and twice as many chordwise panels
+    (first order). "Former" is the thin-airfoil value on the onset speed, without the sweep factors.
+    """
+    rows = []
+    for sweep in (-30, 0, 30, 45):
+        for ar in (8, 16):
+            for eta in ((0.0, 1.0), (0.6, 0.9)):
+                for alpha, delta in ((4.0, 0.0), (0.0, 5.0), (6.0, 5.0)):
+                    case = dict(ar=ar, sweep=sweep, mp=None, flap=dict(hinge=0.75, delta=delta, eta=eta))
+                    values = []
+                    for n_chord in (CHORDWISE, 2 * CHORDWISE):
+                        settings = vt.SolverSettings(solver_type="vlm", n_panels=STRIPS // 2, n_chord=n_chord)
+                        aircraft = vt.Aircraft(surfaces=[wing(case)], ref_point=np.zeros(3))
+                        result = vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=alpha * DEG), settings)
+                        values.append({m.side: m.H for m in vt.hinge_moments(result)}["right"])
+                    lattice = 2.0 * values[1] - values[0]
+                    line = solve(wing(case, lifting_line=True), "nonlinear", alpha, 0.0, STRIPS // 2)
+                    now = {m.side: m.H for m in vt.hinge_moments(line)}["right"]
+                    former = former_hinge(line)
+                    rows.append(dict(sweep=sweep, ar=ar, eta=eta, alpha=alpha, delta=delta, lattice=lattice, now=now,
+                                     former=former))
+    return rows
+
+
+def former_hinge(result: vt.SolverResult) -> float:
+    """Return the hinge moment [N m] of the right flap with the thin-airfoil value on the onset speed."""
+    lat, condition = result.details["lattice"], result.condition
+    info = lat.control_info[0]
+    ch_a, ch_d = hinge_moment_derivatives(float(info["hinge_x_c"]))
+    tau = flap_effectiveness(float(info["hinge_x_c"]))
+    alpha_eff = np.asarray(result.details["loads"].alpha_eff, float)
+    delta = float(info["deflection_rad"])
+    eta = np.abs(lat.eta)
+    on = lat.strip_is_right & (eta > info["eta_start_eff"]) & (eta < info["eta_end_eff"])
+    a_fp = alpha_eff[on] - lat.alpha_L0[on] - tau * delta
+    cf = (1.0 - float(info["hinge_x_c"])) * lat.chord[on]
+    q = 0.5 * condition.rho * condition.V_inf**2
+    return float(q * np.sum(cf**2 * lat.width[on] * (ch_a * a_fp + ch_d * delta)))
+
+
+def hinge_table(rows: list[dict]) -> str:
+    """Return the table of the hinge-moment differences from the lattice by sweep (Markdown)."""
+    def part(values):
+        a = np.abs(values)
+        return f"{np.median(a):.0f} / {np.percentile(a, 90):.0f} / {a.max():.0f}"
+
+    text = ["| sweep [deg] | cases | former [%] | now [%] |", "|---|---|---|---|"]
+    sweeps = list(dict.fromkeys(row["sweep"] for row in rows))
+    for sweep in [*sweeps, "all"]:
+        sel = [row for row in rows if sweep in (row["sweep"], "all")]
+        former = [100.0 * (row["former"] / row["lattice"] - 1.0) for row in sel]
+        now = [100.0 * (row["now"] / row["lattice"] - 1.0) for row in sel]
+        text.append(f"| {sweep} | {len(sel)} | {part(former)} | {part(now)} |")
+    return "\n".join(text)
+
+
 def main() -> int:
     """Print the tables."""
     vt.gpu.set_device("cpu")
@@ -431,6 +492,7 @@ def main() -> int:
         print(lateral_table(lateral_rows()))
         print(pitch_damping_table(pitch_damping_rows()))
         print(mach_table(mach_rows()))
+        print(hinge_table(hinge_rows()))
     return 0
 
 

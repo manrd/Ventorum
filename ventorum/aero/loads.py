@@ -1532,12 +1532,24 @@ def strip_onset_speed(
     numpy.ndarray
         The onset speed of each strip [m/s].
     """
+    return np.linalg.norm(_strip_onset(lattice, condition, ref_point), axis=-1)
+
+
+def _strip_onset(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ref_point: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the onset velocity ``U_qc`` [m/s] of each strip, shape (n_strips, 3).
+
+    It is the velocity of :func:`strip_onset_speed`, with the body wash of the
+    tail strips of a case with bodies.
+    """
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
     model = lattice.geom_cache.get("body_model")
     models = [model] if model is not None else None
-    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, models)
-    return np.linalg.norm(U[0], axis=-1)
+    return _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, models)[0]
 
 
 def max_onset_speed(

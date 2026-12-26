@@ -1197,6 +1197,7 @@ def _section_couple() -> dict[str, str]:
             lateral = measurement.lateral_rows()
             damping = measurement.pitch_damping_rows()
             mach = measurement.mach_rows()
+            hinge = measurement.hinge_rows()
     finally:
         vt.gpu.set_device(previous)
     worse = sum(abs(measurement.errors(row, "now")[1]) > abs(measurement.errors(row, "former")[1]) + 1e-4
@@ -1233,7 +1234,8 @@ def _section_couple() -> dict[str, str]:
     return {"section-couple-errors": errors, "section-couple-limits": limits,
             "section-couple-lateral": moments,
             "section-couple-damping": measurement.pitch_damping_table(damping),
-            "section-couple-mach": measurement.mach_table(mach)}
+            "section-couple-mach": measurement.mach_table(mach),
+            "section-hinge": measurement.hinge_table(hinge)}
 
 
 def measurements() -> dict[str, str]:

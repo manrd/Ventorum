@@ -189,16 +189,21 @@ The second integral uses an integration by parts, with the derivative $-\sin\the
 
 ### Section mode
 
-The lifting lines and the single-panel vortex lattice use the section hinge moment on each strip of the control:
+The lifting lines and the single-panel vortex lattice use the section hinge moment on each strip of the control. It is that of the section normal to the wing span, with the flap of the streamwise section:
 
-$$C_{h,i} = C_{h\alpha}\,\alpha_{fp,i} + C_{h\delta}\,\delta_i, \qquad \alpha_{fp,i} = \alpha_{\text{eff},i} - \alpha_{L0,i} - \tau\,\delta_i$$
+$$C_{h,i} = \cos\Lambda_{h,i}\,C_{h\alpha}\,(\alpha_{fp,i} + \tau\,\delta_i) + \cos^2\Lambda_{h,i}\,(C_{h\delta} - \tau\,C_{h\alpha})\,\delta_i, \qquad \alpha_{fp,i} = \alpha_{\text{eff},i} - \alpha_{L0,i} - \tau\,\delta_i$$
+
+Here $\Lambda_{h,i}$ is the sweep of the hinge line of the strip. The part that follows the lift has one cosine, as the lift of the section angle. The part of the flap at zero lift has two, as the couple of a camber line (see [Section couple of a strip](forces_and_moments.md#section-couple-of-a-strip)). Without sweep, the value is $C_{h\alpha}\,\alpha_{fp,i} + C_{h\delta}\,\delta_i$.
 
 Here $\alpha_{L0,i}$ is the zero-lift angle of the deflected strip section
 and $\delta_i$ is the local deflection. In the linear range,
 $\alpha_{fp,i} = C_{l,i}/a_0 - \tau\,\delta_i$ is the flat-plate angle
-that gives the strip lift together with the flap. On a lifting line, $C_{l,i}$
-of this relation is on the onset speed in the section plane of the strip. The
-dynamic pressure of the hinge moment is that of the whole onset. The camber of the base
+that gives the strip lift together with the flap. $C_{l,i}$ of this relation is
+on the onset speed in the section plane of the strip, on a lifting line and on
+the one-panel lattice. The
+dynamic pressure of the hinge moment is that of this onset, $q_{s,i} =
+\tfrac12 \rho |\mathbf U_{s,i}|^2$: the flow along the span makes no pressure on
+the flap. The camber of the base
 section enters only through the strip lift, as the equivalent flat-plate
 angle $-\alpha_{L0}$ of the base section. The model omits the hinge moment
 of the camber line itself.
@@ -215,8 +220,16 @@ q_{\mathrm{loc},i} = \tfrac12 \rho |\mathbf U_{\mathrm{qc},i}|^2 .
 $$
 
 In incompressible flow the strip contributes
-$q_{\mathrm{loc},i}\,c_{f,i}^2 w_i C_{h,i}$ to $H$.
+$q_{s,i}\,c_{f,i}^2 w_i C_{h,i}$ to $H$, with $q_{s,i}$ the dynamic pressure of
+the part of $\mathbf U_{\mathrm{qc},i}$ in the section plane.
 The denominator of $C_h$ still uses $q$.
+
+The script `validation/section_couple.py` compares the hinge moments of swept wings with those of the chordwise lattice (extrapolated in the chordwise panel count). The section mode reads a deflection as that of the streamwise section: its flap lift on a swept hinge is larger than that of the lattice, which turns the flap about the hinge line, by about one over the cosine of the hinge sweep. So the comparison gives the section mode the deflection times this cosine. The values are the median, the 90th percentile and the largest difference of the hinge moment of one flap.
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-hinge:start -->
+:end-before: <!-- section-hinge:end -->
+:::
 
 ### Chordwise mode
 

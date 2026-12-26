@@ -1001,7 +1001,7 @@ $\beta=\sqrt{1-M^2}$. The same factor applies to its moment integral.
 Let $k$ [1/s] be the chordwise gradient of the normal onset velocity
 from the body rates. Let $U_{3/4}$ [m/s] be the onset speed at the
 three-quarter chord and $c$ [m] the strip chord. The added quarter-chord
-moment coefficient and the section hinge-moment coefficient are
+moment coefficient and, without sweep, the section hinge-moment coefficient are
 
 ```{math}
 \Delta c_{m,c/4}=-\frac{\pi k c}{8\beta U_{3/4}},
@@ -1010,7 +1010,10 @@ c_h=\frac{c_{h\alpha}\alpha_{\mathrm{fp}}+c_{h\delta}\delta}{\beta}.
 ```
 
 Use the incompressible [hinge derivatives](control_surfaces.md#thin-airfoil-section-hinge-moment) of
-H. Glauert (1927) and the flap deflection $\delta$ [rad]. The flat-plate
+H. Glauert (1927) and the flap deflection $\delta$ [rad]. On a swept strip, the
+hinge moment takes the factors of the
+[section mode](control_surfaces.md#section-mode), and its dynamic pressure is
+that of the onset in the section plane. The flat-plate
 angle ahead of the hinge is $\alpha_{\mathrm{fp}}=\beta c_l/a_0-\tau\delta$
 [rad] for the linear section law with lift slope $a_0$ [1/rad] and flap
 effectiveness $\tau$. This angle changes with the induced velocity.

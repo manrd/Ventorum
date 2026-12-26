@@ -12,7 +12,8 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.hinge import _copies, _hinge_line, hinge_moments
-from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
+from ventorum.aero.loads import _near_field_velocity, _strip_onset, strip_onset_speed
+from ventorum.aero.section_speed import section_onset
 from ventorum.aero.system import (
     UnknownMap,
     build_sources,
@@ -128,8 +129,15 @@ def _section_hinge_from_q_loc(
     lat = res.details["lattice"] if onset_lattice is None else onset_lattice
     cond = res.condition
     alpha_eff = np.asarray(res.details["loads"].alpha_eff, dtype=float)
-    speed = strip_onset_speed(lat, cond, res.details.get("ref_point"))
-    q_loc = 0.5 * float(cond.rho) * speed * speed
+    # The pressure of the onset in the section plane: the flow along the span (from a
+    # rate or a body wash) makes no pressure on the flap.
+    onset = _strip_onset(lat, cond, res.details.get("ref_point"))
+    plane = section_onset(onset, lat.chord_dir, lat.dl)
+    q_loc = 0.5 * float(cond.rho) * np.sum(plane * plane, axis=1)
+    # The one-panel lattice gives the section angle of its Cl on the whole onset speed.
+    lift_angle = alpha_eff - lat.alpha_L0
+    if lat.collocation != "llt":
+        lift_angle = lift_angle * np.linalg.norm(onset, axis=1) / np.linalg.norm(plane, axis=1)
     q_inf = 0.5 * float(cond.rho) * float(cond.V_inf) ** 2
 
     info = next(
@@ -151,7 +159,7 @@ def _section_hinge_from_q_loc(
     cf = (1.0 - h) * lat.chord[sel]
     w = lat.width[sel]
     dl = float(item.deflection)
-    a_fp = alpha_eff[sel] - lat.alpha_L0[sel] - tau * dl
+    a_fp = lift_angle[sel] - tau * dl
     H = float(np.sum(q_loc[sel] * cf ** 2 * w * (ch_a * a_fp + ch_d * dl)))
     Ch = H / (q_inf * float(np.sum(cf ** 2 * w)))
     return H, Ch
@@ -428,10 +436,11 @@ def test_ground_clear_tail_section_hinge_uses_result_plane(method, rate):
         assert abs(image_delta) > 1e-6
         assert item.H - H_direct == pytest.approx(image_delta, rel=1e-12, abs=1e-14)
     if method == "linear" and rate == 0.12:
+        # -1.63822609499 and -1.63824400912 with the pressure of the whole onset.
         right = next(item for item in items if item.side == "right")
-        assert right.H == pytest.approx(-1.63822609499, rel=0.0, abs=1e-9)
+        assert right.H == pytest.approx(-1.63735112288, rel=0.0, abs=1e-9)
         H_direct, _ = _section_hinge_from_q_loc(result, right)
-        assert H_direct == pytest.approx(-1.63824400912, rel=0.0, abs=1e-9)
+        assert H_direct == pytest.approx(-1.63736969067, rel=0.0, abs=1e-9)
 
 
 @pytest.mark.parametrize("rate", [0.0, 0.12])

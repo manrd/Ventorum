@@ -546,3 +546,13 @@ The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean lin
 | 30 | 1.0337 | 1.0483 | 1.0356 |
 | 45 | 1.0216 | 1.0483 | 1.0233 |
 <!-- section-couple-mach:end -->
+
+<!-- section-hinge:start -->
+| sweep [deg] | cases | former [%] | now [%] |
+|---|---|---|---|
+| -30 | 12 | 25 / 34 / 46 | 2 / 5 / 13 |
+| 0 | 12 | 6 / 16 / 19 | 6 / 16 / 19 |
+| 30 | 12 | 30 / 46 / 49 | 6 / 18 / 22 |
+| 45 | 12 | 69 / 89 / 107 | 3 / 14 / 17 |
+| all | 48 | 29 / 74 / 107 | 4 / 16 / 22 |
+<!-- section-hinge:end -->
