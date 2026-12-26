@@ -572,17 +572,21 @@ def test_a_seeded_start_takes_the_start_of_the_rule():
     assert np.max(np.abs(result.spanwise[0].alpha_eff - linear.spanwise[0].alpha_eff)) < math.radians(2.0)
 
 
-def test_past_the_stall_the_full_relation_stays(monkeypatch):
-    """When a strip without the rule is past its stall, the solver gives the solution of the full relation."""
+@pytest.mark.parametrize("alpha", [16.0, -16.0])
+def test_past_the_stall_the_full_relation_stays(monkeypatch, alpha):
+    """When a strip without the rule is past its stall, the solver gives the solution of the full relation.
+
+    At -16 deg the stall is that of the smallest lift of the table.
+    """
     wing = SHAPES["ellipse 8"](_stall_polar())
-    lattice, condition, _, umap, tensor = _system(wing, 16.0)
+    lattice, condition, _, umap, tensor = _system(wing, alpha)
     linear = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
     assert core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear).any()
-    result = _solve(wing, 16.0)
+    result = _solve(wing, alpha)
     assert result.converged and "onset_speed_strips" not in result.details
     assert any("past its stall. The solver used the full relation" in note for note in result.details["notes"])
     monkeypatch.setattr(nonlinear, "_rule_solve", lambda *args: None)
-    alone = _solve(wing, 16.0)
+    alone = _solve(wing, alpha)
     np.testing.assert_array_equal(result.details["gamma"], alone.details["gamma"])
     assert not any("used the full relation" in note for note in alone.details["notes"])
 
@@ -605,6 +609,61 @@ def test_a_state_far_from_the_linear_line_is_no_solution(alpha):
     assert note.startswith(SOLVE_NOTE) and note in result.totals.trust.warnings
     assert any("NonlinearLLTSolver found no solution" in str(item.message) for item in issued)
     assert not any("did not converge in" in str(item.message) for item in issued)
+
+
+def test_a_false_state_with_a_plausible_total_lift_is_no_solution():
+    """At 18 deg the same wing reaches CL 1.0 (linear solver 1.3) with a strip lift 2.9 times that line: refused."""
+    result = _solve(_round_tip(12.0, tip=0.01, sweep=35.0, airfoil=vt.LinearAirfoil()), 18.0, 14.0, n_panels=40)
+    assert result.totals.CL > 0.0 and not result.converged
+    assert any("no solution" in note for note in result.details["notes"])
+
+
+def test_the_state_of_the_rule_stays_when_the_full_relation_fails():
+    """Past the stall, the state of the rule stays when the solves with the full relation do not converge.
+
+    The first solve with the rule does not converge here; a restart from a
+    scaled start does.
+    """
+    result = _solve(SHAPES["ellipse 4"](_cambered_stall_polar()), 18.0)
+    assert result.converged
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], [0, 39])
+
+
+def test_the_solves_with_the_rule_start_from_its_linear_solution():
+    """With camber, the start from the linear solution with the rule keeps an attached state (rating LOW).
+
+    From the plain linear solution, the solve reaches a state past the stall.
+    """
+    result = _solve(SHAPES["ellipse 2"](_cambered_stall_polar()), 9.0, n_panels=10)
+    assert result.converged and result.totals.trust.rating == "LOW"
+
+
+def test_a_converged_state_of_the_full_relation_is_tested_too():
+    """When the linear solution gives no strip, a converged state of the full relation is tested against the rule.
+
+    Here the full relation converges to a false state with 22 deg at the tip
+    strip; the test of this state takes the strip and gives 5 deg.
+    """
+    wing = SHAPES["ellipse 4, trailing edge"](_noisy_polar())
+    lattice, condition, _, umap, tensor = _system(wing, -8.0, n_panels=10, beta=5.0)
+    linear = core.linear_llt_from_tensor(lattice, condition, umap, tensor)
+    assert not core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear).any()
+    result = _solve(wing, -8.0, 5.0, n_panels=10)
+    assert result.converged and result.totals.trust.rating == "LOW"
+    np.testing.assert_array_equal(result.details["onset_speed_strips"], [0])
+
+
+def test_a_single_solve_past_the_stall_does_not_replace_the_case_before():
+    """A single solve with a strip past its stall does not replace the state from the case before.
+
+    At 13 deg both states stall near one tip (7 strips up to 28 deg, and 3
+    strips up to 22 deg). The sweep keeps its state from 12 deg on.
+    """
+    wing = SHAPES["ellipse 20"](_stall_polar())
+    result = _sweep_of(wing, [4.0, 8.0, 10.0, 12.0, 13.0], 5.0, n_panels=20)[-1]
+    single = _solve(wing, 13.0, 5.0)
+    assert np.degrees(np.max(np.abs(result.spanwise[0].alpha_eff))) > 25.0
+    assert np.degrees(np.max(np.abs(single.spanwise[0].alpha_eff))) < 25.0
 
 
 def test_a_state_far_past_the_stall_is_a_solution():
