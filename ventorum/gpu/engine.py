@@ -1467,7 +1467,7 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
 
 
 def section_speed(md: dict, cs: CaseData, lattice, W: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
-    """Return |W| [m/s] (K, n) of the linear lifting line at its section points (:func:`llt_linear`).
+    """Return ``|W|`` [m/s] (K, n) of the linear lifting line at its section points (:func:`llt_linear`).
 
     The image of a ground polar is removed here: the linear line holds it in
     its section line, not in the velocity tensor. *g* is the circulation
