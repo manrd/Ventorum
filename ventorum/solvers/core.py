@@ -123,6 +123,10 @@ class SolveInfo:
     # linear lifting line (_llt_distance_from_linear), when it is above
     # _LINEAR_LIFT_LIMIT. The state is then no solution: converged is False.
     far_from_linear: float | None = None
+    # True when strips of the onset-speed rule exist, but a strip without the
+    # rule is past its stall in their state, so the result has the full
+    # section relation on all strips.
+    rule_given_up: bool = False
     # Local velocity [m/s] at the section point of every unknown at the last
     # state of the nonlinear lifting line, shape (n_unknowns, 3). The
     # onset-speed rule tests it without another kernel pass.

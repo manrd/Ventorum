@@ -580,8 +580,11 @@ def test_past_the_stall_the_full_relation_stays(monkeypatch):
     assert core._llt_onset_speed_strips(lattice, condition, umap, tensor, linear).any()
     result = _solve(wing, 16.0)
     assert result.converged and "onset_speed_strips" not in result.details
+    assert any("past its stall. The solver used the full relation" in note for note in result.details["notes"])
     monkeypatch.setattr(nonlinear, "_rule_solve", lambda *args: None)
-    np.testing.assert_array_equal(result.details["gamma"], _solve(wing, 16.0).details["gamma"])
+    alone = _solve(wing, 16.0)
+    np.testing.assert_array_equal(result.details["gamma"], alone.details["gamma"])
+    assert not any("used the full relation" in note for note in alone.details["notes"])
 
 
 @pytest.mark.parametrize("alpha", [19.0, 20.0])
@@ -683,6 +686,8 @@ def test_gpu_solves_the_rule_as_the_cpu(case, backend):
         assert cpu.converged == cuda.converged
         np.testing.assert_array_equal(cpu.details.get("onset_speed_strips"), cuda.details.get("onset_speed_strips"))
         assert cpu.totals.trust.rating == cuda.totals.trust.rating
+        relation = [[note for note in r.details["notes"] if note.startswith("Section relation")] for r in (cpu, cuda)]
+        assert relation[0] == relation[1]
         for name in ("CL", "CDi", "Cm"):
             assert getattr(cuda.totals, name) == pytest.approx(getattr(cpu.totals, name), abs=1e-9)
 

@@ -658,7 +658,7 @@ def _take(out: dict, other: dict, mask) -> None:
     """Copy the cases of the mask *mask* (K,) from the solve *other* into *out*."""
     import torch
 
-    for key in ("g", "alpha", "W", "converged", "iterations", "unresolved", "strips"):
+    for key in ("g", "alpha", "W", "converged", "iterations", "unresolved", "strips", "given_up"):
         if out.get(key) is None:
             continue
         m = mask.view(-1, *([1] * (out[key].dim() - 1)))
@@ -679,9 +679,10 @@ def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol
     from the linear line) and a case whose converged state shows a strip of the
     rule that the linear solution does not show are not converged here: the CPU
     solves them. The result of :func:`ventorum.gpu.engine.llt_nonlinear` gets
-    ``strips`` (K, n), the strips of the rule of each state, or None when no
-    case of the batch has strips. Such a batch allocates no more device memory
-    before its solve than the solve with the full relation.
+    ``strips`` (K, n), the strips of the rule of each state, and ``given_up``
+    (K,), True for a state of the full relation in place of the rule (both None
+    when no case of the batch has strips). Such a batch allocates no more
+    device memory before its solve than the solve with the full relation.
     """
     import torch
 
@@ -707,6 +708,7 @@ def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol
     if active is not None:
         solved = solved & active
     failed = torch.zeros_like(solved)
+    given_up = None if rule is None else torch.zeros_like(solved)
     if rule is not None and bool((solved & with_rule).any()):
         # Test the converged states of the rule again (a new strip of the rule joins and the case solves again).
         open_cases = solved & with_rule
@@ -745,7 +747,9 @@ def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol
             full = engine.llt_nonlinear(prep, tol, max_it, start_full, active0=past, handover=handover)
             full["strips"] = torch.zeros_like(rule)
             take = past & full["converged"] & ~full["unresolved"]
+            out["given_up"] = None
             _take(out, full, take)
+            given_up = take
             # The CPU keeps the state of the rule when the full relation does not converge.
             failed = failed | (past & ~take)
     # A state of the full relation of a case without strips of the linear solution is tested too (the CPU solves it
@@ -759,6 +763,7 @@ def _nonlinear_pass(engine, lattice, umap, md, prep: dict, conditions: list, tol
             if _onset_speed_area_ok(lattice, umap, host[k]):
                 failed[k] = True
     out["converged"] = out["converged"] & ~failed
+    out["given_up"] = given_up
     return out
 
 
@@ -917,8 +922,9 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     conv_h = out["converged"].cpu().numpy() & ~out["unresolved"].cpu().numpy()
     iters = out["iterations"].cpu().numpy()
     marked = None if out["strips"] is None else out["strips"].cpu().numpy()
+    given_up = None if out["given_up"] is None else out["given_up"].cpu().numpy()
     infos = [SolveInfo(converged=bool(conv_h[k]), iterations=int(iters[k]), residual_history=out["history"][k],
-                       symmetric=umap.symmetric,
+                       symmetric=umap.symmetric, rule_given_up=given_up is not None and bool(given_up[k]),
                        onset_speed_strips=(None if marked is None or not marked[k].any()
                                            else _unknown_strips(lattice, umap, marked[k])))
              for k in range(K)]

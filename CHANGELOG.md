@@ -1437,7 +1437,7 @@ a minor version can change a public interface.
   The check now takes each pair of strips with a common end of the trailing
   edge. The loads do not change.
 - The nonlinear lifting line converges on wings with round, elliptic and pointed
-  tips, and it no longer gives false states at their tip strips. Since the
+  tips, with far fewer false states at their tip strips. Since the
   section relation has the local chordwise speed, many of these cases did not
   converge in attached flow, and the lift could be much too low. Many others
   converged to a state with a very large section angle at a tip strip, where
@@ -1447,7 +1447,8 @@ a minor version can change a public interface.
   the strips where the induced velocity takes more than one half of the
   chordwise speed in the linear solution take the chordwise speed of the free
   stream, from the first solve on. When a strip without this rule is past its
-  stall, the solver keeps the solution of the full relation. A note and
+  stall, the solver keeps the solution of the full relation, as before this
+  change, and a note says so. A note and
   `details["onset_speed_strips"]` give the strips. States of wings with such
   strips can change: in attached flow their loads change little, and many
   ratings go from UNRELIABLE to LOW. States of other wings keep their results to
@@ -1455,8 +1456,11 @@ a minor version can change a public interface.
   found. A state of a sweep whose stalled strips are all at the ends of the
   surfaces is compared with a solve of the case alone, and takes that state
   when it has no stall, so a sweep does not keep a false state of a tip
-  strip. A state with a strip lift far from that of the linear lifting line is
-  not a solution: it is not converged, with a note. The last solve can also move
+  strip. A state with strips of this rule, or of the last solve, with a strip
+  lift far from that of the linear lifting line is not a solution: it is not
+  converged, with a note. In sideslip, a trailing leg also disturbs the normal
+  speed at a tip strip. The rule does not remove this false state, and the
+  linear lifting line has the same limit. The last solve can also move
   one strip that stops the iteration at the maximum of its lift curve, so more
   cases converge past the maximum lift on all wings. A second note marks such a
   state: the solution may not be unique. The sweeps, the batches, the low-memory

@@ -399,8 +399,11 @@ def _solve_case(
         distance = _far_from_linear(lattice, condition, umap, g_lin, (gamma, alpha_eff, info))
         if distance is not None:
             info.converged, info.far_from_linear = False, distance
-    if rule is not None and not info.converged:
-        gamma, alpha_eff, info = rule
+    if rule is not None:
+        if not info.converged:
+            gamma, alpha_eff, info = rule
+        elif info.onset_speed_strips is None or not len(info.onset_speed_strips):
+            info.rule_given_up = True
     return gamma, alpha_eff, info
 
 

@@ -327,6 +327,11 @@ def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
             "these strips is less accurate.")
 
 
+#: Note of a state with the full relation on all strips, although strips of a tip met the onset-speed rule.
+_RULE_GIVEN_UP_NOTE = (f"{_ONSET_SPEED_PREFIX}: strips of a tip met the rule of the free-stream chordwise speed, but a "
+                       "strip without it is past its stall. The solver used the full relation on all strips.")
+
+
 #: Start of the note of :func:`_last_solve_note`.
 _LAST_SOLVE_PREFIX = "Solve of the nonlinear lifting line"
 
@@ -1372,6 +1377,8 @@ class LatticeSolver(BaseSolver):
                 notes.append(_last_solve_note(strip_steps))
             if getattr(info, "far_from_linear", None) is not None:
                 notes.append(_far_from_linear_note(info.far_from_linear))
+        if getattr(info, "rule_given_up", False):
+            notes.append(_RULE_GIVEN_UP_NOTE)
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
