@@ -218,6 +218,7 @@ from ventorum.core.trust import (
     FLOAT32_RESIDUAL_WARNING,
     REFINEMENT_RESIDUAL_UNRELIABLE,
     _INFLOW_EDGE_NOTE,
+    _largest_lift_point,
     _SAW_TOOTH_RUN,
     _sign_change_run,
     _evaluate_aerodynamic_trust_case,
@@ -226,6 +227,8 @@ from ventorum.core.trust import (
     _apply_post_stall_branch_trust,
     cap_refinement_trust,
     _llt_sweep_notes,
+    _lift_curve_start,
+    _limits_at,
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
@@ -3502,14 +3505,8 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
         if table is None:
             continue
         alpha, cl = table
-        zero = float(alpha0[j])
-        # Start at the zero lift of the polar next to the section angle, or at the table end on that side.
-        if np.interp(zero, alpha, cl) > 0.0:
-            points = np.flatnonzero((alpha < zero) & (cl <= 0.0))
-            start = alpha[points[-1]] if points.size else alpha[0]
-        else:
-            points = np.flatnonzero((alpha > zero) & (cl >= 0.0))
-            start = alpha[points[0]] if points.size else alpha[-1]
+        # Start at the zero lift of the polar next to the zero-lift angle of the wing section.
+        start = alpha[_lift_curve_start(alpha, cl, float(alpha0[j]))]
         low, high = sorted((float(start), float(alpha_v[j])))
         first = max(int(np.searchsorted(alpha, low, side="right")) - 1, 0)
         last = int(np.searchsorted(alpha, high, side="left"))
@@ -3520,11 +3517,12 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
 def _count_lift_peaks(stats: dict, past: np.ndarray, cl: np.ndarray) -> None:
     """Count in the polar statistics of a restarted state the strips that are past a lift peak (in place).
 
-    The trust limits of a polar take the largest lift of its table as its stall
-    (:func:`ventorum.core.trust.polar_limits`). A table can reach its largest
-    lift again far past the stall, or lose lift before its largest value, and a
-    restarted root can have strips past such an earlier peak. ``n_past_stall``
-    becomes at least the number of strips of *past*.
+    The trust limits of a polar take the first real lift maximum of its table
+    as its stall (:func:`ventorum.core.trust.polar_limits`). A table can lose
+    lift before this maximum, for example in a small dip, and a restarted root
+    can have strips past such a peak. Count these strips also: a restarted state
+    is not a smooth continuation of an attached one. ``n_past_stall`` becomes at
+    least the number of strips of *past*.
 
     Parameters
     ----------
@@ -3742,8 +3740,10 @@ def _wrong_held_lift(state: dict, polars: Sequence[Any], lift_area: np.ndarray, 
     # A change that is not a number is not below the limit.
     if abs(after - CL) <= max(_HELD_LIFT_LIMIT * abs(after), _HELD_LIFT_FLOOR):
         return None
-    if polar_stats(polar_limits(polars), state["cl"], state["alpha_v"])["n_past_stall"]:
-        # Past a stall the estimate has no meaning. The stall rule of the trust score then gives UNRELIABLE.
+    if polar_stats(_limits_at(polars, _largest_lift_point), state["cl"], state["alpha_v"])["n_past_stall"]:
+        # Past the largest lift of its table, a strip is deep in the stall. The estimate has no meaning, and the stall
+        # rule of the trust score gives UNRELIABLE. A strip between the first real lift peak (the stall of that rule) and
+        # the largest lift keeps the entry: _past_lift_peak then gives no estimate.
         return None
     known = known and not np.any(_past_lift_peak(polars, state["alpha_v"], state["m"], state["section_zero"], circulation))
     held = np.asarray(full(held), dtype=bool)
