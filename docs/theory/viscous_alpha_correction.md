@@ -1007,8 +1007,9 @@ Each restart takes at most `max_iter` steps. The first root that the
 result. Its note names the restart, and `details["recovery_runs"]`,
 `details["recovery_residual_histories"]` and `details["primary_iterations"]`
 record the restarts. A restart result does not start a later angle of a sweep.
-The descending pass of the hysteresis option and the unseeded comparison of a
-seeded start do not restart. The comparison of the two passes does not count an
+A solve with an asymmetric seed does not restart, because a restart would drop
+the seed. The descending pass of the hysteresis option and the unseeded
+comparison of a seeded start do not restart. The comparison of the two passes does not count an
 angle whose ascending result is restarted: a restart does not change
 `range_deg` or `differing_deg`. When all restarts fail, the result keeps the state
 of the failed solve.

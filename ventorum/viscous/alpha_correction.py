@@ -5344,7 +5344,8 @@ def solve_viscous(
             out: list | None = None, state: dict | None = None, *,
             seed: bool = False, seed_first: bool = True, lattice_restarts: bool = True) -> np.ndarray | None:
         out = results if out is None else out
-        kept = {} if lattice_restarts else {"lattice_restarts": False}  # The down pass only.
+        # The down pass and a seeded solve do not restart. A restart would drop the seed.
+        kept = {} if lattice_restarts and not seed_on else {"lattice_restarts": False}
         delta = start
         previous = None
         for k_pos, i in enumerate(order):

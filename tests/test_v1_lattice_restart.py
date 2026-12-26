@@ -73,24 +73,25 @@ def _dipped_polar(last_deg):
     return vt.TabulatedAirfoil(name="dipped", alpha=x, Cl_data=lift, Cd_data=0.008 + 0.05 * x**2, Re=1.0e6)
 
 
-def _blended_polar(first_deg, last_deg, step_deg):
-    """A lift line of 5.9 per rad that a logistic weight of 0.6 deg blends into a stalled flat plate past 13 deg."""
+def _blended_polar(first_deg, last_deg, step_deg, width_deg=0.6):
+    """A lift line of 5.9 per rad that a logistic weight blends into a stalled flat plate past 13 deg."""
     deg = np.arange(first_deg, last_deg + 1e-9, step_deg)
     x = np.radians(deg)
-    stalled = 1.0 / (1.0 + np.exp(-(np.abs(deg) - 13.0) / 0.6))
+    stalled = 1.0 / (1.0 + np.exp(-(np.abs(deg) - 13.0) / width_deg))
     lift = (1.0 - stalled) * 5.9 * x + stalled * 0.95 * np.sin(2.0 * x) * 1.15
     drag = 0.007 + 0.1 * x**2 + stalled * 1.4 * np.sin(x) ** 2
     return vt.TabulatedAirfoil(name="blended", alpha=x, Cl_data=lift, Cd_data=drag, Re=1.0e6)
 
 
-def _solve_plain(alpha_deg, polar, **options):
+def _solve_plain(alpha_deg, polar, seed_deg=None, **options):
     """Solve a rectangular wing of aspect ratio 8 without a flap (chord 1 m, 16 strips per semi-span).
 
-    *alpha_deg* is one angle [deg] or a sweep.
+    *alpha_deg* is one angle [deg] or a sweep. *seed_deg* is the asymmetric seed [deg] of the solve.
     """
     wing = vt.LiftingSurface(name="Wing", semi_span=4.0, sections=[
         vt.WingSection(y_frac=eta, chord=1.0, airfoil=vt.LinearAirfoil()) for eta in (0.0, 1.0)])
-    settings = vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform")
+    seed = {} if seed_deg is None else {"asymmetric_seed": seed_deg}
+    settings = vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform", **seed)
     conditions = [vt.FlightCondition(V_inf=30.0, alpha=math.radians(a)) for a in np.atleast_1d(alpha_deg)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -219,6 +220,23 @@ def test_restarts_do_not_change_the_hysteresis_comparison(monkeypatch, solve):
         before, after = old.details["hysteresis"], new.details["hysteresis"]
         for key in ("differ", "range_deg", "differing_deg", "start", "other"):
             assert after[key] == before[key], key
+
+
+def test_a_seeded_solve_does_not_restart(monkeypatch):
+    """A restart starts without the asymmetric seed, so a seeded solve does not restart.
+
+    Regression: the restart gave the exactly symmetric root, rated LOW, with a note that the start had a left-right part.
+    """
+    polar = _blended_polar(-24.0, 30.0, 1.0, width_deg=1.4)
+    with monkeypatch.context() as patch:
+        patch.setattr(alpha_correction, "_restart_lattice", lambda primary, *values: primary)
+        former = _solve_plain(15.0, polar, seed_deg=0.3)
+    result = _solve_plain(15.0, polar, seed_deg=0.3)
+    assert not result.converged and result.details["asymmetry"] > 0.01 and "recovery_runs" not in result.details
+    for name in LOADS:
+        assert getattr(result.totals, name) == getattr(former.totals, name), name
+    np.testing.assert_array_equal(result.details["delta"], former.details["delta"])
+    assert result.totals.trust == former.totals.trust and result.details["notes"] == former.details["notes"]
 
 
 @pytest.mark.gpu
