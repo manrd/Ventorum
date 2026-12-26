@@ -435,7 +435,8 @@ class ControlJoinField:
     mean of their effective hinge fractions. A single gap strip uses
     the hinge of each neighbour at its corresponding endpoint. These
     hinges and their rotation axes do not depend on the deflections,
-    also when one or both controls are neutral. The lattice keeps each
+    also when one or both controls are neutral. The same rules hold across
+    a joint of two surfaces (:meth:`seal_ends`). The lattice keeps each
     control's chordwise nodes and blends the angle across the join. This
     sealed-gap approximation is a Ventorum modelling choice, not a
     published method. It does not model the flow through a physical slot.
@@ -547,29 +548,62 @@ class ControlJoinField:
         """Return True when the signed span parameter *eta* is in a join that continues across a joint."""
         return any(b - half < eta < b + half for b, half, _, _ in self.joins if b in (self.lo, self.hi))
 
-    def seal_ends(self, eta: np.ndarray, edge_hinge: np.ndarray) -> list[tuple[str, str]]:
-        """Give the nodes of a join across a joint one hinge fraction [-].
+    def seal_ends(self, eta: np.ndarray, controls: list, edge_hinge: np.ndarray) -> list[tuple[str, str]]:
+        """Give the nodes of each join across a joint one hinge fraction [-].
 
         As at an edge between two controls inside a surface, the nodes of the
-        join use the mean of the two fractions when the controls have
-        different ones. With one control they use its fraction, also on a
-        strip that has the hinge of another control. The method changes
-        *edge_hinge* in place, shape (n_strips, 2), and returns the names of
-        the two controls at each end where they have different hinges. *eta*
-        are the signed span nodes [-].
+        join take the mean of the two fractions. With a control on one side
+        only, the strips without a control take its fraction, also when
+        they have the hinge of another control. So a clean strip between the
+        joint and an own control turns its edge at the joint about the hinge
+        of the other surface, as a gap strip inside a surface does. A strip
+        with a control keeps its hinge: a gap that is too narrow for its own
+        strip stays an open slit, which the trust score rates.
+
+        These fractions turn the edge nodes only. Do not fit the chord grids
+        to them. A row at a fraction from a joint goes through all strips of
+        the connected control. It moves the rows at the other end of the
+        control, where the control meets a strip with other rows. The legs
+        there then do not coincide, and the near-field lift is wrong.
+
+        Parameters
+        ----------
+        eta : numpy.ndarray
+            Signed span nodes [-] in strip order, shape (n_strips + 1,).
+        controls : list of ControlSurface or None
+            The control of each strip, or None for a strip without one.
+        edge_hinge : numpy.ndarray
+            Hinge fraction [-] at the left and the right edge of each strip,
+            NaN for no hinge, shape (n_strips, 2). The method changes it in
+            place.
+
+        Returns
+        -------
+        list of tuple
+            The names of the two controls at each end where their hinge
+            fractions differ. A single clean strip between the joint and an
+            own control counts, as inside a surface.
         """
         pairs = []
         for b, half, left, right in self.joins:
             if b not in (self.lo, self.hi):
                 continue
-            hinges = [float(side[2].hinge_x_c) for side in (left, right) if side is not None]
+            sides = [side for side in (left, right) if side is not None]
+            h = 0.5 * (float(sides[0][2].hinge_x_c) + float(sides[-1][2].hinge_x_c))
             for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
-                if j > 0:
-                    edge_hinge[j - 1, 1] = hinges[0] if hinges[0] == hinges[-1] else 0.5 * (hinges[0] + hinges[-1])
-                if j < edge_hinge.shape[0]:
-                    edge_hinge[j, 0] = hinges[0] if hinges[0] == hinges[-1] else 0.5 * (hinges[0] + hinges[-1])
-            if hinges[0] != hinges[-1]:
-                pairs.append((left[2].name, right[2].name))
+                if j > 0 and (len(sides) == 2 or controls[j - 1] is None):
+                    edge_hinge[j - 1, 1] = h
+                if j < len(controls) and (len(sides) == 2 or controls[j] is None):
+                    edge_hinge[j, 0] = h
+            # For the note: the own control behind a single clean strip at this end.
+            at_lo = b == self.lo
+            step = 10.0 * self._TOL if at_lo else -10.0 * self._TOL
+            node = float(eta[1 if at_lo else -2])
+            near = self.piece(node + step)
+            if self.piece(b + step) is None and near is not None and abs(near[0 if at_lo else 1] - node) <= self._TOL:
+                sides.append(near)
+            if float(sides[0][2].hinge_x_c) != float(sides[-1][2].hinge_x_c):
+                pairs.append((sides[0][2].name, sides[-1][2].name))
         return pairs
 
     def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):

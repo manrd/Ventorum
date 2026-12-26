@@ -1342,18 +1342,26 @@ a minor version can change a public interface.
   control also opened a slit between the two trailing edges. At 15 deg of flap the
   lift was up to 10 % too low and the induced drag up to 24 % too high, and more
   strips made it worse. The sealed edge of a control, a join of 0.2 chord, now
-  continues across the joint, as at an edge inside one surface. With the same
-  strips a wing in parts and one surface agree to round-off: loads, hinge moments,
-  gradients, viscous coupling, march and harmonic solver. The results change for
-  each lattice with a chordwise control that ends at a joint of two surfaces. At
-  zero deflection the strips of the other surface get the hinge row: the lift
-  changes by less than 0.001 % with one hinge fraction at the joint, and by less
-  than 0.03 % with two. One exception is a cambered section on one side of the
-  joint and a flat section on the other. The two strips there divided their common
-  leg line in different ways, and the near-field lift was up to 2 % off the lift of
-  the circulation. In a join they now use the same leg nodes. So `CL` changes by up
-  to 2 %, to the lift of the circulation, and `CDi` stays. One control that goes on
-  across a joint keeps its results.
+  continues across the joint, as at an edge inside one surface. Two controls with
+  different hinge fractions turn the nodes at the joint about the mean fraction.
+  With one clean strip between a control and the joint, each edge of the strip
+  turns about the fraction of the control on its side. Each surface keeps the
+  chordwise rows of its own controls. With one hinge fraction, a wing in parts
+  and one surface with the same strips agree to round-off, when each control ends
+  at the joint or at least 0.1 chord from it: loads, hinge moments, gradients,
+  viscous coupling, march and harmonic solver. With a sealed edge inside one part,
+  the march and the harmonic solver differ a little. With two hinge fractions the
+  chordwise rows of the two models can differ, and the loads then differ by the
+  mesh error.
+  The results change for each lattice with a chordwise control that ends at a
+  joint of two surfaces. At zero deflection the strips of the other surface get
+  the hinge row, and the lift changes by less than 0.001 %. One exception is a
+  cambered section on one side of the joint and a flat section on the other. The
+  two strips there divided their common leg line in different ways, and the
+  near-field lift was up to 2 % off the lift of the circulation. In a join they
+  now use the same leg nodes. So `CL` changes by up to 2 %, to the lift of the
+  circulation, and `CDi` stays. One control that goes on across a joint keeps its
+  results.
 - The vortex lattice gives the right loads for a T-tail with a deflected rudder.
   The trailing edge of the rudder left the root edge of the tailplane, and its
   trailing vortex lay on the tailplane next to the control points or on them. With
@@ -1374,8 +1382,9 @@ a minor version can change a public interface.
   when the tailplane has two halves. The fin tip took a mean of the two axes.
 - The trust score has the penalty `joint_slit` for a deflected edge at a joint that
   nothing closes, also in the viscous coupling and for a control that moves in a
-  time history. The lattice now closes the joints that it finds, so this is a
-  safety rule. The theory manual gives the error of an open edge.
+  time history. The lattice now closes the joints that it finds. A slit stays only
+  where the gap between two controls with different hinge fractions is too narrow
+  for a strip of its own. The theory manual gives the error of an open edge.
 - The vortex lattice gives the right total load for two surfaces with a joint
   that is slightly off, for example with joint coordinates of three decimals.
   The chordwise legs of the strips at a joint are one vortex, so the forces
