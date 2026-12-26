@@ -107,6 +107,13 @@ from ventorum.core.datatypes import (
     LinearAirfoil,
     SpanwiseResult,
 )
+from ventorum.geometry.chord_joints import (
+    UnevenEdges,
+    free_joint_legs,
+    free_leg_scales,
+    free_leg_stations,
+    uneven_edges,
+)
 from ventorum.geometry.lattice import (
     CORE_RADIUS_FRACTION,
     CROSS_SURFACE_CORE_FRACTION,
@@ -791,6 +798,10 @@ def mixed_edge_leg_rows(lattice: VortexLattice) -> np.ndarray:
     # The row sets of leg_segments alternate between the left and the right legs.
     sets = 2 if lattice.a_kink is None else 4
     rows = np.concatenate([k * n_p + np.flatnonzero(np.repeat(mixed[k % 2], n_c)) for k in range(sets)])
+    edges = uneven_edges(lattice)
+    if edges is not None:
+        # The force on the free part of an edge is not a force between two divisions of one vortex.
+        rows = np.setdiff1d(rows, np.concatenate([np.empty(0, dtype=int), *(q.rows for q in free_joint_legs(lattice, edges))]))
     if rows.size:
         lattice.geom_cache[key] = rows
     return rows
@@ -919,6 +930,12 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
       the discrete form of the side-edge force of the free edge (an
       approximation that is smaller than the edge-singularity estimate).
 
+    At a joint of surfaces with different chords the legs of the surfaces do
+    not match. All legs there get the rule of the largest fold at the joint.
+    Only the part of a leg ahead of all other surfaces keeps the rule of the
+    own surface, for example that of a free edge
+    (:func:`_uneven_joint_rules`).
+
     A leg that matches no other leg on an interior strip edge of its surface
     (for example at the end of a control, where the chordwise panels of the
     two strips differ) keeps the tangential rule. A leg on an edge that the
@@ -984,6 +1001,7 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     cached = lattice.geom_cache.get("leg_force_rules")
     if cached is not None:
         return cached
+    edges = uneven_edges(lattice)
     if lattice.a_kink is not None:
         # A leg with a hinge node keeps the rule of the whole leg: the rule
         # comes from the legs without the nodes, and both segments of a leg
@@ -991,17 +1009,81 @@ def leg_force_rules(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
         from dataclasses import replace
 
         normal, scale, kind = _leg_force_rules_geometric(
-            replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={}))
+            replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={}), edges)
         out = (np.vstack([normal, normal]), np.concatenate([scale, scale]), np.concatenate([kind, kind]))
-        lattice.geom_cache["leg_force_rules"] = out
-        return out
-    out = _leg_force_rules_geometric(lattice)
+    else:
+        out = _leg_force_rules_geometric(lattice, edges)
+    if edges is not None:
+        out = _uneven_joint_rules(lattice, edges, *out)
     lattice.geom_cache["leg_force_rules"] = out
     return out
 
 
-def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the leg-force rules of :func:`leg_force_rules` from the leg segments of *lattice* (no cache)."""
+def _joint_fold_scales(lattice: VortexLattice, edges: UnevenEdges) -> np.ndarray:
+    """Return the leg-force scale of equal chords [-] at the joint of each edge, from the largest fold between its strips."""
+    into = _leg_edge_data(lattice)[2][edges.side * lattice.n_panels + edges.strip * lattice.n_chord]
+    fold = np.zeros(len(edges.strip))
+    for number in np.unique(edges.joint):
+        at = np.flatnonzero(edges.joint == number)
+        i, j = np.triu_indices(len(at), 1)
+        other = edges.strip[at[i]] != edges.strip[at[j]]
+        u, v = into[at[i[other]]], into[at[j[other]]]
+        fold[at] = np.max(np.arctan2(np.linalg.norm(np.cross(u, v), axis=1), -np.einsum("ij,ij->i", u, v)))
+    return np.where(fold > LEG_KINK_ROUNDOFF_RAD, np.maximum(0.0, 1.0 - fold / LEG_KINK_BLEND_RAD), 1.0)
+
+
+def uneven_rule_scales(lattice: VortexLattice, edges: UnevenEdges) -> tuple[np.ndarray, np.ndarray]:
+    """Return the leg-force scales at the joints of different chords without those of the free parts [-].
+
+    The first array holds the scale of the rule of the own surface for the
+    legs ``a_te -> a`` and ``b -> b_te`` of every panel, shape
+    (2 n_panels,). The second one holds the scale of the joint for equal
+    chords for each entry of *edges*. The gradient reference multiplies them
+    by the scales of :func:`ventorum.geometry.chord_joints.free_leg_scales`.
+    """
+    from dataclasses import replace
+
+    plain = replace(lattice, a_kink=None, b_kink=None, leg_next=None, geom_cache={})
+    return _leg_force_rules_geometric(plain, edges)[1], _joint_fold_scales(lattice, edges)
+
+
+def _uneven_joint_rules(lattice: VortexLattice, edges: UnevenEdges, normal: np.ndarray, scale: np.ndarray,
+                        kind: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the leg-force rules with those of the joints of different chords (:mod:`ventorum.geometry.chord_joints`).
+
+    *normal*, *scale* and *kind* are the rules of each surface alone. The
+    sheets at such a joint are one vortex line, as at a joint of equal
+    chords, so the rule comes from the largest fold between the strips there.
+    With a fold the legs have no force. At a flat joint the bound vortices of
+    the other surface end between the force points. The legs there take the
+    velocity of these vortices midway between two of them
+    (:mod:`ventorum.aero.joint_legs`).
+    """
+    n_p, n_c = lattice.n_panels, lattice.n_chord
+    own_normal, own_scale, own_kind = normal, scale, kind
+    normal, scale, kind = normal.copy(), scale.copy(), kind.copy()
+    first = edges.side * n_p + edges.strip * n_c
+    sets = np.arange(0, normal.shape[0], 2 * n_p)
+    rows = (first[:, None, None] + sets[:, None] + np.arange(n_c)).reshape(len(first), -1)
+    joint_scale = _joint_fold_scales(lattice, edges)
+    kind[rows] = np.where(joint_scale == 1.0, LEG_SHARED, LEG_KINK)[:, None]
+    scale[rows] = joint_scale[:, None]
+    normal[rows] = lattice.normal[edges.strip][:, None]
+    for legs in free_joint_legs(lattice, edges):
+        own, joint = free_leg_scales(legs, *free_leg_stations(np, lattice, edges, legs))
+        kind[legs.rows], normal[legs.rows] = own_kind[legs.rows], own_normal[legs.rows]
+        scale[legs.rows] = own_scale[legs.rows] * own
+        scale[legs.joint_rows] = joint_scale[legs.edge] * joint
+    return normal, scale, kind
+
+
+def _leg_force_rules_geometric(lattice: VortexLattice,
+                               edges: UnevenEdges | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the leg-force rules of :func:`leg_force_rules` from the leg segments of *lattice* (no cache).
+
+    The legs on *edges* (joints of different chords) match only legs of their
+    own surface. The other rules there come from :func:`_uneven_joint_rules`.
+    """
     from scipy.spatial import cKDTree
 
     from ventorum.geometry.lattice import (
@@ -1020,6 +1102,10 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
     group = _core_group_of(lattice)[strip]
     chord = np.asarray(lattice.chord, dtype=float)[strip]
     surf, edge, into, narrow = (np.tile(x, (n_rep,) + (1,) * (x.ndim - 1)) for x in _leg_edge_data(lattice))
+    uneven = np.zeros((2, lattice.n_strips), dtype=bool)
+    if edges is not None:
+        uneven[edges.side, edges.strip] = True
+    uneven = np.tile(np.repeat(uneven, lattice.n_chord, axis=1).ravel(), n_rep)
     tol_join = np.clip(JOIN_TOL_STRIP_FRACTION * narrow, JOIN_TOL_CHORD_FRACTION * chord,
                        JOIN_TOL_CHORD_MAX_FRACTION * chord)
     mid = 0.5 * (start + end)
@@ -1047,7 +1133,8 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
                 block = pq[b0:b0 + LEG_RULE_PAIR_BLOCK]
                 i = idx[block[:, 0]]
                 j = idx[block[:, 1]]
-                keep = (strip[i] != strip[j]) & (group[i] == group[j])
+                keep = (strip[i] != strip[j]) & (group[i] == group[j]) & (
+                    (surf[i] == surf[j]) | ~(uneven[i] | uneven[j]))
                 i, j = i[keep], j[keep]
                 if i.size == 0:
                     continue
@@ -1125,7 +1212,7 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
         kind[free[interior]] = LEG_SHARED
         joined = getattr(sf, "edge_joined", None)
         if joined is not None:
-            on_join = ~interior & joined[e]
+            on_join = ~interior & joined[e] & ~uneven[free]
             if np.any(on_join):
                 kind[free[on_join]] = LEG_SHARED
                 unmatched.append(sf.name)

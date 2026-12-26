@@ -12,7 +12,7 @@ count. The checks:
 * CY_beta of the fin on the tail tip and of a 90 deg winglet converges with
   the panels and agrees with the CY_beta of the Trefftz plane,
 * the coincident legs of a joined corner carry no net force,
-* edges whose chordwise grids do not match are not joined, with a warning,
+* edges with an offset along the chord are joined over their common part,
 * an edge joined to an interior strip edge of another surface gives a warning,
 * the stability tool reports the trust of all its cases and compares CY_beta
   with the CY_beta of the Trefftz plane.
@@ -219,14 +219,14 @@ def test_loads_are_continuous_in_a_small_dihedral():
     assert np.all(np.abs(out[0.0286] - out[0.0]) <= 100.0 * np.abs(step_a) + 1e-8)
 
 
-def test_offset_chordwise_grids_are_not_joined():
-    """A fin root edge 0.2 m aft of the tail tip edge (chordwise grids do not match) is not joined; it warns."""
+def test_offset_chordwise_grids_are_joined():
+    """A fin root edge 0.2 m aft of the tail tip edge is joined over the common part, without a warning."""
     ac = build_aircraft_from_spec(aircraft=_fin_tail_spec(fin_dx=0.2))
     lat = build_lattice(ac, vt.SolverSettings(n_panels=20), collocation="vlm")
     group = {s.name: int(lat.strip_core_group[s.strips][0]) for s in lat.surfaces}
-    assert group["fin"] != group["htail"]
-    assert any("chordwise grids do not match" in w and "htail" in w and "fin" in w for w in lat.join_warnings)
-    # The matched junction is joined and gives no such warning.
+    assert group["fin"] == group["htail"]
+    assert not lat.join_warnings
+    # So is the matched junction.
     lat0 = build_lattice(build_aircraft_from_spec(aircraft=_fin_tail_spec()), vt.SolverSettings(n_panels=20),
                          collocation="vlm")
     group0 = {s.name: int(lat0.strip_core_group[s.strips][0]) for s in lat0.surfaces}

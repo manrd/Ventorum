@@ -1717,7 +1717,7 @@ def near_far_lateral_warnings(
 _WAKE_CORE_PREFIX = "VLM wake ray from strip "
 
 _CAMBER_JOINT_NOTE = (
-    "At a folded joint with one-sided camber, the VLM reduces the mean-line height to zero "
+    "At a folded joint with one-sided camber or with different chords, the VLM reduces the mean-line height to zero "
     "at the shared chord. This joint approximation is unverified. The VLM rating is at most MODERATE."
 )
 

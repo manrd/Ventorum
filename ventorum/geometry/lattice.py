@@ -82,6 +82,16 @@ from ventorum.core.datatypes import (
     _is_mirror_pair,
 )
 from ventorum.core.errors import InputError, ValidityError
+from ventorum.geometry.chord_joints import (
+    CHORD_FADE,
+    common_part,
+    find_uneven_edges,
+    follow_outer_strips,
+    place_free_nodes,
+    strip_chord_ends,
+    turned_joints,
+    wake_runs,
+)
 from ventorum.geometry.controls import (
     ControlJoinField,
     JoinEnd,
@@ -589,7 +599,10 @@ class VortexLattice:
         -> a`` and the right leg ``b -> b_kink -> b_te``. A leg that starts
         at or ahead of its flap hinge has a node at that hinge. The two
         hinges can have different chord fractions on a transition strip.
-        A straight leg uses its trailing edge as the node. On a strip
+        A straight leg uses its trailing edge as the node. At a joint of
+        different chords the legs ahead of all other surfaces have a node on
+        their straight line
+        (:func:`ventorum.geometry.chord_joints.free_leg_rows`). On a strip
         with geometric camber the nodes are on the mean surface (see
         ``leg_next``).
     leg_next : numpy.ndarray or None
@@ -836,6 +849,13 @@ JOIN_TOL_STRIP_FRACTION = 1.0 - 0.1 * CORE_RADIUS_FRACTION
 JOIN_TOL_CHORD_FRACTION = 1e-6      # lower limit of the tolerance, as a fraction of the chord
 JOIN_TOL_CHORD_MAX_FRACTION = 0.1   # upper limit of the tolerance, as a fraction of the chord
 JOIN_MIN_OVERLAP = 0.5              # least overlap, as a fraction of the shorter edge segment
+# Edges with different chords join over their common part (see chord_joints).
+JOIN_MIN_COMMON = 0.02              # least common part, as a fraction of the shorter edge segment
+JOIN_MIN_ANGLE_DEG = 15.0           # least angle between the strips of the two surfaces at such an edge
+# Largest distance of such an edge from a strip edge inside the other surface along its span, over the smaller strip
+# width. The edge then lies between the strip edges, near the control points. In 90 random joints without a strip
+# edge at the line, a join over a larger distance gave worse loads than the cross-surface core.
+JOIN_TOL_INSIDE_FRACTION = 0.1
 NEAR_MISS_MAX_ANGLE_DEG = 10.0      # edges closer to parallel than this can be a near miss
 NEAR_MISS_MAX_GAP_CHORDS = 2.0      # largest gap that is a near miss, in local chords
 
@@ -900,24 +920,32 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
     Return ``(joined, near_miss, info)``. ``joined`` is True when an edge
     segment (the line from the leading-edge node to the trailing-edge node
     of one section) of *si* lies on an edge segment of *sj* within the
-    tolerance, over at least ``JOIN_MIN_OVERLAP`` of the shorter segment,
-    and the chordwise grids of the two edges match: the leading-edge and
-    trailing-edge nodes of one edge are, along the edge line, within the
-    tolerance of the end nodes of the other edge (in the same or the opposite
-    order). The tolerance is ``JOIN_TOL_STRIP_FRACTION`` times the smaller
+    tolerance. The tolerance is ``JOIN_TOL_STRIP_FRACTION`` times the smaller
     local strip width, kept between ``JOIN_TOL_CHORD_FRACTION`` times the
     longer segment and ``JOIN_TOL_CHORD_MAX_FRACTION`` times the shorter
-    segment. ``near_miss`` is None, or ``(gap, local_chord)`` [m] of the
+    segment. There are two cases:
+
+    * The chordwise grids of the two edges match: the leading-edge and
+      trailing-edge nodes of one edge are, along the edge line, within the
+      tolerance of the end nodes of the other edge (in the same or the
+      opposite order).
+    * The chords are different. The two edges then have the same direction
+      and a common part of at least ``JOIN_MIN_COMMON`` of the shorter
+      segment, and the tolerance applies to the common part. The two
+      surfaces must also meet there (:func:`_surfaces_meet`). An
+      edge pair next to a pair with matching grids does not count.
+
+    ``near_miss`` is None, or ``(gap, local_chord)`` [m] of the
     closest pair of edges that are nearly parallel and overlap, but are not
-    within the tolerance. ``info`` has two keys: ``"grid_mismatch"`` is True
-    when two edges lie on each other within the tolerance but their
-    chordwise grids do not match (they are not joined); ``"interior"`` lists
+    within the tolerance. ``info`` has these keys: ``"different"`` is None, or
+    for two surfaces that are not joined the smallest distance [m] of two
+    edges with different chords within the first tolerance; ``"interior"`` lists
     ``"i"`` and/or ``"j"`` when the surfaces are joined only through an
     interior strip edge of *si* or *sj* (no pair of boundary edges is
     joined; see :func:`_interior_edge`); ``"edges"`` lists the joined pairs
-    ``(edge of si, edge of sj)``.
+    ``(edge of si, edge of sj)``, and ``"partial"`` those with different chords.
     """
-    info: dict = {"grid_mismatch": False, "interior": [], "edges": []}
+    info: dict = {"different": None, "interior": [], "edges": [], "partial": []}
     wi, wj = _edge_strip_widths(si), _edge_strip_widths(sj)
     a0_all, b0_all = np.asarray(si.edge_le, dtype=float), np.asarray(sj.edge_le, dtype=float)
     va, vb = np.asarray(si.edge_te, dtype=float) - a0_all, np.asarray(sj.edge_te, dtype=float) - b0_all
@@ -939,8 +967,8 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
     # the first closest near miss is the same.
     best: tuple[float, float] | None = None
     joined = False
-    interior: set[str] = set()
-    boundary = False
+    partial: list[tuple[int, int]] = []
+    distance = np.inf
     rows = max(1, 2_000_000 // max(ib.size, 1))
     for s0 in range(0, ia.size, rows):
         sel = ia[s0:s0 + rows]
@@ -948,10 +976,9 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
         la = la_all[sel][:, None]
         ua = va[sel][:, None, :] / la[..., None]
         a1 = a0 + va[sel][:, None, :]
-        gap = np.maximum(
-            np.maximum(_perp(b0[None], a0, ua), _perp(b1[None], a0, ua)),
-            np.maximum(_perp(a0, b0[None], ub[None]), _perp(a1, b0[None], ub[None])),
-        )
+        d_b0, d_b1 = _perp(b0[None], a0, ua), _perp(b1[None], a0, ua)
+        d_a0, d_a1 = _perp(a0, b0[None], ub[None]), _perp(a1, b0[None], ub[None])
+        gap = np.maximum(np.maximum(d_b0, d_b1), np.maximum(d_a0, d_a1))
         t0 = np.sum((b0[None] - a0) * ua, axis=-1)
         t1 = np.sum((b1[None] - a0) * ua, axis=-1)
         t_lo, t_hi = np.minimum(t0, t1), np.maximum(t0, t1)
@@ -967,17 +994,13 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
         pairs = close & grid
         if np.any(pairs):
             joined = True
-            for r, c in zip(*np.nonzero(pairs)):
-                info["edges"].append((int(sel[r]), int(ib[c])))
-                ei, ej = _interior_edge(si, int(sel[r])), _interior_edge(sj, int(ib[c]))
-                if not (ei or ej):
-                    boundary = True
-                if ei:
-                    interior.add("i")
-                if ej:
-                    interior.add("j")
-        if np.any(close & ~grid):
-            info["grid_mismatch"] = True
+            info["edges"] += [(int(sel[r]), int(ib[c])) for r, c in zip(*np.nonzero(pairs))]
+        # Each end of the common part is an end of one of the two edges, so its distance from the other line is known.
+        common = np.maximum(np.where(t0 >= 0.0, d_b0, d_a0), np.where(t1 <= la, d_b1, d_a1))
+        other = (t1 > t0) & (overlap >= JOIN_MIN_COMMON) & (common <= tol) & ~pairs
+        if np.any(other):
+            distance = min(distance, float(np.min(common[other])))
+            partial += [(int(sel[r]), int(ib[c])) for r, c in zip(*np.nonzero(other))]
         if joined:
             continue
         cosang = np.minimum(1.0, np.abs(np.sum(ua * ub[None], axis=-1)))
@@ -988,13 +1011,53 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
             g, c = float(gap.flat[k]), float(lmin.flat[k])
             if best is None or g < best[0]:
                 best = (g, c)
-    if joined:
-        info["grid_mismatch"] = False
+    if partial:
+        matched = np.array(info["edges"], dtype=int).reshape(-1, 2)
+        info["partial"] = [pair for pair in partial if not np.any(np.all(np.abs(matched - pair) <= 1, axis=1))
+                           and _surfaces_meet(si, pair[0], sj, pair[1], min(wi[pair[0]], wj[pair[1]]))]
+        info["edges"] += info["partial"]
+    if info["edges"]:
         # The join tolerance can also accept the interior edge next to a
         # joined boundary edge; only a join with no boundary pair is reported.
-        info["interior"] = [] if boundary else sorted(interior)
+        inside = [(_interior_edge(si, e), _interior_edge(sj, f)) for e, f in info["edges"]]
+        if all(e or f for e, f in inside):
+            info["interior"] = [name for k, name in enumerate("ij") if any(pair[k] for pair in inside)]
         return True, None, info
+    if np.isfinite(distance):
+        info["different"] = distance
     return False, best, info
+
+
+def _surfaces_meet(si: SurfaceSlice, e: int, sj: SurfaceSlice, f: int, width: float) -> bool:
+    """Return True when two surfaces meet at two near edges with different chords (edge *e* of *si* and edge *f* of *sj*).
+
+    There are two conditions. The strips of the two surfaces leave the edge
+    line in directions that are at least ``JOIN_MIN_ANGLE_DEG`` apart: a
+    slotted flap close to a wing has many edges near those of the wing, but
+    the two surfaces lie side by side. And an edge inside a surface, with a
+    strip on both sides, is at the line of the other edge: its distance along
+    the span is not more than ``JOIN_TOL_INSIDE_FRACTION`` of the strip
+    *width* [m]. A distance normal to this surface, for example from the
+    incidence of a tailplane on a fin, has the tolerance of equal chords.
+    """
+    away, lines = [], []
+    for surface, k in ((si, e), (sj, f)):
+        le, line = surface.edge_le, surface.edge_te[k] - surface.edge_le[k]
+        qc = le + 0.25 * (surface.edge_te - le)
+        unit = line / np.linalg.norm(line)
+        steps = np.array([qc[j] - qc[k] for j in (k - 1, k + 1) if 0 <= j < len(qc)])
+        steps -= np.outer(steps @ unit, unit)
+        away.append(steps / np.maximum(np.linalg.norm(steps, axis=1, keepdims=True), 1e-300))
+        lines.append((le[k], unit, np.linalg.norm(line)))
+    if np.max(away[0] @ away[1].T) >= np.cos(np.radians(JOIN_MIN_ANGLE_DEG)):
+        return False
+    # The ends of the common part on the first line, and their distances from the second line [m].
+    (o, u, length), (p, v, _) = lines
+    stations = sorted(float((q - o) @ u) for q in (sj.edge_le[f], sj.edge_te[f]))
+    ends = o + np.outer([max(0.0, stations[0]), min(length, stations[1])], u)
+    apart = ends - p - np.outer((ends - p) @ v, v)
+    limit = max(JOIN_TOL_INSIDE_FRACTION * width, JOIN_TOL_CHORD_FRACTION * length)
+    return all(len(steps) < 2 or float(np.max(np.abs(apart @ steps.T))) <= limit for steps in away)
 
 
 def check_overlaps(lattice: VortexLattice) -> None:
@@ -1077,8 +1140,8 @@ def core_groups(surfaces: list[SurfaceSlice]) -> np.ndarray:
     Two surfaces are in the same group if they share an edge: an edge segment
     of one (the line from the leading-edge node to the trailing-edge node of
     one section, after mirroring) lies on an edge segment of the other within
-    a tolerance, over at least half of the shorter segment, and the chordwise
-    grids of the two edges match (see :func:`_relate_surfaces`). The
+    a tolerance. The chords of the two edges can be different (see
+    :func:`_relate_surfaces`). The
     tolerance is just below the smaller local strip width, with limits.
     The groups are the connected sets of this relation.
     """
@@ -1152,7 +1215,12 @@ def _strip_joints(surfaces: list[SurfaceSlice], pairs: list, n_strips: int) -> n
         (le, te), (le_b, te_b) = ((surfaces[i].edge_le[e], surfaces[i].edge_te[e]) for i, e in (a, b))
         # The leading-edge node of one edge can lie at the trailing edge of the other.
         gap = min(max(np.linalg.norm(le - p), np.linalg.norm(te - q)) for p, q in ((le_b, te_b), (te_b, le_b)))
-        gaps.append(round(float(gap / np.linalg.norm(te - le)), 9))
+        if (te - le) @ (te_b - le_b) > 0.0:
+            # The lines of two edges with different chords.
+            gap = (common_part(le, te, le_b, te_b)[1], gap)
+        else:
+            gap = (gap, gap)
+        gaps.append(tuple(round(float(g / np.linalg.norm(te - le)), 9) for g in gap))
     joint = np.full((n_strips, 2), -1, dtype=np.int64)
     for number, (a, b) in enumerate(pairs):
         near = [k for k, (p, q) in enumerate(pairs) if p[0] == a[0] and q[0] == b[0]
@@ -1344,9 +1412,8 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
       ``NEAR_MISS_MAX_ANGLE_DEG``), overlap, and are further apart than the
       join tolerance but not more than ``NEAR_MISS_MAX_GAP_CHORDS`` local
       chords.
-    * Chordwise grids that do not match: two edges lie on each other within
-      the join tolerance, but their end nodes are offset along the edge. The
-      surfaces are not joined.
+    * Two edges with different chords are within the join tolerance, but the
+      surfaces do not meet there (:func:`_surfaces_meet`).
     * Interior edge: a joined edge is an interior strip edge of the other
       surface (for example a tail tip on the side of a fin). The join then
       depends on the mesh.
@@ -1371,12 +1438,12 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
                 continue
             if groups[i] == groups[j]:
                 continue
-            if info["grid_mismatch"]:
+            if info["different"] is not None:
                 out.append(
-                    f"Surfaces '{surfaces[i].name}' and '{surfaces[j].name}' have edges that lie on each other, "
-                    "but their chordwise grids do not match (the leading-edge or trailing-edge nodes are offset "
-                    "along the edge). They are not joined: the cross-surface core acts between them. To join "
-                    "them, make the leading and trailing edges of the two edges match."
+                    f"Surfaces '{surfaces[i].name}' and '{surfaces[j].name}' have edges with different chords "
+                    f"{1e3 * info['different']:.1f} mm apart. They are not joined: the cross-surface core acts between them. "
+                    "The junction is not at a strip edge, or the two surfaces lie side by side. If the surfaces meet "
+                    "there, put a section of each one at the junction."
                 )
             elif near is not None:
                 out.append(
@@ -1623,7 +1690,8 @@ def _joined_ends(surfaces: Sequence[LiftingSurface], paired: Sequence[bool]) -> 
     """Return the pairs of surface ends that can form a joint.
 
     Compare the leading-edge and trailing-edge points [m] of the root and
-    tip sections of all surfaces, in both orders. The limit is the largest
+    tip sections of all surfaces, in both orders, and the lines of sections
+    with different chords over their common part. The limit is the largest
     join tolerance, ``JOIN_TOL_CHORD_MAX_FRACTION`` times the shorter
     chord. The tip of a symmetric surface counts only when both halves
     meet another surface, because the two halves have the same strips.
@@ -1642,6 +1710,8 @@ def _joined_ends(surfaces: Sequence[LiftingSurface], paired: Sequence[bool]) -> 
     p = np.array(points, dtype=float)
     chord = np.linalg.norm(p[:, 1] - p[:, 0], axis=1)
     gap = np.minimum(*(np.max(np.linalg.norm(p[:, None] - q[None], axis=-1), axis=-1) for q in (p, p[:, ::-1])))
+    part, line_gap = common_part(p[:, None, 0], p[:, None, 1], p[None, :, 0], p[None, :, 1])
+    gap = np.where(np.minimum(part, part.T) >= JOIN_MIN_COMMON, np.minimum(gap, np.maximum(line_gap, line_gap.T)), gap)
     index = np.array([i for i, _ in owner])
     meets = ((gap <= JOIN_TOL_CHORD_MAX_FRACTION * np.minimum(chord[:, None], chord))
              & (index[:, None] != index) & (np.minimum(chord[:, None], chord) > 1e-12))
@@ -3041,7 +3111,8 @@ def _joint_camber_factors(
         be = blend(edge - edge[e], length)
         bc = blend(cp - edge[e], length)
         if targets is not None and "target" in joint:
-            targets.append((joint["target"], node_factor * (1. - be), cp_factor * (1. - bc)))
+            keep = joint.get("keep", 1.0)
+            targets.append((joint["target"], keep * node_factor * (1. - be), keep * cp_factor * (1. - bc)))
         node_factor = node_factor * be
         cp_factor = cp_factor * bc
     return node_factor, cp_factor
@@ -3083,7 +3154,8 @@ def _joint_profile(frame: dict, edge: int, *, physical: bool):
     return _InteriorProfile(frame["sections"], lines, eta)
 
 
-def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list[list[tuple]]) -> list[dict]:
+def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list[list[tuple]],
+                  joints: list[list[tuple]] = ()) -> list[dict]:
     """Return the folds of the reference surfaces for the mean-line offset.
 
     A fold is an edge node where the span directions of the geometry
@@ -3099,7 +3171,10 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
     before and after it on its surface (``"prev"``, ``"next"``, or None).
     Include coplanar end joints with different mean lines in the height
     blend only. Store the maximum difference in chord units on the side
-    with the larger camber for :func:`_joint_camber_factors`.
+    with the larger camber for :func:`_joint_camber_factors`. At a joint of
+    different chords every branch gets a height blend, also a surface that
+    passes through the joint (:func:`_uneven_camber_fold`). *joints* holds the
+    edges (surface, edge) of these joints.
     """
     def fold_angle(d0: np.ndarray, d1: np.ndarray) -> float:
         return float(np.arctan2(np.linalg.norm(cross3(d0, d1)), float(np.dot(d0, d1))))
@@ -3169,6 +3244,30 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
                     fold["target"] = (small, end)
             if angle > CAMBER_FOLD_TOL_RAD or delta:
                 out[s].append(fold)
+    for members in joints:
+        fade = _chord_fade(_NumpyOps, [f["le"] for f in frames], [f["te"] for f in frames], members)
+        away = [(s, side * surfaces[s].strip_span_def[j]) for s, e in members for j, side in ((e - 1, -1.0), (e, 1.0))
+                if 0 <= j < len(surfaces[s].strip_span_def)]
+        angle = max(float(np.pi - fold_angle(u, v)) for (i, u), (j, v) in itertools.combinations(away, 2) if i != j)
+        for s, e in members:
+            profile = _joint_profile(frames[s], e, physical=True)
+            height = 0.0 if profile is None else float(np.max(np.abs(profile.z)))
+            if height == 0.0:
+                continue
+            # The fold of this joint. An inner node can also have a fold of its own surface.
+            inner = 0 < e < len(surfaces[s].strip_span_def)
+            fold = next((f for f in out[s] if f["node"] == e and (not inner or "branches" in f)), None)
+            if fold is None:
+                fold = {"surface": s, "node": e, "members": [(s, e, 0.0)], "coplanar": True}
+                out[s].append(fold)
+            # Without its own rule the joint keeps the profile of the branch.
+            target = fold.get("target") if "joint_height" in fold else (s, e)
+            fold["uneven"] = {"edges": members, "height": height, "difference": fold.get("joint_height", 0.0),
+                              "members": fold["members"], "target": target}
+            fold["angle"] = angle
+            fold.update(_uneven_camber_fold(_NumpyOps, fade, fold["uneven"]))
+            if fold["target"] is None:
+                del fold["target"]
     folds = []
     for entries in out:
         entries.sort(key=lambda f: f["node"])
@@ -3178,6 +3277,68 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
             f["next"] = turns[k + 1]["node"] if k + 1 < len(turns) else None
         folds.extend(entries)
     return folds
+
+
+def _chord_fade(ops: Any, le: list, te: list, edges: list[tuple]) -> Any:
+    """Return the smooth step of the difference of the chord lines at a joint [-]: 0 for equal chords, 1 from ``CHORD_FADE``.
+
+    *le* and *te* are the chord-line nodes of each surface [m], *edges* the
+    pairs (surface, edge) at the joint. *ops* selects numpy or torch.
+    """
+    s0, e0 = edges[0]
+    line = te[s0][e0] - le[s0][e0]
+    shortest = length = ops.norm(line)
+    apart = 0.0 * length
+    for s, e in edges[1:]:
+        shortest = ops.minimum(shortest, ops.norm(te[s][e] - le[s][e]))
+    ends = [((points[s][e] - le[s0][e0]) * line).sum() / length for points in (le, te) for s, e in edges]
+    for group in (ends[:len(edges)], ends[len(edges):]):
+        for a, b in itertools.combinations(group, 2):
+            apart = ops.maximum(apart, ops.abs(a - b))
+    if float(ops.detach(apart)) <= 1e-9 * float(ops.detach(length)):
+        return 0.0
+    t = ops.clip(apart / (CHORD_FADE * shortest), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _uneven_joint_edges(surfaces: list[SurfaceSlice], frames: list[dict], joint: np.ndarray | None) -> list[list[tuple]]:
+    """Return the edges (surface, edge) of each joint of different chords.
+
+    The join tolerance can also accept the next strip edges, which do not
+    belong to the joint. *joint* is the result of :func:`_strip_joints`, or
+    None to find it.
+    """
+    if any(sf.strip_span_def is None for sf in surfaces):
+        return []
+    if joint is None:
+        joint = _find_strip_joints(surfaces, surfaces[-1].strips.stop)
+    out = []
+    for number in np.unique(joint[joint >= 0]):
+        edges = sorted({(si, int(s) - sf.strips.start + int(k)) for s, k in np.argwhere(joint == number)
+                        for si, sf in enumerate(surfaces) if sf.strips.start <= s < sf.strips.stop})
+        if len(edges) > 1 and _chord_fade(_NumpyOps, [f["le"] for f in frames], [f["te"] for f in frames], edges) != 0.0:
+            out.append(edges)
+    return out
+
+
+def _uneven_camber_fold(ops: Any, fade: Any, rule: dict) -> dict:
+    """Return the entries of a camber fold at a joint of different chords.
+
+    The mean lines of two sections with different chords are different
+    curves, but the edges must be on one line. So the height of each mean
+    line goes to zero at the joint, and the section slopes stay in the flow
+    condition: the chord-plane approximation (W. H. Mason, Applied
+    Computational Aerodynamics, 1998, section 6.7). For small differences of
+    the chords the rule of equal chords fades out with *fade* [-]
+    (:func:`_chord_fade`). *rule* holds the values of that rule.
+    """
+    keep = 1.0 - fade
+    return {
+        "joint_height": keep * rule["difference"] + fade * rule["height"],
+        "members": [(s, e, keep * z) for s, e, z in rule["members"]],
+        "target": rule["target"] if float(ops.detach(keep)) > 0.0 else None,
+        "keep": keep,
+    }
 
 
 def _store_profile_points(frame: dict) -> None:
@@ -3192,6 +3353,7 @@ def _store_profile_points(frame: dict) -> None:
 
 def _camber_edge_frames(
     surfaces: list[SurfaceSlice], mean_surfaces: list[tuple], aircraft: Aircraft, strip_frac: np.ndarray,
+    strip_joint: np.ndarray | None = None,
 ) -> tuple[list[dict] | None, list[str], list[str]]:
     """Build chord frames and shared-edge groups for mean-line offsets [m].
 
@@ -3268,7 +3430,15 @@ def _camber_edge_frames(
         offset_groups.append(group)
         for s, e in group:
             frames[s]["offset_group"][e] = group
-    folds = _camber_folds(surfaces, frames, offset_groups)
+    uneven = _uneven_joint_edges(surfaces, frames, strip_joint)
+    for members in uneven:
+        # Only the edges of the joint itself are on its line. The next stations keep their own offset.
+        for s, e in frames[members[0][0]]["offset_group"].get(members[0][1], ()):
+            frames[s]["offset_group"].pop(e, None)
+        for s, e in members:
+            frames[s]["offset_group"][e] = members
+    folds = _camber_folds(surfaces, frames, offset_groups, uneven)
+    offset_groups = [group for group in offset_groups if not any(set(group) & set(members) for members in uneven)]
 
     frac = [np.asarray(strip_frac[sf.strips], dtype=float) for sf in surfaces]
     s_node, s_cp, lengths = camber_span_field(
@@ -3312,11 +3482,12 @@ def _camber_edge_frames(
             continue
         from ventorum.core.trust import _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, WINGLET_KINK_NOTE_DEG
 
-        if fold["angle"] > np.radians(WINGLET_KINK_NOTE_DEG):
-            note = _CAMBER_MISMATCH_NOTE if "target" in fold else _CAMBER_JOINT_NOTE
+        different = "uneven" in fold
+        if fold["angle"] > np.radians(WINGLET_KINK_NOTE_DEG) and not (different and fold["keep"] > 0.5):
+            note = _CAMBER_MISMATCH_NOTE if "target" in fold and not different else _CAMBER_JOINT_NOTE
             if note not in warnings_out:
                 warnings_out.append(note)
-        if "target" in fold:
+        if "target" in fold and not different:
             s, e = fold["surface"], fold["node"]
             other, _ = fold["target"]
             gap = fold["joint_height"] * frames[s]["chord"][e]
@@ -3441,8 +3612,9 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
 
     At all other joints the edges stay in their place, and a control holds its
     edge (see :class:`~ventorum.geometry.controls.ControlJoinField`): at an
-    inner edge of a surface, for example a rudder below a tail, and at a joint
-    of three or more surfaces.
+    inner edge of a surface, for example a rudder below a tail, at a joint
+    of three or more surfaces, and at a joint of different chords, where the
+    hinge lines of the two surfaces do not meet.
 
     Parameters
     ----------
@@ -3483,25 +3655,35 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
         edges.append(points)
         spans.append(eta)
 
-    def lie_on_each_other(i: int, e: int, j: int, f: int) -> bool:
-        # The join rule of the lattice for edge e of surface i and edge f of surface j, with the strips next to them.
+    def relation(i: int, e: int, j: int, f: int) -> str | None:
+        # The join rule of the lattice for edge e of surface i and edge f of surface j, with the strips next to them:
+        # "equal" or "different" chords, or None when it does not join them.
         parts = []
         for k, edge in ((i, e), (j, f)):
             le, te = edges[k][:, max(edge - 1, 0):edge + 2]
             parts.append(SurfaceSlice(surfaces[k].name, k, False, slice(0, len(le) - 1), le, te, np.linalg.norm(te - le, axis=1), np.zeros(len(le))))
-        return (min(e, 1), min(f, 1)) in _relate_surfaces(*parts)[2]["edges"]
+        pair, info = (min(e, 1), min(f, 1)), _relate_surfaces(*parts)[2]
+        return None if pair not in info["edges"] else "different" if pair in info["partial"] else "equal"
 
     # The edges (surface, edge) that the lattice joins: for two surfaces the closest ones, with and without a control.
     joined: dict[tuple[int, int], set[tuple[int, int]]] = {}
+    different: set[tuple[int, int]] = set()
     for i, j in itertools.combinations(range(len(surfaces)), 2):
         # The largest distance of the leading-edge and of the trailing-edge points of two edges [m].
         apart = np.linalg.norm(edges[i][:, :, None] - edges[j][:, None], axis=-1).max(axis=0)
         length = np.minimum.outer(*(np.linalg.norm(edges[k][1] - edges[k][0], axis=-1) for k in (i, j)))
-        for e, f in np.argwhere(apart <= JOIN_TOL_CHORD_MAX_FRACTION * length).tolist():
-            closest = apart[e, f] <= apart[max(e - 1, 0):e + 2, max(f - 1, 0):f + 2].min()
-            if closest and lie_on_each_other(i, e, j, f):
+        # The distance of the lines of two edges with different chords [m].
+        part, lines = common_part(edges[i][0][:, None], edges[i][1][:, None], edges[j][0][None], edges[j][1][None])
+        lines[part < JOIN_MIN_COMMON] = np.inf
+        for e, f in np.argwhere(np.minimum(apart, lines) <= JOIN_TOL_CHORD_MAX_FRACTION * length).tolist():
+            near = slice(max(e - 1, 0), e + 2), slice(max(f - 1, 0), f + 2)
+            kind = relation(i, e, j, f)
+            distance = lines if kind == "different" else apart
+            if kind is not None and distance[e, f] <= distance[near].min():
                 joined.setdefault((i, e), set()).add((j, f))
                 joined.setdefault((j, f), set()).add((i, e))
+                if kind == "different":
+                    different |= {(i, e), (j, f)}
 
     def three_surfaces(one: tuple[int, int], two: tuple[int, int]) -> bool:
         # A third edge belongs to the joint of two ends, unless it is closest to another strip edge of one of the two surfaces.
@@ -3509,7 +3691,8 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
                    for third in (joined[one] | joined[two]) - {one, two})
 
     tips = {(i, e): (i, side) for i, eta in enumerate(spans) for side, e in enumerate((0, len(eta) - 1))}
-    pairs = {one: two for one, others in joined.items() for two in others if one in tips and two in tips and not three_surfaces(one, two)}
+    pairs = {one: two for one, others in joined.items() for two in others if one in tips and two in tips and not three_surfaces(one, two)
+             and one not in different and two not in different}
     met = {tips[one]: tips[two] for one, two in pairs.items()}
     held = [[float(spans[i][e]) for k, e in sorted(joined) if k == i and (k, e) not in pairs] for i in range(len(surfaces))]
     if not met and not any(held):
@@ -4179,7 +4362,12 @@ def _build_lattice(
         )
         warnings.warn(mesh_warnings[-1], RuntimeWarning, stacklevel=2)
     pa, pb, pcp, pstrip = [], [], [], []
-    frac = cat["frac"][:, None]
+    flow_frac, first_joint = cat["frac"], None
+    if collocation == "vlm" and len(surfaces) > 2:
+        first_joint = _find_strip_joints(surfaces, n_strips)
+        flow_frac = follow_outer_strips(flow_frac, first_joint, cat["surface"].astype(int),
+                                        np.stack([le_l, le_r], axis=1), np.stack([te_l, te_r], axis=1), width, n_chord)
+    frac = flow_frac[:, None]
     strip_xi_arr = np.array(strip_xi_all)  # shape (n_strips, n_chord + 1)
     for k in range(n_chord):
         x0 = strip_xi_arr[:, k, None]
@@ -4228,7 +4416,7 @@ def _build_lattice(
     mid_a = mid_b = None
     has_mid = np.zeros(n_strips, dtype=bool)
     camber_frames, offset_warnings, offset_notes = _camber_edge_frames(
-        surfaces, mean_surfaces, aircraft, cat["frac"])
+        surfaces, mean_surfaces, aircraft, flow_frac, first_joint)
     for msg in offset_notes:
         mesh_warnings.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
@@ -4286,7 +4474,7 @@ def _build_lattice(
             mid_b[m_idx] = (le_r[idx, None] + xm[..., None] * (te_r[idx] - le_r[idx])[:, None] + off_mr).reshape(-1, 3)
         a[p_idx] += off_l.reshape(-1, 3)
         b[p_idx] += off_r.reshape(-1, 3)
-        f_mid = cat["frac"][idx, None]
+        f_mid = flow_frac[idx, None]
         edge_vec = frame["te"] - frame["le"]
         cp_chord = np.linalg.norm((1.0 - f_mid) * edge_vec[:-1] + f_mid * edge_vec[1:], axis=1)
         if "targets" in frame:
@@ -4515,7 +4703,7 @@ def _build_lattice(
                     built.setdefault(c.name, np.zeros((n_strips, 2)))[s, side] += f * c.deflection
             d_l, d_r = angle[s]
             edge_turn[s] = ((ax_l, d_l, h_l), (ax_r, d_r, h_r))
-            f_cp = float(cat["frac"][s])
+            f_cp = float(flow_frac[s])
             h_f = h_l + f_cp * (h_r - h_l)
             H_f = H_l + f_cp * (H_r - H_l)
             ax_f = unit(ax_l + f_cp * (ax_r - ax_l))
@@ -4618,17 +4806,37 @@ def _build_lattice(
     a_kink = b_kink = None
     leg_next = None
     chain_strips = np.flatnonzero(curved) if n_chord > 1 else np.zeros(0, dtype=np.int64)
-    if leg_kinks or chain_strips.size:
-        a_kink, b_kink, leg_next = _leg_nodes(a, b, te_l[panel_strip], te_r[panel_strip], leg_kinks,
-                                              chain_strips, n_chord, mid_a, mid_b, hinge_off)
+    # Joints of different chords: the start of the wake legs and the leg nodes ahead of the common part. A control
+    # that goes on across a joint of almost equal chords turns the edges there, and keeps the rules of equal chords.
+    chord_ends = uneven = wake_run = None
+    strip_core_group = core_groups(surfaces)[cat["surface"].astype(int)]
+    if strip_joint.max(initial=-1) >= 0:
+        chord_ends = strip_chord_ends(surfaces, n_strips)
+        uneven = find_uneven_edges(turned_joints(strip_joint, flap_field), cat["surface"].astype(int), *chord_ends, strip_core_group)
+    if uneven is not None and np.any(uneven.aft > 0.0):
+        wake_run = wake_runs(np, uneven.joints(), *chord_ends)
 
+    def leg_nodes(bound_l, bound_r, trailing_l, trailing_r, mid_l, mid_r) -> tuple:
+        # The start of the wake legs, the first leg nodes and the chain flags of the panels.
+        starts = np.stack([trailing_l, trailing_r], axis=1)
+        if wake_run is not None:
+            starts = starts + wake_run
+        ends = starts[panel_strip, 0], starts[panel_strip, 1]
+        nodes = None, None, None
+        if leg_kinks or chain_strips.size:
+            nodes = _leg_nodes(bound_l, bound_r, *ends, leg_kinks, chain_strips, n_chord, mid_l, mid_r, hinge_off)
+        if uneven is not None:
+            nodes = (*place_free_nodes(uneven, nodes[:2], (bound_l, bound_r), starts, chord_ends[0], curved, n_chord), nodes[2])
+        return (*ends, *nodes)
+
+    a_te, b_te, a_kink, b_kink, leg_next = leg_nodes(a, b, te_l, te_r, mid_a, mid_b)
     lattice = VortexLattice(
         collocation=collocation,
         n_chord=n_chord,
         a=a,
         b=b,
-        a_te=te_l[panel_strip],
-        b_te=te_r[panel_strip],
+        a_te=a_te,
+        b_te=b_te,
         cp=cp,
         normal_bc=normal_bc,
         panel_strip=panel_strip,
@@ -4659,7 +4867,7 @@ def _build_lattice(
         cp_frac=cat["frac"],
         fixed_control_points=fixed,
         surfaces=surfaces,
-        strip_core_group=core_groups(surfaces)[cat["surface"].astype(int)],
+        strip_core_group=strip_core_group,
         join_warnings=near_miss_warnings(surfaces) + camber_warnings + offset_warnings,
         mesh_warnings=mesh_warnings,
         control_info=control_info,
@@ -4677,7 +4885,11 @@ def _build_lattice(
         control_edge_step=control_edge_steps(strip_ctrl_sig_all, [sf.strips for sf in surfaces], [
             (end_strip(*end), end[1], end_strip(*other), other[1]) for end, other in met_ends.items()]),
         strip_joint=strip_joint,
+        flow_frac=None if flow_frac is cat["frac"] else flow_frac,
+        wake_run=wake_run,
     )
+    if uneven is not None:
+        lattice.geom_cache["uneven_edges"] = uneven
     if camber_frames is not None:
         lattice.geom_cache["camber_frames"] = camber_frames
         lattice.geom_cache["mean_surfaces"] = mean_surfaces
@@ -4721,11 +4933,12 @@ def _build_lattice(
             # would jump.
             a0, b0, te_l0, te_r0, _ = undeflected
             mid0 = (None, None) if mid_undeflected is None else mid_undeflected
-            a_k0, b_k0, next0 = _leg_nodes(a0, b0, te_l0[panel_strip], te_r0[panel_strip], leg_kinks,
-                                           chain_strips, n_chord, *mid0, hinge_off)
-            flat = replace(lattice, a=a0, b=b0, a_te=te_l0[panel_strip], b_te=te_r0[panel_strip],
+            a_te0, b_te0, a_k0, b_k0, next0 = leg_nodes(a0, b0, te_l0, te_r0, *mid0)
+            flat = replace(lattice, a=a0, b=b0, a_te=a_te0, b_te=b_te0,
                            a_kink=a_k0, b_kink=b_k0, leg_next=next0, te_left=te_l0, te_right=te_r0,
                            geom_cache={})
+            if uneven is not None:
+                flat.geom_cache["uneven_edges"] = uneven
             normal, scale, kind = leg_force_rules(flat)
             # The rule normal of a leg on the flap (aft of the hinge) turns
             # with its edge node: only the velocity tangent to the deflected

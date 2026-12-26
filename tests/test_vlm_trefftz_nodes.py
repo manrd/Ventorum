@@ -195,12 +195,17 @@ def test_joined_surfaces_share_a_node_but_crossing_projections_do_not():
 
 
 def test_unjoined_surfaces_keep_separate_cores_at_a_common_point():
-    """The two trailing edges meet at a point. The chordwise grids do not join."""
+    """The two trailing edges meet at a point. The chord lines have an angle of 30 deg, so the edges do not join."""
     inner = _wing(is_symmetric=False, n=4)
-    tip = vt.LiftingSurface(name="tip", semi_span=1.0, is_symmetric=False, n_panels=6,
-                            position=np.array([0.5, 3.0, 0.0]),
-                            sections=[vt.WingSection(0.0, 0.5), vt.WingSection(1.0, 0.5)])
-    lat = _lattice(inner, tip)
+
+    def tip(position):
+        return vt.LiftingSurface(name="tip", semi_span=1.0, is_symmetric=False, n_panels=6,
+                                 position=np.array(position), incidence=np.radians(30.0),
+                                 sections=[vt.WingSection(0.0, 0.5), vt.WingSection(1.0, 0.5)])
+
+    first = _lattice(inner, tip([0.5, 3.0, 0.0]))
+    lat = _lattice(inner, tip([0.5, 3.0, 0.0] + first.te_right[3] - first.te_left[4]))
+    lat.te_left[4] = lat.te_right[3]
     rc2, _, group, _, _ = _trefftz_core_data(lat, False)
     right, left = np.split(rc2, 2)
     assert group[3] != group[4]

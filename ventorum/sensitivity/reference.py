@@ -713,7 +713,7 @@ class TorchReference:
                 return _onset(pts, b.get("body_unknowns"))
 
         # --- lattice from the edge nodes ------------------------------------
-        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp, leg_scale = self._strips(t)
+        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp, leg_scale, frac = self._strips(t)
         cd = t.get("camber_data", b.get("camber_data"))
         chord_le_l, chord_le_r = le_l, le_r
         chord_te_l, chord_te_r = te_l, te_r
@@ -772,8 +772,8 @@ class TorchReference:
         else:
             claf = _clamp_closed(a0 / (2.0 * math.pi), 0.2, 2.0)
         xi = b["xi"]
-        frac = b["frac"]
         n_chord = b["n_chord"]
+        uneven = b.get("uneven")
         pa_list, pb_list, pcp_list = [], [], []
         # Planform points of the leg nodes between two bound points (the
         # middle chord fraction; on the last panel of a strip half a panel
@@ -831,8 +831,18 @@ class TorchReference:
             cp = cp + off_cp
             te_l = te_l + cd["W_te_l"] @ V_all
             te_r = te_r + cd["W_te_r"] @ V_all
-        a_te = te_l[panel_strip]
-        b_te = te_r[panel_strip]
+        # At a joint of different chords the wake legs start behind the
+        # trailing edge of a shorter edge (production: VortexLattice.wake_run).
+        # The controls hold these edges, so the chord line gives this part. At
+        # equal chords it is zero, but not its derivative.
+        run_l = run_r = 0.0
+        if uneven is not None:
+            from ventorum.geometry.chord_joints import wake_runs
+
+            chord_ends = (torch.stack((chord_le_l, chord_le_r), 1), torch.stack((chord_te_l, chord_te_r), 1))
+            run_l, run_r = wake_runs(torch, uneven["wakes"], *chord_ends).unbind(1)
+        a_te = (te_l + run_l)[panel_strip]
+        b_te = (te_r + run_r)[panel_strip]
         d_xi = xi[:, 1:] - xi[:, :-1]
         panel_length = (d_xi * chord[:, None]).reshape(-1)
         # The strips at a joint of two surfaces have one core (production:
@@ -919,7 +929,7 @@ class TorchReference:
             # The wake starts at the deflected trailing edge.
             te_l = te_l.index_copy(0, s_c, h_l + rod_rot(te_l[s_c] - h_l, ax_l, d_l))
             te_r = te_r.index_copy(0, s_c, h_r + rod_rot(te_r[s_c] - h_r, ax_r, d_r))
-            a_te, b_te = te_l[panel_strip], te_r[panel_strip]
+            a_te, b_te = (te_l + run_l)[panel_strip], (te_r + run_r)[panel_strip]
             # Each leg ahead of its own hinge has a bend on that edge.
             hinge = torch.zeros((n_p, 2), dtype=torch.bool, device=self.device)
 
@@ -976,6 +986,12 @@ class TorchReference:
                 b_md = torch.where(straight[:, 1:2], b_end, b_md)
             kink_geom = (torch.where(take_a, a_md, a_k0), torch.where(take_b, b_md, b_k0), hinge.any(dim=1) | on_chain)
             chain_geom = (a_end, b_end, on_chain)
+        weights = None
+        if uneven is not None and uneven["joints"]:
+            weights = self._uneven_weights(uneven["joints"], (chord_le_l, chord_le_r), (chord_te_l, chord_te_r))
+        if uneven is not None and uneven["free"]:
+            kink_geom, leg_scale = self._free_legs(uneven["free"], (chord_le_l, chord_le_r), (a, bv), (a_te, b_te),
+                                                   kink_geom, leg_scale)
         cp_u = cp[b["unknown_panels"]]
         n_bc_u = n_bc[b["unknown_panels"]]
         # Target cross-core radii follow the strip widths (they are not fixed:
@@ -1121,6 +1137,13 @@ class TorchReference:
                 eb = torch.where(on_chain, right, eb)
                 eka = torch.where(on_chain, left - 1, -1)
                 ekb = torch.where(on_chain, right - 1, -1)
+        if uneven is not None and uneven["free"]:
+            # All legs at such a joint are on one line, with one id for both segments.
+            if cc is None and chain_geom is None:
+                eka = ekb = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
+            on = torch.as_tensor(uneven["mask"], device=self.device)[panel_strip]
+            ea, eka = (torch.where(on[:, 0], edges[panel_strip, 0], x) for x in (ea, eka))
+            eb, ekb = (torch.where(on[:, 1], edges[panel_strip, 1], x) for x in (eb, ekb))
         edge_l_panel, edge_r_panel = ea, eb
         src_kink = None
         if kink_geom is not None:
@@ -1369,7 +1392,7 @@ class TorchReference:
                 left_out = self._joint_legs(
                     ((a, bv), *nodes), (a_te, b_te), rc2_src[:n_p], g_panel, w_fs_pg if mach_active else wd_e,
                     [e for _, _, e in seg_sets], None if chain_geom is None else nxt_p, n_chord,
-                    _to_s if mach_active else None)
+                    _to_s if mach_active else None, weights)
                 v_leg = v_leg - (_v_back(left_out) if mach_active else left_out)
             leg_strips = np.tile(b["body_panels"], n_sets) if washed else None
             U_leg = _onset(leg_mid, leg_strips) if rated or washed else (V * d).expand_as(v_leg)
@@ -1455,7 +1478,7 @@ class TorchReference:
         m_geo = m_geo + ((q_loc * chord * chord * width * cm_s)[:, None] * axis).sum(0)
 
         # --- Trefftz induced drag --------------------------------------------
-        di, w_n, _seg = self._trefftz(te_l, te_r, strip_gamma, wd, rho, frac,
+        di, w_n, _seg = self._trefftz(te_l + run_l, te_r + run_r, strip_gamma, wd, rho, b["wake_frac"],
                                       normal_g, offset, n_s, width, core_width)
 
         f_near = f_panel.sum(0)
@@ -1489,7 +1512,7 @@ class TorchReference:
 
     def _joint_legs(self, lines: tuple, aft: tuple, rc2: torch.Tensor, gamma: torch.Tensor, wake: torch.Tensor,
                     ids: list, chain: torch.Tensor | None, n_chord: int,
-                    to_s: Callable | None) -> torch.Tensor:
+                    to_s: Callable | None, uneven: torch.Tensor | None = None) -> torch.Tensor:
         """Return the velocity that the legs at the joints of two surfaces leave out [m/s], shape (n_legs, 3).
 
         This is the rule of :mod:`ventorum.aero.joint_legs`. The kernels of
@@ -1519,13 +1542,16 @@ class TorchReference:
             Chordwise panels per strip.
         to_s : callable or None
             Map of the points to the stretched axes, or None.
+        uneven : torch.Tensor or None
+            Weights of the rule for different chords at the strip edges
+            (``LegLines.uneven``), shape (n_strips, 2).
         """
         from ventorum.aero.joint_legs import LegLines, force_and_edge_points, horseshoe_tensor, wake_tensor
 
         if to_s is not None:
             lines = tuple(tuple(to_s(x) for x in pair) for pair in lines)
             aft = tuple(to_s(x) for x in aft)
-        legs = LegLines(*lines, None if chain is None else chain.cpu().numpy(), n_chord, len(ids) // 2)
+        legs = LegLines(*lines, None if chain is None else chain.cpu().numpy(), n_chord, len(ids) // 2, uneven)
         line = torch.cat(ids).cpu().numpy()
         out = torch.zeros((line.size, 3), dtype=self.dtype, device=self.device)
         for pair in self.b["joint_pairs"]:
@@ -1542,9 +1568,86 @@ class TorchReference:
             out = out.index_add(0, torch.as_tensor(rows, device=self.device), v)
         return out
 
+    def _uneven_weights(self, joints: list, le: tuple, te: tuple) -> torch.Tensor:
+        """Return the weights of the rule for different chords at the strip edges [-], shape (n_strips, 2).
+
+        *joints* are those of ``_uneven_layout``, *le* and *te* the ends of the
+        chord lines at the left and the right strip edges [m]
+        (production: ``ventorum.aero.joint_legs.uneven_weights``).
+        """
+        from ventorum.geometry.lattice import _chord_fade
+
+        out = torch.zeros((le[0].shape[0], 2), dtype=self.dtype, device=self.device)
+        for edges in joints:
+            side, strip = (torch.as_tensor(q, device=self.device) for q in zip(*edges))
+            fade = _chord_fade(_TorchOps, le, te, edges)
+            out = out.index_put((strip, side), torch.as_tensor(fade, dtype=self.dtype, device=self.device).expand(len(edges)))
+        return out
+
+    def _free_legs(self, free: list, le: tuple, bound: tuple, start: tuple, kinks: tuple | None,
+                   scale: torch.Tensor) -> tuple[tuple, torch.Tensor]:
+        """Return the leg nodes and the leg-force scales with those of the free parts of the edges.
+
+        The production code is :mod:`ventorum.geometry.chord_joints`. *free*
+        is the entry of ``_uneven_layout``, *le* the leading-edge points of the
+        strips [m], *bound* the bound points and *start* the starts of the wake
+        legs of the panels [m], each at the left and the right edge. *kinks*
+        are the nodes of the other legs with the flags of their panels, or None.
+        """
+        from ventorum.geometry.chord_joints import free_leg_scales
+
+        n_c, n_p = self.b["n_chord"], bound[0].shape[0]
+        nodes = list(start if kinks is None else kinks[:2])
+        flags = torch.zeros(n_p, dtype=torch.bool, device=self.device) if kinks is None else kinks[2]
+        for item in free:
+            legs, (strip, side), (first, first_side) = item["legs"], item["edge"], item["first"]
+            rows = slice(strip * n_c, (strip + 1) * n_c)
+            line = start[side][rows.start] - le[side][strip]
+            end = torch.linalg.norm(line)
+            unit = line / end
+            x = (bound[side][rows] - le[side][strip]) @ unit
+            begin = (le[first_side][first] - le[side][strip]) @ unit
+            split = rows.start + max(legs.split, 0)
+            if legs.nodes is not None:
+                at = torch.as_tensor([rows.start + r for r, _ in legs.nodes], device=self.device)
+                points = torch.cat((bound[side][rows], start[side][rows.start:rows.start + 1]))
+                nodes[side] = nodes[side].index_copy(0, at, points[[q for _, q in legs.nodes]])
+                mark = torch.zeros_like(flags)
+                mark[rows] = True
+                flags = flags | mark
+            part = torch.linalg.norm(nodes[side][split] - bound[side][split])
+            own, joint = free_leg_scales(legs, begin, x, end, part, torch)
+            base = torch.as_tensor(item["own"], dtype=self.dtype, device=self.device)
+            scale = scale.index_copy(0, torch.as_tensor(legs.rows, device=self.device), base * own)
+            scale = scale.index_copy(0, torch.as_tensor(legs.joint_rows, device=self.device), item["joint"] * joint)
+        return (nodes[0], nodes[1], flags), scale
+
+    def _control_fractions(self, le: torch.Tensor, te: torch.Tensor) -> torch.Tensor:
+        """Return the span fractions of the control points [-], shape (n_strips,).
+
+        They move next to a joint of three chord grids (production:
+        ``VortexLattice.flow_frac``). *le* and *te* are the ends of the chord
+        lines at the left and the right strip edges [m], shape (n_strips, 2, 3).
+        """
+        uneven = self.b.get("uneven")
+        if uneven is None or not uneven["follow"]:
+            return self.b["frac"]
+        from ventorum.geometry.chord_joints import follow_shifts
+
+        frac = self.b["wake_frac"]
+        qc = le + 0.25 * (te - le)
+        width = torch.linalg.norm((qc[:, 1] - qc[:, 0])[:, 1:], dim=1)
+        for joint in uneven["follow"]:
+            for strips, side, shift in follow_shifts(torch, joint, le, te, width, self.b["n_chord"]):
+                at = torch.as_tensor(strips, device=self.device)
+                moved = 0.5 + shift if side == 0 else 0.5 - shift
+                frac = frac.index_copy(0, at, torch.where(shift > 0.0, moved, frac[at]))
+        return frac
+
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-        """Return strip edges, camber data and leg force scales from the node inputs.
+                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor,
+                                        torch.Tensor]:
+        """Return strip edges, camber data, leg force scales and control-point fractions from the node inputs.
 
         With mean lines, ``V_all`` holds the chord times the unit offset
         normal of each edge node [m], shape (n_edges, 3), and ``N_cp`` the
@@ -1588,6 +1691,7 @@ class TorchReference:
             edge_le = edge_le - origin
             edge_te = edge_te - origin
         idx = b["strip_edges"]
+        frac = self._control_fractions(edge_le[idx], edge_te[idx])
         V_all = None
         N_cp = None
         cd = t.get("camber_data", b.get("camber_data"))
@@ -1596,13 +1700,25 @@ class TorchReference:
             # Mean-line offset directions of the edge nodes and of the
             # control points from one span field with a blend at the folds
             # (production: geometry.lattice.camber_span_field).
-            from ventorum.geometry.lattice import _joint_camber_factors, camber_span_field
+            from ventorum.geometry.lattice import (
+                _chord_fade,
+                _joint_camber_factors,
+                _uneven_camber_fold,
+                camber_span_field,
+            )
 
             frac_parts, start = [], 0
             for fle in le_parts:
-                frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
+                frac_parts.append(frac[start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            folds = cd["folds"]
+            folds = []
+            for fold in cd["folds"]:
+                if "uneven" in fold:
+                    # The choice of the common profile does not change.
+                    fade = _chord_fade(_TorchOps, le_parts, te_parts, fold["uneven"]["edges"])
+                    values = _uneven_camber_fold(_TorchOps, fade, fold["uneven"])
+                    fold = {**fold, **{key: values[key] for key in ("joint_height", "members", "keep")}}
+                folds.append(fold)
             s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
             V_parts, N_parts, V_targets = [], [], []
             z_cp = cd["z_c"]
@@ -1635,7 +1751,7 @@ class TorchReference:
             V_all = torch.cat(V_parts + V_targets, dim=0)
             N_cp = torch.cat(N_parts, dim=0)
         return (edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]],
-                V_all, N_cp, z_cp, leg_scale)
+                V_all, N_cp, z_cp, leg_scale, frac)
 
     def _control_increments(self, t: dict) -> torch.Tensor | None:
         """Return the deflection changes [rad] per control name, or None without controls."""

@@ -32,9 +32,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 286.81506390724616,
-      "sum_abs": 379.26323378011307,
-      "weighted_sum": 470.045225471432
+      "sum": 286.86845982511005,
+      "sum_abs": 379.31662969797696,
+      "weighted_sum": 470.1308580515764
     },
     {
       "path": "lattice.b_te",
@@ -44,9 +44,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 303.28405892546493,
-      "sum_abs": 381.28354508742757,
-      "weighted_sum": 492.5312067727351
+      "sum": 303.3374548433288,
+      "sum_abs": 381.33694100529146,
+      "weighted_sum": 492.6159444492282
     },
     {
       "path": "lattice.cp",
@@ -502,7 +502,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -593,7 +593,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -626,39 +626,109 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.0",
       "shape": [
-        120,
+        240,
         3
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 69.0205665079394,
-      "sum_abs": 117.83787778940763,
-      "weighted_sum": 94.53336833638696
+      "sum": 137.0411330158788,
+      "sum_abs": 236.67575557881526,
+      "weighted_sum": 196.3743675856751
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
       "shape": [
-        120
+        240
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 118.0,
-      "sum_abs": 118.0,
-      "weighted_sum": 177.30252100840335
+      "sum": 230.0,
+      "sum_abs": 230.0,
+      "weighted_sum": 345.29707112970715
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
       "shape": [
-        120
+        240
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "cfe1b67883b6c1c687c80f08ae074c226a459b537220635442c9889fec70e863"
+      "sha256": "c1c1b911a5915e4210a73ed432e176ce657e706dbdd4ae17338931b455ec8be2"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
     },
     {
       "path": "lattice.geometric_camber",
@@ -668,6 +738,30 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "5dcc1b5872dd9ff1c234501f1fefda01f664164e1583c3e1bb3dbea47588ab31"
+    },
+    {
+      "path": "lattice.a_kink",
+      "shape": [
+        60,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 286.86845982511005,
+      "sum_abs": 379.31662969797696,
+      "weighted_sum": 470.1308580515764
+    },
+    {
+      "path": "lattice.b_kink",
+      "shape": [
+        60,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 303.3374548433288,
+      "sum_abs": 381.33694100529146,
+      "weighted_sum": 492.6159444492282
     },
     {
       "path": "lattice.control_edge_step",
@@ -686,7 +780,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 1, \"uniform\", true]": [
@@ -722,9 +829,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 286.81506390724616,
-      "sum_abs": 379.26323378011307,
-      "weighted_sum": 470.045225471432
+      "sum": 286.86845982511005,
+      "sum_abs": 379.31662969797696,
+      "weighted_sum": 470.1308580515764
     },
     {
       "path": "lattice.b_te",
@@ -734,9 +841,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 303.28405892546493,
-      "sum_abs": 381.28354508742757,
-      "weighted_sum": 492.5312067727351
+      "sum": 303.3374548433288,
+      "sum_abs": 381.33694100529146,
+      "weighted_sum": 492.6159444492282
     },
     {
       "path": "lattice.cp",
@@ -1192,7 +1299,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -1283,7 +1390,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -1316,39 +1423,109 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.0",
       "shape": [
-        120,
+        240,
         3
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 69.0205665079394,
-      "sum_abs": 117.83787778940763,
-      "weighted_sum": 94.53336833638696
+      "sum": 137.0411330158788,
+      "sum_abs": 236.67575557881526,
+      "weighted_sum": 196.3743675856751
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
       "shape": [
-        120
+        240
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 118.0,
-      "sum_abs": 118.0,
-      "weighted_sum": 177.30252100840335
+      "sum": 230.0,
+      "sum_abs": 230.0,
+      "weighted_sum": 345.29707112970715
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
       "shape": [
-        120
+        240
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "cfe1b67883b6c1c687c80f08ae074c226a459b537220635442c9889fec70e863"
+      "sha256": "c1c1b911a5915e4210a73ed432e176ce657e706dbdd4ae17338931b455ec8be2"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
     },
     {
       "path": "lattice.geometric_camber",
@@ -1358,6 +1535,30 @@
       "dtype": "|b1",
       "nonfinite": 0,
       "sha256": "5dcc1b5872dd9ff1c234501f1fefda01f664164e1583c3e1bb3dbea47588ab31"
+    },
+    {
+      "path": "lattice.a_kink",
+      "shape": [
+        60,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 286.86845982511005,
+      "sum_abs": 379.31662969797696,
+      "weighted_sum": 470.1308580515764
+    },
+    {
+      "path": "lattice.b_kink",
+      "shape": [
+        60,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 303.3374548433288,
+      "sum_abs": 381.33694100529146,
+      "weighted_sum": 492.6159444492282
     },
     {
       "path": "lattice.control_edge_step",
@@ -1376,7 +1577,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 1, \"cosine\", false]": [
@@ -2792,9 +3006,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1147.687267141084,
-      "sum_abs": 1504.321097693038,
-      "weighted_sum": 1881.9705232957335
+      "sum": 1147.9008508125396,
+      "sum_abs": 1504.5346813644935,
+      "weighted_sum": 1882.3137922053893
     },
     {
       "path": "lattice.b_te",
@@ -2804,9 +3018,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1213.563244871078,
-      "sum_abs": 1512.4023429222962,
-      "weighted_sum": 1971.9279934176711
+      "sum": 1213.7768285425336,
+      "sum_abs": 1512.615926593752,
+      "weighted_sum": 1972.2676976485268
     },
     {
       "path": "lattice.cp",
@@ -3262,7 +3476,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -3353,7 +3567,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -3386,7 +3600,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.camber_frames.0.chord",
@@ -4091,9 +4305,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 24.0,
-      "sum_abs": 24.0,
-      "weighted_sum": 45.680672268907564
+      "sum": 22.5625,
+      "sum_abs": 22.5625,
+      "weighted_sum": 43.07799369747899
     },
     {
       "path": "lattice.geom_cache.flap_field.edge_hinge",
@@ -4172,6 +4386,61 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "3e4896744fe7ae65cb31cbe95d69e79405681c561a5d0742082a03b84111d5fe"
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.angle",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.aileron",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1.7763568394002505e-15,
+      "sum_abs": 8.090373440004491,
+      "weighted_sum": 1.3647585018295167
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.elevator",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 22.09744167817096,
+      "sum_abs": 22.09744167817096,
+      "weighted_sum": 35.39335997605349
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.flap",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 14.093730022225264,
+      "sum_abs": 14.093730022225264,
+      "weighted_sum": 16.840812992659
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.rudder",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.357819065534194,
+      "sum_abs": 11.357819065534194,
+      "weighted_sum": 21.716197565685867
     },
     {
       "path": "lattice.geom_cache.flap_field.strip_angle",
@@ -5604,9 +5873,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 552.5978876279692,
-      "sum_abs": 942.5168544990228,
-      "weighted_sum": 792.1876344696882
+      "sum": 545.5978876279692,
+      "sum_abs": 949.5168544990228,
+      "weighted_sum": 781.7715177624982
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
@@ -5615,9 +5884,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 944.0,
-      "sum_abs": 944.0,
-      "weighted_sum": 1417.201251303441
+      "sum": 920.2398477580391,
+      "sum_abs": 920.2398477580391,
+      "weighted_sum": 1381.4724345875945
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
@@ -5626,7 +5895,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "5787eac48d13a29f247deb96cb3b87babe03aef8edb85d030c61e98236964d53"
+      "sha256": "41faeb418d6f3cfb62f49d8640abada7c3946d83a12feeff7ac7c3270f1aeb2b"
     },
     {
       "path": "lattice.geom_cache.leg_mid_end",
@@ -6073,6 +6342,76 @@
       "weighted_sum": 11.013888888888888
     },
     {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
+    },
+    {
       "path": "lattice.geometric_camber",
       "shape": [
         60
@@ -6089,9 +6428,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1052.0714282591748,
-      "sum_abs": 1408.6200992790596,
-      "weighted_sum": 1749.6494712595759
+      "sum": 1051.8182200949027,
+      "sum_abs": 1408.3668911147874,
+      "weighted_sum": 1749.1731507429256
     },
     {
       "path": "lattice.b_kink",
@@ -6101,9 +6440,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1118.3688935355895,
-      "sum_abs": 1417.125344508318,
-      "weighted_sum": 1840.498304272035
+      "sum": 1118.475685371317,
+      "sum_abs": 1417.2321363440456,
+      "weighted_sum": 1840.668601972313
     },
     {
       "path": "lattice.leg_next",
@@ -6730,7 +7069,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 4, \"uniform\", true]": [
@@ -6742,9 +7094,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 973.4313687954254,
-      "sum_abs": 1329.9805044449022,
-      "weighted_sum": 1626.1076103595046
+      "sum": 973.36969725004,
+      "sum_abs": 1329.9188328995165,
+      "weighted_sum": 1625.9955332312172
     },
     {
       "path": "lattice.b",
@@ -6754,9 +7106,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1040.389807783275,
-      "sum_abs": 1339.1438870670606,
-      "weighted_sum": 1718.4053124858606
+      "sum": 1040.3792247308359,
+      "sum_abs": 1339.1333040146214,
+      "weighted_sum": 1718.386109120336
     },
     {
       "path": "lattice.a_te",
@@ -6766,9 +7118,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1139.4885784506057,
-      "sum_abs": 1496.2951748366831,
-      "weighted_sum": 1872.0102285998828
+      "sum": 1139.3732472133383,
+      "sum_abs": 1496.179843599416,
+      "weighted_sum": 1871.7575826718414
     },
     {
       "path": "lattice.b_te",
@@ -6778,9 +7130,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1205.6337958955944,
-      "sum_abs": 1504.6361375490205,
-      "weighted_sum": 1962.295656919665
+      "sum": 1205.790936620708,
+      "sum_abs": 1504.793278274134,
+      "weighted_sum": 1962.5332572091029
     },
     {
       "path": "lattice.cp",
@@ -6790,9 +7142,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1045.8273662874162,
-      "sum_abs": 1373.342616611766,
-      "weighted_sum": 1730.013058029524
+      "sum": 1045.774245067193,
+      "sum_abs": 1373.289495391543,
+      "weighted_sum": 1729.9166586560007
     },
     {
       "path": "lattice.normal_bc",
@@ -6876,9 +7228,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 284.87214461265137,
-      "sum_abs": 374.0737937091708,
-      "weighted_sum": 467.28982687593503
+      "sum": 284.7899158854707,
+      "sum_abs": 373.9915649819901,
+      "weighted_sum": 467.14070763931556
     },
     {
       "path": "lattice.te_right",
@@ -6888,9 +7240,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 301.40844897389854,
-      "sum_abs": 376.15903438725513,
-      "weighted_sum": 489.8562834167253
+      "sum": 301.39433823731304,
+      "sum_abs": 376.1449236506696,
+      "weighted_sum": 489.8307300692727
     },
     {
       "path": "lattice.qc_mid",
@@ -7236,7 +7588,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -7327,7 +7679,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -7360,7 +7712,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.camber_frames.0.chord",
@@ -7969,9 +8321,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 13.47394182539622,
-      "sum_abs": 15.987215948268057,
-      "weighted_sum": 20.2615126197698
+      "sum": 13.298318069414293,
+      "sum_abs": 15.811592192286128,
+      "weighted_sum": 19.943535446672083
     },
     {
       "path": "lattice.geom_cache.flap_field.built.aileron",
@@ -8017,9 +8369,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 2.9321531433504737,
-      "sum_abs": 2.9321531433504737,
-      "weighted_sum": 5.580946949318339
+      "sum": 2.756529387368544,
+      "sum_abs": 2.756529387368544,
+      "weighted_sum": 5.262969776220622
     },
     {
       "path": "lattice.geom_cache.flap_field.coef.aileron",
@@ -8065,9 +8417,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 24.0,
-      "sum_abs": 24.0,
-      "weighted_sum": 45.680672268907564
+      "sum": 22.5625,
+      "sum_abs": 22.5625,
+      "weighted_sum": 43.07799369747899
     },
     {
       "path": "lattice.geom_cache.flap_field.edge_hinge",
@@ -8146,6 +8498,61 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "3e4896744fe7ae65cb31cbe95d69e79405681c561a5d0742082a03b84111d5fe"
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.angle",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 6.686842213162577,
+      "sum_abs": 7.918810045192025,
+      "weighted_sum": 10.025952313896552
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.aileron",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1.7763568394002505e-15,
+      "sum_abs": 8.090373440004491,
+      "weighted_sum": 1.3647585018295167
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.elevator",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 22.09744167817096,
+      "sum_abs": 22.09744167817096,
+      "weighted_sum": 35.39335997605349
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.flap",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 14.093730022225264,
+      "sum_abs": 14.093730022225264,
+      "weighted_sum": 16.840812992659
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.rudder",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.357819065534194,
+      "sum_abs": 11.357819065534194,
+      "weighted_sum": 21.716197565685867
     },
     {
       "path": "lattice.geom_cache.flap_field.strip_angle",
@@ -9578,9 +9985,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 591.6718735717674,
-      "sum_abs": 983.8555572213113,
-      "weighted_sum": 851.748400542033
+      "sum": 584.5509105663714,
+      "sum_abs": 990.5945466051628,
+      "weighted_sum": 841.1413584871455
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
@@ -9589,9 +9996,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 944.0,
-      "sum_abs": 944.0,
-      "weighted_sum": 1417.201251303441
+      "sum": 920.2398477580391,
+      "sum_abs": 920.2398477580391,
+      "weighted_sum": 1381.4724345875945
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
@@ -9600,7 +10007,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "5787eac48d13a29f247deb96cb3b87babe03aef8edb85d030c61e98236964d53"
+      "sha256": "41faeb418d6f3cfb62f49d8640abada7c3946d83a12feeff7ac7c3270f1aeb2b"
     },
     {
       "path": "lattice.geom_cache.leg_mid_end",
@@ -10047,6 +10454,76 @@
       "weighted_sum": 11.013888888888888
     },
     {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
+    },
+    {
       "path": "lattice.geometric_camber",
       "shape": [
         60
@@ -10063,9 +10540,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1049.6394654529306,
-      "sum_abs": 1406.219518057258,
-      "weighted_sum": 1746.579097175826
+      "sum": 1049.2217998342971,
+      "sum_abs": 1405.8018524386243,
+      "weighted_sum": 1745.804133047889
     },
     {
       "path": "lattice.b_kink",
@@ -10075,9 +10552,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 1115.905238251703,
-      "sum_abs": 1414.6931854767258,
-      "weighted_sum": 1837.3685966041776
+      "sum": 1115.9838086142595,
+      "sum_abs": 1414.7717558392828,
+      "weighted_sum": 1837.4877245807293
     },
     {
       "path": "lattice.leg_next",
@@ -10716,7 +11193,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 4, \"cosine\", false]": [
@@ -18712,9 +19202,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4590.749068564335,
-      "sum_abs": 6017.284390772152,
-      "weighted_sum": 7530.691377298019
+      "sum": 4591.603403250158,
+      "sum_abs": 6018.138725457974,
+      "weighted_sum": 7532.065187677566
     },
     {
       "path": "lattice.b_te",
@@ -18724,9 +19214,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4854.252979484312,
-      "sum_abs": 6049.609371689185,
-      "weighted_sum": 7890.5418388557355
+      "sum": 4855.1073141701345,
+      "sum_abs": 6050.463706375007,
+      "weighted_sum": 7891.901405378068
     },
     {
       "path": "lattice.cp",
@@ -19182,7 +19672,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -19273,7 +19763,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -19306,7 +19796,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.camber_frames.0.chord",
@@ -20011,9 +20501,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 24.0,
-      "sum_abs": 24.0,
-      "weighted_sum": 45.680672268907564
+      "sum": 22.5625,
+      "sum_abs": 22.5625,
+      "weighted_sum": 43.07799369747899
     },
     {
       "path": "lattice.geom_cache.flap_field.edge_hinge",
@@ -20092,6 +20582,61 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "3e4896744fe7ae65cb31cbe95d69e79405681c561a5d0742082a03b84111d5fe"
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.angle",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.aileron",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1.7763568394002505e-15,
+      "sum_abs": 8.090373440004491,
+      "weighted_sum": 1.3647585018295167
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.elevator",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 22.09744167817096,
+      "sum_abs": 22.09744167817096,
+      "weighted_sum": 35.39335997605349
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.flap",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 14.093730022225264,
+      "sum_abs": 14.093730022225264,
+      "weighted_sum": 16.840812992659
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.rudder",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.357819065534194,
+      "sum_abs": 11.357819065534194,
+      "weighted_sum": 21.716197565685867
     },
     {
       "path": "lattice.geom_cache.flap_field.strip_angle",
@@ -21524,9 +22069,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 2210.391550511876,
-      "sum_abs": 3770.067417996091,
-      "weighted_sum": 3168.015315991274
+      "sum": 2183.391550511876,
+      "sum_abs": 3797.067417996091,
+      "weighted_sum": 3127.551907709305
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
@@ -21535,9 +22080,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 3776.0,
-      "sum_abs": 3776.0,
-      "weighted_sum": 5668.801250325605
+      "sum": 3683.652622870849,
+      "sum_abs": 3683.652622870849,
+      "weighted_sum": 5529.119397076561
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
@@ -21546,7 +22091,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "160e0e2c84ba30f80989cbbaf3dd41b3df11bb6ef63a2b24e8cdfe15603c4d66"
+      "sha256": "df501ec903ae5bc370c69bc02b35512ddbe5e6c38d6c5eae9d14ecbb8f1dc44b"
     },
     {
       "path": "lattice.geom_cache.leg_mid_end",
@@ -21993,6 +22538,76 @@
       "weighted_sum": 11.013888888888888
     },
     {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
+    },
+    {
       "path": "lattice.geometric_camber",
       "shape": [
         60
@@ -22009,9 +22624,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4144.53649810688,
-      "sum_abs": 5570.724820525554,
-      "weighted_sum": 6906.138829548397
+      "sum": 4142.384873614063,
+      "sum_abs": 5568.573196032737,
+      "weighted_sum": 6902.200238948753
     },
     {
       "path": "lattice.b_kink",
@@ -22021,9 +22636,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4410.160028877387,
-      "sum_abs": 5605.169801442587,
-      "weighted_sum": 7271.042189649727
+      "sum": 4410.480404384571,
+      "sum_abs": 5605.49017694977,
+      "weighted_sum": 7271.553696297619
     },
     {
       "path": "lattice.leg_next",
@@ -22650,7 +23265,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 16, \"uniform\", true]": [
@@ -22662,9 +23290,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 3928.433819423678,
-      "sum_abs": 5354.700873650361,
-      "weighted_sum": 6548.769993191141
+      "sum": 3928.207690423931,
+      "sum_abs": 5354.474744650614,
+      "weighted_sum": 6548.358969771377
     },
     {
       "path": "lattice.b",
@@ -22674,9 +23302,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4196.510585458628,
-      "sum_abs": 5391.594454931918,
-      "weighted_sum": 6918.288939828644
+      "sum": 4196.471780933018,
+      "sum_abs": 5391.555650406308,
+      "weighted_sum": 6918.218517019195
     },
     {
       "path": "lattice.a_te",
@@ -22686,9 +23314,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4557.954313802422,
-      "sum_abs": 5985.180699346733,
-      "weighted_sum": 7490.876981790762
+      "sum": 4557.492988853353,
+      "sum_abs": 5984.719374397663,
+      "weighted_sum": 7489.867691999633
     },
     {
       "path": "lattice.b_te",
@@ -22698,9 +23326,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4822.535183582378,
-      "sum_abs": 6018.544550196082,
-      "weighted_sum": 7852.038195096484
+      "sum": 4823.163746482831,
+      "sum_abs": 6019.173113096536,
+      "weighted_sum": 7852.989454731299
     },
     {
       "path": "lattice.cp",
@@ -22710,9 +23338,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4101.374597397607,
-      "sum_abs": 5411.413872669715,
-      "weighted_sum": 6791.264289703239
+      "sum": 4101.2364822250265,
+      "sum_abs": 5411.275757497135,
+      "weighted_sum": 6791.013556065518
     },
     {
       "path": "lattice.normal_bc",
@@ -22796,9 +23424,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 284.87214461265137,
-      "sum_abs": 374.0737937091708,
-      "weighted_sum": 467.28982687593503
+      "sum": 284.7899158854707,
+      "sum_abs": 373.9915649819901,
+      "weighted_sum": 467.14070763931556
     },
     {
       "path": "lattice.te_right",
@@ -22808,9 +23436,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 301.40844897389854,
-      "sum_abs": 376.15903438725513,
-      "weighted_sum": 489.8562834167253
+      "sum": 301.39433823731304,
+      "sum_abs": 376.1449236506696,
+      "weighted_sum": 489.8307300692727
     },
     {
       "path": "lattice.qc_mid",
@@ -23156,7 +23784,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "61126de1b795b976f3ac878f48e88fa77a87d7308ba57c7642b9e1068403a496"
+      "sha256": "7eb726a45d224cd207a444fff3d51729f5d1749ae2d6a3c72b03402de021730a"
     },
     {
       "path": "lattice.surfaces.1.edge_le_chord",
@@ -23247,7 +23875,7 @@
       ],
       "dtype": "|b1",
       "nonfinite": 0,
-      "sha256": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+      "sha256": "8150a65e854b9bbbd52eefd048eb025c76fe48f0475c0f942c9db9eda40a94c3"
     },
     {
       "path": "lattice.surfaces.2.edge_le_chord",
@@ -23280,7 +23908,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "87d42f6506153cae9770562c877b2d1de8988de53af656b48b69b82494863a58"
+      "sha256": "b8aa80f761188dd90fc2690ca4fdca0d5aee0e8d21eaab2b11302c176570820c"
     },
     {
       "path": "lattice.geom_cache.camber_frames.0.chord",
@@ -23889,9 +24517,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 13.47394182539622,
-      "sum_abs": 15.987215948268057,
-      "weighted_sum": 20.2615126197698
+      "sum": 13.298318069414293,
+      "sum_abs": 15.811592192286128,
+      "weighted_sum": 19.943535446672083
     },
     {
       "path": "lattice.geom_cache.flap_field.built.aileron",
@@ -23937,9 +24565,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 2.9321531433504737,
-      "sum_abs": 2.9321531433504737,
-      "weighted_sum": 5.580946949318339
+      "sum": 2.756529387368544,
+      "sum_abs": 2.756529387368544,
+      "weighted_sum": 5.262969776220622
     },
     {
       "path": "lattice.geom_cache.flap_field.coef.aileron",
@@ -23985,9 +24613,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 24.0,
-      "sum_abs": 24.0,
-      "weighted_sum": 45.680672268907564
+      "sum": 22.5625,
+      "sum_abs": 22.5625,
+      "weighted_sum": 43.07799369747899
     },
     {
       "path": "lattice.geom_cache.flap_field.edge_hinge",
@@ -24066,6 +24694,61 @@
       "dtype": "<i8",
       "nonfinite": 0,
       "sha256": "3e4896744fe7ae65cb31cbe95d69e79405681c561a5d0742082a03b84111d5fe"
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.angle",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 6.686842213162577,
+      "sum_abs": 7.918810045192025,
+      "weighted_sum": 10.025952313896552
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.aileron",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1.7763568394002505e-15,
+      "sum_abs": 8.090373440004491,
+      "weighted_sum": 1.3647585018295167
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.elevator",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 22.09744167817096,
+      "sum_abs": 22.09744167817096,
+      "weighted_sum": 35.39335997605349
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.flap",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 14.093730022225264,
+      "sum_abs": 14.093730022225264,
+      "weighted_sum": 16.840812992659
+    },
+    {
+      "path": "lattice.geom_cache.flap_field.point.coef.rudder",
+      "shape": [
+        60
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.357819065534194,
+      "sum_abs": 11.357819065534194,
+      "weighted_sum": 21.716197565685867
     },
     {
       "path": "lattice.geom_cache.flap_field.strip_angle",
@@ -25498,9 +26181,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 2363.7029167907363,
-      "sum_abs": 3925.9316610113074,
-      "weighted_sum": 3406.673122130012
+      "sum": 2336.2190647691523,
+      "sum_abs": 3951.887618546713,
+      "weighted_sum": 3365.4154828607943
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.1",
@@ -25509,9 +26192,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 3776.0,
-      "sum_abs": 3776.0,
-      "weighted_sum": 5668.801250325605
+      "sum": 3683.652622870849,
+      "sum_abs": 3683.652622870849,
+      "weighted_sum": 5529.119397076561
     },
     {
       "path": "lattice.geom_cache.leg_force_rules.2",
@@ -25520,7 +26203,7 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "160e0e2c84ba30f80989cbbaf3dd41b3df11bb6ef63a2b24e8cdfe15603c4d66"
+      "sha256": "df501ec903ae5bc370c69bc02b35512ddbe5e6c38d6c5eae9d14ecbb8f1dc44b"
     },
     {
       "path": "lattice.geom_cache.leg_mid_end",
@@ -25967,6 +26650,76 @@
       "weighted_sum": 11.013888888888888
     },
     {
+      "path": "lattice.geom_cache.uneven_edges.strip",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "04d959bdfe2988f20b64e47c7c495a6edc0e2e341f8fb098725fecaf2d720725"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.side",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "32edb6022c0921d99aa347e9cda5dc2db413f5574eebaaa8592234308ffebd2b"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.joint",
+      "shape": [
+        3
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.first",
+      "shape": [
+        3,
+        2
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f8d711b028e0e577d3151faba1cf3b9c6ac8bf4893baa8c5c6044087212ab651"
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.begin",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.41756346192938665,
+      "sum_abs": 0.41756346192938665,
+      "weighted_sum": 0.8351269238587733
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.aft",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10325131472132887,
+      "sum_abs": 0.10325131472132887,
+      "weighted_sum": 0.12906414340166109
+    },
+    {
+      "path": "lattice.geom_cache.uneven_edges.fade",
+      "shape": [
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 3.0,
+      "sum_abs": 3.0,
+      "weighted_sum": 4.5
+    },
+    {
       "path": "lattice.geometric_camber",
       "shape": [
         60
@@ -25983,9 +26736,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4136.645977214013,
-      "sum_abs": 5562.944662730243,
-      "weighted_sum": 6896.211641818503
+      "sum": 4134.000980358112,
+      "sum_abs": 5560.299665874342,
+      "weighted_sum": 6891.376818114583
     },
     {
       "path": "lattice.b_kink",
@@ -25995,9 +26748,9 @@
       ],
       "dtype": "<f8",
       "nonfinite": 0,
-      "sum": 4402.339348483245,
-      "sum_abs": 5597.453911103779,
-      "weighted_sum": 7261.142856615385
+      "sum": 4402.575059570916,
+      "sum_abs": 5597.68962219145,
+      "weighted_sum": 7261.500807066775
     },
     {
       "path": "lattice.leg_next",
@@ -26636,7 +27389,20 @@
       ],
       "dtype": "<i8",
       "nonfinite": 0,
-      "sha256": "fe99ba02de67e97487f2de9e9246ed16044530f86f9de99756ef5a29e529ed84"
+      "sha256": "e3e3b565d92a5b39ef3bafb932bcaf3d692ec1baa9d1d3d0b6d10a47f38165b7"
+    },
+    {
+      "path": "lattice.wake_run",
+      "shape": [
+        60,
+        2,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.10679183572780368,
+      "sum_abs": 0.10679183572780368,
+      "weighted_sum": 0.17061928865663148
     }
   ],
   "[\"light\", 16, \"cosine\", false]": [

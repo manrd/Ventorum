@@ -168,6 +168,7 @@ from ventorum.unsteady.rings import (
     _seal_core_paths,
     build_ring_lattice,
     ring_joint_legs,
+    wake_start_points,
 )
 from ventorum.utils.vec import cross3
 
@@ -2247,8 +2248,11 @@ def _deform_body_geometry(
             normal_bc_b[rows] = _rodrigues_dirs(normal_bc_b[rows], st.ax_f, dd_f)
 
         if not st.is_chain:
-            a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
-            b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
+            # An edge without a turn keeps its nodes, also those of a joint of different chords.
+            if dd_l != 0.0:
+                a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
+            if dd_r != 0.0:
+                b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
         else:
             if dd_l != 0.0:
                 for p in st.akink_rot_panels:
@@ -2905,8 +2909,9 @@ def _build_body_load_geometry(
     mid_b = a_b + f_p * (b_b - a_b)
     l_vec_b = b_b - a_b
 
-    a_te_p = te_l_phys_b[p_strip]
-    b_te_p = te_r_phys_b[p_strip]
+    start_l_b, start_r_b = wake_start_points(lattice, te_l_phys_b, te_r_phys_b)
+    a_te_p = start_l_b[p_strip]
+    b_te_p = start_r_b[p_strip]
     if a_kink_b is None:
         leg_start = np.vstack([a_te_p, b_b])
         leg_end = np.vstack([a_b, b_te_p])
@@ -2931,8 +2936,8 @@ def _build_body_load_geometry(
     rc_load_u_ring = rc_load_ring[load_unique_idx] if np.ndim(rc_load_ring) == 2 else rc_load_ring
     rc_load_u_wake = rc_load_wake[load_unique_idx] if np.ndim(rc_load_wake) == 2 else rc_load_wake
 
-    l_te_b = te_r_phys_b - te_l_phys_b
-    p_te_b = te_l_phys_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
+    l_te_b = start_r_b - start_l_b
+    p_te_b = start_l_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
     arm_te_b = p_te_b - rp[None, :]
 
     area_vec_b, ring_centroid_b, area_moment_vec_b = _physical_ring_areas_from_arrays(
@@ -3251,8 +3256,9 @@ class _TimeDomainStepper:
             arm_u_b = arm_b[load_unique_idx]
             rc_load_u_ring = rc_load_ring[load_unique_idx] if np.ndim(rc_load_ring) == 2 else rc_load_ring
             rc_load_u_wake = rc_load_wake[load_unique_idx] if np.ndim(rc_load_wake) == 2 else rc_load_wake
-            l_te_b = te_r_phys_b - te_l_phys_b
-            p_te_b = te_l_phys_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
+            start_l_b, start_r_b = wake_start_points(lattice, te_l_phys_b, te_r_phys_b)
+            l_te_b = start_r_b - start_l_b
+            p_te_b = start_l_b + np.asarray(lattice.cp_frac, dtype=np.float64)[:, None] * l_te_b
             arm_te_b = p_te_b - rp[None, :]
             area_vec_b, ring_centroid_b, area_moment_vec_b = _physical_ring_areas(lattice, rings, ref_point=rp)
             arm_ring_b = ring_centroid_b - rp[None, :]

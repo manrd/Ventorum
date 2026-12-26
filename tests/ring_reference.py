@@ -13,6 +13,11 @@ there. In the same way the edge of the fin follows the edge of a deflected
 elevator in the plane of the fin. So the surfaces meet at each deflection, and
 no mesh line crosses a control point. :func:`wing_with_fins` does the same for a
 flap that ends at a fin on the wing.
+
+:func:`wing_with_winglets` and :func:`tail_on_fin` build surfaces that meet
+along a part of a chord line. All rows have one length, so the mesh points of
+the two surfaces on this line coincide. The wake of a surface that ends first
+stays on the edge of the other one up to its trailing edge.
 """
 
 from __future__ import annotations
@@ -43,15 +48,19 @@ def _ray(points: np.ndarray, start: np.ndarray, direction: np.ndarray) -> np.nda
 
 
 class RingLattice:
-    """Vortex rings on point grids of shape (chordwise + 1, spanwise + 1, 3) [m], with a straight wake along the free stream."""
+    """Vortex rings on point grids of shape (chordwise + 1, spanwise + 1, 3) [m], with a straight wake along the free stream.
 
-    def __init__(self, grids: list[np.ndarray], velocity: np.ndarray) -> None:
+    *ends* are the points where the wake leaves each grid [m], shape
+    (spanwise + 1, 3), on the lines of the chords. The default is the trailing edge.
+    """
+
+    def __init__(self, grids: list[np.ndarray], velocity: np.ndarray, ends: list[np.ndarray] | None = None) -> None:
         self.velocity = np.asarray(velocity, dtype=float)
         self.wake = self.velocity / np.linalg.norm(self.velocity)
         corners, points, normals, last = [[], [], [], []], [], [], []
-        for grid in grids:
+        for grid, end in zip(grids, [grid[-1] for grid in grids] if ends is None else ends):
             # The rings start at one quarter of each panel. The last one ends at the trailing edge, and the wake goes on.
-            ring = np.concatenate([grid[:-1] + 0.25 * (grid[1:] - grid[:-1]), grid[-1:]])
+            ring = np.concatenate([grid[:-1] + 0.25 * (grid[1:] - grid[:-1]), end[None]])
             for item, part in zip(corners, (ring[:-1, :-1], ring[:-1, 1:], ring[1:, 1:], ring[1:, :-1])):
                 item.append(part.reshape(-1, 3))
             middle = 0.5 * (grid[:, :-1] + grid[:, 1:])
@@ -103,13 +112,13 @@ class RingLattice:
         return total
 
 
-def _loads(grids: list[np.ndarray], alpha: float, beta: float, area: float = 3.0) -> dict[str, float]:
+def _loads(grids: list[np.ndarray], alpha: float, beta: float, area: float = 3.0, ends: list[np.ndarray] | None = None) -> dict[str, float]:
     """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s (angles in rad, reference *area* in m^2).
 
     ``CL`` and ``CY`` come from the near field, ``CDi`` from the Trefftz plane.
     """
     velocity = np.array([np.cos(alpha) * np.cos(beta), -np.sin(beta), np.sin(alpha) * np.cos(beta)])
-    lattice = RingLattice(grids, velocity)
+    lattice = RingLattice(grids, velocity, ends)
     force = lattice.force() / (0.5 * area)
     lift, side = np.array([-np.sin(alpha), 0.0, np.cos(alpha)]), np.array([np.cos(alpha) * np.sin(beta), np.cos(beta), np.sin(alpha) * np.sin(beta)])
     return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": lattice.induced_drag() / (0.5 * area)}
@@ -215,3 +224,52 @@ def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2
                 rest = [np.stack([x, np.full_like(x, at), np.full_like(x, side * z)], axis=-1) for z in np.linspace(0.0, 0.4, 5)[1:]]
                 grids.append(np.stack([line(at, edge), *rest], axis=1))
     return _loads(grids, np.radians(4.0), 0.0, 8.0)
+
+
+def _plate(first: tuple, last: tuple, strips: int, row: float) -> np.ndarray:
+    """Return the grid [m] of a flat plate between two chord lines along x, with rows of the length *row* [m].
+
+    *first* and *last* are ``(x, y, z, chord)`` [m]. The chords are equal or the plate has the number of rows of the first one.
+    """
+    rows, share = round(first[3] / row), np.linspace(0.0, 1.0, strips + 1)
+    x0, x1 = first[0] + first[3] * np.linspace(0.0, 1.0, rows + 1), last[0] + last[3] * np.linspace(0.0, 1.0, rows + 1)
+    grid = np.empty((rows + 1, strips + 1, 3))
+    grid[..., 0] = x0[:, None] + share * (x1 - x0)[:, None]
+    grid[..., 1], grid[..., 2] = (a + share * (b - a) for a, b in zip(first[1:3], last[1:3]))
+    return grid
+
+
+def _ends(grids: list[np.ndarray], joints: list[tuple]) -> list[np.ndarray]:
+    """Return the points where the wakes leave the *grids*: at each joint ``(grid, column)`` the last trailing edge [m]."""
+    ends = [grid[-1].copy() for grid in grids]
+    for joint in joints:
+        last = max(grids[g][-1, k, 0] for g, k in joint)
+        for g, k in joint:
+            ends[g][k, 0] = last
+    return ends
+
+
+def wing_with_winglets(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 12, rows: int = 8) -> dict[str, float]:
+    """Return the loads of a wing (span 6 m, chord 1 m) with a vertical plate of 0.6 m at each tip.
+
+    The plate has the root chord *chord* from the station *start* on the tip chord [m] and a tip chord of
+    half of it at its middle. The wing has 2 *strips* strips and each plate *strips* / 3. Angles in deg, reference area 6 m^2.
+    """
+    row, alpha, beta = 1.0 / rows, *np.radians([incidence, sideslip])
+    wing = _plate((0.0, -3.0, 0.0, 1.0), (0.0, 3.0, 0.0, 1.0), 2 * strips, row)
+    root, tip = (start, 0.0, chord), (start + 0.25 * chord, 0.6, 0.5 * chord)
+    right, left = (_plate((root[0], y, 0.0, chord), (tip[0], y, tip[1], tip[2]), strips // 3, row) for y in (3.0, -3.0))
+    grids = [wing, right, left]
+    return _loads(grids, alpha, beta, 6.0, _ends(grids, [[(0, -1), (1, 0)], [(0, 0), (2, 0)]]))
+
+
+def tail_on_fin(chord: float, start: float, *, incidence: float = 0.0, sideslip: float = 0.0, strips: int = 8, rows: int = 8) -> dict[str, float]:
+    """Return the loads of a fin (chord 1 m, span 1.5 m) with a tailplane (semi-span 1.5 m) on its top edge.
+
+    The tailplane has the constant chord *chord* from the station *start* on the top edge [m]. The fin has *strips* strips
+    and the tailplane 2 *strips*. Angles in deg, reference area 3 m^2.
+    """
+    row, alpha, beta = 1.0 / rows, *np.radians([incidence, sideslip])
+    grids = [_plate((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.5, 1.0), strips, row),
+             _plate((start, -1.5, 1.5, chord), (start, 1.5, 1.5, chord), 2 * strips, row)]
+    return _loads(grids, alpha, beta, 3.0, _ends(grids, [[(0, -1), (1, strips)]]))

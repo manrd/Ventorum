@@ -127,7 +127,7 @@ def _transformed_cache(lattice: VortexLattice, points, directions) -> dict:
     if frames is not None:
         cache["camber_frames"] = frames
     for key in ("main_aspect_ratio", "thick_main_wing", "mean_surfaces", "leg_mid_frac", "leg_mid_end",
-                "leg_split"):
+                "leg_split", "uneven_edges"):
         if key in lattice.geom_cache:
             cache[key] = lattice.geom_cache[key]
     return cache

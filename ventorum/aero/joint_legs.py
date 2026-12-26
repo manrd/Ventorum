@@ -30,7 +30,14 @@ velocity at the corresponding point of its own edge::
 
 ``x_r`` is the force point of the leg segment ``r`` [m] and ``v`` the
 induced velocity of all vortices [m/s]. ``x'_r`` is the point on the leg line
-of the other strip at the same fraction of the length of the line. ``u_j``
+of the other strip at the same fraction of the length of the line. At a joint
+of different chords it is the point at the same distance from the end of the
+lines, because both end at the last trailing edge of the joint
+(:mod:`ventorum.geometry.chord_joints`), and then in the middle of its interval
+between two bound points of the other strip: the rows do not match, and the
+velocity next to a bound vortex is very large. For small differences of the
+chords the first rule fades into the second one. The point can be ahead of the
+first bound point of the other strip, on the straight extension of the line. ``u_j``
 [1/m] is the velocity for unit circulation of the vortices of the horseshoe
 ``j`` of the other strip that touch the joint: its leg at the joint, its
 wake leg there and its bound vortex. A leg induces no velocity on its own
@@ -59,6 +66,7 @@ from typing import Any
 import numpy as np
 
 from ventorum.aero.vortex import ray_velocity, segment_velocity
+from ventorum.geometry.chord_joints import uneven_edges
 
 #: Offset of the two leg lines at a joint that is round-off, as a fraction of
 #: the chord and of the coordinates [-]. The loads of such a joint do not use
@@ -85,6 +93,10 @@ class LegLines:
         Chordwise panels per strip.
     sets : int
         Segments per leg: 1 without leg nodes (``node`` is ``end``), or 2.
+    uneven : numpy.ndarray or None
+        Weight of the rule for different chords at each strip edge [-]
+        (:func:`uneven_weights`), shape (n_strips, 2). None without such a
+        joint.
     """
 
     start: tuple
@@ -93,6 +105,7 @@ class LegLines:
     chain: np.ndarray | None
     n_chord: int
     sets: int
+    uneven: np.ndarray | None = None
 
     def panels(self, strip: int) -> slice:
         """Return the panels of a strip."""
@@ -109,15 +122,29 @@ class LegLines:
         return np.concatenate([first + (side + 2 * k) * n_panels for k in range(self.sets)])
 
 
+def uneven_weights(lattice: Any) -> np.ndarray | None:
+    """Return the smooth step of the difference of the chords at the joint of each strip edge [-], or None without one.
+
+    The shape is (n_strips, 2). The value is 0 at all other edges and 1 above
+    ``CHORD_FADE`` (:class:`ventorum.geometry.chord_joints.UnevenEdges`).
+    """
+    edges = uneven_edges(lattice)
+    if edges is None:
+        return None
+    weights = np.zeros((lattice.n_strips, 2))
+    weights[edges.strip, edges.side] = edges.fade
+    return weights
+
+
 def lattice_leg_lines(lattice: Any) -> LegLines:
     """Return the leg lines of a :class:`~ventorum.geometry.lattice.VortexLattice` [m]."""
     from ventorum.aero.loads import leg_ends
 
     if lattice.a_kink is None:
         end = (lattice.a_te, lattice.b_te)
-        return LegLines((lattice.a, lattice.b), end, end, None, lattice.n_chord, 1)
+        return LegLines((lattice.a, lattice.b), end, end, None, lattice.n_chord, 1, uneven_weights(lattice))
     return LegLines((lattice.a, lattice.b), (lattice.a_kink, lattice.b_kink), leg_ends(lattice),
-                    lattice.leg_next, lattice.n_chord, 2)
+                    lattice.leg_next, lattice.n_chord, 2, uneven_weights(lattice))
 
 
 def joint_edge_pairs(lattice: Any, leg_scale: np.ndarray) -> np.ndarray:
@@ -190,9 +217,9 @@ def _length(xp: Any, vector: Any) -> Any:
 
 
 def _leg_line(xp: Any, legs: LegLines, strip: int, side: int) -> tuple:
-    """Return the force points of one strip edge, their arcs, the line length and its segments (trailing edge first).
+    """Return the force points of one strip edge, their arcs, those of the bound points and the segments (trailing edge first).
 
-    An arc [m] is the length of the leg line from the trailing edge. A
+    An arc [m] is the length of the leg line from its aft end. A
     segment has its aft end, its forward end, its length and its row of
     ``leg_segments``.
     """
@@ -218,11 +245,32 @@ def _leg_line(xp: Any, legs: LegLines, strip: int, side: int) -> tuple:
     points = [0.5 * (start + node)]
     arcs = [behind + aft + 0.5 * forward]
     if legs.sets == 2:
-        points.append(0.5 * (node + end))
-        arcs.append(behind + 0.5 * aft)
+        # A segment without a length has no force. It takes the point of the other segment, away from the end of the line.
+        empty = aft <= 0.0
+        points.append(xp.where(empty[:, None], points[0], 0.5 * (node + end)))
+        arcs.append(xp.where(empty, arcs[0], behind + 0.5 * aft))
     used = np.flatnonzero(_host(length) > 0.0)
-    return (xp.concatenate(points, 0), xp.concatenate(arcs, 0), behind[0] + own[0],
+    return (xp.concatenate(points, 0), xp.concatenate(arcs, 0), behind + own,
             base[used], head[used], length[used], holder[used])
+
+
+def _middle_arcs(xp: Any, arcs: Any, bound: Any) -> Any:
+    """Return for each arc the middle of its interval between two bound points of the other line [m].
+
+    *bound* are the arcs of the bound points, in decreasing order [m]. The
+    velocity of discrete bound vortices is right in the middle between them,
+    and it is very large next to each one. Behind the last bound point the
+    interval ends at the end of the line. A point ahead of the first bound
+    point keeps its place, at least half a row ahead of it.
+    """
+    ends = xp.concatenate((bound, 0.0 * bound[:1]), 0)
+    middle = 0.5 * (ends[1:] + ends[:-1])
+    row = np.searchsorted(-_host(bound), -_host(arcs), side="right") - 1
+    ahead = bound[0] + 0.5 * (ends[0] - ends[1])
+    front = row < 0
+    if xp is not np:
+        front = xp.as_tensor(front, device=arcs.device)
+    return xp.where(front, xp.maximum(arcs, ahead * xp.ones_like(arcs)), middle[np.maximum(row, 0)])
 
 
 def force_and_edge_points(xp: Any, legs: LegLines, pair: np.ndarray) -> tuple:
@@ -246,9 +294,13 @@ def force_and_edge_points(xp: Any, legs: LegLines, pair: np.ndarray) -> tuple:
         (n_rows,).
     """
     strip, side, other, other_side = (int(k) for k in pair)
-    points, arcs, total = _leg_line(xp, legs, strip, side)[:3]
-    _, _, other_total, base, head, length, holder = _leg_line(xp, legs, other, other_side)
-    arcs = arcs * (other_total / total)
+    points, arcs, bound = _leg_line(xp, legs, strip, side)[:3]
+    _, _, other_bound, base, head, length, holder = _leg_line(xp, legs, other, other_side)
+    weight = 0.0 if legs.uneven is None else legs.uneven[strip, side]
+    if isinstance(weight, float) and weight == 0.0:
+        arcs = arcs * (other_bound[0] / bound[0])
+    else:
+        arcs = (1.0 - weight) * (arcs * (other_bound[0] / bound[0])) + weight * _middle_arcs(xp, arcs, other_bound)
     begin = xp.cumsum(length, 0) - length
     k = np.clip(np.searchsorted(_host(begin), _host(arcs), side="right") - 1, 0, None)
     fraction = (arcs - begin[k]) / length[k]
@@ -465,7 +517,7 @@ def joint_legs(lattice: Any, to_solver_axes: Any = None) -> HorseshoeJointLegs |
         return found
     legs = lattice_leg_lines(lattice)
     mapped = LegLines(*(tuple(to_solver_axes(x) for x in points) for points in (legs.start, legs.node, legs.end)),
-                      legs.chain, legs.n_chord, legs.sets)
+                      legs.chain, legs.n_chord, legs.sets, legs.uneven)
     return HorseshoeJointLegs(pairs, mapped, (to_solver_axes(lattice.a_te), to_solver_axes(lattice.b_te)), lattice.rc)
 
 
