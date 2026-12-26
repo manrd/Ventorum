@@ -4299,8 +4299,12 @@ def _section_stall_outcome(
         label = "Cl_min" if limit < 0.0 else "Cl_max"
         if polar["n_past_stall"] > 0:
             stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
+            # A restarted viscous state can count strips past a lift peak of a polar without a stall limit.
+            peak = f"peak section Cl={polar['peak_cl']:.2f}"
+            if math.isfinite(limit):
+                peak += f", polar {label}={limit:.2f}"
             where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
-                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar {label}={limit:.2f})")
+                     f"polar ({peak})")
             if viscous:
                 warnings.append(
                     f"Post-stall sections: {where}. The viscous coupling uses the section polars. "

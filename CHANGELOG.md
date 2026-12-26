@@ -1382,6 +1382,39 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex-lattice coupling with strips past the stall converges in many
+  cases that did not. Past the lift maximum the strip equations have many
+  roots, and the line search of the Newton iteration can stop at a point that
+  is not one of them. A failed solve now restarts from the corrections of the
+  neighbour condition of a sweep and from zero correction, with a nonmonotone
+  line search, and from the stalled and attached starts. A solve with an
+  asymmetric seed does not restart. For
+  example, a wing of aspect ratio 8 with a flap of 10 deg on 60 % of the span
+  at 8 deg and h/c 0.5 did not converge (residual 2.7e-6) and now converges to
+  the same tolerance. A state that converged before keeps every digit. A
+  restarted result has a note. It counts the strips past an earlier lift peak
+  of their polar as past the stall, so it is LOW or UNRELIABLE when a strip
+  is.
+- The 3D panel coupling with strips past a short polar table finds the
+  solution of many cases that did not converge, in free air and near the
+  ground, also with polar tables with a height axis and with one polar of a
+  ground height. Past a table end, the target lift of a strip falls slowly as
+  its angle rises, and the line search of the Newton iteration stopped at the
+  end although the strip equations have a solution. When a solve with such
+  strips fails, the coupling now continues in the share of the section
+  correction past the end of the table. A state that converged before keeps
+  every digit. A continued result has a note. The note of a failed solve with
+  held strips says that the strip equations can have no solution.
+- The lift estimate of a short polar table in the vortex lattice and the
+  lifting line near the ground. The estimate added the change of the
+  circulation lift. Near the ground, the images of the bound vortices lower
+  the speed along the chord when the circulation rises, so the change of the
+  lift force is smaller. The estimate now computes the loads of the solver at
+  the circulation after its Newton step. In the ground cases of
+  `validation/v1_panel_short_table.py`, the estimate of the lift error was up
+  to 7 % of CL from the error, and it is now at most 2 %. A result with a lift
+  within the limit of the rule no longer gets the rating UNRELIABLE from it.
+  The loads and free-air results do not change.
 - The two tips of a spheroid are pointed ends at each station of the nose in
   the 3D panel method. Before, round-off in the radius at a tip could make a
   blunt end, for example with the stations 1.05, 1.55 and 2.05 m. The solver

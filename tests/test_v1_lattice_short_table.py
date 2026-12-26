@@ -7,6 +7,7 @@ table, as the coupling of the 3D panel method does (tests/test_v1_panel_short_ta
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 import warnings
@@ -64,6 +65,36 @@ def _without_rule(monkeypatch, *args, **kwargs):
     with monkeypatch.context() as patch:
         patch.setattr(alpha_correction, "_HELD_LIFT_LIMIT", np.inf)
         return _solve(*args, **kwargs)
+
+
+def _continued(polar):
+    """Return the table continued past both ends with the slope of its last interval."""
+    alpha, step = polar.alpha, math.radians(1.5)
+    low, high = alpha[0] - step * np.arange(20, 0, -1), alpha[-1] + step * np.arange(1, 21)
+
+    def extended(values):
+        first, last = (values[1] - values[0]) / (alpha[1] - alpha[0]), (values[-1] - values[-2]) / (alpha[-1] - alpha[-2])
+        return np.concatenate([values[0] + first * (low - alpha[0]), values, values[-1] + last * (high - alpha[-1])])
+
+    fields = {key: extended(getattr(polar, key)) for key in ("Cl_data", "Cm_data", "Cl_circulation_data")
+              if getattr(polar, key) is not None}
+    new = np.concatenate([low, alpha, high])
+    return dataclasses.replace(polar, name="continued", alpha=new, Cd_data=np.interp(new, alpha, polar.Cd_data), **fields)
+
+
+def _record_estimates(monkeypatch) -> list:
+    """Record the entry ``short_table`` of each wrong lift."""
+    found = []
+    original = alpha_correction._wrong_held_lift
+
+    def record(*args):
+        entry = original(*args)
+        if entry is not None:
+            found.append(entry)
+        return entry
+
+    monkeypatch.setattr(alpha_correction, "_wrong_held_lift", record)
+    return found
 
 
 def _notes(result) -> list[str]:
@@ -196,6 +227,85 @@ def test_the_estimate_is_exact_for_straight_curves(monkeypatch, model, options, 
     (lift_area, before, change, known), = found
     lift = float(lift_area @ complete.spanwise[0].Cl[-len(lift_area):])
     assert known and before + change == pytest.approx(lift, rel=1e-8) and abs(change) > 0.02 * lift
+
+
+@pytest.mark.parametrize(("alpha_deg", "table"), [(4.0, (5.0, 22.0)), (6.0, (-20.0, 4.0))], ids=["tips", "inner strips"])
+@pytest.mark.parametrize(("model", "height", "options"), [
+    ("vlm", 0.3, {}), ("llt", 1.2, {}), ("vlm", 0.5, dict(decambering="two_variable"))], ids=["lattice", "line", "two-variable"])
+def test_the_estimate_is_exact_for_straight_curves_near_the_ground(monkeypatch, model, height, options, alpha_deg,
+                                                                  table):
+    """One Newton step solves the strip equations, and the loads at the step give the lift near the ground.
+
+    Regression: the estimate added the change of the circulation lift. The images of the bound vortices lower the
+    speed along the chord, so the change of the force is smaller. The estimate of the change was up to 26 % too large.
+    """
+    def polar(first_deg, last_deg):
+        alpha = np.radians(np.arange(first_deg, last_deg + 0.5))
+        return vt.TabulatedAirfoil(name="line", alpha=alpha, Cl_data=5.6 * alpha, Cd_data=np.full(alpha.size, 0.01),
+                                   Cm_data=-0.04 + 0.4 * alpha)
+
+    found = _record_estimates(monkeypatch)
+    options = dict(options, tol=1e-11, max_iter=100)
+    short, complete = (_solve(model, _wing(tip_chord=0.6), alpha_deg, polar(*t), options=options, h=height)
+                       for t in (table, COMPLETE))
+    assert short.converged and complete.converged and short.details["outside_table_strips"].any()
+    entry, = found
+    CL, estimated = entry["CL"]
+    assert CL == short.totals.CL and abs(estimated - CL) > 0.02 * CL
+    assert estimated == pytest.approx(complete.totals.CL, rel=1e-8)
+
+
+@pytest.mark.parametrize(("model", "height", "h_over_c", "alpha_deg", "table"), [
+    ("vlm", 0.3, 0.3, 10.0, (-20.0, 6.0)), ("vlm", 0.3, 0.3, 6.0, (5.0, 22.0)), ("vlm", 0.6, None, 10.0, (-20.0, 6.0)),
+    ("llt", 1.3, 1.3, 10.0, (-20.0, 6.0))], ids=["inner strips", "tips", "free-air polar", "lifting line"])
+def test_the_estimate_is_close_to_the_continued_table_near_the_ground(monkeypatch, model, height, h_over_c, alpha_deg,
+                                                                     table):
+    """The estimated change of CL is within 2 % of the change that the table gives when its ends continue."""
+    polar = _polar(*table)
+    if h_over_c is not None:
+        polar = dataclasses.replace(polar, h_over_c=h_over_c, Cl_circulation_data=polar.Cl_data)
+    found = _record_estimates(monkeypatch)
+    short = _solve(model, _wing(), alpha_deg, polar, settings=dict(n_panels=16), h=height)
+    entry, = found
+    continued = _solve(model, _wing(), alpha_deg, _continued(polar), settings=dict(n_panels=16), h=height)
+    assert short.converged and continued.converged and short.totals.trust.rating == "UNRELIABLE"
+    CL, estimated = entry["CL"]
+    assert estimated - CL == pytest.approx(continued.totals.CL - CL, rel=0.02)
+
+
+def test_the_estimate_near_the_ground_reads_no_new_section_data():
+    """The loads of the estimate keep the section angles of the state, so they give no gap warning of their own.
+
+    The polar bridges the interval at 3.25 deg, and no strip of the result reads there.
+    Regression: a read at the angles of the estimate gave the gap warning of the polar.
+    """
+    deg = np.unique(np.r_[np.arange(-20.0, 5.5), 3.25, 3.5])
+    deg = deg[deg <= 5.0]
+    lift = study.section_polar(-20.0, 20.0).Cl(np.radians(deg))
+    polar = vt.TabulatedAirfoil(name="gap", alpha=np.radians(deg), Cl_data=lift, Cd_data=0.008 + 0.01 * lift**2,
+                                Cl_circulation_data=lift.copy(), h_over_c=0.5, Re=1.0e6,
+                                gap_mask=np.abs(deg[:-1] - 3.25) < 1e-6)
+    wing, settings = _wing(), vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = solve_viscous(wing, vt.FlightCondition(V_inf=30.0, alpha=math.radians(8.0), h=0.5), settings, polar)
+    assert result.converged and _notes(result) and not result.details["polar_gap_strips"].any()
+    assert not any("a lookup is inside an angle interval" in str(w.message) for w in caught)
+
+
+def test_a_right_lift_near_the_ground_keeps_the_rating(monkeypatch):
+    """The lift error is 4.4 %, below the limit of the rule.
+
+    Regression: the estimate from the circulation lift gave 5.3 %, and the result had the rating UNRELIABLE.
+    """
+    wing, settings, polar = _wing(), dict(n_panels=16), _polar(5.0, 22.0)
+    result = _solve("vlm", wing, 6.0, polar, settings=settings, h=0.3)
+    former = _without_rule(monkeypatch, "vlm", wing, 6.0, polar, settings=settings, h=0.3)
+    continued = _solve("vlm", wing, 6.0, _continued(polar), settings=settings, h=0.3)
+    assert result.converged and result.details["outside_table_strips"].any()
+    assert 0.04 < result.totals.CL / continued.totals.CL - 1.0 < 0.05
+    assert result.totals.trust == former.totals.trust and result.totals.trust.rating != "UNRELIABLE"
+    assert result.details["notes"] == former.details["notes"]
 
 
 @pytest.mark.parametrize("factor", [0.94, 0.7])
@@ -390,6 +500,30 @@ def test_the_pages_describe_the_rule_for_all_models():
     assert "do not make this estimate" not in text and "does not make this estimate" in text  # The time history.
     assert "A time history with section polars does not make this check." in " ".join(
         (DOCS / "user" / "solvers.md").read_text(encoding="utf-8").split())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@MODELS
+def test_the_gpu_gives_the_same_estimate_near_the_ground(model, precision):
+    """The loads of the step come from the GPU solve of the strip responses."""
+    if not gpu.available():
+        pytest.skip("Needs CUDA.")
+    settings, height = dict(n_panels=40, spacing="uniform"), 0.3 if model == "vlm" else 1.3
+    polar = _polar(-20.0, 6.0)
+    host = _solve(model, _wing(), 10.0, polar, settings=settings, h=height)
+    device, previous = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision(precision)
+        result = _solve(model, _wing(), 10.0, polar, settings=settings, h=height)
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(previous)
+        gpu.release()
+    assert result.details["dispatch"]["device"] == "gpu"
+    assert result.totals.trust.rating == host.totals.trust.rating == "UNRELIABLE"
+    assert _estimated_lift(result) == pytest.approx(_estimated_lift(host), abs=1.1e-3)
 
 
 @pytest.mark.gpu

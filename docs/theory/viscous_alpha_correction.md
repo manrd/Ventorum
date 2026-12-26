@@ -35,6 +35,8 @@ The default remains `"one_variable"`.
 12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 13. F. Wu, A. Gopalarathnam and S. Kim, [Post-Stall Aerodynamic Modeling and Gain-Scheduled Control Design](https://ntrs.nasa.gov/citations/20050207439), AIAA 2005-6169, NASA NTRS 20050207439, pp. 2-3, Fig. 2 (trajectory residual and stall tags).
 14. V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau, [A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for Rotor Blades Aerodynamic Simulations](https://doi.org/10.3390/fluids7020081), *Fluids* 7(2), 81, 2022, sections 2.1 and 2.7 (collocation points at three quarters of the panel chord; the modified alpha method).
+15. E. L. Allgower and K. Georg, *Numerical Continuation Methods: An Introduction*, Springer, 1990 (the continuation of the 3D panel coupling past the ends of the polar tables).
+16. L. Grippo, F. Lampariello and S. Lucidi, "A nonmonotone line search technique for Newton's method", *SIAM Journal on Numerical Analysis* 23(4), 1986, pp. 707-716 (the restarts of the vortex-lattice coupling past the stall).
 
 ## Section plane of a strip
 
@@ -519,6 +521,18 @@ uncertainty band of $C_L$ in the trust score, so it applies near zero lift. Ther
 part of the lift is not a useful limit: the lift of a wing with a roll rate at zero
 incidence is only round-off. The values 5 % and 0.015 are code settings.
 
+**Near the ground.** The lift of the vortex lattice and of the lifting line is the
+Kutta-Joukowski force on the vortices with the local velocity (Katz and Plotkin 2001).
+The images of the bound vortices lower the speed along the chord, and this loss rises
+with the circulation. For one vortex at the height $h$ [m], the image gives the speed
+$\Gamma/(4\pi h)$ [m/s] against the onset. The force then rises with the circulation by
+the factor $1 - C_l c/(4\pi h)$ of its free-air rise. The change of the circulation lift
+of the strips is thus too large near the ground. The estimate therefore computes the loads
+of the solver at the circulation after the Newton step, and $\Delta C_L$ is the change of
+their $C_L$. In free air, a planar lattice has no velocity along the chord, and the change of the circulation
+lift gives $\Delta C_L$. The Jacobian of the 3D panel method holds the derivative of its
+pressure forces with the images, so its step needs no such correction.
+
 The linear step has no meaning as a lift coefficient when the lift falls from a
 table end that a strip holds, or when a strip is past a stall: past a peak of its
 lift curve, or past the end of its table and 30 deg from the zero-lift angle. The
@@ -538,6 +552,13 @@ The second table is for the vortex lattice and the lifting line:
 :::{include} ../_measured.inc
 :start-after: <!-- v1-lattice-short-table:start -->
 :end-before: <!-- v1-lattice-short-table:end -->
+:::
+
+The third table is for the vortex lattice and the lifting line near the ground:
+
+:::{include} ../_measured.inc
+:start-after: <!-- v1-ground-short-table:start -->
+:end-before: <!-- v1-ground-short-table:end -->
 :::
 
 The rule has these limits:
@@ -959,6 +980,51 @@ for the other branch of a seeded sweep. One record and one note stay per
 root, also when a hysteresis pair already exists: the branch list has
 each distinct root once and the note gives the full count.
 
+## Vortex-lattice restart past stall
+
+Past the maximum of a lift curve, two section angles have the same lift. The
+strip equations of the vortex lattice then have many roots, which differ in the
+strips that are before and after the maximum. The Newton iteration with its
+line search can stop between them, where the Jacobian is nearly singular and the
+residual norm has a minimum that is not a root. When a vortex-lattice solve does
+not converge and a strip is past a stall, the coupling restarts, in this order:
+
+1. From the corrections of the neighbour condition of the sweep, when it
+   converged (also a restarted one): first with half and then with full Newton
+   steps and the nonmonotone line search of Grippo, Lampariello and Lucidi
+   (1986). The search accepts a step when $\frac{1}{2}\|\mathbf{r}\|_2^2$ is
+   below the largest of its last ten values less the Armijo term of the primary
+   search. A restarted state then stays near the branch of the sweep.
+2. From zero correction, with half and then with full Newton steps and the same
+   search.
+3. From the stalled and then the attached start of the branch search (see
+   [Post-stall branches and honesty](#post-stall-branches-and-honesty)), as in the
+   3D panel coupling.
+
+Each restart takes at most `max_iter` steps. The first root that the
+[limit of the correction](#limit-of-the-correction) does not refuse is the
+result. Its note names the restart, and `details["recovery_runs"]`,
+`details["recovery_residual_histories"]` and `details["primary_iterations"]`
+record the restarts. A restart result does not start a later angle of a sweep.
+A solve with an asymmetric seed does not restart, because a restart would drop
+the seed. The descending pass of the hysteresis option and the unseeded
+comparison of a seeded start do not restart. The comparison of the two passes
+does not count an angle whose ascending result is restarted: a restart does not
+change `range_deg` or `differing_deg`. When all restarts fail, the result keeps
+the state of the failed solve.
+
+The trust limits of a polar take the largest lift of its table as the stall. A
+table can reach that lift again far past the stall, or lose lift before it. For
+a restarted state, the [trust score](trust_score.md#rules) therefore counts as
+past the stall each strip whose lift curve does not rise all the way from zero
+lift to its angle. The rating is then LOW or UNRELIABLE. The 3D panel coupling
+uses the same count for a state of its continuation.
+
+A root in this range can have strips on both sides of the maximum in turn, and
+other roots can exist. The roots depend on the last bits of the linear solves,
+so different devices and precisions can reach different roots. Check the strip
+angles and repeat with a finer mesh.
+
 ## Lifting-line restart past stall
 
 The line search can stop at a nonzero residual where the lift curve
@@ -1262,14 +1328,17 @@ A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`
 
 A tabulated polar gives its end values outside its table, so the slope there is zero. A strip whose angle is outside its table, and that did not pass an interior Cl maximum (or minimum) of the table, has the flag `"outside polar table"`, not the post-stall flag. The minimum is the negative stall, so it must be at a smaller angle than the maximum, or the lift there must be negative. In a table that starts above its zero-lift angle, the lift past the stall can be smaller than at the first point. This minimum is not a stall of the strips below the table. `details["outside_table_strips"]` marks these strips. Such strips alone do not start the branch search. The trust score warns about them (the polar note of the trust score). Every other converged solution whose CL differs by more than $10^{-3}$ (`BRANCH_CL_DIFFERENCE`) is a branch: `details["branches"]` holds all of them (the first is the main result), `details["non_unique"]` is true, and the trust score gets the penalty `POST_STALL_BRANCH_PENALTY`.
 
-Only converged solutions form branches. When the main iteration does not converge, the result has `converged=False`, a warning and a note, no branch search and no branch verdict.
+Only converged solutions form branches. When the main iteration and its restarts do not converge, the result has `converged=False`, a warning and a note, no branch search and no branch verdict.
 
 **Policy when the coupling does not converge.** The coupling does not raise
 an error or fall back to the inviscid result. Except for the diagnostic
-lifting-line root above, it returns the last accepted iterate. Each
-accepted step lowers $\frac{1}{2}\|\mathbf{r}\|_2^2$. A pass stops at
-its iteration limit or when it cannot find a step that lowers the
-residual. The result has the following data.
+lifting-line root above, it returns the last accepted iterate of the primary
+solve. Each accepted step of this solve lowers
+$\frac{1}{2}\|\mathbf{r}\|_2^2$. A pass stops at its iteration limit or when
+it cannot find a step that lowers the residual. The vortex lattice then
+restarts when a strip is past a stall (see
+[Vortex-lattice restart past stall](#vortex-lattice-restart-past-stall)). The
+result has the following data.
 
 - `converged=False`, and the residual history in `details["viscous_residual_history"]`;
 - one `RuntimeWarning` and a note in `details["notes"]` that give the iteration count, the largest strip residual and the tolerance;
@@ -1280,7 +1349,7 @@ A state that the [limit of the correction](#limit-of-the-correction)
 refuses has the same data. Its residual is below the tolerance, and its
 warning and note also give the largest correction and the number of strips.
 
-The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall; if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
+The thick-surface coupling first tries the stalled and the attached starts within the remaining iterations when a strip of the last iterate is post-stall, and then the continuation past the table ends when a strip is outside its table (see [Pressure residual and Jacobian](#pressure-residual-and-jacobian)); if one of them converges, it is the result. In a sweep, a condition that did not converge does not give the start of the next condition. This is the policy of all V1 couplings (vortex lattice, lifting line and thick surface): use such a result only with its warning.
 
 ## Profile drag
 
@@ -1883,6 +1952,30 @@ the Newton step fails. At a sharp stall turnover, the attached and
 stalled seeds can restart a failed primary iteration within its remaining
 iteration budget. Only converged solutions form reported branches.
 `recovery_runs` and `branch_search_runs` report the two kinds of attempts.
+
+**Strips past their polar tables.** A strip past an end of its table holds the
+end lift of its polar. Its target keeps the section correction
+$C_{l,\mathrm{mesh},j} - C_{l,\mathrm{conv},j}$ at $\alpha_v$. The lift slope of
+the same-mesh section is lower than that of the converged section, so this
+target falls slowly as the angle of the strip rises. At the table end, its slope
+jumps from that of the polar to this small negative value. The strip equations
+are then not monotone. A solution can have strips that hold and do not hold
+their end values in turn, and the line search of the Newton iteration can stop
+at a table end, at a minimum of the residual norm that is not a solution. When a
+solve with strips past their tables fails, the coupling continues (Allgower and
+Georg 1990) in a share of the correction past the end. With the share $s$,
+
+$$c_{l,\mathrm{target},j}(\alpha_v)=C_{l,\mathrm{visc},j}(\alpha_v)
++e_j(\alpha_{\mathrm{end},j})+s\,\left[e_j(\alpha_v)-e_j(\alpha_{\mathrm{end},j})\right],
+\qquad e_j=C_{l,\mathrm{mesh},j}-C_{l,\mathrm{conv},j},$$
+
+past the end $\alpha_{\mathrm{end},j}$ of the table. $s = 0$ gives a flat target,
+and $s = 1$ the equation above. Each increment of $s$ takes Newton steps with the
+line search of the primary solve. A failed increment is halved. The continuation
+takes at most `max_iter` steps. A converged result
+has a note, and it does not change the start of a later angle of a sweep. When
+the continuation fails, the result keeps the state of the failed solve, and its
+note says that the strip equations can have no solution.
 
 With `panel_kutta="pressure"`, the body doublets are
 

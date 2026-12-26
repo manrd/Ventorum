@@ -723,13 +723,16 @@ def test_known_double_solution_finds_both_branches():
 
 
 def test_non_converged_primary_gives_no_branch_verdict():
-    """Regression: a non-converged state formed branches and a non-unique verdict."""
+    """Regression: a non-converged state formed branches and a non-unique verdict.
+
+    The lifting line: one Newton step of a lattice restart solves the flat lift of the plateau.
+    """
     wing = make_rectangular_wing(aspect_ratio=8.0)
     settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
     with pytest.warns(RuntimeWarning, match="did not converge"):
         res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings,
-                            plateau_polar(), max_iter=1, tol=1e-12)
-    assert not res.converged
+                            plateau_polar(), model="llt", max_iter=1, tol=1e-12)
+    assert not res.converged and res.details["post_stall_strips"].any()
     assert "branches" not in res.details
     assert not res.details["non_unique"]
     assert res.totals.trust.factors.get("post_stall_branch", 0.0) == 0.0

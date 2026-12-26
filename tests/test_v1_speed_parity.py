@@ -73,6 +73,14 @@ PIN_FILE = Path(__file__).with_name("data") / "v1_speed_parity.json"
 #: ``_compare_stalled_row``). The exact pins on the recording platform stay
 #: the check of the speed changes.
 #:
+#: The values of vlm_polar_dict at 9 deg in this file are from its former
+#: record, a state that did not converge. The lattice restarts now converge
+#: this angle. Against the new record, the emulated older hosts (the core
+#: types Sandybridge, Nehalem and Prescott at 1 and 3 threads) change a number
+#: by less than 1e-14 and an array summary by less than 2e-11, relative, with
+#: 55 or 56 iterations. The bounds stay: they hold for a state that does not
+#: converge.
+#:
 #: Measured on the emulated older host (OPENBLAS_CORETYPE=Sandybridge,
 #: NUMBA_CPU_NAME=generic) at 1, 2, 4 and 12 BLAS threads against the pinned
 #: record: all four thread counts gave the same records. Against the pinned
@@ -139,7 +147,8 @@ STALL_ARRAY_FLOORS = {
 #: are the largest absolute difference of the summary entries of a record
 #: divided by the sum of absolute values of the expected array, or by the
 #: expected scalar; the absolute changes are in the units of the record
-#: entries. All values are from ``vlm_polar_dict`` at 9 deg.
+#: entries. All values are from the former ``vlm_polar_dict`` record at 9 deg
+#: (see ``SENSITIVE``).
 #: ``test_stall_bounds_come_from_the_measured_spread`` checks that each bound
 #: keeps a margin of 3 to 5 times these values.
 _MEASURED_TOTAL_SPREAD = 2.118e-3      # totals.CDp

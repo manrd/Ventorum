@@ -364,7 +364,15 @@ trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
 Past stall the section lift can fall as the angle increases. If the
-lifting line (`model="llt"`) fails with a post-stall strip, it tries
+vortex lattice (`model="vlm"`) then fails with a post-stall strip, it
+[restarts](../theory/viscous_alpha_correction.md#vortex-lattice-restart-past-stall)
+with other starts and a nonmonotone line search. A note names the restart. A
+solve with an asymmetric seed does not restart.
+The 3D panel coupling with strips outside a short polar table continues from
+a flat target past the table ends (see [Pressure residual and
+Jacobian](../theory/viscous_alpha_correction.md#pressure-residual-and-jacobian)).
+
+If the lifting line (`model="llt"`) fails with a post-stall strip, it tries
 [two restart methods](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall)
 in order. Read `result.details["notes"]` to see which method found a root.
 

@@ -8,6 +8,7 @@ this error. The angle of the correction does not show it.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 import warnings
@@ -63,6 +64,40 @@ def _estimated_lift(result) -> float:
     given, estimated = map(float, re.search(r"changes CL from (-?\d+\.\d{3}) to (-?\d+\.\d{3})\.", note).groups())
     assert given == pytest.approx(result.totals.CL, abs=5.1e-4)
     return estimated
+
+
+#: 6 strips per semi-span with the default spacing and 12 chordwise panels per side. With this mesh, some solves
+#: with strips past a short table fail without the continuation.
+CONTINUED = vt.SolverSettings(solver_type="panel3d", n_panels=6, n_chord=12, panel_backend="numba")
+#: The loads of a result.
+LOADS = ("CL", "CDi", "CDp", "CD_total", "Cm", "Cl", "Cn", "CY")
+
+
+def _coarse_solve(alpha_deg, table, ar=8.0, h=None, h_over_c=None, device="cpu"):
+    """Solve a rectangular wing of NACA 0012 with the study polar at one angle or a sweep [deg], chord 1 m."""
+    wing = vt.LiftingSurface(name="Wing", semi_span=0.5 * ar, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
+    polar = study.section_polar(*table)
+    if h_over_c is not None:
+        polar = dataclasses.replace(polar, h_over_c=h_over_c, Cl_circulation_data=polar.Cl_data)
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=math.radians(a), h=h) for a in np.atleast_1d(alpha_deg)]
+    settings = CONTINUED if device == "cpu" else dataclasses.replace(CONTINUED, panel_backend="gpu")
+    previous = gpu.get_device()
+    try:
+        gpu.set_device(device)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return solve_viscous(wing, conditions if np.ndim(alpha_deg) else conditions[0], settings, polar,
+                                 model="panel3d")
+    finally:
+        gpu.set_device(previous)
+
+
+def _without_continuation(monkeypatch, *args, **kwargs):
+    """Solve with the continuation past the table ends switched off."""
+    with monkeypatch.context() as patch:
+        patch.setattr(alpha_correction, "_continue_past_table_ends", lambda *values: (None, 0, []))
+        return _coarse_solve(*args, **kwargs)
 
 
 def _names_the_unchecked_values(result) -> bool:
@@ -535,7 +570,7 @@ def test_a_table_past_the_maximum_lift_is_too_short():
 
 
 @pytest.mark.parametrize(("case", "converged"), [
-    ((8.0, 8, 4.0, "cosine", 2.0), True), ((5.0, 6, 4.0, "uniform", 4.0), False)], ids=["past a stall", "not converged"])
+    ((8.0, 8, 4.0, "cosine", 2.0), True), ((5.0, 6, 3.0, "auto", 3.0), False)], ids=["past a stall", "not converged"])
 def test_other_rules_rate_a_state_without_an_estimate(case, converged):
     """Past a stall the estimate has no meaning. The stall rule or the convergence rule gives UNRELIABLE."""
     ar, strips, alpha_deg, spacing, start = case
@@ -574,6 +609,100 @@ def test_each_branch_has_its_own_estimate():
         assert f"(largest correction {_largest_turn(branch):.1f} deg)" in _notes(branch)[0]
         assert _estimated_lift(branch) == pytest.approx(complete.totals.CL, rel=0.01)
         assert "short_polar_table" in branch.totals.trust.factors
+
+
+@pytest.mark.parametrize(("h", "h_over_c"), [
+    (None, None), pytest.param(0.6, 0.6, marks=pytest.mark.slow), pytest.param(0.6, 1.0, marks=pytest.mark.slow),
+    pytest.param(1.0, 0.6, marks=pytest.mark.slow)],
+    ids=["free air", "polar of the wing height", "polar of a larger height", "polar of a smaller height"])
+def test_a_failed_solve_with_held_strips_continues_to_a_solution(monkeypatch, h, h_over_c):
+    """Past a table end, the target lift of a strip falls as its angle rises, and the line search stops at the end.
+
+    Regression: with one polar of a ground height near the ground, and also in free air, the coupling did not converge
+    (largest strip Cl residual 2e-3 to 6e-3). The strip equations have a solution, and the continuation in the section
+    correction past the table ends finds it.
+    """
+    former = _without_continuation(monkeypatch, 8.0, (-20.0, 5.0), h=h, h_over_c=h_over_c)
+    result = _coarse_solve(8.0, (-20.0, 5.0), h=h, h_over_c=h_over_c)
+    complete = _coarse_solve(8.0, study.COMPLETE_DEG, h=h, h_over_c=h_over_c)
+    assert not former.converged and result.converged and result.residual_history[-1] < 1e-6
+    assert any("converged with a continuation past the ends of the polar tables" in note
+               for note in result.details["notes"])
+    assert _estimated_lift(result) == pytest.approx(complete.totals.CL, rel=0.01)
+    assert result.totals.trust.rating == "UNRELIABLE"
+
+
+def test_the_continuation_gives_the_estimate_of_a_tip_table():
+    """The tip strips hold the first value of a table from 4 deg, and the lift is 56 % too high.
+
+    Regression: the coupling did not converge. The estimate of the continued solution is that of the complete table.
+    """
+    short, complete = (_panel(_wing(), _condition(4.0), dict(n_panels=6, n_chord=16, spacing="uniform"), polar)
+                       for polar in (study.section_polar(4.0, 20.0), COMPLETE))
+    assert short.converged and complete.converged and not _notes(complete)
+    assert short.totals.CL / complete.totals.CL > 1.5 and short.totals.trust.rating == "UNRELIABLE"
+    assert _estimated_lift(short) == pytest.approx(complete.totals.CL, rel=0.005)
+
+
+def test_a_continued_angle_does_not_change_the_start_of_the_next(monkeypatch):
+    """The angle after a continued one starts as before, so a state that converged before keeps every bit."""
+    angles = [6.0, 8.0, 10.0]
+    former = _without_continuation(monkeypatch, angles, (-20.0, 5.0))
+    results = _coarse_solve(angles, (-20.0, 5.0))
+    assert [r.converged for r in former] == [True, False, True] and all(r.converged for r in results)
+    for i in (0, 2):
+        for name in LOADS:
+            assert getattr(results[i].totals, name) == getattr(former[i].totals, name), (angles[i], name)
+        np.testing.assert_array_equal(results[i].details["delta"], former[i].details["delta"])
+        assert results[i].residual_history == former[i].residual_history
+
+
+def test_a_state_without_a_solution_keeps_its_loads_and_says_why(monkeypatch):
+    """The tip strips hold the first value of a table from 3 deg, and the continuation finds no solution."""
+    former = _without_continuation(monkeypatch, 3.0, (3.0, 20.0), ar=5.0)
+    result = _coarse_solve(3.0, (3.0, 20.0), ar=5.0)
+    assert not result.converged and not former.converged
+    for name in LOADS:
+        assert getattr(result.totals, name) == getattr(former.totals, name), name
+    np.testing.assert_array_equal(result.details["delta"], former.details["delta"])
+    note, = [note for note in result.details["notes"] if "did not converge" in note]
+    held = result.details["outside_table_strips"]
+    assert f"{held.sum()} of {held.size} strips are outside their polar table." in note
+    assert "the strip equations can then have no solution. Extend the polar table" in note
+    assert note in result.totals.trust.warnings
+
+
+def test_a_state_refused_for_a_large_turn_does_not_say_that_no_solution_exists():
+    """The strip equations of this state are closed, and the correction limit refuses it.
+
+    Regression: the note added that the strip equations can then have no solution.
+    """
+    flap = vt.ControlSurface(name="flap", eta_start=0.0, eta_end=0.6, hinge_x_c=0.75, deflection=math.radians(10.0))
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, controls=[flap], sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
+    result = _panel(wing, _condition(1.5), dict(n_panels=6, n_chord=12, spacing="uniform"), study.section_polar(-20.0, 5.0))
+    note, = [note for note in result.details["notes"] if "90 deg or more" in note]
+    assert not result.converged and result.details["outside_table_strips"].any()
+    assert "below the tolerance" in note and "no solution" not in note
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_the_gpu_continues_to_the_same_solution(precision):
+    """The continuation uses the GPU evaluation of the pressures."""
+    if not gpu.available():
+        pytest.skip("Needs CUDA.")
+    host = _coarse_solve(8.0, (-20.0, 5.0))
+    previous = gpu._precision
+    try:
+        gpu.set_precision(precision)
+        result = _coarse_solve(8.0, (-20.0, 5.0), device="gpu")
+    finally:
+        gpu.set_precision(previous)
+        gpu.release()
+    assert result.details["dispatch"]["device"] == "gpu" and result.converged
+    assert result.totals.CL == pytest.approx(host.totals.CL, rel=1e-5)
+    np.testing.assert_allclose(result.details["delta"], host.details["delta"], atol=1e-4)
 
 
 @pytest.mark.gpu
