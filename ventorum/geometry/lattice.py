@@ -60,6 +60,7 @@ mean-plane boundary condition near the ground).
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import warnings
 from collections.abc import Sequence
@@ -3394,15 +3395,15 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
     """Find the ends of the surfaces where the join of a control continues on another surface, and the held edges.
 
     Two ends meet when the lattice joins their edges (:func:`_relate_surfaces`),
-    with the node displacements of the surfaces, and no third edge is within
-    half of a strip width. The join then continues as inside one surface,
-    unless no surface has a control there or one control goes on across the
-    joint: the same name, hinge fraction and deflection.
+    with the node displacements of the surfaces, and no third edge with them.
+    The join then continues as inside one surface, unless no surface has a
+    control there or one control goes on across the joint: the same name,
+    hinge fraction and deflection.
 
-    At all other joints a control holds its edge (see
-    :class:`~ventorum.geometry.controls.ControlJoinField`): at an inner edge
-    of a surface, for example a rudder below a tail, and at a joint of three
-    or more surfaces.
+    At all other joints the edges stay in their place, and a control holds its
+    edge (see :class:`~ventorum.geometry.controls.ControlJoinField`): at an
+    inner edge of a surface, for example a rudder below a tail, and at a joint
+    of three or more surfaces.
 
     Parameters
     ----------
@@ -3422,7 +3423,8 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
         ``(surface, side)`` of each end that meets one other end, side 0 left
         and 1 right, with ``(other surface, other side)``.
     held : list of list of float
-        For each surface the signed span parameters [-] of its held edges.
+        For each surface the signed span parameters [-] of its edges at all
+        other joints.
     """
     mirror = np.array([1.0, -1.0, 1.0])
     # Leading-edge and trailing-edge points of all strip edges [m], shape (2, n_edges, 3), and their signed span parameters [-].
@@ -3450,36 +3452,27 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
             parts.append(SurfaceSlice(surfaces[k].name, k, False, slice(0, len(le) - 1), le, te, np.linalg.norm(te - le, axis=1), np.zeros(len(le))))
         return (min(e, 1), min(f, 1)) in _relate_surfaces(*parts)[2]["edges"]
 
-    tips = [(i, side, len(eta) - 1 if side else 0) for i, eta in enumerate(spans) for side in (0, 1)]
-    at = np.array([edges[i][:, e] for i, _, e in tips])
-    # The largest distance of the leading-edge and of the trailing-edge points of two ends [m].
-    gap = np.linalg.norm(at[:, None] - at[None], axis=-1).max(axis=-1)
-    chords = np.linalg.norm(at[:, 1] - at[:, 0], axis=-1)
-    met: dict[tuple[int, int], tuple[int, int]] = {}
-    for first, second in zip(*np.nonzero(np.triu(gap <= JOIN_TOL_CHORD_MAX_FRACTION * np.minimum(chords[:, None], chords), 1))):
-        (i, side, e), (j, far, f) = tips[first], tips[second]
-        if i == j or not lie_on_each_other(i, e, j, f):
-            continue
-        width = min(float(np.linalg.norm(edges[k][0, edge] - edges[k][0, edge - 1 if edge else 1])) for k, edge in ((i, e), (j, f)))
-        near = [np.linalg.norm(points[:, None] - at[[first, second]].swapaxes(0, 1)[:, :, None], axis=-1).max(axis=0).min(axis=0)
-                for points in edges]
-        if sum(int(np.count_nonzero(distance < 0.5 * width)) for distance in near) == 2:
-            met[i, side], met[j, far] = (j, far), (i, side)
-    ends_of = {(i, e): (i, side) for i, side, e in tips}
-    held: list[list[float]] = [[] for _ in surfaces]
-    for i, surf in enumerate(surfaces):
-        own = np.flatnonzero([any(c.eta_start - 1e-9 <= abs(x) <= c.eta_end + 1e-9 for c in surf.controls) for x in spans[i]])
-        for j, points in enumerate(edges):
-            if i == j or own.size == 0:
-                continue
-            # The largest distance of the leading-edge and of the trailing-edge points of two edges [m].
-            apart = np.linalg.norm(edges[i][:, own, None] - points[:, None], axis=-1).max(axis=0)
-            length = np.minimum(np.linalg.norm(edges[i][1, own] - edges[i][0, own], axis=-1)[:, None], np.linalg.norm(points[1] - points[0], axis=-1))
-            for k, f in np.argwhere(apart <= JOIN_TOL_CHORD_MAX_FRACTION * length).tolist():
-                e = int(own[k])
-                closest = apart[k, f] <= apart[max(k - 1, 0):k + 2, max(f - 1, 0):f + 2].min()
-                if closest and met.get(ends_of.get((i, e)), ()) != ends_of.get((j, f)) and lie_on_each_other(i, e, j, f):
-                    held[i].append(float(spans[i][e]))
+    # The edges (surface, edge) that the lattice joins: for two surfaces the closest ones, with and without a control.
+    joined: dict[tuple[int, int], set[tuple[int, int]]] = {}
+    for i, j in itertools.combinations(range(len(surfaces)), 2):
+        # The largest distance of the leading-edge and of the trailing-edge points of two edges [m].
+        apart = np.linalg.norm(edges[i][:, :, None] - edges[j][:, None], axis=-1).max(axis=0)
+        length = np.minimum.outer(*(np.linalg.norm(edges[k][1] - edges[k][0], axis=-1) for k in (i, j)))
+        for e, f in np.argwhere(apart <= JOIN_TOL_CHORD_MAX_FRACTION * length).tolist():
+            closest = apart[e, f] <= apart[max(e - 1, 0):e + 2, max(f - 1, 0):f + 2].min()
+            if closest and lie_on_each_other(i, e, j, f):
+                joined.setdefault((i, e), set()).add((j, f))
+                joined.setdefault((j, f), set()).add((i, e))
+
+    def three_surfaces(one: tuple[int, int], two: tuple[int, int]) -> bool:
+        # A third edge belongs to the joint of two ends, unless it is closest to another strip edge of one of the two surfaces.
+        return any({edge for edge in joined[third] if edge[0] in (one[0], two[0])} <= {one, two}
+                   for third in (joined[one] | joined[two]) - {one, two})
+
+    tips = {(i, e): (i, side) for i, eta in enumerate(spans) for side, e in enumerate((0, len(eta) - 1))}
+    pairs = {one: two for one, others in joined.items() for two in others if one in tips and two in tips and not three_surfaces(one, two)}
+    met = {tips[one]: tips[two] for one, two in pairs.items()}
+    held = [[float(spans[i][e]) for k, e in sorted(joined) if k == i and (k, e) not in pairs] for i in range(len(surfaces))]
     if not met and not any(held):
         return [(None, None)] * len(surfaces), met, held
 
@@ -3505,8 +3498,7 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
         for side in (0, 1):
             if joins.get((i, side), False):
                 other, far = met[i, side]
-                shared = joins.get((other, 1 - far), False) or float(spans[other][0 if far else -1]) in held[other]
-                both[side] = JoinEnd(*beyond((i, side)), fields[other].end_room(far, shared))
+                both[side] = JoinEnd(*beyond((i, side)), fields[other].end_room(far, joins.get((other, 1 - far), False)))
         ends.append(tuple(both))
     return ends, met, held
 
@@ -3699,6 +3691,7 @@ def _build_lattice(
     # At any other joint the control holds its edge.
     held_edges: list[list[float]] = [[] for _ in aircraft.surfaces]
     held_ends: set[tuple[int, int]] = set()
+    holds = False
     if is_chordwise and len(aircraft.surfaces) > 1 and any(surf.controls for surf in aircraft.surfaces):
         join_ends, met_ends, held_edges = _joins_across_joints(aircraft.surfaces, root_pairs, [
             _surface_mesh_eta(surf, settings, collocation, ref_semi, n_chord=n_chord, spacing=spacing)[0]
@@ -4029,6 +4022,7 @@ def _build_lattice(
             mean_terms = _strip_join_terms(join_field, node_eta, secs)
             strip_mean_terms_all.extend(mean_terms)
             strip_point_terms_all.extend(_strip_join_terms(join_field, node_eta, secs, flow=False) if join_field.holds else mean_terms)
+            holds |= bool(join_field.holds)
             edge_hinge, sealed = join_field._seal_deflected_edges(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
             # Two gap strips can take different hinges. If the cubic puts
@@ -4431,8 +4425,7 @@ def _build_lattice(
             return turn, factors, base
 
         strip_angle, strip_coef, strip_built = strip_turns(strip_mean_terms_all)
-        held = any(held_edges)
-        point_angle, point_coef, point_built = strip_turns(strip_point_terms_all) if held else (strip_angle, strip_coef, strip_built)
+        point_angle, point_coef, point_built = strip_turns(strip_point_terms_all) if holds else (strip_angle, strip_coef, strip_built)
         edge_hinge = np.asarray(strip_edge_hinge_all, dtype=float)
         far_hinge = np.repeat(hinge_of[:, None], 2, axis=1)
         for s in range(n_strips):
@@ -4558,7 +4551,7 @@ def _build_lattice(
                           "hinge_off": hinge_off}
             if strip_built:
                 flap_field["strip_built"] = strip_built
-            if held:
+            if holds:
                 flap_field["point"] = {"angle": point_angle, "coef": point_coef, "built": point_built}
             if has_transition_seal:
                 flap_field.update(edge_hinge=edge_hinge, far_hinge=far_hinge)
@@ -4781,7 +4774,9 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.nda
 
     The parameters are those of :func:`_open_slits`. The result has all pairs
     of edges at a joint, also without a gap. At an inner edge of a surface,
-    for example a fin below a tail, it has each pair in both directions.
+    for example a fin below a tail, it has each pair in both directions. A
+    joint can reach over a narrow strip, so an edge counts only with the
+    nearest edges of the other surfaces.
     """
     edges = np.argwhere(strip_joint >= 0)
     number = strip_joint[edges[:, 0], edges[:, 1]]
@@ -4789,6 +4784,10 @@ def _joint_gaps(strip_surface: np.ndarray, strip_joint: np.ndarray, rest: np.nda
     at_one_joint = number[:, None] == number
     inner = np.isin(number, number[np.any(np.triu(at_one_joint & (surface[:, None] == surface), 1), axis=1)])
     met = at_one_joint & (surface[:, None] != surface)
+    place = rest[edges[:, 0], edges[:, 1]]
+    apart = np.where(met, np.linalg.norm(place[:, None] - place, axis=-1), np.inf)
+    nearest = apart.min(axis=1, initial=np.inf) + 1e-6
+    met &= (apart <= nearest) | (apart <= nearest[:, None])
     met = np.where(inner[:, None], met, np.triu(met))
 
     def along(motion: np.ndarray, strip: int, side: int) -> bool:

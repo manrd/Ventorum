@@ -113,11 +113,11 @@ The join continues where the lattice joins the ends of exactly two surfaces (see
 
 ### Held edge at an inner edge or at a joint of three surfaces
 
-A joint can also be at an inner edge of a surface. An example is a T-tail: the tip of the fin is at the root edge of the tailplane, with strips of the tailplane on both sides. The top edge of a deflected rudder slides along the lower side of the tailplane. So the two surfaces still touch, along another line in the plane of the tailplane. The mesh of the tailplane does not follow this line. An elevator above a fin, an elevator between two fins and a joint of three or more surfaces are the same case.
+A joint can also be at an inner edge of a surface. An example is a T-tail: the tip of the fin is at the root edge of the tailplane, with strips of the tailplane on both sides. The top edge of a deflected rudder slides along the lower side of the tailplane. So the two surfaces still touch, along another line in the plane of the tailplane. The mesh of the tailplane does not follow this line. An elevator above a fin, an elevator between two fins, a flap that ends at a fin on the wing and a joint of three or more surfaces are the same case.
 
 The control holds its edge there:
 
-- **Nodes.** The edge nodes of the control go back to the undeflected edge. The angle falls linearly to zero over half of a join length, 0.1 chord, on the side of the control. So the surfaces stay closed, and the trailing vortex of the edge does not come near the control points of the other surface.
+- **Nodes.** The edge nodes of the control go back to the undeflected edge. The angle falls linearly to zero over half of a join length, 0.1 chord, on the side of the control. So the surfaces stay closed, and the trailing vortex of the edge does not come near the control points of the other surface. A control can also end beside such an edge, at less than 0.1 chord. Its join is then shorter, and it ends at this edge.
 - **Flow condition.** The normals of the strips keep the full angle up to the edge, and so does the velocity of a moving control. The real control has its full deflection there. If the flow condition used the angle of the nodes too, the control would lose about half of the 0.1 chord of its span, also at a small deflection.
 - **Control point.** The control point stays in the middle of its strip: it turns by the area mean of the node angles.
 

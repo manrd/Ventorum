@@ -11,7 +11,8 @@ edge of a deflected rudder slides along the lower side of the tailplane, so it
 stays in the plane of the tailplane. The mesh line of the tailplane follows it
 there. In the same way the edge of the fin follows the edge of a deflected
 elevator in the plane of the fin. So the surfaces meet at each deflection, and
-no mesh line crosses a control point.
+no mesh line crosses a control point. :func:`wing_with_fins` does the same for a
+flap that ends at a fin on the wing.
 """
 
 from __future__ import annotations
@@ -83,10 +84,10 @@ class RingLattice:
         return total
 
 
-def _loads(grids: list[np.ndarray], alpha: float, beta: float) -> dict[str, float]:
-    """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s and a reference area of 3 m^2 (angles in rad)."""
+def _loads(grids: list[np.ndarray], alpha: float, beta: float, area: float = 3.0) -> dict[str, float]:
+    """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s (angles in rad, reference *area* in m^2)."""
     velocity = np.array([np.cos(alpha) * np.cos(beta), -np.sin(beta), np.sin(alpha) * np.cos(beta)])
-    force = RingLattice(grids, velocity).force() / 1.5
+    force = RingLattice(grids, velocity).force() / (0.5 * area)
     lift, side = np.array([-np.sin(alpha), 0.0, np.cos(alpha)]), np.array([np.cos(alpha) * np.sin(beta), np.cos(beta), np.sin(alpha) * np.sin(beta)])
     return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": float(force @ velocity)}
 
@@ -150,3 +151,39 @@ def twin_tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0
         fin[..., 2] -= aft[:, None] * np.sin(elevator) * share
         fins.append(fin)
     return _loads([plane, *fins], 0.0, beta)
+
+
+def wing_with_fins(flap: float, fins: float | None = None, *, width: float = 0.2, rows: int = 8, hinge: float = 0.75) -> dict[str, float]:
+    """Return the loads of a flat wing of 8 m x 1 m at 4 deg. A flap goes from the root to 2 m on each half, and it turns by *flap* [deg] down.
+
+    With *fins*, a fin of 0.4 m stands on each half at this distance [m] from
+    the root. A flap that ends at a fin and turns towards it keeps its full
+    angle, and its edge slides along the fin. In all other cases the sheet of
+    the wing goes on past the end of the flap: the angle falls to zero over
+    0.1 m on each side, and the root of the fin follows the sheet.
+    """
+    angle, x = np.radians(flap), np.linspace(0.0, 1.0, rows + 1)
+    aft = np.maximum(x - hinge, 0.0)
+
+    def line(y: float, turn: float) -> np.ndarray:
+        return np.stack([x + aft * (np.cos(turn) - 1.0), np.full_like(x, y), -aft * np.sin(turn)], axis=-1)
+
+    def sheet(stations: np.ndarray, turn) -> np.ndarray:
+        return np.stack([line(y, turn(y)) for y in stations], axis=1)
+
+    y = np.linspace(-4.0, 4.0, round(8.0 / width) + 1)
+    if fins is None or flap >= 0.0 or fins != 2.0:
+        def turn(at: float) -> float:
+            return angle * float(np.clip((2.1 - abs(at)) / 0.2, 0.0, 1.0))
+        grids = [sheet(y, turn)]
+    else:
+        def turn(at: float) -> float:
+            return angle
+        grids = [sheet(y[np.abs(y) < 2.0 + 1e-9], turn), *(sheet(y[side * y > 2.0 - 1e-9], lambda at: 0.0) for side in (-1.0, 1.0))]
+        # The part of each fin between the edge of the wing outboard of it and the edge of the flap.
+        grids += [np.stack([line(at, 0.0), line(at, angle)], axis=1)[np.searchsorted(x, hinge):] for at in (-2.0, 2.0)]
+    if fins is not None:
+        for at in (-fins, fins):
+            upper = [np.stack([x, np.full_like(x, at), np.full_like(x, z)], axis=-1) for z in np.linspace(0.0, 0.4, 5)[1:]]
+            grids.append(np.stack([line(at, turn(at)), *upper], axis=1))
+    return _loads(grids, np.radians(4.0), 0.0, 8.0)

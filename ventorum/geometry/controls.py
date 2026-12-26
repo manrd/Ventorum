@@ -429,7 +429,8 @@ class ControlJoinField:
     has its full angle there. This moves the vortices of the control by a
     small distance off its surface, as in the theory of small disturbances,
     where the flow condition of a surface holds on a plane near it (Katz and
-    Plotkin 2001, chapter 4).
+    Plotkin 2001, chapter 4). A held edge without a control next to it only
+    ends the joins beside it, so that they do not move it.
 
     At a shared mesh edge between two controls, the lattice uses the
     mean of their effective hinge fractions. A single gap strip uses
@@ -459,8 +460,8 @@ class ControlJoinField:
         The :class:`JoinEnd` past the left and past the right end of the
         surface, or None where no join continues.
     held : sequence of float
-        Signed span parameters [-] of the edges that lie on an inner edge of
-        another surface.
+        Signed span parameters [-] of the edges that the lattice joins with
+        an edge of another surface, without the ends in *ends*.
     """
 
     _TOL = 1e-9
@@ -488,6 +489,9 @@ class ControlJoinField:
             if not merged or b - merged[-1] > tol:
                 merged.append(b)
         self._cuts = list(merged)
+        # Held edges without a control next to them: a join beside such an edge can take the whole room up to it.
+        self._free = {b for b in [self.lo, *merged, self.hi] if any(abs(b - at) <= tol for at in held)
+                      and self.piece(b - 10.0 * tol) is None and self.piece(b + 10.0 * tol) is None}
         # An end where a join continues on another surface is an edge as the others.
         beyond = [None if end is None or end.control is None else (0.0, math.inf, end.control, end.sign) for end in ends]
         open_ends = [end is not None or any(abs(b - at) <= tol for b in held) for end, at in zip(ends, (self.lo, self.hi))]
@@ -510,19 +514,24 @@ class ControlJoinField:
             for side in (left, right):
                 if side is not None:
                     half = min(half, 0.5 * (side[1] - side[0]))
-            # Up to the root or the tip the whole room is free; the room to
-            # another edge is shared with the join of that edge.
+            # Up to the root or the tip the whole room is free, as up to a held
+            # edge without a control; the room to another edge is shared with
+            # the join of that edge.
             prev = merged[i - 1] if i > 0 else None
             nxt = merged[i + 1] if i + 1 < len(merged) else None
             if (at_lo or at_hi) and not hold:
                 half = min(half, ends[1 if at_hi else 0].room / max(float(rate_of(abs(b))), 1e-300))
             if not at_lo:
-                half = min(half, (b - self.lo) if prev is None else 0.5 * (b - prev))
+                half = min(half, (b - self.lo) if prev is None else self._share(prev) * (b - prev))
             if not at_hi:
-                half = min(half, (self.hi - b) if nxt is None else 0.5 * (nxt - b))
+                half = min(half, (self.hi - b) if nxt is None else self._share(nxt) * (nxt - b))
             if half > tol:
                 (self.holds if hold else joins).append((b, half, left, right))
         self.joins = joins
+
+    def _share(self, edge: float) -> float:
+        """Return the share [-] of the room up to *edge* that a join can take."""
+        return 1.0 if edge in self._free else 0.5
 
     def end_piece(self, side: int):
         """Return the piece of :meth:`piece` at the left (0) or the right (1) end of the surface, or None."""
@@ -536,7 +545,8 @@ class ControlJoinField:
         """
         end, far = (self.hi, self.lo) if side else (self.lo, self.hi)
         if self._cuts:
-            room = 0.5 * abs(end - (self._cuts[-1] if side else self._cuts[0]))
+            near = self._cuts[-1] if side else self._cuts[0]
+            room = self._share(near) * abs(end - near)
         else:
             room = abs(end - far) * (0.5 if other_end else 1.0)
         piece = self.end_piece(side)

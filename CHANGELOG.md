@@ -1370,8 +1370,9 @@ a minor version can change a public interface.
   induced drag. The same happened to an elevator above a fin in sideslip, to an
   elevator between two fins (`CDi` 41 % too low at 10 deg) and to a control at a
   joint of three or more surfaces. The control now holds its edge there: the edge
-  nodes stay on the other surface over 0.1 chord, and the flow condition keeps the
-  full deflection. The loads agree with an independent vortex-ring lattice to about
+  nodes go back to the other surface over 0.1 chord, and the flow condition keeps the
+  full deflection. A flap that ends at a fin on the wing does the same. The loads
+  agree with an independent vortex-ring lattice to about
   1 % up to 15 deg and to 2.5 % at 20 deg. This holds in all solvers, for the
   viscous coupling, moving controls, the gradients and the GPU. An elevator above a
   fin without a load changes by 0.1 % at 10 deg and by 0.5 % at 20 deg. Undeflected

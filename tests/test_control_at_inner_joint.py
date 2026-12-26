@@ -25,6 +25,7 @@ import pytest
 
 from ring_reference import tail as reference
 from ring_reference import twin_tail as twin_reference
+from ring_reference import wing_with_fins as wing_reference
 import ventorum as vt
 from ventorum import gpu
 from ventorum.aero.system import freestream_direction, lift_direction
@@ -301,6 +302,72 @@ def test_a_control_that_ends_at_the_tailplane(part):
     a, b = _solve(aircraft, sideslip=3.0).totals, _solve(parts, sideslip=3.0).totals
     for key in ("CL", "CY", "CDi", "Cn"):
         assert getattr(a, key) == pytest.approx(getattr(b, key), rel=1e-9), key
+
+
+def _wing_with_fins(flap, fins=None, *, parts=2, width=0.2):
+    """Return the wing of the reference as one surface or in parts that meet at 2 m. *fins* is the place [m] of a fin on each half."""
+    ends, count = [vt.WingSection(0.0, 1.0, x_le=0.0), vt.WingSection(1.0, 1.0, x_le=0.0)], round(2.0 / width)
+
+    def surface(name, span, strips, **options):
+        return vt.LiftingSurface(name, semi_span=span, sections=ends, n_panels=strips, spacing="uniform", **options)
+
+    control = vt.ControlSurface("flap", 0.0, 0.5 * parts, hinge_x_c=0.75, deflection=flap * RAD)
+    surfaces = [surface("wing", 4.0 / parts, 2 * count // parts, controls=[control])]
+    if parts == 2:
+        outer = surface("outer", 2.0, count, position=np.array([0.0, 2.0, 0.0]), is_symmetric=False)
+        surfaces += [outer, outer.mirrored()]
+    if fins is not None:
+        fin = surface("fin", 0.4, 4, dihedral=0.5 * math.pi, position=np.array([0.0, fins, 0.0]), is_symmetric=False)
+        surfaces += [fin, fin.mirrored()]
+    return vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0)
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+@pytest.mark.parametrize("flap, fins, lift, drag", [(8.0, None, 1e-3, 5e-3), (8.0, 3.0, 1e-3, 5e-3), (8.0, 2.0, 5e-3, 0.02), (-8.0, 2.0, 1e-3, 0.04)])
+def test_a_flap_that_ends_at_a_fin(flap, fins, lift, drag, parts):
+    """The loads follow the reference with a fin at the end of the flap, with the fin moved away and without a fin.
+
+    In a wing in two parts the edge at the fin was open by 35 mm. CL was 2 % too low, and CDi 10 % too high with the flap down.
+    """
+    totals, exact = _solve(_wing_with_fins(flap, fins, parts=parts), incidence=4.0, rows=8).totals, wing_reference(flap, fins)
+    assert totals.CL == pytest.approx(exact["CL"], rel=lift) and totals.CDi == pytest.approx(exact["CDi"], rel=drag)
+    assert "joint_slit" not in totals.trust.factors
+
+
+@pytest.mark.parametrize("parts", [1, 2])
+@pytest.mark.parametrize("width, offset, angles", [(0.1, 0.0, (8.0, 0.0, 0.0)), (0.1, 0.07, (8.0, 4.0, 0.0)), (0.1, 0.13, (8.0, 4.0, 0.0)),
+                                                   (0.05, 0.07, (8.0, 4.0, 0.0)), (0.05, 0.13, (6.0, 4.0, 2.0))])
+def test_a_fin_beside_the_end_of_a_flap(width, offset, angles, parts):
+    """The lattice joins the root of the fin with the nearest strip edge of the wing, and only this edge must stay in its place.
+
+    The fin stands *offset* [m] outboard of the end of the flap at 2 m. *angles* [deg] are those of this edge and of the edges
+    one strip *width* [m] before and behind it. The join of the flap has a length of 0.1 m on each side. With strips of 0.05 m
+    and an offset of 0.07 m it ends at the edge of the fin, after 0.05 m.
+    """
+    result = _solve(_wing_with_fins(8.0, 2.0 + offset, parts=parts, width=width), incidence=4.0, rows=8)
+    lattice = result.details["lattice"]
+    field, edges = lattice.geom_cache["flap_field"], np.stack([lattice.le_left, lattice.le_right], axis=1)
+    for y, angle in zip((2.0 - width, 2.0, 2.0 + width), angles):
+        at = np.argwhere((np.abs(np.abs(edges[:, :, 1]) - y) < 1e-6) & (np.abs(edges[:, :, 2]) < 1e-6))
+        assert len(at) >= 4, y
+        np.testing.assert_allclose(field["angle"][at[:, 0], at[:, 1]], angle * RAD, atol=1e-12, err_msg=str(y))
+    assert not field["slits"] and "joint_slit" not in result.totals.trust.factors
+
+
+@pytest.mark.parametrize("height, held", [(0.02, True), (0.09, True), (0.15, False)])
+def test_a_third_edge_at_two_ends_that_meet(height, held):
+    """The two halves of a tailplane meet, and the fin goes through them. The joint has three surfaces when the lattice joins the fin with them.
+
+    *height* [m] is the distance of the tailplane to the nearest strip edge of the fin. The tolerance of the lattice is 0.1 chord,
+    and the strips have a width of 0.375 m. So a third edge can be within half a strip width without a joint.
+    """
+    aircraft = _tail(6.0, -6.0, strips=4, above=2, split=True)
+    for item in aircraft.surfaces[1:]:
+        item.position = item.position + np.array([0.0, 0.0, height])
+    lattice = _solve(aircraft).details["lattice"]
+    field, roots = lattice.geom_cache["flap_field"], [lattice.surfaces[1].strips.start, lattice.surfaces[2].strips.stop - 1]
+    angle = [field["angle"][s, side] / RAD for s, side in zip(roots, (0, 1))]
+    assert angle == pytest.approx([0.0, 0.0] if held else [-6.0, -6.0]) and not field["slits"]
 
 
 def test_two_rudders_keep_their_own_hinges_at_the_tailplane():
