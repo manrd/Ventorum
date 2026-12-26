@@ -6595,7 +6595,8 @@ class _PanelCoupling:
                     "of all strips.")
             if not res.converged:
                 note = _not_converged_note(state, self.max_iter, self.tol)
-                if np.any(held):
+                # A state that the correction limit refuses closes the strip equations: it has a solution.
+                if np.any(held) and not state.get("large_correction", {}).get("closed"):
                     note += (f" {np.count_nonzero(held)} of {held.size} strips are outside their polar table. Past a "
                              "table end, the target lift of a strip can fall as its angle rises, and the strip "
                              "equations can then have no solution. Extend the polar table to contain the angles "

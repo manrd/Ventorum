@@ -672,6 +672,20 @@ def test_a_state_without_a_solution_keeps_its_loads_and_says_why(monkeypatch):
     assert note in result.totals.trust.warnings
 
 
+def test_a_state_refused_for_a_large_turn_does_not_say_that_no_solution_exists():
+    """The strip equations of this state are closed, and the correction limit refuses it.
+
+    Regression: the note added that the strip equations can then have no solution.
+    """
+    flap = vt.ControlSurface(name="flap", eta_start=0.0, eta_end=0.6, hinge_x_c=0.75, deflection=math.radians(10.0))
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, controls=[flap], sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)])
+    result = _panel(wing, _condition(1.5), dict(n_panels=6, n_chord=12, spacing="uniform"), study.section_polar(-20.0, 5.0))
+    note, = [note for note in result.details["notes"] if "90 deg or more" in note]
+    assert not result.converged and result.details["outside_table_strips"].any()
+    assert "below the tolerance" in note and "no solution" not in note
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_the_gpu_continues_to_the_same_solution(precision):
