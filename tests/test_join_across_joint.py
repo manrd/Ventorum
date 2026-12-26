@@ -100,6 +100,9 @@ SAME = {
     # The aileron starts 0.2 m behind the joint, and one or two strips between the controls are in the joins of both.
     "gap strip and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)]),
     "two gap strips and two hinges": dict(inner=[("flap", 9.0, 0.0, 1.0, 0.75)], outer=[("aileron", -6.0, 0.1, 1.0, 0.6)], strips=(20, 20)),
+    # The aileron of 0.15 m limits its half of the join to 0.075 m, and then also the half on the other surface.
+    "short outer part with an aileron": dict(inner=[("flap", 8.0, 0.4, 1.0)], outer=[("aileron", -7.0, 0.0, 1.0, 0.75, False)],
+                                             inner_span=1.5, outer_span=0.15, strips=(50, 5)),
 }
 
 
@@ -373,6 +376,23 @@ def test_a_joint_of_three_surfaces_has_no_join():
     assert any("open slit" in text for text in result.totals.trust.warnings)
     assert any(text.startswith("Open slit at a joint of surfaces") for text in result.totals.trust.warnings)
     assert any(text.startswith("End the control 0.05 chord before the joint") for text in result.totals.trust.recommendations)
+
+
+@pytest.mark.parametrize("offset, continues", [(0.0, False), (0.3, False), (0.7, True)])
+def test_a_third_edge_near_the_joint(offset, continues):
+    """A third surface edge within half a strip width of the joint stops the join. One farther away does not.
+
+    Two fins stand beside the joints of a wing in two parts. Their roots are *offset* strip widths outboard.
+    """
+    aircraft = _wing(2, inner=FLAP)  # strips of 0.2 m
+    fin = vt.LiftingSurface("fin", semi_span=0.4, dihedral=0.5 * math.pi, is_symmetric=False, n_panels=4, spacing="uniform",
+                            position=np.array([0.0, 2.0 + 0.2 * offset, 0.0]),
+                            sections=[vt.WingSection(0.0, 1.0, x_le=0.0), vt.WingSection(1.0, 1.0, x_le=0.0)])
+    aircraft.surfaces += [fin, fin.mirrored()]
+    lattice = _solve(aircraft).details["lattice"]
+    angle = lattice.geom_cache["flap_field"]["angle"]
+    inner, expected = lattice.surfaces[0].strips, (4.0 if continues else 8.0) * RAD
+    assert angle[inner.start, 0] == pytest.approx(expected) and angle[inner.stop - 1, 1] == pytest.approx(expected)
 
 
 def test_a_moving_flap_at_a_joint_of_three_surfaces():
