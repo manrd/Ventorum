@@ -289,8 +289,8 @@ has more than one hinge station, fit each strip on its own. A strip
 with one hinge moves one node, as above. The legs at each strip edge
 then share their nodes with the legs of the neighbour strip. A common
 grid through such a set moves all rows. On a cambered section the legs
-at its edge then do not coincide, and the leg forces do not converge
-with the spanwise mesh.
+at its edge then do not coincide, and the loads need the rule of the
+legs at a joint there (see [Forces and moments](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)).
 
 Otherwise use one set of fixed stations for contiguous flap strips when possible.
 Include the hinges of the controls, their side joins and the stored

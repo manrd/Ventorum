@@ -574,7 +574,8 @@ class ControlJoinField:
         to them. A row at a fraction from a joint goes through all strips of
         the connected control. It moves the rows at the other end of the
         control, where the control meets a strip with other rows. The legs
-        there then do not coincide, and the near-field lift is wrong.
+        there then do not coincide, and the loads need the rule of the legs at
+        a joint there (:mod:`ventorum.aero.joint_legs`).
 
         Parameters
         ----------

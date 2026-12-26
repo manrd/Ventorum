@@ -3575,7 +3575,7 @@ def _solve_condition(
     # The leg-force rules of a lattice with chordwise
     # controls come from the lattice before the flap turn and cannot be
     # found again from its points.
-    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point")
+    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point", "leg_split")
     loads_lattice = dataclasses.replace(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,

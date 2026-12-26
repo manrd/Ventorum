@@ -4275,15 +4275,28 @@ def _build_lattice(
         sf.edge_te = sf.edge_te + off_te
         le_l[idx], le_r[idx] = sf.edge_le[:-1], sf.edge_le[1:]
         te_l[idx], te_r[idx] = sf.edge_te[:-1], sf.edge_te[1:]
-    # In a join across a joint, a flat strip takes the leg chain when the
-    # strip on the other side is cambered. The two strips then divide their
-    # common leg line in the same way, and their forces there cancel. With
-    # one straight leg per row, the middle of a leg can be close to the end
-    # of an inclined bound vortex of the cambered strip. The velocity there
-    # is large and has no counterpart on the other leg.
-    for end, other in met_ends.items():
-        s, q = end_strip(*end), end_strip(*other)
-        curved[s] |= strip_crossing_all[s] and has_mid[s] and curved[q]
+    # The strips of surfaces that share edges divide their legs in one way:
+    # with one cambered strip among them, every strip with mean-surface nodes
+    # takes the leg chain. At an edge between a chain and straight legs the
+    # legs are on one line, but they divide it in two ways, so their forces
+    # there do not cancel. The middle of a straight leg can also be close to
+    # the end of an inclined bound vortex of the cambered strip.
+    if mid_a is not None and np.any(curved):
+        root_of = list(range(len(surfaces)))
+
+        def find_root(i: int) -> int:
+            while root_of[i] != i:
+                root_of[i] = root_of[root_of[i]]
+                i = root_of[i]
+            return i
+
+        links = [(si, sq) for si, frame in enumerate(camber_frames) for members in frame["joined"].values()
+                 for sq, _ in members]
+        links += [(end[0], other[0]) for end, other in met_ends.items()]
+        for i, j in links:
+            root_of[find_root(i)] = find_root(j)
+        planform = np.array([find_root(si) for si in range(len(surfaces))])[cat["surface"].astype(int)]
+        curved |= has_mid & np.isin(planform, planform[curved])
     # Common node set of the legs at the strip edges where the chordwise
     # nodes of the two strips differ (a hinge that moves a node of a
     # cambered strip, see _common_edge_plan). ``mid_frac`` holds the chord
@@ -4294,16 +4307,18 @@ def _build_lattice(
     mid_frac = None
     common_off = None
     mid_end = None
-    common_failed: set[int] = set()
+    # Strip edges (strip, side, other strip, other side) where the legs cannot
+    # coincide: the loads use the rule of the joint legs there.
+    leg_split: list[tuple[int, int, int, int]] = []
     common_built = bool(is_chordwise and mid_a is not None and np.any(curved))
     if common_built:
         mid_frac, common_off, mid_end = _common_leg_node_set(
             a, b, mid_a, mid_b, te_l, te_r, le_l, le_r, strip_xi_arr, curved,
-            cat["surface"].astype(int), surfaces, chord, common_failed)
-    for si in sorted({int(cat["surface"][s]) for s in common_failed}):
+            cat["surface"].astype(int), surfaces, chord, leg_split)
+    for si in sorted({int(cat["surface"][s]) for s, _, _, _ in leg_split}):
         msg = (f"[{surfaces[si].name}] The chord grids need more than one intermediate node "
-               "on a common leg segment. The legs do not coincide. Check the leg forces "
-               "with a finer chord grid.")
+               "on a common leg segment. The legs do not coincide there. The loads use the rule of "
+               "the legs at a joint for these legs.")
         mesh_warnings.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
     joined_ends, join_partners, joined_pairs = _mark_joins(surfaces)
@@ -4641,6 +4656,8 @@ def _build_lattice(
         # (_common_leg_node_set); the gradients rebuild the nodes from them.
         lattice.geom_cache["leg_mid_frac"] = mid_frac
         lattice.geom_cache["leg_mid_end"] = mid_end
+    if leg_split:
+        lattice.geom_cache["leg_split"] = np.array(leg_split, dtype=np.int64)
     if flap_field is not None:
         lattice.geom_cache["flap_field"] = flap_field
         # Bound points and control points before the flap turn (the linear
@@ -4965,7 +4982,7 @@ def _common_leg_node_set(
     strip_surf: np.ndarray,
     surfaces: list[SurfaceSlice],
     chord: np.ndarray,
-    failed: set[int],
+    split: list[tuple[int, int, int, int]],
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Put a common node set on the legs at the strip edges where the chordwise nodes of the two strips differ.
 
@@ -5005,10 +5022,11 @@ def _common_leg_node_set(
         The surfaces of the lattice.
     chord : numpy.ndarray
         Strip chords [m], shape (n_strips,).
-    failed : set of int
-        The function adds the strips of the edges where one node per leg
-        segment cannot hold the common node set. These edges keep their
-        nodes.
+    split : list of tuple
+        The function adds the edges ``(strip, side, other strip, other
+        side)``, in both directions, where one node per leg segment cannot
+        hold the common node set and the legs are off the chord line. These
+        edges keep their nodes. Legs on the chord line coincide as lines.
 
     Returns
     -------
@@ -5054,7 +5072,11 @@ def _common_leg_node_set(
         plan_s = _common_edge_plan(xb[s], xb[q])
         plan_q = _common_edge_plan(xb[q], xb[s])
         if plan_s is None or plan_q is None:
-            failed.update((s, q))
+            p, le, te = s * n_chord + np.arange(n_chord), (le_l, le_r)[side][s], (te_l, te_r)[side][s]
+            points = np.vstack(((a, b)[side][p], (mid_a, mid_b)[side][p])) - le
+            off = np.linalg.norm(np.cross(points, te - le), axis=1) / np.linalg.norm(te - le)
+            if np.max(off) > 1e-9 * float(chord[s]):
+                split += [(s, side, q, jq), (q, jq, s, side)]
             continue
         plans.append((s, side, q, jq, plan_s))
         plans.append((q, jq, s, side, plan_q))

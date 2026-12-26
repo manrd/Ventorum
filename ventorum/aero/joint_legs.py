@@ -1,6 +1,10 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Velocity on the chordwise legs at a joint of two surfaces (vortex lattice).
 
+The same rule acts at a strip edge inside a surface where the chord grids of
+the two strips cannot give the legs one set of nodes, for example where two
+controls with other hinge fractions meet on a cambered wing (``leg_split``).
+
 The strips of two surfaces that share an edge have their chordwise legs on
 one line. Together these legs are one vortex, and its circulation is the
 difference of the circulations of the strips. The force between two parts
@@ -37,7 +41,8 @@ the other strip. The regular velocities are then the same on both legs, and
 the sum of the two forces is ``rho (Gamma_1 - Gamma_2) W x l``, the
 Kutta-Joukowski force on one vortex. When the two edges coincide,
 ``x'_r = x_r`` and the rule changes nothing. A strip of the same surface
-shares its nodes with its neighbour, so it needs no rule.
+shares its nodes with its neighbour, so it needs no rule, except at the edges
+of ``leg_split``.
 
 This rule is a Ventorum rule. We found no published statement of it. The
 velocity of a vortex segment and the force on it are from J. Katz and
@@ -147,6 +152,29 @@ def joint_edge_pairs(lattice: Any, leg_scale: np.ndarray) -> np.ndarray:
     scale = np.asarray(leg_scale)[:2 * lattice.n_panels].reshape(2, lattice.n_strips, lattice.n_chord)
     loaded = np.any(scale[edges[first, 1], edges[first, 0]] != 0.0, axis=1)
     return np.hstack([edges[first], edges[other]])[loaded]
+
+
+def has_leg_rule(lattice: Any) -> bool:
+    """Return True when the lattice has a joint of two surfaces or a strip edge where the legs cannot coincide."""
+    return lattice.strip_joint.max(initial=-1) >= 0 or "leg_split" in lattice.geom_cache
+
+
+def leg_rule_pairs(lattice: Any, leg_scale: np.ndarray) -> np.ndarray:
+    """Return the edge pairs where the rule of the joint legs can act (rows of :func:`joint_edge_pairs`).
+
+    These are the edges at the joints of two surfaces, and the edges where the
+    chord grids of two strips cannot give the legs one set of nodes
+    (``leg_split``, see :func:`ventorum.geometry.lattice.build_lattice`). The
+    first edge of each pair has a leg force. *leg_scale* is as for
+    :func:`joint_edge_pairs`.
+    """
+    pairs = joint_edge_pairs(lattice, leg_scale)
+    split = lattice.geom_cache.get("leg_split")
+    if split is None:
+        return pairs
+    scale = np.asarray(leg_scale)[:2 * lattice.n_panels].reshape(2, lattice.n_strips, lattice.n_chord)
+    split = split[np.any(scale[split[:, 1], split[:, 0]] != 0.0, axis=1)]
+    return np.unique(np.vstack((pairs, split)), axis=0)
 
 
 def _host(x: Any) -> np.ndarray:
@@ -384,17 +412,17 @@ def open_pairs(lattice: Any, legs: LegLines) -> np.ndarray:
     """Return the edge pairs whose leg lines do not coincide (rows of :func:`joint_edge_pairs`).
 
     *legs* are the leg lines of *lattice* [m], or the ones after a motion of
-    its controls. A lattice without a joint has no pairs, and the function
-    stores nothing in its cache.
+    its controls. A lattice without a joint and without split edges has no
+    pairs, and the function stores nothing in its cache.
     """
     from ventorum.aero.loads import leg_force_rules
 
-    if lattice.strip_joint.max(initial=-1) < 0:
+    if not has_leg_rule(lattice):
         return np.empty((0, 4), dtype=np.int64)
     key = ("joint_legs", "edges")
     pairs = lattice.geom_cache.get(key)
     if pairs is None:
-        pairs = lattice.geom_cache[key] = joint_edge_pairs(lattice, leg_force_rules(lattice)[1])
+        pairs = lattice.geom_cache[key] = leg_rule_pairs(lattice, leg_force_rules(lattice)[1])
     keep = np.zeros(len(pairs), dtype=bool)
     for k, pair in enumerate(pairs):
         points, others, _ = force_and_edge_points(np, legs, pair)
@@ -420,8 +448,8 @@ def joint_legs(lattice: Any, to_solver_axes: Any = None) -> HorseshoeJointLegs |
     HorseshoeJointLegs or None
         The data for :meth:`HorseshoeJointLegs.velocity`.
     """
-    if lattice.strip_joint.max(initial=-1) < 0:
-        # A lattice without a joint keeps its cache and its stored arrays unchanged.
+    if not has_leg_rule(lattice):
+        # Such a lattice keeps its cache and its stored arrays unchanged.
         return None
     cache = lattice.geom_cache
     pairs = cache.get(("joint_legs", "pairs"))

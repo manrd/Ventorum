@@ -48,7 +48,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.joint_legs import JointLegs, LegLines, open_pairs
+from ventorum.aero.joint_legs import JointLegs, LegLines, has_leg_rule, open_pairs
 from ventorum.aero.section_slope import check_ground, lattice_rows
 from ventorum.aero.system import (
     GroundPlane,
@@ -705,7 +705,7 @@ def ring_joint_legs(
         The velocity to leave out for circulations of the rings [m^2/s], or
         None when the leg lines at all joints coincide.
     """
-    if lattice.strip_joint.max(initial=-1) < 0:
+    if not has_leg_rule(lattice):
         return None
     if geometry is None:
         geometry = (lattice.a, lattice.b, None, None, rings.corners, rings.te_left, rings.te_right,

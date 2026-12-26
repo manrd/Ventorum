@@ -38,7 +38,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.joint_legs import joint_edge_pairs
+from ventorum.aero.joint_legs import leg_rule_pairs
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401 (re-export)
 from ventorum.sensitivity.reference import TorchReference, joint_core_layout, require_torch
 from ventorum.core.datatypes import SolverSettings as _SolverSettings
@@ -1162,7 +1162,7 @@ def _reference_layout(aircraft: Any, settings: Any, lattice: Any, symmetric: boo
     # The legs at a joint of two surfaces act on each other as one vortex
     # (ventorum.aero.joint_legs). So the two edges have one line id: the
     # kernels leave out a leg segment that holds the target.
-    out["joint_pairs"] = joint_edge_pairs(lattice, leg_scale)
+    out["joint_pairs"] = leg_rule_pairs(lattice, leg_scale)
     line = np.arange(offset)
     for strip, side, other, other_side in out["joint_pairs"]:
         ids = line[strip_edges[[strip, other], [side, other_side]]]

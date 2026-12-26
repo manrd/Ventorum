@@ -1358,10 +1358,20 @@ a minor version can change a public interface.
   the hinge row, and the lift changes by less than 0.001 %. One exception is a
   cambered section on one side of the joint and a flat section on the other. The
   two strips there divided their common leg line in different ways, and the
-  near-field lift was up to 2 % off the lift of the circulation. In a join they
-  now use the same leg nodes. So `CL` changes by up to 2 %, to the lift of the
+  near-field lift was up to 2 % off the lift of the circulation. They now use
+  the same leg nodes. So `CL` changes by up to 2 %, to the lift of the
   circulation, and `CDi` stays. One control that goes on across a joint keeps its
   results.
+- The vortex lattice gives the right lift where two controls with different
+  hinge fractions meet on a cambered wing. Where the chord grids of two
+  neighbour strips need two leg nodes on one segment, their legs stayed apart
+  and pushed on each other. An undeflected NACA 2412 wing with the hinges 0.65
+  and 0.75 had a `CL` of 0.87 with 6 chordwise panels in place of 0.49, rated
+  HIGH. A wing in two parts with one or two clean strips between the controls
+  had the same error. The rule for the legs at a joint now acts at these edges,
+  in all solvers. Also, a strip without camber that shares edges with a
+  cambered strip now takes the leg chain. The near-field lift at such an edge
+  was up to 1 % off the lift of the circulation. Other lattices keep every bit.
 - The vortex lattice rates a near field that is far from its circulation (trust
   factor `near_field`). Where the legs of two parts come close, the near-field
   force can be many times the right one, and the result could be rated HIGH.
