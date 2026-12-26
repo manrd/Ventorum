@@ -73,15 +73,29 @@ def _dipped_polar(last_deg):
     return vt.TabulatedAirfoil(name="dipped", alpha=x, Cl_data=lift, Cd_data=0.008 + 0.05 * x**2, Re=1.0e6)
 
 
+def _blended_polar(first_deg, last_deg, step_deg):
+    """A lift line of 5.9 per rad that a logistic weight of 0.6 deg blends into a stalled flat plate past 13 deg."""
+    deg = np.arange(first_deg, last_deg + 1e-9, step_deg)
+    x = np.radians(deg)
+    stalled = 1.0 / (1.0 + np.exp(-(np.abs(deg) - 13.0) / 0.6))
+    lift = (1.0 - stalled) * 5.9 * x + stalled * 0.95 * np.sin(2.0 * x) * 1.15
+    drag = 0.007 + 0.1 * x**2 + stalled * 1.4 * np.sin(x) ** 2
+    return vt.TabulatedAirfoil(name="blended", alpha=x, Cl_data=lift, Cd_data=drag, Re=1.0e6)
+
+
 def _solve_plain(alpha_deg, polar, **options):
-    """Solve a rectangular wing of aspect ratio 8 without a flap (chord 1 m, 16 strips per semi-span)."""
+    """Solve a rectangular wing of aspect ratio 8 without a flap (chord 1 m, 16 strips per semi-span).
+
+    *alpha_deg* is one angle [deg] or a sweep.
+    """
     wing = vt.LiftingSurface(name="Wing", semi_span=4.0, sections=[
         vt.WingSection(y_frac=eta, chord=1.0, airfoil=vt.LinearAirfoil()) for eta in (0.0, 1.0)])
     settings = vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform")
+    conditions = [vt.FlightCondition(V_inf=30.0, alpha=math.radians(a)) for a in np.atleast_1d(alpha_deg)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return alpha_correction.solve_viscous(wing, vt.FlightCondition(V_inf=30.0, alpha=math.radians(alpha_deg)),
-                                              settings, polar, **options)
+        return alpha_correction.solve_viscous(wing, conditions if np.ndim(alpha_deg) else conditions[0], settings, polar,
+                                              **options)
 
 
 def _without_restarts(monkeypatch, *args, **kwargs):
@@ -166,6 +180,45 @@ def test_a_restarted_angle_does_not_start_another_solve(monkeypatch, hysteresis)
         if hysteresis:
             old, new = former[i].details["hysteresis"], results[i].details["hysteresis"]
             assert (old["differ"], old["difference"], old["start"]) == (new["differ"], new["difference"], new["start"])
+
+
+@pytest.mark.parametrize(("table", "angles"), [
+    ((-20.0, 14.0, 1.0), (14.5, 14.75, 15.0)), ((-24.0, 30.0, 3.0), (18.0, 18.25))],
+    ids=["table just past the stall", "coarse table"])
+def test_a_restart_stays_near_the_branch_of_the_sweep(table, angles):
+    """A restart starts first from the corrections of the angle before.
+
+    Regression: the restarts started from zero correction, and the state jumped to another branch, with strip angles
+    4 to 8 deg (rms) from those of the angle before.
+    """
+    results = _solve_plain(list(angles), _blended_polar(*table))
+    restarted = [i for i, r in enumerate(results) if i and r.details.get("recovery_runs")]
+    assert restarted and all(r.converged for r in results)
+    for i in restarted:
+        change = results[i].details["alpha_eff"] - results[i - 1].details["alpha_eff"]
+        assert np.degrees(np.sqrt(np.mean(change**2))) < 1.0
+        note, = _restart_notes(results[i])
+        assert "from the neighbour condition" in note
+
+
+@pytest.mark.parametrize("solve", [
+    lambda: _solve([7.0, 7.5, 8.5], hysteresis=True),
+    lambda: _solve_plain(np.arange(8.0, 16.0), _blended_polar(-24.0, 30.0, 1.0), hysteresis=True)],
+    ids=["restarted top", "restarted angle that would differ"])
+def test_restarts_do_not_change_the_hysteresis_comparison(monkeypatch, solve):
+    """The range, the differing angles, the start and the pass down are those without restarts.
+
+    The pass down does not restart, and a restarted state does not start it or widen the range.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(alpha_correction, "_restart_lattice", lambda primary, *values: primary)
+        former = solve()
+    results = solve()
+    assert any(r.details.get("recovery_runs") for r in results)
+    for old, new in zip(former, results, strict=True):
+        before, after = old.details["hysteresis"], new.details["hysteresis"]
+        for key in ("differ", "range_deg", "differing_deg", "start", "other"):
+            assert after[key] == before[key], key
 
 
 @pytest.mark.gpu

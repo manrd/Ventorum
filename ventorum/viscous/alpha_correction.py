@@ -3365,21 +3365,36 @@ def _stall_seeds(sol: dict, polars: Sequence[Any], use_circ: np.ndarray) -> list
     return [sol["delta"] + up_shift, sol["delta"] - down_shift]
 
 
+def _neighbour_corrections(neighbour: SolverResult | None, strips: np.ndarray, n_strips: int,
+                           two_variable: bool) -> np.ndarray | None:
+    """Return the corrections [rad] of the independent strips of a converged neighbour condition, or None."""
+    if neighbour is None or not neighbour.converged or neighbour.details["delta"].size != n_strips:
+        return None
+    delta = neighbour.details["delta"][strips]
+    return np.r_[delta, neighbour.details["delta2"][strips]] if two_variable else delta.copy()
+
+
+def _from_lattice_restart(result: SolverResult) -> bool:
+    """Return True for a vortex-lattice result whose solve used the restarts (:func:`_restart_lattice`)."""
+    return result.solver_type == "viscous_vlm" and bool(result.details.get("recovery_runs"))
+
+
 def _restart_lattice(primary: dict, newton: Callable, max_iter: int, polars: Sequence[Any], use_circ: np.ndarray,
-                     refused: Callable[[dict], bool]) -> dict:
+                     refused: Callable[[dict], bool], near: np.ndarray | None = None) -> dict:
     """Restart a failed vortex-lattice coupling with strips past the stall.
 
     Past the maximum of a lift curve, two section angles have the same lift.
     The strip equations then have many roots. The Newton iteration can stop
     between them, where the Jacobian is nearly singular and the residual norm
-    has a minimum that is not a root. The restarts are, in this order: Newton
-    from zero correction with half and with full steps and the nonmonotone line
-    search of L. Grippo, F. Lampariello and S. Lucidi (*A nonmonotone line
+    has a minimum that is not a root. The restarts are, in this order: from the
+    corrections of the neighbour condition of a sweep (*near*), then from zero
+    correction, each with half and with full Newton steps and the nonmonotone
+    line search of L. Grippo, F. Lampariello and S. Lucidi (*A nonmonotone line
     search technique for Newton's method*, SIAM J. Numer. Anal. 23(4), 1986,
     pp. 707-716), which accepts a step below the largest of the last merit
     values; then the stalled and the attached starts of the branch search, as
-    in the 3D panel coupling. A start from zero correction does not depend on
-    the failed iterate, so it comes first. Each restart takes at most *max_iter*
+    in the 3D panel coupling. The neighbour comes first, so a restarted state
+    stays near the branch of the sweep. Each restart takes at most *max_iter*
     steps. The first root that the correction limit does not refuse is the
     result.
 
@@ -3397,6 +3412,8 @@ def _restart_lattice(primary: dict, newton: Callable, max_iter: int, polars: Seq
         True on a strip that reads the circulation lift of its polar.
     refused : callable
         The correction limit of a final state (True refuses it).
+    near : np.ndarray or None
+        Unknowns [rad] of the neighbour condition (:func:`_neighbour_corrections`).
 
     Returns
     -------
@@ -3409,8 +3426,12 @@ def _restart_lattice(primary: dict, newton: Callable, max_iter: int, polars: Seq
     stalled, attached = _stall_seeds(primary, polars, use_circ)
     zero = np.zeros_like(primary["delta"])
     nonmonotone = {"memory": _NONMONOTONE_MEMORY}
-    starts = (("half Newton steps", zero, {"step_scale": 0.5, **nonmonotone}), ("full Newton steps", zero, nonmonotone),
-              ("the stalled start", stalled, {}), ("the attached start", attached, {}))
+    half = {"step_scale": 0.5, **nonmonotone}
+    starts = [("half Newton steps", zero, half), ("full Newton steps", zero, nonmonotone),
+              ("the stalled start", stalled, {}), ("the attached start", attached, {})]
+    if near is not None:
+        starts[:0] = [("half Newton steps from the neighbour condition", near, half),
+                      ("full Newton steps from the neighbour condition", near, nonmonotone)]
     histories, steps = [], len(primary["hist"]) - 1
     result = primary
     for method, start, options in starts:
@@ -4239,7 +4260,8 @@ def _solve_condition(
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
                                previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
     elif model == "vlm" and lattice_restarts and not primary["converged"]:
-        primary = _restart_lattice(primary, newton, max_iter, polars, use_circ, refused)
+        near = _neighbour_corrections(neighbour, strips, lattice.n_strips, two_variable)
+        primary = _restart_lattice(primary, newton, max_iter, polars, use_circ, refused, near)
     refused(primary)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
@@ -5363,7 +5385,7 @@ def solve_viscous(
             order_desc = [int(i) for i in np.argsort(-alphas, kind="stable")]
             def starts_a_solve(r):
                 # A lattice root from a restart does not start another solve.
-                return r is not None and r.converged and not (model_str == "vlm" and r.details.get("recovery_runs"))
+                return r is not None and r.converged and not _from_lattice_restart(r)
 
             top_res = results[order_desc[0]]
             top_converged = starts_a_solve(top_res)
@@ -5555,7 +5577,9 @@ def _attach_hysteresis(up_results: list, down_results: list, start: str = "top")
             "CDi": float(down.totals.CDi) - float(up.totals.CDi),
             "Cm": float(down.totals.Cm) - float(up.totals.Cm),
         }
-        differ = bool(up.converged and down.converged and abs(diff["CL"]) > tolerance)
+        # A restarted lattice root does not show the direction of the sweep: the range does not change with it.
+        differ = bool(up.converged and down.converged and abs(diff["CL"]) > tolerance
+                      and not _from_lattice_restart(up))
         pair_data.append((diff, differ))
     differing_angles = sorted({angles[j] for j in range(len(pairs)) if pair_data[j][1]})
     range_deg = [differing_angles[0], differing_angles[-1]] if differing_angles else None

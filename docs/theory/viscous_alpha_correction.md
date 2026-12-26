@@ -990,11 +990,14 @@ line search can stop between them, where the Jacobian is nearly singular and the
 residual norm has a minimum that is not a root. When a vortex-lattice solve does
 not converge and a strip is past a stall, the coupling restarts, in this order:
 
-1. From zero correction with half Newton steps and the nonmonotone line search of
-   Grippo, Lampariello and Lucidi (1986). It accepts a step when
-   $\frac{1}{2}\|\mathbf{r}\|_2^2$ is below the largest of its last ten values
-   less the Armijo term of the primary search.
-2. The same with full Newton steps.
+1. From the corrections of the neighbour condition of the sweep, when it
+   converged (also a restarted one): first with half and then with full Newton
+   steps and the nonmonotone line search of Grippo, Lampariello and Lucidi
+   (1986). The search accepts a step when $\frac{1}{2}\|\mathbf{r}\|_2^2$ is
+   below the largest of its last ten values less the Armijo term of the primary
+   search. A restarted state then stays near the branch of the sweep.
+2. From zero correction, with half and then with full Newton steps and the same
+   search.
 3. From the stalled and then the attached start of the branch search (see
    [Post-stall branches and honesty](#post-stall-branches-and-honesty)), as in the
    3D panel coupling.
@@ -1005,7 +1008,9 @@ result. Its note names the restart, and `details["recovery_runs"]`,
 `details["recovery_residual_histories"]` and `details["primary_iterations"]`
 record the restarts. A restart result does not start a later angle of a sweep.
 The descending pass of the hysteresis option and the unseeded comparison of a
-seeded start do not restart. When all restarts fail, the result keeps the state
+seeded start do not restart. The comparison of the two passes does not count an
+angle whose ascending result is restarted: a restart does not change
+`range_deg` or `differing_deg`. When all restarts fail, the result keeps the state
 of the failed solve.
 
 The trust limits of a polar take the largest lift of its table as the stall. A
