@@ -1375,9 +1375,10 @@ a minor version can change a public interface.
   in all solvers. Also, a strip without camber that shares edges with a
   cambered strip now takes the leg chain. The near-field lift at such an edge
   was up to 1 % off the lift of the circulation. A flat fin on a cambered
-  tailplane now has a side force closer to a closed reference lattice; on
-  narrow strips it changes by up to 9 % in sideslip. Other lattices keep every
-  bit.
+  tailplane now has a side force closer to a closed reference lattice. The
+  change grows with the camber of the tailplane and as the strips get narrower.
+  In sideslip it is up to 13 % with strips 0.023 chord wide on an NACA 4412
+  tailplane. Other lattices keep every bit.
 - The vortex lattice rates a near field that is far from its circulation (trust
   factor `near_field`). Where the legs of two parts come close, the near-field
   force can be many times the right one, and the result could be rated HIGH.
