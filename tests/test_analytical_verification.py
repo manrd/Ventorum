@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.aero.system import build_sources, make_ground_plane, make_unknown_map
 from ventorum.aero.vortex import induced_velocity
 from ventorum.geometry.lattice import build_lattice
@@ -532,10 +533,20 @@ def test_tabulated_linear_polar_equals_linear_airfoil():
 
     def mk(af):
         return vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(0, 1.0, airfoil=af), vt.WingSection(1, 1.0, airfoil=af)])
-    r1 = vt.analyze(mk(tab), alpha_deg=3.0, solver="nonlinear", n_panels=20).totals
+    res = vt.analyze(mk(tab), alpha_deg=3.0, solver="nonlinear", n_panels=20)
+    r1 = res.totals
     r2 = vt.analyze(mk(lin), alpha_deg=3.0, solver="nonlinear", n_panels=20).totals
     assert abs(r1.CL / r2.CL - 1.0) < 1e-12
-    assert abs(r1.CDp - 0.01) < 1e-12
+    # The section drag is 0.01 everywhere. A strip has the dynamic pressure of the local speed |W| of
+    # its section, so CDp is 0.01 times the area mean of |W|^2 / V^2.
+    lat, direction = res.details["lattice"], np.asarray(res.details["wake_dir"], dtype=float)
+    onset = res.condition.V_inf * direction
+    speed = drag_speed(lat, res.details["gamma"].reshape(lat.n_strips, lat.n_chord).sum(1)[None], [res.condition],
+                       [None], direction[None], res.details["ref_point"], onset[None])[0] / res.condition.V_inf
+    factor = float((speed**2 * lat.chord * lat.width).sum() / (lat.chord * lat.width).sum())
+    assert 0.99 < factor < 1.0
+    assert abs(r1.CDp - r2.CDp) < 1e-12
+    assert abs(r1.CDp - 0.01 * factor) < 1e-12
 
 
 def test_nonlinear_wing_stalls_below_section_maximum():

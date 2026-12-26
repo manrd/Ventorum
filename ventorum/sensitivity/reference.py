@@ -1395,7 +1395,39 @@ class TorchReference:
         else:
             d_loc = d.expand(n_s, 3)
             q_loc = q_inf
-        d_p = q_loc * chord * width * cd_p
+        # The profile drag has the dynamic pressure of the speed |W| of the
+        # section (production: ventorum.aero.drag_speed).
+        # A section drag that is zero and no input needs no speed: the profile
+        # drag then has no graph, as before.
+        if cd_p.requires_grad or bool(torch.any(cd_p != 0.0)):
+            u_free = (V * d).expand(1, 3)
+
+            def _strip_onset(pts: torch.Tensor) -> torch.Tensor:
+                return _onset(pts) if rated or washed else u_free.expand_as(pts)
+
+            if b["collocation"] == "llt":
+                u_line = _unknown_onset(p34) if rated or washed else u_free.expand_as(p34)
+                v_line = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group,
+                                       g_panel * s_sign if h is None else torch.cat((g_panel, g_panel)) * s_sign,
+                                       tg_group, tg_rc, own=b["llt_own"])
+                w_line = u_line + v_line + correction * g_unknown[:, None]
+                if h is not None:
+                    for tab in b.get("tables") or []:
+                        if tab["h_over_c"] is not None:
+                            i = tab["unknowns"]
+                            st = b["strip_of_unknown"][i]
+                            image = image_velocity(cdir[st], normal[st], normal_g,
+                                                   0.5 * chord[st] * (b["llt_own"][i] < 0), tab["h_over_c"] * chord[st],
+                                                   torch)
+                            w_line = w_line.index_add(0, i, -image * g_unknown[i, None])
+                speed_w = torch.linalg.norm(w_line, dim=1)[b["panel_column_full"]]
+            else:
+                speed_w = self._strip_drag_speed(
+                    le_l, le_r, te_l, te_r, frac, chord, normal, width, strip_gamma, wd, _strip_onset,
+                    None if h is None else (normal_g, offset), t)
+            d_p = 0.5 * rho * speed_w * speed_w * chord * width * cd_p
+        else:
+            d_p = torch.zeros_like(chord)
         f_prof = d_p[:, None] * d_loc
         m_geo = m_geo + torch.linalg.cross(qc_mid - rp, f_prof).sum(0)
         n_lift = torch.linalg.cross(d_loc, dl)
@@ -1974,6 +2006,72 @@ class TorchReference:
         args = ((P, a, bv, a_te, b_te, wd, rc2_src, g_src) + (tuple(kink) if nk else ())
                 + ((tgr,) if tgr is not None else ()))
         return _chunked(_fn, m, chunk_rows(m, a.shape[0]), *args)
+
+    def _strip_drag_speed(self, le_l: torch.Tensor, le_r: torch.Tensor, te_l: torch.Tensor, te_r: torch.Tensor,
+                          frac: torch.Tensor, chord: torch.Tensor, normal: torch.Tensor, width: torch.Tensor,
+                          sg: torch.Tensor, wd: torch.Tensor, onset: object, ground: tuple | None,
+                          t: dict) -> torch.Tensor:
+        """Return the speed |W| [m/s] of the profile drag of each strip of a vortex lattice.
+
+        It is that of :func:`ventorum.aero.drag_speed.drag_speed`: one
+        horseshoe per strip on the quarter chord with the strip circulation
+        *sg* [m^2/s], the section point at three quarters of the chord on the
+        surface of its legs, without the two-dimensional velocity of its own
+        vortex, and without the image velocity of a polar of a ground height.
+        *ground* is the unit normal and the offset [m] of the ground plane, or
+        None. The evaluation uses the PyTorch kernels of the reference.
+        """
+        b = self.b
+        n_s, n_chord = b["n_strips"], b["n_chord"]
+        a = le_l + 0.25 * (te_l - le_l)
+        bv = le_r + 0.25 * (te_r - le_r)
+        qc = a + frac[:, None] * (bv - a)
+        te_mid = te_l + frac[:, None] * (te_r - te_l)
+        axis = te_mid - qc
+        axis = axis / torch.clamp_min(torch.linalg.norm(axis, dim=1, keepdim=True), 1e-300)
+        points = qc + 0.5 * chord[:, None] * axis
+        wd_s = wd.expand(n_s, 3)
+        rc = 0.01 * torch.minimum(width, chord)
+        group = b["src_group"][::n_chord]
+        tg_group = b["tgt_group_panels"][::n_chord]
+        tg_rc = 0.5 * width
+        ends = (a, bv, te_l, te_r)
+        sign = torch.ones_like(rc)
+        if ground is not None:
+            normal_g, offset = ground
+
+            def _refl(x: torch.Tensor) -> torch.Tensor:
+                return x - 2.0 * (x @ normal_g - offset)[:, None] * normal_g
+
+            ends = tuple(torch.cat((x, _refl(x))) for x in ends)
+            wd_s = torch.cat((wd_s, wd_s - 2.0 * (wd_s @ normal_g)[:, None] * normal_g))
+            rc = torch.cat((rc, rc))
+            sign = torch.cat((sign, -sign))
+            group = torch.cat((group, group))
+            sg_src = torch.cat((sg, sg)) * sign
+        else:
+            sg_src = sg
+        rc2 = rc * rc
+        a_s, b_s, ate_s, bte_s = ends
+
+        def _fn(i0: int, i1: int, P: torch.Tensor, a_s: torch.Tensor, b_s: torch.Tensor, ate_s: torch.Tensor,
+                bte_s: torch.Tensor, wd_s: torch.Tensor, rc2: torch.Tensor, g_s: torch.Tensor,
+                tg_rc: torch.Tensor) -> torch.Tensor:
+            core = self._rc2_chunk(rc2, group, tg_group, tg_rc, i0, i1)
+            v = self._horseshoe(P[i0:i1], a_s, b_s, ate_s, bte_s, wd_s, core, src={}, kink=None)
+            return self._src_sum(v * g_s[None, :, None], 1)
+
+        v = _chunked(_fn, n_s, chunk_rows(n_s, a_s.shape[0]), points, a_s, b_s, ate_s, bte_s, wd_s, rc2, sg_src,
+                     tg_rc)
+        v = v + sg[:, None] * normal / (math.pi * chord[:, None])
+        if ground is not None:
+            for tab in b.get("tables") or []:
+                if tab["h_over_c"] is not None:
+                    i = tab["strips"]
+                    image = image_velocity(axis[i], normal[i], ground[0], 0.5 * chord[i],
+                                           tab["h_over_c"] * chord[i], torch)
+                    v = v.index_add(0, i, -image * sg[i, None])
+        return torch.linalg.norm(onset(points) + v, dim=1)
 
     def _trefftz(self, te_l: torch.Tensor, te_r: torch.Tensor, sg: torch.Tensor,
                  wd: torch.Tensor, rho: torch.Tensor, frac: torch.Tensor,

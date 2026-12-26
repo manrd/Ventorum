@@ -12,7 +12,7 @@ import warnings
 
 import numpy as np
 
-from ventorum.aero import loads, system, vortex
+from ventorum.aero import drag_speed, loads, system, vortex
 from ventorum.aero._wake_paths import Paths
 from ventorum.aero.section_speed import section_speed_ratio
 from ventorum.core.datatypes import IntegratedResult, SolverResult
@@ -305,7 +305,8 @@ class _Iteration:
         moment = np.cross(self.points - self.ref, force).sum(0)
         strips = force.reshape(-1, lat.n_strips, lat.n_chord, 3).sum((0, 2))
         sg = g.reshape(lat.n_strips, lat.n_chord).sum(1)
-        # Retain the same section moments and profile drag as the rigid solve.
+        # Retain the same section moments as the rigid solve. The profile drag
+        # has the dynamic pressure of the section speed of the current wake.
         if alpha is None:
             slope = lat.a0
             if self.method == "linear":
@@ -316,7 +317,8 @@ class _Iteration:
         if lat.geometric_camber is not None:
             cm[lat.geometric_camber] = 0.0
         qs = self.q * lat.width * lat.chord
-        drag = qs * cd
+        speed = self._drag_speed(nodes, change, g, sg) if np.any(cd) else np.zeros(lat.n_strips)
+        drag = 0.5 * self.flow.rho * speed * speed * lat.width * lat.chord * cd
         moment += np.cross(lat.qc_mid - self.ref, drag[:, None] * self.e).sum(0)
         axis = np.cross(np.cross(self.e, lat.dl), self.e)
         axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
@@ -353,6 +355,31 @@ class _Iteration:
         if not np.isfinite(outputs).all():
             raise ValueError("Nonfinite wake loads.")
         return _State(nodes, g, strips, totals, outputs)
+
+    def _drag_speed(self, nodes, change, g, sg):
+        """Return the speed |W| [m/s] of the profile drag of each strip for the current wake paths.
+
+        It is that of :func:`ventorum.aero.drag_speed.drag_speed` with the
+        path correction of the curved wake at the section points. A lifting
+        line uses the tensor of its section relation (*change* is that
+        correction of the tensor [1/m]). *g* and *sg* are the circulation of
+        the unknowns and of the strips [m^2/s].
+        """
+        lat, onset = self.lat, self.flow.V_inf * self.e
+        if self.method == "vlm":
+            line = drag_speed.section_lattice(lat)
+            points = drag_speed.section_points(line)[0]
+            targets = system.panel_targets(line, np.arange(line.n_panels), section_rows=False)
+            extra = self.paths.correction(nodes, points, targets, g)
+            return drag_speed.drag_speed(lat, sg[None], [self.flow], [self.ground], self.e[None], self.ref,
+                                         onset[None], extra=extra[None])[0]
+        W = onset + np.einsum("ijk,j->ik", self.base + change, g)
+        # The tensor of the nonlinear line has no image of a ground polar. The linear line keeps it.
+        if self.method == "linear":
+            images = core.polar_image_velocity(lat, self.umap, self.ground)
+            if images is not None:
+                W = W - images * g[:, None]
+        return np.linalg.norm(W, axis=1)
 
     def retrace(self, state, *, faces=False):
         """Integrate midpoint slopes at fixed streamwise stations [m]."""

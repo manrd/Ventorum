@@ -7,6 +7,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.aero.drag_speed import speed_ratio
 from ventorum.aero.system import freestream_direction, ground_normal, lift_direction, side_direction
 from ventorum.core.errors import InputError
 
@@ -112,7 +113,10 @@ def test_profile_drag_in_sideslip_with_roll_yaw_and_translation(height):
     alpha = lattice.alpha_L0 + 2 * gamma / (lattice.a0 * speed * lattice.chord)
     cd = ac.surfaces[0].sections[0].airfoil.Cd(alpha)
     area = lattice.width * lattice.chord
-    forces = (0.5 * cond.rho * speed * area * cd)[:, None] * onset
+    # The profile drag takes the speed |W| / |U| of the steady state on each strip.
+    ratio = speed_ratio(off.base)
+    assert np.all(np.abs(ratio - 1.0) < 0.05) and np.any(ratio != 1.0)
+    forces = (0.5 * cond.rho * speed * ratio**2 * area * cd)[:, None] * onset
     q = 0.5 * cond.rho * cond.V_inf**2
     force = forces.sum(axis=0) / (q * on.S_ref)
     mx, my, mz = np.cross(arm, forces).sum(axis=0) / (q * on.S_ref)
@@ -232,7 +236,11 @@ def test_indicial_drag_moment_about_offset_reference():
     on = vt.indicial_response(ac, cond, _SETTINGS, profile_drag=True, **kw)
     cd = on.base.totals.CDp
     dx = 0.25 - ac.ref_point[0]
-    assert on.steady["Cm"] - off.steady["Cm"] == pytest.approx(-dx * cd / on.c_ref, rel=1e-8)
+    # Near the ground, the image of the bound vortex slows the strips more as the lift grows, so the profile
+    # drag also changes with the incidence. The force acts in the wing plane, below the reference point.
+    dcd = on.steady["CD"] - off.steady["CD"]
+    assert dcd < 0.0
+    assert on.steady["Cm"] - off.steady["Cm"] == pytest.approx(-(dx * cd + ac.ref_point[2] * dcd) / on.c_ref, rel=1e-8)
     assert on.steady["Cl"] - off.steady["Cl"] == pytest.approx(ac.ref_point[1] * cd / on.b_ref, rel=1e-8)
 
 

@@ -7,6 +7,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 
+from ventorum.aero.drag_speed import result_speed
 from ventorum.core.datatypes import SolverResult
 from ventorum.core.constants import RHO_SL
 
@@ -386,6 +387,10 @@ def plot_component_breakdown(
     rho = cond.rho if cond is not None else RHO_SL
     V_inf = cond.V_inf if cond is not None else 25.0
     q_inf = 0.5 * rho * (V_inf ** 2)
+    # A lattice result takes the profile drag of each strip at its local speed |W|.
+    speeds = None
+    if {"lattice", "gamma", "wake_dir", "ground", "ref_point"} <= set(result.details or {}):
+        speeds = result_speed(result)
 
     lifts = []
     cdis = []
@@ -407,7 +412,8 @@ def plot_component_breakdown(
 
         if sw.Cd_profile is not None:
             c_local = np.asarray(sw.chord, dtype=float)
-            D_prof_prime = q_inf * c_local * np.asarray(sw.Cd_profile, dtype=float)
+            q = q_inf if speeds is None else 0.5 * rho * speeds[result.details["lattice"].surfaces[idx].strips] ** 2
+            D_prof_prime = q * c_local * np.asarray(sw.Cd_profile, dtype=float)
             cd_tots.append(Di_surf + float(np.sum(D_prof_prime * w)))
         else:
             cd_tots.append(Di_surf)

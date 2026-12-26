@@ -217,7 +217,9 @@ def test_mach_zero_results_bit_identical(mach):
     got = [res.totals.CL, res.totals.Cm, res.totals.CD_total, float(_spanwise(res).alpha_i[0])]
     # CD_total changed from 0.01700951581976442 with the shared Trefftz wake
     # core per node (induced drag on unequal strips, approved 2026-12-14).
-    stored = [0.47165222500722925, -0.34544423447247635, 0.017009916389887626, 0.0939928027825337]
+    # Cm and CD_total changed from -0.34544423447247635 and 0.017009916389887626 with the profile drag at
+    # the local speed |W| of each section.
+    stored = [0.47165222500722925, -0.34544375645336584, 0.016999739309137715, 0.0939928027825337]
     np.testing.assert_allclose(got, stored, rtol=1e-12, atol=0.0)
     # The calibrated error model gives this vortex lattice (12 strips, n_chord 3) a predicted error k*E of
     # about 0.33 % (above 0.2 %), so the score is the error-model score 0.966 (HIGH), not 1.0. No cap acts.

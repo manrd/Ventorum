@@ -52,11 +52,13 @@ import weakref
 import numpy as np
 import torch
 
+from ventorum.aero.drag_speed import section_lattice, section_points
 from ventorum.aero.section_speed import image_velocity, polar_ground_heights, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     freestream_direction,
     lift_direction,
+    make_unknown_map,
     panel_targets,
     side_direction,
 )
@@ -1665,12 +1667,16 @@ def _projections(dl: DeviceLattice, md: dict, Vt: torch.Tensor, order: tuple[int
     return An, As
 
 
-def _polar_images(md: dict, cs: CaseData, lattice) -> torch.Tensor | None:
-    """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``)."""
+def _polar_images(md: dict, cs: CaseData, lattice, airfoils: list | None = None) -> torch.Tensor | None:
+    """Return the image velocity of the section polars (K, n, 3) [1/m], or None (``core.polar_image_velocity``).
+
+    *airfoils* are the airfoils of the strips when they are not those of *lattice*.
+    """
     from ventorum.core.trust import _llt_weissinger_mask
 
     strips = md["strip_np"]
-    heights = polar_ground_heights([lattice.airfoils[s] for s in strips]) if cs.n_img else None
+    airfoils = lattice.airfoils if airfoils is None else airfoils
+    heights = polar_ground_heights([airfoils[s] for s in strips]) if cs.n_img else None
     if heights is None:
         return None
     on = np.isfinite(heights)
@@ -2294,6 +2300,89 @@ def check_polars(dl: DeviceLattice, lattice) -> tuple:
 
 
 # --------------------------------------------------------------------------- loads
+def _drag_points(dl: DeviceLattice, lattice, half: bool) -> dict:
+    """Return the section points of the profile drag and their lifting line on the GPU.
+
+    The lifting line and the points are those of
+    :func:`ventorum.aero.drag_speed.drag_speed`. With *half* only the strips
+    of the right half are evaluated, and a left strip gets the value of its
+    mirror strip. The device data are made for each call and not kept: they
+    are small, and the device caches of a solve stay those of the records
+    (:mod:`ventorum.utils.gpu_peak_records`).
+    """
+    line = section_lattice(lattice)
+    dl_line = dl if line is lattice else DeviceLattice(line, dl.precision)
+    umap = make_unknown_map(line, half)
+    up = umap.unknown_panels
+    points, aft, own = section_points(line)
+    tg = panel_targets(line, up, section_rows=False)
+    strips = np.asarray(line.panel_strip, dtype=np.int64)
+    return {
+        "dl": dl_line, "line": line, "pts": PointSet(dl_line, points[up], None, tg.group, tg.rc, dl_line.use_tg),
+        "strip": _tensor(strips), "up": _tensor(np.asarray(up, dtype=np.int64)), "strip_np": strips[up],
+        "column": _tensor(np.asarray(umap.panel_column, dtype=np.int64)), "aft": _f64(aft[up]),
+        "own": None if own is None else _f64(own[up]),
+        "chord_dir": _f64(line.chord_dir[strips[up]]), "normal": _f64(line.normal[strips[up]]),
+    }
+
+
+def drag_pressure(dl: DeviceLattice, lattice, G: torch.Tensor, V: torch.Tensor, Dfs: torch.Tensor,
+                  rho: torch.Tensor, WD: torch.Tensor, grounds: list, GK: torch.Tensor | None = None,
+                  GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, ref_point=None,
+                  body_flow=None, symmetric: bool = False) -> torch.Tensor:
+    """Return the dynamic pressure ``1/2 rho |W|^2`` [Pa] of the profile drag of each strip, shape (K, n_strips).
+
+    It is that of :func:`ventorum.aero.drag_speed.drag_speed`: the velocity
+    that the horseshoes of the section lifting line induce at its section
+    points (the induced-velocity kernel of the loads), without the own term
+    and the image of a ground polar, plus the onset. Without a profile drag
+    coefficient on any strip the result is zero. *G* is the panel circulation
+    (K, n_panels) [m^2/s]; *V* [m/s], *rho* [kg/m^3], *Dfs*, *WD*, *omega*
+    [rad/s] and *ref_point* [m] are those of :func:`loads`. The vortex lattice
+    calls it before it computes the load velocities, so that its device
+    memory is not at its peak.
+    """
+    K, n_s, n_c = G.shape[0], lattice.n_strips, lattice.n_chord
+    if all(type(af) is LinearAirfoil and af.Cd0 == 0.0 for af in lattice.airfoils):
+        return torch.zeros((K, n_s), dtype=_F64, device=_dev())
+    strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
+    data = _drag_points(dl, lattice, bool(symmetric and lattice.can_fold_symmetry()))
+    dl_line, pts, strips, up = data["dl"], data["pts"], data["strip"], data["up"]
+    k = dl_line.k
+    cs = CaseData(dl_line, WD, grounds, GK=GK, GO=GO)
+    g = strip_gamma.to(_F64)[:, strips].contiguous()
+    v = torch.empty((K, pts.m, 3), dtype=_F64, device=_dev())
+    if step_backend("induced", dl_line.precision, dl_line) == "tenuon":
+        from ventorum.gpu import kernels_tenuon
+
+        v = kernels_tenuon.load_velocities(dl_line, cs, g, data)
+    else:
+        ki = influence_kernels(k, cs)
+        view = _argument_view(k)
+        elem = 8 if dl_line.T == torch.float64 else 4
+        for k0, k1 in _chunks(K, pts.m * elem * 64):
+            sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
+            launch(ki.induced, (k1 - k0, pts.m), [dl_line.sources, pts.struct, sub.struct(pts),
+                                                 view(g[k0:k1].contiguous(), wp.float64), view(v[k0:k1], wp.vec3d)])
+    if data["own"] is not None:
+        v = v + data["own"] * g[:, up, None]
+    # The airfoils of this call: a viscous coupling gives each case its own polars.
+    images = _polar_images(data, cs, data["line"], lattice.airfoils)
+    if images is not None:
+        v = v - images * g[:, up, None]
+    aft = data["aft"]
+    onset = V[:, None, None] * Dfs[:, None, :]
+    if omega is not None:
+        rp = _f64(np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float))
+        onset = onset - torch.linalg.cross(omega[:, None, :], (aft - rp)[None])
+    if body_flow is not None and body_flow.model.tail.any():
+        onset = onset + body_flow.wash(aft, data["strip_np"])
+    speed = torch.linalg.vector_norm(onset + v, dim=-1)
+    out = torch.empty((K, n_s), dtype=_F64, device=_dev())
+    out[:, strips] = speed[:, data["column"]]
+    return 0.5 * rho[:, None] * out * out
+
+
 def _line_angle(dl: DeviceLattice, U: torch.Tensor, speed: torch.Tensor, G: torch.Tensor,
                 pg_beta: float) -> torch.Tensor:
     """Return the section angle [rad] of each strip of the linear lifting line, shape (K, n_strips).
@@ -2323,7 +2412,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
           use_leg: bool, extra: dict | None = None, symmetric: bool = False, GK: torch.Tensor | None = None,
           GO: torch.Tensor | None = None, omega: torch.Tensor | None = None, pg_beta: float = 1.0,
-          body_flow=None, polar_token: tuple | None = None) -> dict:
+          body_flow=None, polar_token: tuple | None = None, q_drag: torch.Tensor | None = None) -> dict:
     """Return all loads of the batch as host arrays (the equations of :func:`ventorum.aero.loads.compute_loads_batch`).
 
     Two kernels compute them: one per strip (forces, moments, section
@@ -2370,6 +2459,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
         The result of :func:`check_polars` of this solve. When it is for
         ``lattice.airfoils`` (the same list object), the airfoils are not
         read again. Without it, or for another list, they are read here.
+    q_drag : (K, n_strips) tensor or None
+        The dynamic pressure [Pa] of the profile drag (:func:`drag_pressure`).
+        None computes it here.
 
     Returns
     -------
@@ -2446,6 +2538,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)
     washed = body_flow is not None and body_flow.model.tail.any()
+    if q_drag is None:
+        q_drag = drag_pressure(dl, lattice, G, V, Dfs, rho, WD, grounds, GK, GO, omega, ref_point, body_flow,
+                               symmetric)
     if washed:
         from ventorum.aero.loads import leg_segments
 
@@ -2490,6 +2585,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             j = torch.as_tensor(np.flatnonzero(pos == t), device=dev)
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
+    aft_args.append(view(q_drag.contiguous(), wp.float64))
     line = lattice.collocation == "llt"
     # 0: the kernel finds the angle of a lattice strip. 1 and 2: given angles
     # of a lattice and of a lifting line (another chord axis of alpha_i). 3: the

@@ -618,32 +618,42 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
         # the host (one sync instead of two), so the host queues the load
         # kernels while the GPU factorises.
         pending: list = []
+
+        def drag(G):
+            # Before the load velocities, so that the device memory is not at its peak.
+            phys = engine.device_lattice(lattice, precision) if has_mach else dl
+            return engine.drag_pressure(phys, lattice, G, V, Dfs, rho, WD, grounds, bd["GK"], bd["GO"], omega,
+                                        ref_point, flow, symmetric)
+
         with engine.deferred_direct_checks(pending):
-            G, v_points = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric)
+            G, v_points, q_drag = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point,
+                                                   symmetric, drag)
     dl_phys = engine.device_lattice(lattice, precision) if has_mach else dl
 
-    def solve_loads(G, v_points):
+    def solve_loads(G, v_points, q_drag=None):
         return engine.loads(dl_phys, lattice, G, v_points, Dfs, V, rho, alpha, WD, grounds, S_ref, b_ref, c_ref,
                             ref_point, alpha_eff, use_leg=solver.name == "vlm", extra={"gamma": G},
                             symmetric=symmetric, GK=bd["GK"], GO=bd["GO"], omega=omega, body_flow=flow,
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0,
-                            polar_token=polar_token)
+                            polar_token=polar_token, q_drag=q_drag)
 
-    arrays = solve_loads(G, v_points)
+    arrays = solve_loads(G, v_points, q_drag if solver.name == "vlm" else None)
     if solver.name == "vlm" and engine.any_deferred_bad(pending):
         # A case with a zero pivot or a non-finite float32 solution: solve
         # again with the check (float64 LU of these cases, or the error of a
         # singular system), as without the deferral.
-        G, v_points = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric)
-        arrays = solve_loads(G, v_points)
+        G, v_points, q_drag = _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric,
+                                               drag)
+        arrays = solve_loads(G, v_points, q_drag)
     return (arrays, infos, umap, cpu_cases), None
 
 
-def _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric: bool) -> tuple:
-    """Return the panel circulation (K, n_panels) [m^2/s] of the vortex lattice and the velocities of its loads."""
+def _vlm_circulation(engine, dl, md, cs, lattice, Dfs, V, omega, ref_point, symmetric: bool, drag) -> tuple:
+    """Return the panel circulation [m^2/s] of the lattice, the velocities of its loads and ``drag(G)`` [Pa]."""
     g = engine.vlm_solve(dl, md, cs, lattice, Dfs, V, omega=omega, ref_point=ref_point)
     G = g[:, md["panel_column"]]
-    return G, engine.vlm_load_velocities(dl, lattice, cs, G, symmetric)
+    q_drag = drag(G)
+    return G, engine.vlm_load_velocities(dl, lattice, cs, G, symmetric), q_drag
 
 
 # Dispatch reasons of a nonlinear case that the CPU solves again after the GPU.

@@ -742,6 +742,7 @@ def _solve_free_flight(
     polars: Any = None,
     dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     panel: Any = None,
+    drag_ratio: Callable[[dict[str, float]], np.ndarray] | None = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
 
@@ -860,6 +861,10 @@ def _solve_free_flight(
         Separation lag for the section polars. None uses the static curve.
     panel : _PanelMarch, optional
         Source-doublet march. Supply None for the lattice when this is set.
+    drag_ratio : callable or None, optional
+        ``drag_ratio(controls0)`` of the control values at t = 0 [rad] returns
+        |W| / |U| [-] of each strip in the steady state for the profile drag
+        (:func:`ventorum.aero.drag_speed.speed_ratio`). None is 1.
 
     Returns
     -------
@@ -998,6 +1003,7 @@ def _solve_free_flight(
             aircraft=aircraft,
             polars=polars,
             dynamic_stall=dynamic_stall,
+            drag_ratio=drag_ratio,
         )
     else:
         ctrl_names_list = [] if controls is None else list(controls.keys())
@@ -1027,6 +1033,7 @@ def _solve_free_flight(
             aircraft=aircraft,
             polars=polars,
             dynamic_stall=dynamic_stall,
+            drag_ratio=drag_ratio,
         )
 
     # Add the note once. The GPU fallback can run the march again.
@@ -1432,6 +1439,8 @@ def _run_free_flight_march(
     for cname, val in c_vals0.items():
         ctrl_hist[cname][0] = val
         ctrl_dot_hist[cname][0] = c_rates0[cname]
+    if not is_panel:
+        stepper.set_drag_ratio(dict(c_vals0))
 
     if is_panel:
         stepper.initialize(c_vals0)

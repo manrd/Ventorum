@@ -12,7 +12,9 @@ Forces and moments from a solved vortex lattice.
   trailing vortex sheet ``CY_farfield`` (wind axes) and the yawing moment of
   the induced-drag distribution ``Cn_trefftz`` (stability axes). The
   near-field ``CY`` and ``Cn`` stay the result values.
-* Profile drag: section polar ``Cd(alpha_eff)`` on every strip.
+* Profile drag: section polar ``Cd(alpha_eff)`` on every strip, at the
+  local speed ``|W|`` of its section, ``1/2 rho |W|^2 c ds Cd``
+  (:mod:`ventorum.aero.drag_speed`), along the onset.
 * Section pitching moment: ``Cm(alpha_eff)`` about the quarter chord
   (``Cm0`` for a linear airfoil), added as a pure moment.
 * Compressibility (``FlightCondition.mach > 0``, vortex lattice in free
@@ -37,8 +39,9 @@ Forces and moments from a solved vortex lattice.
 * Body rates (``FlightCondition.p, q, r``): the onset velocity at each
   point is ``V_inf d - Omega x (x - x_ref)`` (rotation about the moment
   reference point). It replaces the free stream in the Kutta-Joukowski
-  forces, and in the direction and the dynamic pressure of the profile drag
-  and the section moment of each strip (at the quarter chord). The
+  forces, in the direction of the profile drag, and in the direction and the
+  dynamic pressure of the section moment of each strip (at the quarter
+  chord). The speed of the profile drag holds it too. The
   geometric angle of a strip uses the onset at its three-quarter chord.
   The section lift coefficient ``Cl`` of a strip and its effective angle
   ``alpha_L0 + Cl beta / a0`` use the dynamic pressure of the onset at the
@@ -76,6 +79,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.aero.section_speed import section_axis, section_speed_ratio, span_part
 from ventorum.aero.system import (
     GroundPlane,
@@ -1389,7 +1393,8 @@ def compute_loads_batch(
     has_profile = np.any(Cd_p != 0.0, axis=1)
 
     # Profile drag along the free stream (the local onset with body
-    # rates), applied at the strip quarter chord.
+    # rates), applied at the strip quarter chord. Its magnitude uses the
+    # local speed |W| of the section (ventorum.aero.drag_speed).
     if local:
         speed = speed_qc
         D_loc = U_qc / speed[:, :, None]
@@ -1397,7 +1402,9 @@ def compute_loads_batch(
     else:
         D_loc = D[:, None, :]
         q_loc = q_inf[:, None]
-    D_p = q_loc * chord * width * Cd_p
+    speed_w = drag_speed(lattice, strip_gamma, conditions, grounds, WD, rp, Vd[:, 0, :], models=wash,
+                         cases=has_profile)
+    D_p = 0.5 * rho[:, None] * speed_w * speed_w * chord * width * Cd_p
     F_prof = D_p[:, :, None] * D_loc
     M_geo += np.sum(_cross(lattice.qc_mid - rp, F_prof), axis=1)
 

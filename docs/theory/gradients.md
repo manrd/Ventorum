@@ -182,8 +182,10 @@ point `x` is `U(x) = V_inf d - Omega x (x - x_ref)` (quasi-steady rotation about
 moment reference point). As in the production solve: the vortex lattice uses `U` at the
 control points in the boundary condition; the lifting lines use `U` at the three-quarter
 chord of each strip (span fraction of the control point) in the diagonal, the right-hand
-side and the residual; the loads use `U` at the force points, at the leg mid-points, and
-at the quarter chord for the profile drag and the section moment; with one chordwise
+side and the residual; the loads use `U` at the force points, at the leg mid-points,
+at the quarter chord for the section moment and the direction of the profile drag, and
+at the section points for its speed ([Speed of the profile
+drag](forces_and_moments.md#speed-of-the-profile-drag)); with one chordwise
 panel the section moment has the thin-airfoil term `-(pi/8) k c / |U|` of the chordwise
 change `k` of the rotation velocity. For a one-row vortex lattice the adjoint also
 differentiates the pressure factor `1/sqrt(1 - M^2)` that multiplies this term

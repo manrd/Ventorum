@@ -3039,6 +3039,7 @@ class _TimeDomainStepper:
         aircraft: Aircraft | None = None,
         polars: Any = None,
         dynamic_stall: Any = None,
+        drag_ratio: Callable[[dict[str, float]], np.ndarray] | None = None,
     ) -> None:
         _validate_profile_drag(profile_drag)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
@@ -3361,6 +3362,9 @@ class _TimeDomainStepper:
             self.viscous_airfoils = []
         self._section_moment_groups = []
         self._section_drag_groups = []
+        # |W| / |U| of each strip of the steady state (see set_drag_ratio), for the profile drag.
+        self._drag_ratio_of = drag_ratio
+        self._drag_ratio = np.ones(n_s)
         for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
             # Geometric camber supplies a pitch couple but no profile drag.
             if profile_drag and (not isinstance(airfoil, LinearAirfoil) or airfoil.Cd0 != 0.0):
@@ -3435,6 +3439,7 @@ class _TimeDomainStepper:
         self.m_axes = m_axes
         self.ctrl_arrs = {} if ctrl_arrs is None else ctrl_arrs
         self.ctrl_dots = {} if ctrl_dots is None else ctrl_dots
+        self.set_drag_ratio({name: float(np.asarray(arr).ravel()[0]) for name, arr in self.ctrl_arrs.items()})
 
         if ground is not None:
             if ctrl_rig is None:
@@ -3865,11 +3870,14 @@ class _TimeDomainStepper:
         aircraft: Aircraft | None = None,
         polars: Any = None,
         dynamic_stall: Any = None,
+        drag_ratio: Callable[[dict[str, float]], np.ndarray] | None = None,
     ) -> _TimeDomainStepper:
         """Build a :class:`_TimeDomainStepper` with pre-sampled prescribed motion and controls.
 
         With *control_increments* the values of *controls* are increments over
         the built deflection of each surface instead of absolute deflections.
+        *drag_ratio* gives |W| / |U| [-] of each strip of the steady state at
+        the t = 0 control values [rad], for the profile drag (None is 1).
         """
         _validate_initial_wake_args(initial_wake, initial_wake_length)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
@@ -4033,6 +4041,7 @@ class _TimeDomainStepper:
             aircraft=aircraft,
             polars=polars,
             dynamic_stall=dynamic_stall,
+            drag_ratio=drag_ratio,
         )
         stepper.notes.extend(input_notes)
         return stepper
@@ -4525,6 +4534,15 @@ class _TimeDomainStepper:
             self._kinematic = self._strip_angle(velocity, R)
         return arm, onset, np.linalg.norm(onset, axis=1), gust_load
 
+    def set_drag_ratio(self, controls0: dict[str, float]) -> None:
+        """Take |W| / |U| of the profile drag of each strip from the steady state at the t = 0 controls [rad].
+
+        It does nothing without a profile drag or without the function of the
+        steady state (``drag_ratio``).
+        """
+        if self._drag_ratio_of is not None and (self._section_drag_groups or self._viscous is not None):
+            self._drag_ratio = np.asarray(self._drag_ratio_of(controls0), dtype=np.float64)
+
     def _section_loads(
         self,
         strip_gamma: np.ndarray,
@@ -4584,7 +4602,7 @@ class _TimeDomainStepper:
                 cd = np.zeros(self.n_strips)
                 for airfoil, indices in self._section_drag_groups:
                     cd[indices] = section_cd(airfoil, alpha_eff[indices])
-            magnitude = 0.5 * self.rho * speed**2 * lattice.chord * lattice.width * cd
+            magnitude = 0.5 * self.rho * (speed * self._drag_ratio)**2 * lattice.chord * lattice.width * cd
             drag = magnitude[:, None] * direction
             drag_moment = np.sum(cross3(arm, drag), axis=0)
             if not self._section_moment_groups and self._viscous is None:
@@ -5816,6 +5834,7 @@ def _solve_time_rings(
     polars: Any = None,
     dynamic_stall: Any = None,
     progress: Callable[[int], None] | None = None,
+    drag_ratio: Callable[[dict[str, float]], np.ndarray] | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -5919,6 +5938,11 @@ def _solve_time_rings(
         Include quasi-steady strip drag and its moment. Default False.
     progress : callable or None, optional
         Report the completed step index. Exclude the initial sample at 0 s.
+    drag_ratio : callable or None, optional
+        ``drag_ratio(controls0)`` of the control values at t = 0 [rad] returns
+        the ratio |W| / |U| [-] of each strip in the steady state
+        (:func:`ventorum.aero.drag_speed.speed_ratio`). The profile drag of a
+        step uses its onset speed times this ratio. None is 1.
 
     Returns
     -------
@@ -5964,6 +5988,7 @@ def _solve_time_rings(
         aircraft=aircraft,
         polars=polars,
         dynamic_stall=dynamic_stall,
+        drag_ratio=drag_ratio,
     )
 
     n_steps_int = stepper.n_steps

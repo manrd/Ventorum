@@ -145,8 +145,17 @@ class _Response:
                 lattice, host[self.umap.panel_column], self.condition, S_ref, b_ref, c_ref,
                 ground=self.ground, ref_point=self.ref_point, alpha_eff_strip=alpha_eff, wake_dir=self.wd,
             ), host
+        data = self.data
+        # Keep the device geometry on the original cached lattice. The
+        # load lattice has the final polars and goes into the host result.
+        physical = engine.device_lattice(self.lattice, dl.precision) if dl.mach_transform is not None else dl
+        q_drag = None
         if self.vlm:
             panels = gamma[:, md["panel_column"]]
+            # Before the load velocities, so that the device memory is not at its peak.
+            q_drag = engine.drag_pressure(physical, lattice, panels, data["V"], data["D"], data["rho"], data["WD"],
+                                          [self.ground], data["GK"], data["GO"], self.omega, self.ref_point, None,
+                                          md["symmetric"])
             points = engine.vlm_load_velocities(dl, lattice, self.cases, panels, md["symmetric"])
         else:
             velocity = gamma.new_empty((1, md["n"], 3))
@@ -156,16 +165,12 @@ class _Response:
             ])
             panels, induced = engine.to_panels(lattice, md, gamma, velocity)
             points = [induced]
-        data = self.data
-        # Keep the device geometry on the original cached lattice. The
-        # load lattice has the final polars and goes into the host result.
-        physical = engine.device_lattice(self.lattice, dl.precision) if dl.mach_transform is not None else dl
         arrays = engine.loads(
             physical, lattice, panels, points, data["D"], data["V"], data["rho"], data["alpha"],
             data["WD"], [self.ground], S_ref, b_ref, c_ref, self.ref_point, engine._f64(alpha_eff[None, :]),
             use_leg=self.vlm, extra={"gamma": gamma}, symmetric=md["symmetric"],
             GK=data["GK"], GO=data["GO"], omega=self.omega,
-            pg_beta=dl.mach_transform.beta if dl.mach_transform is not None else 1.0,
+            pg_beta=dl.mach_transform.beta if dl.mach_transform is not None else 1.0, q_drag=q_drag,
         )
         return self._result(lattice, arrays, S_ref, b_ref), arrays["gamma"][0]
 

@@ -7,6 +7,7 @@ import pytest
 
 from test_alpha_correction import make_rectangular_wing
 from ventorum.aero import polar_source_v2d as v2d
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import FlightCondition, SolverSettings, TabulatedAirfoil
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -158,7 +159,12 @@ def test_refined_strip_drag_uses_the_solved_angles(sweep):
     assert min(fine.alpha) < min(a) < min(original.alpha)
     assert not result.details["outside_table_strips"].any()
     np.testing.assert_allclose(result.spanwise[0].Cd_profile, fine.Cd(a), rtol=1e-12)
-    assert result.totals.CDp == pytest.approx(np.mean(fine.Cd(a)), rel=1e-12, abs=1e-14)
+    # A strip has the dynamic pressure of the local speed |W| of its section.
+    lat, direction = result.details["lattice"], np.asarray(result.details["wake_dir"], dtype=float)
+    gamma = result.details["gamma"].reshape(lat.n_strips, lat.n_chord).sum(1)
+    speed = drag_speed(lat, gamma[None], [result.condition], [None], direction[None], result.details["ref_point"],
+                       (result.condition.V_inf * direction)[None])[0] / result.condition.V_inf
+    assert result.totals.CDp == pytest.approx(np.mean(speed**2 * fine.Cd(a)), rel=1e-12, abs=1e-14)
     assert result.totals.CD_total == result.totals.CDi + result.totals.CDp
 
 

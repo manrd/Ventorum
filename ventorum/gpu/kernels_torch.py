@@ -795,10 +795,11 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     # ----------------------------------------------------------------------- loads
     def _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                      lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
-                     segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                     segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, qd,
                      washed=0, qc_wash=None, aft_wash=None):
         # The loads of strip s of case k (the equations of compute_loads_batch);
-        # omega None: without body rates.
+        # omega None: without body rates. qd (K, n_s) is 1/2 rho |W|^2 [Pa]
+        # of the profile drag (ventorum.gpu.engine._drag_pressure).
         K, n_s = int(dim[0]), int(dim[1])
         n_c = int(n_c)
         dev = G.device
@@ -870,7 +871,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
                     cm_sec = cm_sec - 0.39269908169872414 * slope * c / (pgb * torch.linalg.vector_norm(u34, dim=-1))
                 d_loc = u_qc / torch.clamp(speed, min=1e-300)[..., None]
                 q = 0.5 * rk[:, None] * speed * speed
-            Dp = q * c * w * cd
+            Dp = qd * c * w * cd
             Fprof = Dp[..., None] * d_loc
             M = M + _cross(qc[None] - rp, Fprof)
             nl = _cross(d_loc, dl[None])
@@ -898,21 +899,21 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def loads_strip(dim, G, vmid, vla, vlb, use_leg, D, V, rho, rp, lvec, mid, lega, legb, nla, nlb, lmida, lmidb,
                     n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span, sforce,
-                    part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL):
+                    part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, qd):
         # The loads of strip s of case k (see the Warp kernel loads_strip).
         _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, None, rp, lvec, mid, lega, legb, nla, nlb, lmida,
                      lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span,
-                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL)
+                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, qd)
 
     @_torch_kernel
     def loads_strip_rates(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                           lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
-                          segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                          segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, qd,
                           washed, qc_wash, aft_wash):
         # The loads of strip s of case k with body rates (see the Warp kernel loads_strip_rates).
         _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb, lmida,
                      lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span,
-                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL, qd,
                      washed, qc_wash, aft_wash)
 
     def _sign_change_run(gam, edge, s0, s1, gmax):

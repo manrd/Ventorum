@@ -741,6 +741,33 @@ a minor version can change a public interface.
 
 ### Changed
 
+- **Profile drag at the local speed of each section (results change).** The
+  profile drag of a strip is now `1/2 rho |W|^2 c ds Cd`, with `W` the local
+  velocity at the section: the onset plus the velocity that the vortices and
+  their ground images induce there. Before, the dynamic pressure was that of
+  the onset. `CDp` and `CD_total` change, and the moments from the profile
+  drag with them. The lift, the induced drag, the section moment, the hinge
+  moments do not change, and no rating changed in the cases below. `CL`
+  changes by less than 2e-6 with body rates, from the lift part of the
+  profile drag. Measured change of
+  `CDp` on straight, swept, bent and winglet wings and a wing with a tail:
+  free air -0.8 to 0.0 %;
+  sweep, dihedral and winglets -2.2 to +0.9 %; sideslip -0.3 to -0.1 %; body
+  rates -0.5 to 0.0 %; ground `h/c` 1 to 2 -6.2 to -1.4 %; ground `h/c` 0.3
+  to 0.5 -17.9 to -7.4 %. `CD_total` changes by -8.2 to +0.4 %. In sideslip,
+  the drag follows the whole speed, not the speed in the section plane. A
+  lifting line takes `W` at the section points of its section relation. A
+  vortex lattice takes it at the Weissinger points of a lifting line of its
+  strips, not at its force points, whose velocity grows without limit at a
+  sweep or dihedral break. A polar of a ground height holds the image of its
+  section, so `W` leaves it out. The CPU, GPU, batch, sweep, relaxed-wake,
+  coupling and gradient paths use the same speed. A time march multiplies its
+  onset speed by the ratio of this speed to the onset speed in its steady
+  state at the t = 0 controls, so it agrees with the steady solve; near the
+  ground the steady incidence derivative then includes the change of this
+  ratio. The classical lifting line keeps the free-stream speed, and the 3D
+  panel method and its couplings are not changed.
+
 - The rating of a body mesh in the 3D panel method follows the corners of a
   body with straight lines between its stations. The predicted error of the
   Munk moment is 1.25 times the volume error of the mesh plus 0.08 times a sum

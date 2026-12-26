@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from ventorum import LLTSettings
+from ventorum.aero.drag_speed import drag_speed
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source import XfoilPolarSource
@@ -187,7 +188,7 @@ def test_factorization_count_is_one():
 
 
 def test_profile_drag_equals_span_integral():
-    """Verify that total profile drag equals the span integral of the polar Cd at the solved angles (1e-10)."""
+    """Total profile drag is the span integral of the polar Cd at the solved angles with |W|^2 (1e-10)."""
     wing = make_rectangular_wing(aspect_ratio=8.0, chord=1.0)
     cond = FlightCondition(V_inf=45.0, alpha=np.radians(6.0))
     settings = SolverSettings()
@@ -200,9 +201,14 @@ def test_profile_drag_equals_span_integral():
     lattice = res.details["lattice"]
     alpha_eff = res.details["alpha_eff"]
     cd_strip = polar.Cd(alpha_eff)
+    # A strip has the dynamic pressure of the local speed |W| of its section.
+    strip_gamma = res.details["gamma"].reshape(lattice.n_strips, lattice.n_chord).sum(1)
+    direction = np.asarray(res.details["wake_dir"], dtype=float)
+    speed = drag_speed(lattice, strip_gamma[None], [cond], [None], direction[None], res.details["ref_point"],
+                       (cond.V_inf * direction)[None])[0] / cond.V_inf
 
     s_ref = 2.0 * wing.semi_span * 1.0
-    cd_integral = float(np.sum(cd_strip * lattice.chord * lattice.width) / s_ref)
+    cd_integral = float(np.sum(speed**2 * cd_strip * lattice.chord * lattice.width) / s_ref)
     assert res.totals.CDp is not None
     assert abs(res.totals.CDp - cd_integral) < 1e-10
     assert abs(res.totals.CD_total - (res.totals.CDi + res.totals.CDp)) < 1e-10

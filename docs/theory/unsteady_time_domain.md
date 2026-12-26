@@ -145,13 +145,20 @@ Use `Cd0` for a linear section or interpolate the table at
 $\alpha_\text{eff}$ [rad]. The strip force [N] and moment [N m] are
 
 ```{math}
-\mathbf F_{p,s} = q_s c_s w_s C_{d,s}(\alpha_\text{eff})\,
+\mathbf F_{p,s} = \tfrac12\rho\,(\kappa_s |\mathbf U_s|)^2 c_s w_s C_{d,s}(\alpha_\text{eff})\,
 \frac{\mathbf U_s}{|\mathbf U_s|}, \qquad
 \mathbf M_{p,s} = \mathbf r_s\times\mathbf F_{p,s}.
 ```
 
-Zero local speed gives zero force. Induced velocity affects the polar
-through circulation. It does not enter the onset a second time. The
+The factor $\kappa_s=|\mathbf W|/|\mathbf U|$ [-] is the ratio of the local speed
+of the strip to its onset speed in the steady solve at the mean pose, as the
+steady loads take it ([Speed of the profile
+drag](forces_and_moments.md#speed-of-the-profile-drag)). The march keeps it
+during the motion, so it agrees with the steady solve. A change of the
+circulation or of the height during the motion does not change $\kappa_s$.
+
+Zero local speed gives zero force. Induced velocity affects the polar angle
+through circulation, and the speed through $\kappa_s$. It does not enter the onset a second time. The
 projection on the mean lift axis also enters `strip_cl`. The CPU and GPU
 march use the same host polar lookup. The force changes free motion but
 leaves circulation unchanged at a prescribed pose and wake.
@@ -491,7 +498,7 @@ forces, moments or reported `strip_cl`.
 
 ### Indicial response definitions
 
-On a loaded wing the solver subtracts two marches and divides the difference by the step amplitude. With profile drag on, the baseline includes drag even at zero lift. The steady incidence derivative uses the same option for the projected near-field force and moment. This division amplifies round-off. The float32 result notes give the expected size of this effect at the default amplitude. The usual dispatch rules apply.
+On a loaded wing the solver subtracts two marches and divides the difference by the step amplitude. With profile drag on, the baseline includes drag even at zero lift. The steady incidence derivative uses the same option for the projected near-field force and moment. Its profile drag includes the change of the strip speed with the incidence, which is not zero near the ground. The march keeps $\kappa_s$ of the mean state. This division amplifies round-off. The float32 result notes give the expected size of this effect at the default amplitude. The usual dispatch rules apply.
 
 `ventorum.indicial_response` computes unit-step responses per unit step amplitude (subtracting the zero-perturbation baseline transient when the mean state carries lift) as functions of $s = 2 V_\infty t / c_\text{ref}$ [-]:
 

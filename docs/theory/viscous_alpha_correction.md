@@ -1353,9 +1353,9 @@ The thick-surface coupling first tries the stalled and the attached starts withi
 
 ## Profile drag
 
-The profile drag comes from the polar Cd of each strip at its viscous section angle $\alpha_{v,j}$ and Reynolds number, integrated over the span:
+The profile drag comes from the polar Cd of each strip at its viscous section angle $\alpha_{v,j}$ and Reynolds number, with the local speed $|\mathbf W_j|$ of its section ([Speed of the profile drag](forces_and_moments.md#speed-of-the-profile-drag)), integrated over the span:
 
-$$C_{D_p} = \frac{1}{S_\text{ref}} \sum_j C_{d,j}(\alpha_{v,j}, Re_j) \, c_j \, \Delta y_j.$$
+$$C_{D_p} = \frac{1}{S_\text{ref}} \sum_j \frac{|\mathbf W_j|^2}{V_\infty^2} \, C_{d,j}(\alpha_{v,j}, Re_j) \, c_j \, \Delta y_j.$$
 
 It is reported as `totals.CDp`, apart from the induced drag `totals.CDi` (Trefftz plane); `totals.CD_total` is their sum.
 
@@ -1884,8 +1884,8 @@ onset dynamic pressure at the strip quarter chord. The panel Cp and the
 pressure Kutta jump stay on the free-stream dynamic pressure. The strip
 polar Reynolds number uses the same local onset speed. The correction
 response uses the derivative of this local onset, as in the lattice
-coupling. Polar profile drag and section moment use local dynamic
-pressure too. Profile drag follows the local onset. Its wind-axis lift
+coupling. The section moment uses the local dynamic pressure
+too. The profile drag follows the local onset, with the dynamic pressure of the local speed of each section. Its wind-axis lift
 and side-force components enter the totals with its moment. Zero rates
 keep the free-stream arithmetic.
 
