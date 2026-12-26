@@ -883,10 +883,11 @@ class TorchReference:
             ax_l = _norm_rows(h_r - hp_far0)
             ax_r = _norm_rows(hp_far1 - h_l)
             ang = cc["angle0"]
-            d_f = cc["strip_angle0"]
+            d_f, d_p = cc["strip_angle0"], cc["point_angle0"]
             if inc is not None:
                 ang = ang + torch.einsum("fsc,c->fs", cc["coef"], inc)
                 d_f = d_f + cc["strip_coef"] @ inc
+                d_p = d_p + cc["point_coef"] @ inc
             d_l, d_r = ang[:, 0], ang[:, 1]
             f_cp = frac[s_c][:, None]
             h_f = h_l + f_cp * (h_r - h_l)
@@ -912,7 +913,7 @@ class TorchReference:
             # normal use the same mask from the production chord fractions.
             panels = cc["panels"]
             row_n = torch.searchsorted(s_c, cc["panel_strip"])
-            cp_rot = h_f[row_n] + rod_rot(cp[panels] - h_f[row_n], ax_f[row_n], d_f[row_n])
+            cp_rot = h_f[row_n] + rod_rot(cp[panels] - h_f[row_n], ax_f[row_n], d_p[row_n])
             cp = cp.index_copy(0, panels, cp_rot)
             n_bc = n_bc.index_copy(0, panels, rod_rot(n_bc[panels], ax_f[row_n], d_f[row_n]))
             # The wake starts at the deflected trailing edge.

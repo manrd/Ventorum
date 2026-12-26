@@ -1354,19 +1354,28 @@ a minor version can change a public interface.
   the circulation. In a join they now use the same leg nodes. So `CL` changes by up
   to 2 %, to the lift of the circulation, and `CDi` stays. One control that goes on
   across a joint keeps its results.
-- A deflected rudder of a T-tail, and a deflected elevator on a fin in sideslip,
-  gave false loads in the vortex lattice with the rating HIGH. The deflected edge
-  leaves the edge of the other surface, and its trailing vortex lies next to the
-  control points there. A rudder of 1 deg in a sideslip of 5 deg gave a `CL` of
-  +0.045 in place of -0.005. The trust score now has the penalty `joint_slit` for
-  such an edge too. It follows the error against an independent vortex-ring lattice.
-- At a joint of three or more surfaces the slit of a deflected control stays. The
-  trust score now has the penalty `joint_slit` for it, also in the viscous
-  coupling and for a control that moves in a time history. The penalty follows the
-  error that such a slit makes on a wing in two parts. It is larger when the
-  deflected edge moves along another surface, for example along a winglet: the
-  induced drag can be far off there, and even negative. The theory manual gives
-  the reason, a table and a way to close the edge.
+- The vortex lattice gives the right loads for a T-tail with a deflected rudder.
+  The trailing edge of the rudder left the root edge of the tailplane, and its
+  trailing vortex lay on the tailplane next to the control points or on them. With
+  the default mesh a rudder of 1 deg in a sideslip of 5 deg gave a `CL` of +0.045
+  in place of -0.007, with the rating HIGH. A rudder of 5 deg gave a negative
+  induced drag. The same happened to an elevator above a fin in sideslip, to an
+  elevator between two fins (`CDi` 41 % too low at 10 deg) and to a control at a
+  joint of three or more surfaces. The control now holds its edge there: the edge
+  nodes stay on the other surface over 0.1 chord, and the flow condition keeps the
+  full deflection. The loads agree with an independent vortex-ring lattice to about
+  1 % up to 15 deg and to 2.5 % at 20 deg. This holds in all solvers, for the
+  viscous coupling, moving controls, the gradients and the GPU. An elevator above a
+  fin without a load changes by 0.1 % at 10 deg and by 0.5 % at 20 deg. Undeflected
+  controls keep their results, with one exception: two controls with different hinge
+  fractions that meet at a tailplane now keep their own hinges. The forces change by
+  less than 1 % there.
+- A rudder and an elevator with the same hinge fraction keep their own hinge axes
+  when the tailplane has two halves. The fin tip took a mean of the two axes.
+- The trust score has the penalty `joint_slit` for a deflected edge at a joint that
+  nothing closes, also in the viscous coupling and for a control that moves in a
+  time history. The lattice now closes the joints that it finds, so this is a
+  safety rule. The theory manual gives the error of an open edge.
 - The vortex lattice gives the right total load for two surfaces with a joint
   that is slightly off, for example with joint coordinates of three decimals.
   The chordwise legs of the strips at a joint are one vortex, so the forces
@@ -1389,8 +1398,7 @@ a minor version can change a public interface.
   Near narrow strips the next leg lines still see the two legs of an open joint.
   So the strip loads at such a joint can be far off while the total loads are
   nearly right. With very narrow strips the total lift can also be off by some
-  percent. A flap that ends at a joint of three or more surfaces has the same
-  limit. The theory manual gives the reason.
+  percent. The theory manual gives the reason.
 - A control that goes on across the roots of two surfaces, for example a rudder on
   an upper and a lower fin, got a note about an open slit. The strips of the two
   surfaces run in opposite directions there, and the rule compared the signs of

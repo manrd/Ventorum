@@ -78,6 +78,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TabulatedAirfoil,
     WingSection,
+    _is_mirror_pair,
 )
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.controls import (
@@ -242,8 +243,6 @@ def root_axis_pairs(aircraft: Any) -> list[bool]:
     See :meth:`LiftingSurface.mirrored`. Pass each value to
     :func:`surface_edge_geometry` as *paired*.
     """
-    from ventorum.core.datatypes import _is_mirror_pair
-
     surfaces = list(aircraft.surfaces)
     return [any(j != i and _is_mirror_pair(s, t) for j, t in enumerate(surfaces))
             for i, s in enumerate(surfaces)]
@@ -3368,8 +3367,8 @@ def _surface_kind(surf: LiftingSurface) -> str:
     return "mirror" if getattr(surf, "mirror_y", False) else "plain"
 
 
-def _join_field(surf: LiftingSurface, ends: tuple = (None, None)) -> ControlJoinField:
-    """Return the deflection field of the controls of a surface (see ControlJoinField for *ends*)."""
+def _join_field(surf: LiftingSurface, ends: tuple = (None, None), held: Sequence[float] = ()) -> ControlJoinField:
+    """Return the deflection field of the controls of a surface (see ControlJoinField for *ends* and *held*)."""
     def chord_of(e: float) -> float:
         return float(surface_edge_geometry(surf, np.array([e]))["chord"][0])
 
@@ -3380,18 +3379,23 @@ def _join_field(surf: LiftingSurface, ends: tuple = (None, None)) -> ControlJoin
         _, y_r, z_r = surface_reference_line(surf, np.array([lo_, hi_]))
         return float(np.hypot(y_r[1] - y_r[0], z_r[1] - z_r[0])) / max(hi_ - lo_, 1e-300)
 
-    return ControlJoinField(list(getattr(surf, "controls", [])), _surface_kind(surf), chord_of, rate_of, ends=ends)
+    return ControlJoinField(list(getattr(surf, "controls", [])), _surface_kind(surf), chord_of, rate_of, ends=ends, held=held)
 
 
 def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bool],
-                         stations: Sequence[np.ndarray]) -> tuple[list[tuple], dict]:
-    """Find the ends of the surfaces where the join of a control continues on another surface.
+                         stations: Sequence[np.ndarray]) -> tuple[list[tuple], dict, list[list[float]]]:
+    """Find the ends of the surfaces where the join of a control continues on another surface, and the held edges.
 
     Two ends meet when the lattice joins their edges (:func:`_relate_surfaces`),
     with the node displacements of the surfaces, and no third edge is within
     half of a strip width. The join then continues as inside one surface,
     unless no surface has a control there or one control goes on across the
     joint: the same name, hinge fraction and deflection.
+
+    At all other joints a control holds its edge (see
+    :class:`~ventorum.geometry.controls.ControlJoinField`): at an inner edge
+    of a surface, for example a rudder below a tail, and at a joint of three
+    or more surfaces.
 
     Parameters
     ----------
@@ -3410,44 +3414,69 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
     met : dict
         ``(surface, side)`` of each end that meets one other end, side 0 left
         and 1 right, with ``(other surface, other side)``.
+    held : list of list of float
+        For each surface the signed span parameters [-] of its held edges.
     """
     mirror = np.array([1.0, -1.0, 1.0])
-    # Leading-edge and trailing-edge points of all strip edges [m], shape (2, n_edges, 3), and the strip at each end.
+    # Leading-edge and trailing-edge points of all strip edges [m], shape (2, n_edges, 3), and their signed span parameters [-].
     edges: list[np.ndarray] = []
-    strips: list[tuple[int, int, SurfaceSlice]] = []
+    spans: list[np.ndarray] = []
     for i, (surf, eta) in enumerate(zip(surfaces, stations)):
         geo = surface_edge_geometry(surf, eta, paired[i])
-        points, chord, twist = np.stack([geo["le"], geo["te"]]), geo["chord"], geo["twist"]
+        points = np.stack([geo["le"], geo["te"]])
         moved = surf.node_displacements
         # The lattice joins the moved edges. _check_displacement_grid refuses a wrong shape later.
         if moved is not None and moved.le.shape == moved.te.shape == points.shape[1:]:
             points = points + np.stack([moved.le, moved.te])
         if surf.is_symmetric:
-            points = np.concatenate([(points * mirror)[:, ::-1], points[:, 1:]], axis=1)
-            chord, twist = (np.concatenate([values[::-1], values[1:]]) for values in (chord, twist))
+            points, eta = np.concatenate([(points * mirror)[:, ::-1], points[:, 1:]], axis=1), np.concatenate([-eta[::-1], eta[1:]])
         elif getattr(surf, "mirror_y", False):
-            points, chord, twist = (points * mirror)[:, ::-1], chord[::-1], twist[::-1]
+            points, eta = (points * mirror)[:, ::-1], -eta[::-1]
         edges.append(points)
-        for side, part in enumerate((slice(0, 2), slice(-2, None))):
-            strips.append((i, side, SurfaceSlice(surf.name, i, False, slice(0, 1), points[0, part], points[1, part], chord[part], twist[part])))
-    at = np.array([edges[i][:, -1 if side else 0] for i, side, _ in strips])
+        spans.append(eta)
+
+    def lie_on_each_other(i: int, e: int, j: int, f: int) -> bool:
+        # The join rule of the lattice for edge e of surface i and edge f of surface j, with the strips next to them.
+        parts = []
+        for k, edge in ((i, e), (j, f)):
+            le, te = edges[k][:, max(edge - 1, 0):edge + 2]
+            parts.append(SurfaceSlice(surfaces[k].name, k, False, slice(0, len(le) - 1), le, te, np.linalg.norm(te - le, axis=1), np.zeros(len(le))))
+        return (min(e, 1), min(f, 1)) in _relate_surfaces(*parts)[2]["edges"]
+
+    tips = [(i, side, len(eta) - 1 if side else 0) for i, eta in enumerate(spans) for side in (0, 1)]
+    at = np.array([edges[i][:, e] for i, _, e in tips])
     # The largest distance of the leading-edge and of the trailing-edge points of two ends [m].
     gap = np.linalg.norm(at[:, None] - at[None], axis=-1).max(axis=-1)
     chords = np.linalg.norm(at[:, 1] - at[:, 0], axis=-1)
     met: dict[tuple[int, int], tuple[int, int]] = {}
     for first, second in zip(*np.nonzero(np.triu(gap <= JOIN_TOL_CHORD_MAX_FRACTION * np.minimum(chords[:, None], chords), 1))):
-        (i, side, one), (j, far, other) = strips[first], strips[second]
-        if i == j or (side, far) not in _relate_surfaces(one, other)[2]["edges"]:
+        (i, side, e), (j, far, f) = tips[first], tips[second]
+        if i == j or not lie_on_each_other(i, e, j, f):
             continue
-        width = min(float(np.linalg.norm(sf.edge_le[1] - sf.edge_le[0])) for sf in (one, other))
+        width = min(float(np.linalg.norm(edges[k][0, edge] - edges[k][0, edge - 1 if edge else 1])) for k, edge in ((i, e), (j, f)))
         near = [np.linalg.norm(points[:, None] - at[[first, second]].swapaxes(0, 1)[:, :, None], axis=-1).max(axis=0).min(axis=0)
                 for points in edges]
         if sum(int(np.count_nonzero(distance < 0.5 * width)) for distance in near) == 2:
             met[i, side], met[j, far] = (j, far), (i, side)
-    if not met:
-        return [(None, None)] * len(surfaces), met
+    ends_of = {(i, e): (i, side) for i, side, e in tips}
+    held: list[list[float]] = [[] for _ in surfaces]
+    for i, surf in enumerate(surfaces):
+        own = np.flatnonzero([any(c.eta_start - 1e-9 <= abs(x) <= c.eta_end + 1e-9 for c in surf.controls) for x in spans[i]])
+        for j, points in enumerate(edges):
+            if i == j or own.size == 0:
+                continue
+            # The largest distance of the leading-edge and of the trailing-edge points of two edges [m].
+            apart = np.linalg.norm(edges[i][:, own, None] - points[:, None], axis=-1).max(axis=0)
+            length = np.minimum(np.linalg.norm(edges[i][1, own] - edges[i][0, own], axis=-1)[:, None], np.linalg.norm(points[1] - points[0], axis=-1))
+            for k, f in np.argwhere(apart <= JOIN_TOL_CHORD_MAX_FRACTION * length).tolist():
+                e = int(own[k])
+                closest = apart[k, f] <= apart[max(k - 1, 0):k + 2, max(f - 1, 0):f + 2].min()
+                if closest and met.get(ends_of.get((i, e)), ()) != ends_of.get((j, f)) and lie_on_each_other(i, e, j, f):
+                    held[i].append(float(spans[i][e]))
+    if not met and not any(held):
+        return [(None, None)] * len(surfaces), met, held
 
-    fields = [_join_field(surf) for surf in surfaces]
+    fields = [_join_field(surf, held=edges_held) for surf, edges_held in zip(surfaces, held)]
 
     def beyond(end: tuple[int, int]) -> tuple[ControlSurface | None, float]:
         # The control past an end, with its factor in the axes of the surface of this end.
@@ -3469,14 +3498,17 @@ def _joins_across_joints(surfaces: Sequence[LiftingSurface], paired: Sequence[bo
         for side in (0, 1):
             if joins.get((i, side), False):
                 other, far = met[i, side]
-                room = fields[other].end_room(far, joins.get((other, 1 - far), False))
-                both[side] = JoinEnd(*beyond((i, side)), room)
+                shared = joins.get((other, 1 - far), False) or float(spans[other][0 if far else -1]) in held[other]
+                both[side] = JoinEnd(*beyond((i, side)), fields[other].end_room(far, shared))
         ends.append(tuple(both))
-    return ends, met
+    return ends, met, held
 
 
-def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[WingSection]) -> list:
+def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[WingSection], flow: bool = True) -> list:
     """Integrate the signed join coefficients [-] over the reference planform.
+
+    *flow* selects the angle of the flow condition or the angle of the nodes
+    (see :meth:`~ventorum.geometry.controls.ControlJoinField.at`).
 
     A. V. Gomez (NASA CR-128588, section 2.7) describes a smooth transition
     at a control edge. Ventorum uses the area mean of its linear join.
@@ -3488,7 +3520,7 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
     physical area. The length cancels on a strip with one part.
     """
     fr = np.array([sec.y_frac for sec in sections])
-    cuts = [x for b, half, _, _ in field.joins for x in (b - half, b, b + half)]
+    cuts = [x for b, half, _, _ in field.joins + ([] if flow else field.holds) for x in (b - half, b, b + half)]
     cuts = np.r_[fr, -fr, cuts]
     nodes = np.unique(np.r_[eta, cuts[(eta[0] < cuts) & (cuts < eta[-1])]])
     chord = np.interp(np.abs(nodes), fr, [sec.chord for sec in sections])
@@ -3499,14 +3531,14 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
     terms = []
     for lo, hi in zip(bounds[:-1], bounds[1:]):
         if hi == lo + 1:
-            terms.append(field.at(centre[lo])[0])
+            terms.append(field.at(centre[lo], flow=flow)[0])
             continue
         # Length of the reference line per unit span parameter [m] of each part.
         rate = np.array([field._rate_of(abs(0.5 * (nodes[i] + nodes[i + 1]))) for i in range(lo, hi)])
         part = area[lo:hi] * rate
         strip_area = float(np.sum(part))
         terms.append([(c, f * part[i - lo] / strip_area) for i in range(lo, hi)
-                      for c, f in field.at(centre[i])[0]])
+                      for c, f in field.at(centre[i], flow=flow)[0]])
     return terms
 
 
@@ -3610,6 +3642,8 @@ def _build_lattice(
     strip_flap_nominal_all: list[float] = []
     strip_side_terms_all: list[tuple[list, list]] = []
     strip_mean_terms_all: list[list] = []
+    # The same for the control point: next to a held edge it stays in the middle of its strip.
+    strip_point_terms_all: list[list] = []
     hinge_coverage: dict[int, dict[int, float]] = {}
     strip_edge_hinge_all: list[np.ndarray] = []
     has_transition_seal = False
@@ -3655,8 +3689,11 @@ def _build_lattice(
     # The join of a control that ends at a joint continues on the other surface.
     join_ends: list[tuple] = [(None, None)] * len(aircraft.surfaces)
     met_ends: dict[tuple[int, int], tuple[int, int]] = {}
+    # At any other joint the control holds its edge.
+    held_edges: list[list[float]] = [[] for _ in aircraft.surfaces]
+    held_ends: set[tuple[int, int]] = set()
     if is_chordwise and len(aircraft.surfaces) > 1 and any(surf.controls for surf in aircraft.surfaces):
-        join_ends, met_ends = _joins_across_joints(aircraft.surfaces, root_pairs, [
+        join_ends, met_ends, held_edges = _joins_across_joints(aircraft.surfaces, root_pairs, [
             _surface_mesh_eta(surf, settings, collocation, ref_semi, n_chord=n_chord, spacing=spacing)[0]
             for surf, spacing in zip(aircraft.surfaces, spacings)])
     for s_idx, surf in enumerate(aircraft.surfaces):
@@ -3798,7 +3835,7 @@ def _build_lattice(
         flap_nominal_surf: list[float] = [np.nan] * len(order)
         flap_name_surf: list[str | None] = [None] * len(order)
         if is_chordwise and (controls or any(join_ends[s_idx])):
-            join_field = _join_field(surf, join_ends[s_idx])
+            join_field = _join_field(surf, join_ends[s_idx], held_edges[s_idx])
             for j, (sign, k) in enumerate(order):
                 owners = (join_field.at(sign * float(e))[1] for e in (eta_mid[k], eta_e[k], eta_e[k + 1]))
                 owner = next((control for control in owners if control is not None), None)
@@ -3982,7 +4019,9 @@ def _build_lattice(
         if join_field is not None:
             node_field = [join_field.at(float(e)) for e in node_eta]
             node_terms = [terms for terms, _ in node_field]
-            strip_mean_terms_all.extend(_strip_join_terms(join_field, node_eta, secs))
+            mean_terms = _strip_join_terms(join_field, node_eta, secs)
+            strip_mean_terms_all.extend(mean_terms)
+            strip_point_terms_all.extend(_strip_join_terms(join_field, node_eta, secs, flow=False) if join_field.holds else mean_terms)
             edge_hinge, sealed = join_field._seal_deflected_edges(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
             sealed += join_field.seal_ends(np.asarray(node_eta), edge_hinge)
@@ -4006,9 +4045,11 @@ def _build_lattice(
             strip_side_terms_all.extend((node_terms[j], node_terms[j + 1]) for j in range(len(node_eta) - 1))
             crossing = [join_field.crosses(float(e)) for e in node_eta]
             strip_crossing_all.extend(first or last for first, last in zip(crossing, crossing[1:]))
+            held_ends.update((s_idx, side) for side, e in enumerate((node_eta[0], node_eta[-1])) if float(e) in held_edges[s_idx])
         else:
             strip_crossing_all.extend([False] * n_s)
             strip_mean_terms_all.extend([] for _ in range(n_s))
+            strip_point_terms_all.extend([] for _ in range(n_s))
             edge_hinge = np.full((n_s, 2), np.nan)
             strip_side_terms_all.extend(([], []) for _ in range(len(node_eta) - 1))
         strip_edge_hinge_all.extend(edge_hinge)
@@ -4340,20 +4381,22 @@ def _build_lattice(
             return bool(np.max(np.abs((le_l, le_r)[jq][q] - (le_l, le_r)[side][s])) <= tol
                         and np.max(np.abs(undeflected[2 + jq][q] - undeflected[2 + side][s])) <= tol)
 
-        # Two ends at a joint of a flap turn about one line, also when the joint is slightly off.
+        # Two ends at a joint of a flap turn about one line, also when the joint is slightly off. A held end has its
+        # own axis, for example that of a rudder below an elevator with the same hinge fraction. Only the mirror copy of
+        # a surface continues it there.
         for s, side, si in ends:
             if np.isnan(hinge_of[s]) or partner[s, side, 0] >= 0:
                 continue
             for q, jq, sq in ends:
                 if sq == si or np.isnan(hinge_of[q]):
                     continue
-                if met_ends.get((si, side)) == (sq, jq) or (hinge_of[q] == hinge_of[s] and coincident(s, side, q, jq)):
+                own_axis = (si, side) in held_ends and not _is_mirror_pair(aircraft.surfaces[si], aircraft.surfaces[sq])
+                if met_ends.get((si, side)) == (sq, jq) or (
+                        hinge_of[q] == hinge_of[s] and not own_axis and coincident(s, side, q, jq)):
                     partner[s, side] = (q, jq)
                     far[s, side] = (q, 1 - jq)
                     break
         coef: dict[str, np.ndarray] = {}
-        strip_angle = np.zeros(n_strips)
-        strip_coef: dict[str, np.ndarray] = {}
         # Built angle of each control name at each strip edge [rad]: the sum
         # of f times the deflection of each physical control of that name.
         # Two controls can share a name with different built deflections.
@@ -4363,8 +4406,22 @@ def _build_lattice(
         deflections: dict[str, set[float]] = {}
         for info in control_info:
             deflections.setdefault(info["name"], set()).add(info["deflection_rad"])
-        strip_built = {name: np.zeros(n_strips) for name, values in deflections.items()
-                       if len(values) > 1}
+
+        def strip_turns(terms: list) -> tuple[np.ndarray, dict, dict]:
+            # Angle [rad] of each strip, its coefficient per control name and the built angles of the mixed commands.
+            turn, factors = np.zeros(n_strips), {}
+            base = {name: np.zeros(n_strips) for name, values in deflections.items() if len(values) > 1}
+            for s in np.flatnonzero(np.isfinite(hinge_of)):
+                for c, weight in terms[s]:
+                    turn[s] += weight * c.deflection
+                    factors.setdefault(c.name, np.zeros(n_strips))[s] += weight
+                    if c.name in base:
+                        base[c.name][s] += weight * c.deflection
+            return turn, factors, base
+
+        strip_angle, strip_coef, strip_built = strip_turns(strip_mean_terms_all)
+        held = any(held_edges)
+        point_angle, point_coef, point_built = strip_turns(strip_point_terms_all) if held else (strip_angle, strip_coef, strip_built)
         edge_hinge = np.asarray(strip_edge_hinge_all, dtype=float)
         far_hinge = np.repeat(hinge_of[:, None], 2, axis=1)
         for s in range(n_strips):
@@ -4404,13 +4461,6 @@ def _build_lattice(
             h_f = h_l + f_cp * (h_r - h_l)
             H_f = H_l + f_cp * (H_r - H_l)
             ax_f = unit(ax_l + f_cp * (ax_r - ax_l))
-            for c, weight in strip_mean_terms_all[s]:
-                strip_angle[s] += weight * c.deflection
-                if c.name not in strip_coef:
-                    strip_coef[c.name] = np.zeros(n_strips)
-                strip_coef[c.name][s] += weight
-                if c.name in strip_built:
-                    strip_built[c.name][s] += weight * c.deflection
             d_f = strip_angle[s]
             # Turn all chordwise points of this strip together. The former
             # panel loop used these same fractions and arithmetic order.
@@ -4421,7 +4471,7 @@ def _build_lattice(
             panels = s * n_chord + np.arange(n_chord)
             for points, fractions, H, ax, dd, hh in (
                     (a, xb_s, H_l, ax_l, d_l, h_l), (b, xb_s, H_r, ax_r, d_r, h_r),
-                    (cp, xc_s, H_f, ax_f, d_f, h_f)):
+                    (cp, xc_s, H_f, ax_f, point_angle[s], h_f)):
                 selected = panels[fractions > hh]
                 if selected.size and dd != 0.0:
                     points[selected] = _rotate_flap_points(points[selected], H, ax, dd)
@@ -4497,6 +4547,8 @@ def _build_lattice(
                           "hinge_off": hinge_off}
             if strip_built:
                 flap_field["strip_built"] = strip_built
+            if held:
+                flap_field["point"] = {"angle": point_angle, "coef": point_coef, "built": point_built}
             if has_transition_seal:
                 flap_field.update(edge_hinge=edge_hinge, far_hinge=far_hinge)
             if any(strip_crossing_all):

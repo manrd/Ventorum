@@ -311,6 +311,7 @@ def _with_winglets(deflection, angles, end=1.0):
     ((90.0, 0.0), (6.0, 12.0), False),               # Away from the winglet.
     ((45.0, -45.0), (6.0, 12.0), False),
 ])
+@pytest.mark.usefixtures("open_slit")
 @pytest.mark.parametrize("n_panels", [16, 24])
 def test_an_edge_that_moves_over_another_surface(n_panels, angles, deflections, over):
     """The trailing vortex of the deflected edge then lies on the other surface, and the induced drag can be negative.

@@ -6,11 +6,12 @@ chapters 10 (vortex segment) and 12 (vortex rings). It has no vortex core
 and no join rules, so its surfaces must meet at mesh lines.
 
 :func:`tail` builds a fin and a tailplane with a deflected rudder and
-elevator. The top edge of a deflected rudder slides along the lower side of
-the tailplane, so it stays in the plane of the tailplane. The mesh line of
-the tailplane follows it there. In the same way the edge of the fin follows
-the root of a deflected elevator in the plane of the fin. So the surfaces
-meet at each deflection, and no mesh line crosses a control point.
+elevator, and :func:`twin_tail` a tailplane with a fin at each tip. The top
+edge of a deflected rudder slides along the lower side of the tailplane, so it
+stays in the plane of the tailplane. The mesh line of the tailplane follows it
+there. In the same way the edge of the fin follows the edge of a deflected
+elevator in the plane of the fin. So the surfaces meet at each deflection, and
+no mesh line crosses a control point.
 """
 
 from __future__ import annotations
@@ -82,6 +83,14 @@ class RingLattice:
         return total
 
 
+def _loads(grids: list[np.ndarray], alpha: float, beta: float) -> dict[str, float]:
+    """Return ``CL``, ``CY`` and ``CDi`` [-] in wind axes for a speed of 1 m/s and a reference area of 3 m^2 (angles in rad)."""
+    velocity = np.array([np.cos(alpha) * np.cos(beta), -np.sin(beta), np.sin(alpha) * np.cos(beta)])
+    force = RingLattice(grids, velocity).force() / 1.5
+    lift, side = np.array([-np.sin(alpha), 0.0, np.cos(alpha)]), np.array([np.cos(alpha) * np.sin(beta), np.cos(beta), np.sin(alpha) * np.sin(beta)])
+    return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": float(force @ velocity)}
+
+
 def tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0.0, incidence: float = 0.0, strips: int = 8, rows: int = 10,
          hinge: float = 0.7, above: int = 0) -> dict[str, float]:
     """Return the loads of a fin and a tailplane that meet, with a chord of 1 m.
@@ -117,7 +126,27 @@ def tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0.0, i
     share = np.where(z <= 1.5, z / 1.5, 1.0 - (z - 1.5) / max(z[-1] - 1.5, 1e-9))[None]
     fin[..., 0] += aft[:, None] * (np.cos(elevator) - 1.0) * share
     fin[..., 2] -= aft[:, None] * np.sin(elevator) * share
-    velocity = np.array([np.cos(alpha) * np.cos(beta), -np.sin(beta), np.sin(alpha) * np.cos(beta)])
-    force = RingLattice([fin, plane], velocity).force() / 1.5
-    lift, side = np.array([-np.sin(alpha), 0.0, np.cos(alpha)]), np.array([np.cos(alpha) * np.sin(beta), np.cos(beta), np.sin(alpha) * np.sin(beta)])
-    return {"CL": float(force @ lift), "CY": float(force @ side), "CDi": float(force @ velocity)}
+    return _loads([fin, plane], alpha, beta)
+
+
+def twin_tail(rudder: float = 0.0, elevator: float = 0.0, *, sideslip: float = 0.0, strips: int = 8, half: int = 4, rows: int = 10,
+              hinge: float = 0.7) -> dict[str, float]:
+    """Return the loads of a tailplane with a fin at each tip. Both rudders turn to the same side.
+
+    The tailplane is that of :func:`tail`. Each fin has *half* strips of the
+    same width above and below the tailplane.
+    """
+    rudder, elevator, beta = np.radians([rudder, elevator, sideslip])
+    x, width = np.linspace(0.0, 1.0, rows + 1), 1.5 / strips
+    y, z, aft = np.linspace(-1.5, 1.5, 2 * strips + 1), width * np.arange(-half, half + 1), np.maximum(x - hinge, 0.0)
+    plane = np.stack([*np.broadcast_arrays((x + aft * (np.cos(elevator) - 1.0))[:, None], y, (-aft * np.sin(elevator))[:, None])], axis=-1)
+    share = (np.abs(y) / 1.5)[None]
+    plane[..., 0] += aft[:, None] * (np.cos(rudder) - 1.0) * share
+    plane[..., 1] += aft[:, None] * np.sin(rudder) * share
+    share, fins = (1.0 - np.abs(z) / (width * half))[None], []
+    for tip in (-1.5, 1.5):
+        fin = np.stack([*np.broadcast_arrays((x + aft * (np.cos(rudder) - 1.0))[:, None], (tip + aft * np.sin(rudder))[:, None], z)], axis=-1)
+        fin[..., 0] += aft[:, None] * (np.cos(elevator) - 1.0) * share
+        fin[..., 2] -= aft[:, None] * np.sin(elevator) * share
+        fins.append(fin)
+    return _loads([plane, *fins], 0.0, beta)

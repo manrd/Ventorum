@@ -290,12 +290,8 @@ def test_no_slit_note_on_sealed_edges(controls):
     assert not _slit_notes(t.trust.warnings), t.trust.warnings
 
 
-@pytest.mark.parametrize("third", [False, True])
-def test_slit_note_at_a_surface_joint(third):
-    """A deflected flap at the end of a surface joined to a clean surface gives a slit note with a third surface there.
-
-    With two surfaces the join of the flap continues on the clean surface, so there is no slit.
-    """
+def _notes_at_a_surface_joint(third):
+    """Return the slit notes of a deflected flap at the end of a surface that is joined to a clean surface, and to a fence with *third*."""
     def surface(name, controls, symmetric):
         return vt.LiftingSurface(
             name=name, semi_span=2.0, is_symmetric=symmetric,
@@ -317,11 +313,19 @@ def test_slit_note_at_a_surface_joint(third):
             vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0)),
             vt.SolverSettings(n_panels=10, n_chord=8, spacing="uniform"),
         ).totals
-    notes = _slit_notes(t.trust.warnings)
-    if not third:
-        assert not notes, notes
-        return
-    assert notes and all("surface joint" in n for n in notes), t.trust.warnings
+    return _slit_notes(t.trust.warnings)
+
+
+@pytest.mark.parametrize("third", [False, True])
+def test_no_slit_note_at_a_surface_joint(third):
+    """With two surfaces the join of the flap continues on the clean surface. With a third one the flap holds its edge."""
+    assert not _notes_at_a_surface_joint(third)
+
+
+def test_slit_note_at_a_surface_joint(open_slit):
+    """An edge that nothing closes gives a note with the name of the control."""
+    notes = _notes_at_a_surface_joint(False)
+    assert notes and all("surface joint" in n for n in notes), notes
     assert any("'flap'" in n for n in notes)
 
 

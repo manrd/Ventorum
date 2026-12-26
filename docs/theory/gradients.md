@@ -1159,7 +1159,8 @@ topology of the perturbed lattice with the base configuration. The adjoint gradi
 with node inputs are defined at a fixed shared-hinge topology. At a joint of two surfaces
 the two edges turn about one hinge axis because the lattice joins them. So a node move
 does not change the topology there. At a joint of three or more surfaces only the place
-of the edges links their hinges. An independent node move can separate them, and the
+of the edges links the hinges of a surface and its mirror copy. An independent node move
+can separate them, and the
 production lattice then loses the shared neighbor. If a perturbation changes the
 shared-hinge topology, `check_gradients` raises `GradientScopeError` naming the surfaces,
 the input and the step, and advises a smaller finite-difference step.

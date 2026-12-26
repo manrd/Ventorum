@@ -20,6 +20,7 @@ import io
 import math
 import os
 import warnings
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -337,6 +338,51 @@ def _fold_loads() -> str:
     return "\n".join(rows)
 
 
+@contextlib.contextmanager
+def _open_edges() -> Iterator[None]:
+    """Leave the edges of the controls at the joints of the lattice open."""
+    from unittest import mock
+
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
+
+    def no_joins(surfaces: list, *args: object) -> tuple[list, dict, list]:
+        return [(None, None)] * len(surfaces), {}, [[] for _ in surfaces]
+
+    with mock.patch.object(lattice_module, "_joins_across_joints", no_joins):
+        lattice_cache.clear()
+        yield
+    lattice_cache.clear()
+
+
+def _held_edges() -> str:
+    """Compare a T-tail with a deflected rudder with and without the held edge of the rudder.
+
+    The fin has a span of 1.5 m and the tailplane a span of 3 m. The chord is
+    1 m, the hinge is at 0.7 of it, and the reference area is 3 m^2.
+    """
+    def solve(deflection: float, count: int) -> vt.SolverResult:
+        ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
+        fin = vt.LiftingSurface("fin", semi_span=1.5, is_symmetric=False, dihedral=0.5 * math.pi, sections=ends, n_panels=count, spacing="uniform",
+                                controls=[vt.ControlSurface("rudder", 0.0, 1.0, hinge_x_c=0.7, deflection=math.radians(deflection))])
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, position=np.array([0.0, 0.0, 1.5]), sections=ends, n_panels=count, spacing="uniform")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0), vt.FlightCondition(alpha=0.0),
+                              vt.SolverSettings(solver_type="vlm", n_chord=10))
+
+    rows = ["| rudder | strips on each part | $C_L$, open | $C_Y$, open | $C_{Di}$, open | $C_L$ | $C_Y$ | $C_{Di}$ |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for deflection in (1.0, 5.0, 10.0, 20.0):
+        for count in (8, 16, 32):
+            with _open_edges():
+                free = solve(deflection, count).totals
+            held = solve(deflection, count).totals
+            values = " | ".join(f"{t.CL:+.4f} | {t.CY:+.4f} | {t.CDi:.5f}" for t in (free, held))
+            rows.append(f"| {deflection:.0f} deg | {count} | {values} |")
+    return "\n".join(rows)
+
+
 def _joint_slits() -> str:
     """Compare a wing with a flap that ends at a joint with the wing as one surface [%].
 
@@ -344,11 +390,7 @@ def _joint_slits() -> str:
     half, with the hinge at 0.75 of the chord. The slit is open when the join
     of the flap does not continue across the joint.
     """
-    from unittest import mock
-
     from ventorum.core.trust import _joint_slit_error, error_band
-    from ventorum.geometry import lattice as lattice_module
-    from ventorum.geometry import lattice_cache
 
     def solve(parts: int, deflection: float, count: int) -> vt.SolverResult:
         ends = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
@@ -363,9 +405,6 @@ def _joint_slits() -> str:
             return vt.analyze(vt.Aircraft(surfaces=surfaces, S_ref=8.0, b_ref=8.0, c_ref=1.0), vt.FlightCondition(alpha=math.radians(4.0)),
                               vt.SolverSettings(solver_type="vlm", n_panels=count * (3 - parts), n_chord=4))
 
-    def no_joins(surfaces: list, *args: object) -> tuple[list, dict]:
-        return [(None, None)] * len(surfaces), {}
-
     def percent(value: float, reference: float) -> str:
         text = f"{100.0 * (value / reference - 1.0):+.1f} %"
         return "0.0 %" if text[1:] == "0.0 %" else text
@@ -376,10 +415,8 @@ def _joint_slits() -> str:
     for deflection in (1.0, 5.0, 15.0):
         for count in (12, 24, 48):
             one, rest_one, closed = solve(1, deflection, count), solve(1, 0.0, count), solve(2, deflection, count)
-            with mock.patch.object(lattice_module, "_joins_across_joints", no_joins):
-                lattice_cache.clear()
+            with _open_edges():
                 parts, rest = solve(2, deflection, count), solve(2, 0.0, count)
-            lattice_cache.clear()
             mesh = parts.details["lattice"]
             gap = max(slit[4] for slit in mesh.geom_cache["flap_field"]["slits"])
             error = _joint_slit_error(mesh, parts.details["gamma"])
@@ -1179,6 +1216,7 @@ def measurements() -> dict[str, str]:
         "joint-offsets": _joint_offsets(),
         "fold-loads": _fold_loads(),
         "joint-slits": _joint_slits(),
+        "held-edges": _held_edges(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

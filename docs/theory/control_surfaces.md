@@ -107,11 +107,32 @@ With a cambered section on one side of the joint and a flat section on the other
 
 The join has the same limits as inside one surface, also on the other surface: it is not longer than a control, and it shares the room to the next control edge. A control that goes on across the joint, with one name, one hinge fraction and one deflection, needs no join.
 
-The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. The rule uses the edges with their node displacements. The join does not continue at a joint of three or more surfaces and at an inner edge of a surface, for example the tip of a fin below a tail.
+The join continues where the lattice joins the ends of exactly two surfaces (see the [join rule](vortex_kernels.md#cross-surface-core)), also at a fold and at a joint that is slightly off. The rule uses the edges with their node displacements. At all other joints the control holds its edge.
+
+### Held edge at an inner edge or at a joint of three surfaces
+
+A joint can also be at an inner edge of a surface. An example is a T-tail: the tip of the fin is at the root edge of the tailplane, with strips of the tailplane on both sides. The top edge of a deflected rudder slides along the lower side of the tailplane. So the two surfaces still touch, along another line in the plane of the tailplane. The mesh of the tailplane does not follow this line. An elevator above a fin, an elevator between two fins and a joint of three or more surfaces are the same case.
+
+The control holds its edge there:
+
+- **Nodes.** The edge nodes of the control go back to the undeflected edge. The angle falls linearly to zero over half of a join length, 0.1 chord, on the side of the control. So the surfaces stay closed, and the trailing vortex of the edge does not come near the control points of the other surface.
+- **Flow condition.** The normals of the strips keep the full angle up to the edge, and so does the velocity of a moving control. The real control has its full deflection there. If the flow condition used the angle of the nodes too, the control would lose about half of the 0.1 chord of its span, also at a small deflection.
+- **Control point.** The control point stays in the middle of its strip: it turns by the area mean of the node angles.
+
+This moves the vortices of the control by a small distance off its surface. It is the usual step of small-disturbance theory: the flow condition of a surface holds on a surface near it (Katz and Plotkin 2001, chapter 4). To first order in the deflection the loads are those of the full control. The rest goes with the square of the deflection. The other surface does not change, and an undeflected control keeps its lattice. Two controls that meet at a held edge keep their own hinges, because the edge needs no mean hinge.
+
+An independent vortex-ring lattice checks the rule on the same strips. Its mesh lines follow the deflected edges in the plane of the other surface, so it has the exact closed geometry. The lift, the side force and the induced drag agree to about 1 % up to 15 deg and to 2.5 % at 20 deg, for a rudder below the tailplane and on both sides of it, for an elevator in sideslip, for both controls and for a tailplane with two fins (`tests/test_control_at_inner_joint.py`).
+
+The table shows a T-tail with a fin span of 1.5 m, a tail span of 3 m and a chord of 1 m. The rudder has a chord of 0.3 m, and the coefficients use an area of 3 m$^2$. The columns "open" show the loads without the held edge.
+
+:::{include} ../_measured.inc
+:start-after: <!-- held-edges:start -->
+:end-before: <!-- held-edges:end -->
+:::
 
 ### Open slit at a joint
 
-Where the join does not continue, the end strip of the control has the full deflection at the joint and the strip of the other surface has its own. So the trailing edges of the two strips do not meet, and the lattice has an open slit there.
+The lattice closes the edge of a control at each joint that it finds. This section gives the error of an open edge, because it shows why the edge must be closed. The trust score still has a rule for such an edge. An open end strip of a control has the full deflection at the joint, and the strip of the other surface has its own. So the trailing edges of the two strips do not meet.
 
 The legs of the two strips at the joint have different nodes, and they move apart. The forces of these legs on each other are internal, so they do not change the loads (see [Legs at a joint of two surfaces](forces_and_moments.md#legs-at-a-joint-of-two-surfaces)).
 
@@ -123,7 +144,7 @@ $$
 
 The nearest control points are about half of a strip width away. So the velocity grows with the square of the gap over the strip width. For a wide gap it is the velocity of one trailing vortex with the full circulation, and the circulation falls next to the slit as at a wing tip. More strips make this error larger.
 
-The table compares a rectangular wing of aspect ratio 8 in parts with the same wing as one surface. The flap is on the inner half, and it ends at the joint. The columns "slit" show the loads without the join across the joint, and the last two columns the loads with it. The script `validation/document_numbers.py` writes the table.
+The table compares a rectangular wing of aspect ratio 8 in parts with the same wing as one surface. The flap is on the inner half, and it ends at the joint. The columns "slit" show the loads without the join across the joint, and the last two columns the loads with it. The script `validation/document_numbers.py` writes this table and the table above.
 
 :::{include} ../_measured.inc
 :start-after: <!-- joint-slits:start -->
@@ -140,19 +161,15 @@ with the smaller strip width $w_\text{min}$ [m] at the joint. The constants $A$,
 
 The deflected edge can also move along the span of another surface at the joint. An example is a flap that goes down next to a winglet that points down. The trailing vortex of the deflected edge then lies on this surface. It passes the control points of the first strip when the gap is about half of the strip width. The velocity there is almost singular, and the induced drag can even be negative. So the predicted error is at least $C q^4$ in this case, and the result is unreliable from a gap of about a quarter of the strip width.
 
-In a time history with a moving control, the largest gap of the history counts. The derivatives of `control_derivatives` use differences with both signs. The slit has the same effect for both signs, so it cancels there in first order.
+In a time history with a moving control, the largest gap of the history counts.
 
-To close the edge at such a joint, end the control 0.05 chord before the joint. The join then reaches zero deflection at the joint, and the loads converge. The control is then a little shorter.
-
-### Control at an inner edge of another surface
-
-A joint can also be at an inner edge of a surface. An example is a T-tail: the tip of the fin is at the root edge of the tailplane, with strips of the tailplane on both sides. The trailing edge of a deflected rudder leaves this edge, and the tip vortex of the fin lies on the strips of the tailplane. The vortex pair with the gap $g$ gives the velocity
+At an inner edge of a surface the error is larger. The tip vortex of a fin with an open rudder lies on the strips of the tailplane. The vortex pair with the gap $g$ gives the velocity
 
 $$
 \frac{\Gamma}{2\pi}\left(\frac{1}{w/2 - g} - \frac{1}{w/2}\right) \approx \frac{2\,\Gamma g}{\pi w^2}
 $$
 
-at the control point in the middle of the next strip with the width $w$ [m]. The strip on the other side gets a velocity with the same sign. So the error does not cancel, and it goes with the first power of the gap. The tailplane has a false lift, and the induced drag can be negative. When the vortex passes a control point, the loads are almost singular. An elevator that leaves the tip of the fin has the same effect on the fin in sideslip.
+at the control point in the middle of the next strip with the width $w$ [m]. The strip on the other side gets a velocity with the same sign. So the error does not cancel, and it goes with the first power of the gap. The tailplane has a false lift, and the induced drag can be negative. When the vortex passes a control point, the loads are almost singular.
 
 The predicted error is the false force of this strip over the load of the lattice:
 
@@ -336,7 +353,7 @@ The control surface model uses these assumptions:
 - The ground clearance rule sets the count before the hinge fit. In ground effect the solver warns when the longest fitted panel exceeds 1.25 times the longest base panel.
 - At the outer edge of a join, the adjacent strip can have different bound stations. A cambered strip needs the same leg path on both sides of that edge to obtain converged leg forces. The same requirement applies where two surfaces meet. The common path follows the union of the bound points on the mean surface. Each segment can take one intermediate node. It uses the other strip's bound point, the mean-surface node for a matching interval, or the segment end for a straight interval. If the interval needs more than one intermediate node, the lattice retains the separate paths and warns about the leg forces. Check chordwise refinement in this case. The adjoint reconstructs the common nodes from `geom_cache["leg_mid_frac"]`. See `tests/test_off_node_hinge.py`.
 - Two controls with different hinge fractions use the fixed transition seal described above when they share a mesh edge or have one gap strip. This approximation does not represent slot flow. Controls that share a mesh strip keep their existing multiple-hinge treatment. The lattice still gives a trust note for an open slit outside the transition seal.
-- A control that ends at a joint of three or more surfaces leaves an open slit there. The loads do not converge with the spanwise panels. The lattice gives a note that names the deflected joint, and the trust score has a penalty (see [Open slit at a joint](#open-slit-at-a-joint)). At a joint of two surfaces the join of the control closes the edge.
+- A control at an inner edge of another surface or at a joint of three or more surfaces holds its edge (see [Held edge](#held-edge-at-an-inner-edge-or-at-a-joint-of-three-surfaces)). This keeps the loads to first order in the deflection. At 20 deg the error is up to 2.5 %. The rule needs edges that the lattice joins. A tailplane whose chord differs from the chord of the fin tip is not joined.
 - The join is a sealed transition: it models no side gap and no side-edge vortex of a real flap.
 - The aileron side force follows the existing leg rules with the tangential velocity relative to the reference strip normal. This is not a resolved flap-edge flow model. On the rectangular flat-wing test at positive incidence, the near-field side force is positive for right flap down. It is finite and changes sign when the aileron deflection changes sign. The Trefftz plane uses the moved trailing edges. The join at the inboard end of the aileron makes the step of the trailing edge continuous, and the trace then gives a positive far-field side force too (`test_aileron_far_field_side_force_sign`, thin-wing theory). DATCOM (Finck 1978, section 6.2.3) neglects the plain-wing control side force.
 - The classical Fourier solver does not support deflected control surfaces.

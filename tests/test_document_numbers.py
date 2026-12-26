@@ -25,6 +25,7 @@ DOCS = ROOT / "docs"
     ("theory/forces_and_moments", "joint-offsets"),
     ("theory/forces_and_moments", "fold-loads"),
     ("theory/control_surfaces", "joint-slits"),
+    ("theory/control_surfaces", "held-edges"),
     ("theory/ventorum_2d", "panel2d-reynolds"),
     ("user/how_to_panel3d", "body-gap-threshold"),
     ("theory/panel3d", "body-gap-threshold"),

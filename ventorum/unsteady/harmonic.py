@@ -870,7 +870,7 @@ class _HarmonicRingSystem:
                 self._flap_modes[cname] = _FlapModeState(
                     name=cname,
                     rig=None,
-                    unit_edges=np.zeros((n_s, 3), dtype=np.float64),
+                    unit_edges=np.zeros((n_s, 4), dtype=np.float64),
                     rhs_onset=np.zeros(n_p, dtype=np.float64),
                     rhs_rate_coeff=np.zeros(n_p, dtype=np.float64),
                     v_load_unit=np.zeros_like(self.P_load),
@@ -894,7 +894,6 @@ class _HarmonicRingSystem:
                 c_r = float(unit_edges[s, 1])
                 c_f = float(unit_edges[s, 2])
                 if c_f != 0.0:
-                    # The control point and its normal turn together.
                     p_aft = st_map.cp_rot_panels
                     dn_bc[p_aft] = cross3(
                         np.broadcast_to((c_f * st_map.ax_f)[None, :], (p_aft.size, 3)),

@@ -333,7 +333,7 @@ def test_legs_coincide_at_a_joined_surface_end(outer, request):
     """A flap at the end of a surface shares the leg nodes with the joined surface of a different hinge.
 
     The strip of a clean surface in the join of the flap has the hinge row of the flap. Without this join (at a
-    joint of three surfaces) it has no hinge.
+    joint of three surfaces, where the flap holds its edge) it has no hinge.
     """
     if outer == "no_join":
         request.getfixturevalue("open_slit")

@@ -1690,8 +1690,11 @@ class _ControlRig:
     """Hinge map, deflection histories and moving-block indices for controls.
 
     The last axis of each angle [rad] and rate [rad/s] array gives the
-    left edge, right edge and strip mean. The first two turn the nodes.
-    The mean turns the control point and its boundary normal.
+    left edge, the right edge, the flow condition of the strip and its
+    control point. The first two turn the nodes. The third turns the boundary
+    normal and gives the velocity of the surface. The fourth turns the
+    control point. It is smaller than the third next to a held edge (see
+    :class:`ventorum.geometry.controls.ControlJoinField`).
     """
 
     strips: list[_ControlStripMap]
@@ -1722,7 +1725,7 @@ class _ControlRig:
         ctrl_vals: Mapping[str, float],
         ctrl_rates: Mapping[str, float],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return the three increments [rad] and rates [rad/s] per strip."""
+        """Return the four increments [rad] and rates [rad/s] per strip."""
         dd_step = np.zeros(self.dd_edges.shape[1:], dtype=np.float64)
         rate_step = np.zeros_like(dd_step)
         for cname, (gain, built) in self.ctrl_strip_coefs.items():
@@ -1990,10 +1993,12 @@ def _validate_control_names_and_extract_coefs(
     # commands is the sum of their means. Its time derivative therefore
     # uses the same weights as the angle (see lattice._strip_join_terms).
     ctrl_strip_coefs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    point = flap_field.get("point", {"coef": flap_field["strip_coef"], "built": flap_field.get("strip_built", {})})
     for cname in control_names:
-        gain = np.empty((n_s, 3), dtype=np.float64)
+        gain = np.empty((n_s, 4), dtype=np.float64)
         gain[:, :2] = flap_field["coef"].get(cname, 0.0)
         gain[:, 2] = flap_field["strip_coef"].get(cname, 0.0)
+        gain[:, 3] = point["coef"].get(cname, 0.0)
         built = np.zeros_like(gain)
         if not increments:
             # Subtract the weighted built angle directly. Opposite signs
@@ -2001,6 +2006,7 @@ def _validate_control_names_and_extract_coefs(
             if cname in flap_field.get("strip_built", {}):
                 built[:, :2] = flap_field["built"].get(cname, 0.0)
                 built[:, 2] = flap_field["strip_built"][cname]
+                built[:, 3] = point["built"][cname]
             else:
                 built[:] = gain * delta0_by_name[cname]
         ctrl_strip_coefs[cname] = (gain, built)
@@ -2030,7 +2036,7 @@ def _build_dynamic_control_rig(
     ]
     if not active_strip_ids:
         return None, delta0_by_name
-    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 4), dtype=np.float64)
     rate_edges = np.zeros_like(dd_edges)
     rig = _assemble_control_rig(
         lattice,
@@ -2128,7 +2134,7 @@ def _build_control_rig(
 
     n_pts = int(time.size)
     n_s = rings.n_strips
-    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 4), dtype=np.float64)
     rate_edges = np.zeros_like(dd_edges)
     for s in range(n_s):
         if not np.isfinite(hinge_of[s]):
@@ -2206,7 +2212,8 @@ def _deform_body_geometry(
         dd_l = float(dd_step[s, 0])
         dd_r = float(dd_step[s, 1])
         dd_f = float(dd_step[s, 2])
-        if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0:
+        dd_p = float(dd_step[s, 3])
+        if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0 and dd_p == 0.0:
             continue
 
         p0 = s * n_c
@@ -2233,9 +2240,10 @@ def _deform_body_geometry(
         corners_b[p_te, 2] = te_right_b[s]
         corners_b[p_te, 3] = te_left_b[s]
 
+        rows = st.cp_rot_panels
+        if dd_p != 0.0:
+            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_p)
         if dd_f != 0.0:
-            rows = st.cp_rot_panels
-            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_f)
             normal_bc_b[rows] = _rodrigues_dirs(normal_bc_b[rows], st.ax_f, dd_f)
 
         if not st.is_chain:

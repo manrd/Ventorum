@@ -364,7 +364,7 @@ def open_slit(monkeypatch):
     """
     from ventorum.geometry import lattice, lattice_cache
 
-    monkeypatch.setattr(lattice, "_joins_across_joints", lambda surfaces, *args: ([(None, None)] * len(surfaces), {}))
+    monkeypatch.setattr(lattice, "_joins_across_joints", lambda surfaces, *args: ([(None, None)] * len(surfaces), {}, [[] for _ in surfaces]))
     lattice_cache.clear()
     yield
     lattice_cache.clear()

@@ -17,7 +17,7 @@ The checks:
   drift with more strips, also at a joint that is slightly off,
 * one control that goes on across a joint keeps every bit, and so do all
   lattices without a control at a joint,
-* a joint of three surfaces has no such join: the slit and its penalty stay,
+* at a joint of three surfaces the control holds its edge,
 * the GPU gives the loads of the CPU, and the gradients agree with differences.
 """
 
@@ -263,7 +263,7 @@ def without_joins(monkeypatch):
     """Return a function that solves a case without the joins across the joints."""
     def solve(aircraft, **options):
         with monkeypatch.context() as patch:
-            patch.setattr(L, "_joins_across_joints", lambda surfaces, *args: ([(None, None)] * len(surfaces), {}))
+            patch.setattr(L, "_joins_across_joints", lambda surfaces, *args: ([(None, None)] * len(surfaces), {}, [[] for _ in surfaces]))
             lattice_cache.clear()
             result = _solve(aircraft, **options)
         lattice_cache.clear()
@@ -315,26 +315,23 @@ def _with_two_winglets(deflection):
     return vt.Aircraft(surfaces=[wing, *winglets, *(w.mirrored() for w in winglets)])
 
 
-def test_a_joint_of_three_surfaces_has_no_join():
-    """The slit and its penalty stay."""
+def test_a_joint_of_three_surfaces_holds_the_edge():
+    """The flap goes back to the undeflected edge there, and the winglets do not turn (see also test_control_at_inner_joint.py)."""
     result = _solve(_with_two_winglets(10.0))
-    assert result.totals.trust.factors["joint_slit"] > 0.3
-    assert any("open slit" in text for text in result.totals.trust.warnings)
-    assert any(text.startswith("Open slit at a joint of surfaces") for text in result.totals.trust.warnings)
-    assert any(text.startswith("End the control 0.05 chord before the joint") for text in result.totals.trust.recommendations)
+    lattice = result.details["lattice"]
+    field, last = lattice.geom_cache["flap_field"], lattice.surfaces[0].strips.stop - 1
+    assert field["angle"][last, 1] == 0.0 and not np.any(field["angle"][last + 1:])
+    # The flow condition of the strip keeps the full angle.
+    assert field["strip_angle"][last] == pytest.approx(10.0 * RAD) and 0.0 < field["point"]["angle"][last] < 9.0 * RAD
+    assert not field["slits"] and "joint_slit" not in result.totals.trust.factors
 
 
 def test_a_moving_flap_at_a_joint_of_three_surfaces():
-    """A time history has the penalty of its largest deflection, and it is never below that of the steady solve."""
     condition, moves = vt.FlightCondition(V_inf=30.0, alpha=4.0 * RAD), {"flap": lambda t: 10.0 * RAD * min(1.0, 50.0 * t)}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        moved, still = (vt.unsteady.time_response(_with_two_winglets(0.0), condition, _panels(12), n_steps=3, controls=controls)
-                        for controls in (moves, None))
-    held = _solve(_with_two_winglets(10.0), settings=_panels(12)).totals.trust.factors["joint_slit"]
-    assert held > 0.3 and moved.trust.factors["joint_slit"] >= held - 1e-9
-    assert any("largest deflection of the history" in note for note in moved.trust_notes)
-    assert "joint_slit" not in still.trust.factors and not any("Open slit" in note for note in still.trust_notes)
+        moved = vt.unsteady.time_response(_with_two_winglets(0.0), condition, _panels(12), n_steps=3, controls=moves)
+    assert "joint_slit" not in moved.trust.factors and not any("slit" in note for note in moved.trust_notes)
 
 
 def _tip_at_a_fold(cant, deflection):

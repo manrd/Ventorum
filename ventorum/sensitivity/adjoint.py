@@ -515,6 +515,11 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     strip_coef = np.zeros((strips.size, len(names)))
     for name, arr in field["strip_coef"].items():
         strip_coef[:, index[name]] = arr[strips]
+    # Next to a held edge the control point turns less than its normal.
+    point = field.get("point", {"angle": field["strip_angle"], "coef": field["strip_coef"]})
+    point_coef = np.zeros((strips.size, len(names)))
+    for name, arr in point["coef"].items():
+        point_coef[:, index[name]] = arr[strips]
     claf = _lattice_claf(lattice)
     panels, pstrip = [], []
     for row, k in enumerate(strips):
@@ -544,6 +549,8 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
              "coef": torch.as_tensor(coef, dtype=dtype, device=device),
              "strip_angle0": _t(field["strip_angle"][strips]),
              "strip_coef": _t(strip_coef),
+             "point_angle0": _t(point["angle"][strips]),
+             "point_coef": _t(point_coef),
              "far": _t(_far_nodes(field, strips), True),
              "panels": _t(panels, True), "panel_strip": _t(pstrip, True)}
     return None, chord
