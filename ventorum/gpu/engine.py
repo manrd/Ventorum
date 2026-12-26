@@ -695,7 +695,7 @@ def _lattice_tensors(lattice) -> dict:
     """Return the lattice arrays of the loads on the GPU (float64)."""
     t = {name: _f64(getattr(lattice, name)) for name in (
         "chord", "width", "area", "dl", "normal", "chord_dir", "qc_mid", "a0", "alpha_L0",
-        "te_left", "te_right", "cp_frac")}
+        "wake_left", "wake_right", "cp_frac")}
     t["l_vec"] = _f64(lattice.b - lattice.a)
     t["mid"] = _f64(lattice.force_points)
     t["a_te"] = _f64(lattice.a_te)
@@ -1774,7 +1774,7 @@ def vlm_system(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, latt
         else:
             # The stretched section has the incompressible target a0, as
             # in the CPU assembly (ventorum.solvers.core.assemble_vlm).
-            host = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+            host = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.control_frac,
                                   lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np,
                                   mt.to_s, mt.transform_normal, np.array([mt.beta * mt.beta, 1.0, 1.0]))
         rows = md["slope_rows"] = _f64(host)
@@ -2170,7 +2170,7 @@ def trefftz(dl: DeviceLattice, lattice, strip_gamma: torch.Tensor, WD: torch.Ten
     pv, pvh, pvl = view(PV, wp.vec3d), view(PVh, wp.vec3f), view(PVl, wp.vec3f)
     gv, dn = view(GV, wp.float64), view(Dn, k.vec)
     launch(k.trefftz_prep, (K, n_s), [
-        view(WD.contiguous(), wp.vec3d), cview(lt, "te_left", wp.vec3d), cview(lt, "te_right", wp.vec3d),
+        view(WD.contiguous(), wp.vec3d), cview(lt, "wake_left", wp.vec3d), cview(lt, "wake_right", wp.vec3d),
         cview(lt, "cp_frac", wp.float64), view(GK, wp.vec3d), view(GO, wp.float64), 1 if with_img else 0,
         view(strip_gamma.contiguous(), wp.float64), cview(tc, "eval_right" if half else "eval_all", wp.int32),
         q, qh, ql, qn, view(seg_len, wp.float64), pv, pvh, pvl, gv, dn])
@@ -2231,7 +2231,7 @@ def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: lis
         onset = onset - torch.linalg.cross(omega[:, None, :].expand(K, n_p, 3), arm, dim=-1)
     if body_flow is not None:
         onset = onset + body_flow.wash(lattice.force_points, lattice.panel_strip)
-    span = _f64((lattice.te_right - lattice.te_left)[lattice.panel_strip])[None].expand(K, n_p, 3)
+    span = _f64((lattice.wake_right - lattice.wake_left)[lattice.panel_strip])[None].expand(K, n_p, 3)
     g = G.to(_F64)
     n_s, n_c = lattice.n_strips, lattice.n_chord
     circulation = rho[:, None, None] * g[:, :, None] * torch.linalg.cross(onset, span, dim=-1)

@@ -1751,7 +1751,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
     batches = []
     if forward:
         # A straight wing often needs no pair tests at all.
-        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        gap = min(lattice.wake_left[:, 0].min(), lattice.wake_right[:, 0].min()) - lattice.cp[:, 0].max()
         limit2 = source2.max()
         if (groups != groups[0]).any():
             limit2 += target2.max()
@@ -1766,7 +1766,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
             strips = lattice.panel_strip[rows]
             radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
             points = lattice.cp[rows]
-        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+        for side, origins in enumerate((lattice.wake_left, lattice.wake_right)):
             if forward:
                 dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
                 dy = points[:, None, 1] - origins[:, 1]
@@ -1788,7 +1788,7 @@ def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarr
 
     # The owner of a read-only view can still edit its storage. Compare
     # exact bytes in logical order, including the type and shape of each array.
-    inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
+    inputs = (lattice.cp, lattice.wake_left, lattice.wake_right, lattice.panel_strip,
               lattice.panel_length, lattice.width, lattice.core_width, groups)
     # The source core radii (lattice.rc) and the target core radii use the
     # module core fractions when this function runs. Keep them in the key.
@@ -1875,7 +1875,7 @@ def _wake_core_band(lattice: VortexLattice, groups: np.ndarray, selection: tuple
         radius.
     """
     source2, target2, _ = selection
-    arrays = (lattice.cp, lattice.te_left, lattice.te_right)
+    arrays = (lattice.cp, lattice.wake_left, lattice.wake_right)
     if any(a.dtype != np.float64 for a in arrays + (source2, target2)):
         return None
     # Bounds of every offset length and of every point distance from the origin [m].
@@ -1923,7 +1923,7 @@ def _wake_core_frame(lattice: VortexLattice, axis: np.ndarray, half: np.ndarray)
         and the sorted components [m], each shape (n_strips,).
     """
     sides = []
-    for edge in (lattice.te_left, lattice.te_right):
+    for edge in (lattice.wake_left, lattice.wake_right):
         keys = edge @ axis
         order = np.argsort(keys, kind="stable")
         sides.append((order, keys[order]))
@@ -2057,7 +2057,7 @@ def _wake_core_pairs(lattice: VortexLattice, groups: np.ndarray, selection: tupl
         pair_rows = np.repeat(rows, counts)
         cand = order[np.arange(total) - np.repeat(np.cumsum(counts) - counts - lo, counts)]
         strips = lattice.panel_strip[pair_rows]
-        offset = lattice.cp[pair_rows] - (lattice.te_left, lattice.te_right)[side][cand]
+        offset = lattice.cp[pair_rows] - (lattice.wake_left, lattice.wake_right)[side][cand]
         result = offset, source2[cand] + (groups[cand] != groups[strips]) * target2[strips]
     if store is not None:
         # Other threads can insert into the store of a shared lattice, and a loop over the
@@ -2114,7 +2114,7 @@ def _wake_core_scan(lattice: VortexLattice, direction: np.ndarray, groups: np.nd
     Distances [m] and squared core radii [m^2] use the full projection
     on each row and strip, so the note gives the exact gap.
     """
-    edges = (lattice.te_left, lattice.te_right)
+    edges = (lattice.wake_left, lattice.wake_right)
     for rows, side in batches:
         strips = lattice.panel_strip[rows]
         rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]

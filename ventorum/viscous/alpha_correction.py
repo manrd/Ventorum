@@ -1266,7 +1266,7 @@ def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.
     cut = np.full_like(le, np.nan)
     for surface in lattice.surfaces:
         strips = surface.strips
-        f = lattice.cp_frac[strips, None]
+        f = lattice.control_frac[strips, None]
         # Interpolate the clean chord vectors. Twist changes their direction.
         start = surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le
         end = surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te
@@ -1399,7 +1399,7 @@ def _section_line_key(
     add(np.asarray(strips, dtype=np.int64))
     add(images)
     add(np.array(outputs, dtype=bool))
-    for name in ("panel_strip", "cp_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
+    for name in ("panel_strip", "control_frac", "chord", "chord_dir", "normal", "normal_bc", "normal_bc_strip",
                  "qc_mid", "normal_bc_clean", "geometric_camber"):
         add(getattr(lattice, name))
     for data in arrays:
@@ -1504,7 +1504,7 @@ def _section_line_values(
         # A swept strip has a different leading edge at each span station.
         # Take both offsets at the control station, then scale them together
         # to the reference section of the strip polar and its ground images.
-        bound = pa[pidx] + lattice.cp_frac[s] * (pb[pidx] - pa[pidx])
+        bound = pa[pidx] + lattice.control_frac[s] * (pb[pidx] - pa[pidx])
         chord = float(lattice.chord[s])
         scale = chord / chord_at_cp[s]
         # Measure camber from the clean cut. Its tilt relative to the

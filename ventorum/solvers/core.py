@@ -303,7 +303,7 @@ def assemble_vlm(
 
             # Calibrate the stretched section: its incompressible slope
             # target a0 gives the physical slope a0 / beta.
-            rows = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+            rows = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.control_frac,
                                   lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np,
                                   to_s, eff, np.array([beta * beta, 1.0, 1.0]))
             tg = replace(tg, section=(rows, umap.unknown_panels))

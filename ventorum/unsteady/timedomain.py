@@ -1775,7 +1775,7 @@ def _assemble_control_rig(
         base_xi = _chordwise_fractions(n_c, flap_field["chord_spacing"])
         strip_xi = np.broadcast_to(base_xi, (rings.n_strips, n_c + 1))
     a0_arr = np.asarray(lattice.a0, dtype=np.float64)
-    cp_frac = np.asarray(lattice.cp_frac, dtype=np.float64)
+    cp_frac = np.asarray(lattice.control_frac, dtype=np.float64)
     leg_next = None if lattice.leg_next is None else np.asarray(lattice.leg_next, dtype=bool)
     sc = rings.side_counts
 

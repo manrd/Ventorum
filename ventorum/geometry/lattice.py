@@ -562,6 +562,26 @@ class VortexLattice:
 
     Attributes
     ----------
+    a_te, b_te : numpy.ndarray
+        Points where the wake legs leave the left and the right edge of the
+        strip of each panel [m], shape (n_panels, 3). This is the trailing
+        edge of the strip (``te_left``, ``te_right``) plus ``wake_run``.
+    wake_run : numpy.ndarray or None
+        Part of the wake legs along a joint line, from the trailing edge [m],
+        shape (n_strips, 2, 3): left edge, then right edge. At a joint of
+        different chords the wake leg of a shorter edge runs along the chord
+        line up to the last trailing edge of the joint
+        (:mod:`ventorum.geometry.chord_joints`). None without such an edge.
+    cp_frac : numpy.ndarray
+        Span fraction of the force points and of the evaluation points in the
+        wake plane from the left edge of each strip [-], shape (n_strips,).
+        The control points have the same fraction, unless ``flow_frac`` gives
+        another one.
+    flow_frac : numpy.ndarray or None
+        Span fraction of the control points [-], shape (n_strips,), when it
+        differs from ``cp_frac`` on some strips: next to a joint of three or
+        more chord grids
+        (:func:`ventorum.geometry.chord_joints.follow_outer_strips`).
     a_kink, b_kink : numpy.ndarray or None
         First nodes of the chordwise legs after the bound points [m], shape
         (n_panels, 3), or None when no leg has a node. Without a chain
@@ -696,6 +716,10 @@ class VortexLattice:
     fixed_control_points: bool = False
     # Joint at each strip edge (see ``strip_joint`` in the class notes).
     strip_joint: np.ndarray | None = None
+    # Span fractions of moved control points (see ``flow_frac`` in the class notes).
+    flow_frac: np.ndarray | None = None
+    # Wake legs along the joint lines (see ``wake_run`` in the class notes).
+    wake_run: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         """Keep Trefftz, joint and device data local and restore joined legs after rigid motion.
@@ -744,8 +768,23 @@ class VortexLattice:
         return CORE_RADIUS_FRACTION * np.minimum(self.core_width[self.panel_strip], self.panel_length)
 
     @property
+    def control_frac(self) -> np.ndarray:
+        """Span fraction of the control points from the left edge of each strip [-], shape (n_strips,)."""
+        return self.cp_frac if self.flow_frac is None else self.flow_frac
+
+    @property
+    def wake_left(self) -> np.ndarray:
+        """Points where the wake legs leave the left edge of each strip [m], shape (n_strips, 3) (see ``a_te``)."""
+        return self.te_left if self.wake_run is None else self.te_left + self.wake_run[:, 0]
+
+    @property
+    def wake_right(self) -> np.ndarray:
+        """Points where the wake legs leave the right edge of each strip [m], shape (n_strips, 3) (see ``b_te``)."""
+        return self.te_right if self.wake_run is None else self.te_right + self.wake_run[:, 1]
+
+    @property
     def force_points(self) -> np.ndarray:
-        """Points on every bound vortex where the induced velocity is taken (same span fraction as the control point)."""
+        """Points on every bound vortex where the induced velocity is taken, at the span fraction ``cp_frac`` [m]."""
         f = self.cp_frac[self.panel_strip][:, None]
         return self.a + f * (self.b - self.a)
 
@@ -5235,7 +5274,7 @@ def lattice_to_discretized(
             edge_le = edge_le[first:]
             edge_te = edge_te[first:]
         nodes_qc = edge_le + 0.25 * (edge_te - edge_le)
-        frac = lattice.cp_frac[idx][:, None]
+        frac = lattice.control_frac[idx][:, None]
         cp_l = lattice.le_left[idx] + 0.75 * (lattice.te_left[idx] - lattice.le_left[idx])
         cp_r = lattice.le_right[idx] + 0.75 * (lattice.te_right[idx] - lattice.le_right[idx])
         qc_l = lattice.le_left[idx] + 0.25 * (lattice.te_left[idx] - lattice.le_left[idx])

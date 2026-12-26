@@ -230,8 +230,8 @@ def trefftz_wash(dl, lattice, tc: dict, strip_gamma: torch.Tensor, WD: torch.Ten
     K, n_s = strip_gamma.shape
     dev = strip_gamma.device
     lt = dl.lat
-    te_l = lt["te_left"].to(_F64).contiguous()
-    te_r = lt["te_right"].to(_F64).contiguous()
+    te_l = lt["wake_left"].to(_F64).contiguous()
+    te_r = lt["wake_right"].to(_F64).contiguous()
     cp_frac = lt["cp_frac"].to(_F64).contiguous()
     sg = strip_gamma.to(_F64).contiguous()
     WD64 = WD.to(_F64).contiguous()

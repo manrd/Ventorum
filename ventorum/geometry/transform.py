@@ -363,4 +363,6 @@ def transform_lattice(
                            else lattice.control_edge_step.copy()),
         fixed_control_points=lattice.fixed_control_points,
         strip_joint=lattice.strip_joint.copy(),
+        flow_frac=None if lattice.flow_frac is None else lattice.flow_frac.copy(),
+        wake_run=None if lattice.wake_run is None else _transform_directions(lattice.wake_run),
     )

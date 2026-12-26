@@ -234,7 +234,7 @@ def trefftz_induced_drag_batch(
     if np.any(np.asarray(rho) <= 0.0):
         raise ValueError("rho [kg/m^3] must be > 0.")
     K, n_s = strip_gammas.shape
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     d, pl, pr, seg, seg_len, q = _trefftz_trace(lattice, wake_dirs)
     qn = _cross(d[:, None, :], seg)
     qn /= np.maximum(np.linalg.norm(qn, axis=-1, keepdims=True), 1e-300)
@@ -306,16 +306,16 @@ def _trefftz_trace(lattice: VortexLattice, wake_dirs: np.ndarray) -> tuple:
     -------
     tuple
         ``(d, pl, pr, seg, seg_len, q)``: the unit plane normals (K, 3), the
-        left and right trailing-edge points projected on the plane
+        left and right start points of the wake legs projected on the plane
         (K, n_strips, 3) [m], the trace segment ``pr - pl`` of each strip
         (K, n_strips, 3) [m], its length (K, n_strips) [m], and the
-        evaluation point of each strip at the span fraction of its control
-        point (K, n_strips, 3) [m].
+        evaluation point of each strip at the span fraction ``cp_frac``
+        (K, n_strips, 3) [m].
     """
     wake_dirs = np.asarray(wake_dirs, dtype=float)
     K = wake_dirs.shape[0]
     n_s = lattice.n_strips
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     d = np.empty((K, 3))
     for k in range(K):
         dk = np.asarray(wake_dirs[k], dtype=float)
@@ -330,7 +330,6 @@ def _trefftz_trace(lattice: VortexLattice, wake_dirs: np.ndarray) -> tuple:
     pr = te_r - dot_r[:, :, None] * d[:, None, :]
     seg = pr - pl
     seg_len = np.linalg.norm(seg, axis=-1)
-    # Evaluation point at the same span fraction as the control point.
     q = pl + lattice.cp_frac[:, None] * seg
     return d, pl, pr, seg, seg_len, q
 
@@ -446,7 +445,7 @@ def trefftz_lateral_batch(
     # Projection on the plane: p - (p . d) d. The two sums use the triple
     # product: (u x ds) . y = ds . (y x u), and (a x D' u) . z = D' a . (u x z).
     d = WD / np.linalg.norm(WD, axis=1, keepdims=True)
-    te_l, te_r = lattice.te_left, lattice.te_right
+    te_l, te_r = lattice.wake_left, lattice.wake_right
     dte = te_r - te_l                                              # (n_s, 3)
     p_cp = te_l + lattice.cp_frac[:, None] * dte                   # evaluation points before the projection
     V = np.array([float(c.V_inf) for c in conditions])
@@ -535,7 +534,7 @@ def _trefftz_core_data(lattice: VortexLattice, with_images: bool, right_only: bo
         targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
         # Match the source order in trefftz_induced_drag_batch, right ends first.
         if lattice.collocation == "vlm":
-            node = _wake_nodes(lattice.te_right, lattice.te_left, group, lattice.strip_surface, width)
+            node = _wake_nodes(lattice.wake_right, lattice.wake_left, group, lattice.strip_surface, width)
             core = lattice.core_width
             ends = np.where(lattice.strip_joint[:, ::-1].T.ravel() >= 0, np.tile(core, 2), np.tile(width, 2))
             shortest = np.full(node.max() + 1, np.inf)
@@ -1427,7 +1426,7 @@ def compute_loads_batch(
     # legs on the mixed strip edges [N].
     F_circulation = F_mixed = None
     if use_leg:
-        te_span = (lattice.te_right - lattice.te_left)[lattice.panel_strip]
+        te_span = (lattice.wake_right - lattice.wake_left)[lattice.panel_strip]
         F_circulation = (rho[:, None, None] * G[:, :, None] * _cross(U_mid, te_span)).reshape(K, n_s, n_c, 3).sum(axis=2)
     rows = mixed_edge_leg_rows(lattice) if use_leg else np.empty(0, dtype=int)
     if rows.size:

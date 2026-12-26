@@ -57,7 +57,7 @@ def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
     hinge_cp = field["hinge"]
     if "edge_hinge" in field:
         left, right = field["edge_hinge"].T
-        hinge_cp = left + lattice.cp_frac * (right - left)
+        hinge_cp = left + lattice.control_frac * (right - left)
     candidates = set()
     for entry in lattice.control_info:
         name = entry["name"]

@@ -2189,10 +2189,10 @@ class _HarmonicRingSystem:
         )
 
         # Physical trailing-edge segment for the trailing-edge boundary load correction.
-        te_l_phys = np.asarray(lat.te_left, dtype=np.float64)
-        te_r_phys = np.asarray(lat.te_right, dtype=np.float64)
-        self.l_te = te_r_phys - te_l_phys
-        self.p_te = te_l_phys + np.asarray(lat.cp_frac, dtype=np.float64)[:, None] * self.l_te
+        start_l = np.asarray(lat.wake_left, dtype=np.float64)
+        start_r = np.asarray(lat.wake_right, dtype=np.float64)
+        self.l_te = start_r - start_l
+        self.p_te = start_l + np.asarray(lat.cp_frac, dtype=np.float64)[:, None] * self.l_te
         self.arm_te = self.p_te - self.ref_point[None, :]
         self.rc_te_ring, self.rc_te_wake = _eval_pair_cores(
             rings, rings.te_indices, self.rc_override, self.use_cross_surface_core,
