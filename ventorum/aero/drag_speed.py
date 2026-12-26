@@ -221,7 +221,7 @@ def drag_speed(
 
 
 def result_speed(result) -> np.ndarray:
-    """Return |W| [m/s] of each strip of a solved lattice case, the speed of its profile drag (:func:`drag_speed`).
+    """Return ``|W|`` [m/s] of each strip of a solved lattice case, the speed of its profile drag (:func:`drag_speed`).
 
     Parameters
     ----------
@@ -252,7 +252,7 @@ def result_speed(result) -> np.ndarray:
 
 
 def speed_ratio(result) -> np.ndarray:
-    """Return |W| / |U| [-] of each strip of a solved lattice case, with ``W`` of :func:`result_speed`.
+    """Return ``|W|`` / ``|U|`` [-] of each strip of a solved lattice case, with ``W`` of :func:`result_speed`.
 
     ``U`` [m/s] is the onset at the strip quarter-chord point. A time march
     applies this ratio of its steady state to the onset speed of each step.
