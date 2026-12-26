@@ -168,6 +168,15 @@ def test_a_flap_close_below_a_wing_is_not_joined():
     assert any("side by side" in w and "flap" in w for w in lat.join_warnings)
 
 
+@pytest.mark.parametrize("overlap", [0.005, 0.02, 0.06])
+def test_a_slotted_flap_has_no_note(overlap):
+    """The trailing edge of a wing over the nose of its flap is not a joint, also with a slot narrower than a strip."""
+    wing = _surface("wing", 4.0, 20, chord=0.72)
+    flap = _surface("flap", 4.0, 20, chord=0.3, position=np.array([0.72 - overlap, 0.0, -0.01]), incidence=np.radians(-10.0))
+    groups, lat = _groups(_aircraft([wing, flap]))
+    assert groups["wing"] != groups["flap"] and not lat.join_warnings
+
+
 @pytest.mark.parametrize("offset, joined", [(0.0, True), (0.02, True), (0.04, False), (0.12, False)])
 def test_edges_with_different_chords_join_only_close_to_each_other(offset, joined):
     """A fin on a wing without a strip edge at its root keeps the cross-surface core and a note. The strips are 0.25 m wide."""

@@ -932,20 +932,24 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
     * The chords are different. The two edges then have the same direction
       and a common part of at least ``JOIN_MIN_COMMON`` of the shorter
       segment, and the tolerance applies to the common part. The two
-      surfaces must also meet there (:func:`_surfaces_meet`). An
+      surfaces must leave the edges in different directions
+      (:func:`_leave_apart`), and an edge inside a surface must be at the line
+      of the other edge (:func:`_at_strip_edge`). An
       edge pair next to a pair with matching grids does not count.
 
     ``near_miss`` is None, or ``(gap, local_chord)`` [m] of the
     closest pair of edges that are nearly parallel and overlap, but are not
-    within the tolerance. ``info`` has these keys: ``"different"`` is None, or
-    for two surfaces that are not joined the smallest distance [m] of two
-    edges with different chords within the first tolerance; ``"interior"`` lists
+    within the tolerance. ``info`` has these keys: ``"grid_mismatch"`` is True
+    when two surfaces are not joined although two edges with different chords
+    lie on each other: over at least ``JOIN_MIN_OVERLAP`` of the shorter one,
+    or with surfaces that leave them in different directions; ``"distance"`` is
+    the smallest distance of such edges [m]; ``"interior"`` lists
     ``"i"`` and/or ``"j"`` when the surfaces are joined only through an
     interior strip edge of *si* or *sj* (no pair of boundary edges is
     joined; see :func:`_interior_edge`); ``"edges"`` lists the joined pairs
     ``(edge of si, edge of sj)``, and ``"partial"`` those with different chords.
     """
-    info: dict = {"different": None, "interior": [], "edges": [], "partial": []}
+    info: dict = {"grid_mismatch": False, "distance": np.inf, "interior": [], "edges": [], "partial": []}
     wi, wj = _edge_strip_widths(si), _edge_strip_widths(sj)
     a0_all, b0_all = np.asarray(si.edge_le, dtype=float), np.asarray(sj.edge_le, dtype=float)
     va, vb = np.asarray(si.edge_te, dtype=float) - a0_all, np.asarray(sj.edge_te, dtype=float) - b0_all
@@ -967,7 +971,7 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
     # the first closest near miss is the same.
     best: tuple[float, float] | None = None
     joined = False
-    partial: list[tuple[int, int]] = []
+    partial: list[tuple[int, int, float]] = []
     distance = np.inf
     rows = max(1, 2_000_000 // max(ib.size, 1))
     for s0 in range(0, ia.size, rows):
@@ -998,9 +1002,8 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
         # Each end of the common part is an end of one of the two edges, so its distance from the other line is known.
         common = np.maximum(np.where(t0 >= 0.0, d_b0, d_a0), np.where(t1 <= la, d_b1, d_a1))
         other = (t1 > t0) & (overlap >= JOIN_MIN_COMMON) & (common <= tol) & ~pairs
-        if np.any(other):
-            distance = min(distance, float(np.min(common[other])))
-            partial += [(int(sel[r]), int(ib[c])) for r, c in zip(*np.nonzero(other))]
+        partial += [(int(sel[r]), int(ib[c]), float(common[r, c])) for r, c in zip(*np.nonzero(other))]
+        distance = min(distance, float(np.min(np.where(other, common, gap), where=close & ~grid, initial=np.inf)))
         if joined:
             continue
         cosang = np.minimum(1.0, np.abs(np.sum(ua * ub[None], axis=-1)))
@@ -1011,11 +1014,15 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
             g, c = float(gap.flat[k]), float(lmin.flat[k])
             if best is None or g < best[0]:
                 best = (g, c)
-    if partial:
-        matched = np.array(info["edges"], dtype=int).reshape(-1, 2)
-        info["partial"] = [pair for pair in partial if not np.any(np.all(np.abs(matched - pair) <= 1, axis=1))
-                           and _surfaces_meet(si, pair[0], sj, pair[1], min(wi[pair[0]], wj[pair[1]]))]
-        info["edges"] += info["partial"]
+    matched = np.array(info["edges"], dtype=int).reshape(-1, 2)
+    for e, f, apart in partial:
+        if np.any(np.all(np.abs(matched - (e, f)) <= 1, axis=1)) or not _leave_apart(si, e, sj, f):
+            continue
+        if _at_strip_edge(si, e, sj, f, min(wi[e], wj[f])):
+            info["partial"].append((e, f))
+        else:
+            distance = min(distance, apart)
+    info["edges"] += info["partial"]
     if info["edges"]:
         # The join tolerance can also accept the interior edge next to a
         # joined boundary edge; only a join with no boundary pair is reported.
@@ -1023,41 +1030,48 @@ def _relate_surfaces(si: SurfaceSlice, sj: SurfaceSlice) -> tuple[bool, tuple[fl
         if all(e or f for e, f in inside):
             info["interior"] = [name for k, name in enumerate("ij") if any(pair[k] for pair in inside)]
         return True, None, info
-    if np.isfinite(distance):
-        info["different"] = distance
+    info["grid_mismatch"], info["distance"] = bool(np.isfinite(distance)), distance
     return False, best, info
 
 
-def _surfaces_meet(si: SurfaceSlice, e: int, sj: SurfaceSlice, f: int, width: float) -> bool:
-    """Return True when two surfaces meet at two near edges with different chords (edge *e* of *si* and edge *f* of *sj*).
+def _strip_steps(surface: SurfaceSlice, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the unit vector of the chord line of edge *k* and those from it into the strips next to it, at right angles [-]."""
+    le, line = surface.edge_le, surface.edge_te[k] - surface.edge_le[k]
+    qc = le + 0.25 * (surface.edge_te - le)
+    unit = line / np.linalg.norm(line)
+    steps = np.array([qc[j] - qc[k] for j in (k - 1, k + 1) if 0 <= j < len(qc)])
+    steps -= np.outer(steps @ unit, unit)
+    return unit, steps / np.maximum(np.linalg.norm(steps, axis=1, keepdims=True), 1e-300)
 
-    There are two conditions. The strips of the two surfaces leave the edge
-    line in directions that are at least ``JOIN_MIN_ANGLE_DEG`` apart: a
-    slotted flap close to a wing has many edges near those of the wing, but
-    the two surfaces lie side by side. And an edge inside a surface, with a
-    strip on both sides, is at the line of the other edge: its distance along
-    the span is not more than ``JOIN_TOL_INSIDE_FRACTION`` of the strip
-    *width* [m]. A distance normal to this surface, for example from the
-    incidence of a tailplane on a fin, has the tolerance of equal chords.
+
+def _leave_apart(si: SurfaceSlice, e: int, sj: SurfaceSlice, f: int) -> bool:
+    """Return True when the strips of two surfaces leave the near edges *e* of *si* and *f* of *sj* in different directions.
+
+    The least angle is ``JOIN_MIN_ANGLE_DEG``. A slotted flap close to a wing
+    has many edges near those of the wing, but the two surfaces lie side by
+    side.
     """
-    away, lines = [], []
-    for surface, k in ((si, e), (sj, f)):
-        le, line = surface.edge_le, surface.edge_te[k] - surface.edge_le[k]
-        qc = le + 0.25 * (surface.edge_te - le)
-        unit = line / np.linalg.norm(line)
-        steps = np.array([qc[j] - qc[k] for j in (k - 1, k + 1) if 0 <= j < len(qc)])
-        steps -= np.outer(steps @ unit, unit)
-        away.append(steps / np.maximum(np.linalg.norm(steps, axis=1, keepdims=True), 1e-300))
-        lines.append((le[k], unit, np.linalg.norm(line)))
-    if np.max(away[0] @ away[1].T) >= np.cos(np.radians(JOIN_MIN_ANGLE_DEG)):
-        return False
+    return bool(np.max(_strip_steps(si, e)[1] @ _strip_steps(sj, f)[1].T) < np.cos(np.radians(JOIN_MIN_ANGLE_DEG)))
+
+
+def _at_strip_edge(si: SurfaceSlice, e: int, sj: SurfaceSlice, f: int, width: float) -> bool:
+    """Return True when edge *e* of *si* and edge *f* of *sj* are at one place along the span of both surfaces.
+
+    This is for edges with different chords inside a surface, with a strip on
+    both sides. The distance of the two lines over their common part, along
+    the span of this surface, is not more than ``JOIN_TOL_INSIDE_FRACTION`` of
+    the strip *width* [m]. A distance normal to the surface, for example from
+    the incidence of a tailplane on a fin, has the tolerance of equal chords.
+    """
+    (u, first), (v, second) = _strip_steps(si, e), _strip_steps(sj, f)
+    o, p = si.edge_le[e], sj.edge_le[f]
+    length = float(np.linalg.norm(si.edge_te[e] - o))
     # The ends of the common part on the first line, and their distances from the second line [m].
-    (o, u, length), (p, v, _) = lines
-    stations = sorted(float((q - o) @ u) for q in (sj.edge_le[f], sj.edge_te[f]))
+    stations = sorted(float((q - o) @ u) for q in (p, sj.edge_te[f]))
     ends = o + np.outer([max(0.0, stations[0]), min(length, stations[1])], u)
     apart = ends - p - np.outer((ends - p) @ v, v)
     limit = max(JOIN_TOL_INSIDE_FRACTION * width, JOIN_TOL_CHORD_FRACTION * length)
-    return all(len(steps) < 2 or float(np.max(np.abs(apart @ steps.T))) <= limit for steps in away)
+    return all(len(steps) < 2 or float(np.max(np.abs(apart @ steps.T))) <= limit for steps in (first, second))
 
 
 def check_overlaps(lattice: VortexLattice) -> None:
@@ -1413,7 +1427,8 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
       join tolerance but not more than ``NEAR_MISS_MAX_GAP_CHORDS`` local
       chords.
     * Two edges with different chords are within the join tolerance, but the
-      surfaces do not meet there (:func:`_surfaces_meet`).
+      surfaces are not joined: the junction is not at a strip edge, or the
+      surfaces lie side by side.
     * Interior edge: a joined edge is an interior strip edge of the other
       surface (for example a tail tip on the side of a fin). The join then
       depends on the mesh.
@@ -1438,10 +1453,10 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
                 continue
             if groups[i] == groups[j]:
                 continue
-            if info["different"] is not None:
+            if info["grid_mismatch"]:
                 out.append(
                     f"Surfaces '{surfaces[i].name}' and '{surfaces[j].name}' have edges with different chords "
-                    f"{1e3 * info['different']:.1f} mm apart. They are not joined: the cross-surface core acts between them. "
+                    f"{1e3 * info['distance']:.1f} mm apart. They are not joined: the cross-surface core acts between them. "
                     "The junction is not at a strip edge, or the two surfaces lie side by side. If the surfaces meet "
                     "there, put a section of each one at the junction."
                 )
