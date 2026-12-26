@@ -1082,8 +1082,9 @@ def _uneven_layout(lattice: Any) -> dict | None:
     and ``"free"``. At a joint of equal chords all wake legs leave the line at
     one point too, and a motion of one trailing edge moves this point. The
     last key lists for each edge with a free part its
-    ``FreeLegs``, the strip and side of the edge and of the edge where the
-    common part starts, and the leg-force scales without the free part [-].
+    ``FreeLegs``, the strip and side of the edge, those of all edges at the
+    joint with a flag for the other surfaces, and the leg-force scales without
+    the free part [-].
     ``"follow"`` holds the joints where the control points move
     (:func:`ventorum.geometry.chord_joints.follow_joints`).
     """
@@ -1102,8 +1103,8 @@ def _uneven_layout(lattice: Any) -> dict | None:
     at = np.stack([edges.strip, edges.side], axis=1)
     own, joint = uneven_rule_scales(lattice, edges)
     free = [{"legs": legs, "edge": tuple(int(q) for q in at[legs.edge]),
-             "first": tuple(int(q) for q in edges.first[legs.edge]),
-             "own": own[legs.rows % (2 * lattice.n_panels)], "joint": float(joint[legs.edge])}
+             "joint": [(int(s), int(k), bool(surface[s] != surface[at[legs.edge][0]])) for s, k in at[edges.joint == edges.joint[legs.edge]]],
+             "own": own[legs.rows % (2 * lattice.n_panels)], "scale": float(joint[legs.edge])}
             for legs in free_joint_legs(lattice, edges)]
     mask[edges.strip, edges.side] = True
     joints = [[(int(k), int(s)) for s, k in part] for part in edges.joints()]

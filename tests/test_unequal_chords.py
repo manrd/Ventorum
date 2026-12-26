@@ -249,6 +249,19 @@ def test_the_legs_read_the_other_rows_between_their_bound_points():
         assert np.all(others[~behind, 0] <= bound[0] - 0.5 * (bound[1] - bound[0]) + 1e-12)
 
 
+def test_two_leading_edges_at_one_station_give_no_kink():
+    """The free part of a longer edge ends at the first leading edge of the others. A minimum has two slopes where two of them are equal."""
+    def halves(move):
+        fin = L("fin", semi_span=1.5, n_panels=8, spacing="uniform", is_symmetric=False, dihedral=0.5 * math.pi, sections=[W(0.0, 1.0), W(1.0, 1.0)])
+        right, left = (L(name, semi_span=1.5, n_panels=8, spacing="uniform", is_symmetric=False, position=np.array([at, 0.0, 1.5]),
+                         sections=[W(0.0, 0.7), W(1.0, 0.5)]) for name, at in (("right", 0.2 + move), ("left", 0.2)))
+        return vt.Aircraft(surfaces=[fin, right, left.mirrored()], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+
+    step = 1e-5
+    middle, ahead, behind = (np.array([totals.CL, totals.CY]) for totals in (_solve(halves(move), 6).totals for move in (0.0, step, -step)))
+    np.testing.assert_allclose((ahead - middle) / step, (middle - behind) / step, rtol=2e-3)
+
+
 def test_a_joint_that_is_slightly_off_gives_the_same_loads():
     exact = _solve(_winglets(0.5, 0.45)).totals
     moved = _winglets(0.5, 0.45)

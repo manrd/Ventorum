@@ -70,6 +70,20 @@ def smooth_step(t: Any, xp: Any = np) -> Any:
     return t * t * (3.0 - 2.0 * t)
 
 
+def common_start(xp: Any, ahead: Any, shortest: Any) -> Any:
+    """Return the start of the common part from the stations *ahead* of the leading edges of the other surfaces [m].
+
+    This is the smallest station. A minimum has a kink where two leading
+    edges are at one station. So a leading edge less than ``CHORD_FADE`` of
+    the *shortest* chord [m] behind the first one still has a weight in a
+    mean, which fades with this distance (as the trailing edges in
+    :func:`wake_runs`). *ahead* has the shape (n,), *xp* is ``numpy`` or
+    ``torch``.
+    """
+    weight = 1.0 - smooth_step((ahead - xp.amin(ahead, 0)) / (CHORD_FADE * shortest), xp)
+    return (weight * ahead).sum(0) / weight.sum(0)
+
+
 def common_part(le: np.ndarray, te: np.ndarray, other_le: np.ndarray, other_te: np.ndarray) -> tuple[Any, Any]:
     """Return the common part of two strip edges and the distance of their lines there.
 
@@ -117,13 +131,10 @@ class UnevenEdges:
         The strip and its edge, 0 left and 1 right, shape (m,) int.
     joint : numpy.ndarray
         Joint number of each edge (``VortexLattice.strip_joint``), shape (m,) int.
-    first : numpy.ndarray
-        Strip and side of the edge of another surface with the first leading
-        edge at the joint, shape (m, 2) int.
     begin : numpy.ndarray
         Length of the edge ahead of all other surfaces of the joint [m],
-        shape (m,). Zero when another surface starts at or ahead of its
-        leading edge.
+        shape (m,) (:func:`common_start`). Zero when another surface starts at
+        or ahead of its leading edge.
     aft : numpy.ndarray
         Distance from its trailing edge to the last trailing edge of the
         joint along its line [m], shape (m,).
@@ -135,7 +146,6 @@ class UnevenEdges:
     strip: np.ndarray
     side: np.ndarray
     joint: np.ndarray
-    first: np.ndarray
     begin: np.ndarray
     aft: np.ndarray
     fade: np.ndarray
@@ -206,14 +216,13 @@ def find_uneven_edges(strip_joint: np.ndarray, strip_surface: np.ndarray, le: np
             others = np.flatnonzero(surface != surface[i])
             if not others.size:
                 continue
-            first = others[np.argmin(ahead[i, others])]
+            begin = float(common_start(np, ahead[i, others], length.min()))
             aft = float(behind[i].max())
-            rows.append((s[i], k[i], number, *at[first], max(float(ahead[i, first]), 0.0), aft if aft > limit else 0.0, fade))
+            rows.append((s[i], k[i], number, max(begin, 0.0), aft if aft > limit else 0.0, fade))
     if not rows:
         return None
     q = list(zip(*rows))
-    whole = [np.array(v, dtype=np.int64) for v in q[:5]]
-    return UnevenEdges(whole[0], whole[1], whole[2], np.stack(whole[3:5], axis=1), *(np.array(v, dtype=float) for v in q[5:]))
+    return UnevenEdges(*(np.array(v, dtype=np.int64) for v in q[:3]), *(np.array(v, dtype=float) for v in q[3:]))
 
 
 def uneven_edges(lattice: Any) -> UnevenEdges | None:
@@ -554,8 +563,9 @@ def follow_outer_strips(fraction: np.ndarray, strip_joint: np.ndarray, strip_sur
 def follow_joints(edges: UnevenEdges, strip_surface: np.ndarray) -> list[list[tuple]]:
     """Return the edges of each joint with three or more edges for :func:`follow_shifts`.
 
-    An edge has its strip and side, the strip and side of the edge where the
-    common part starts, and the strips of its surface from the joint outwards.
+    An edge has its strip and side, the numbers of the edges of the other
+    surfaces in this list, and the strips of its surface from the joint
+    outwards.
     """
     out = []
     for number in np.unique(edges.joint):
@@ -567,7 +577,8 @@ def follow_joints(edges: UnevenEdges, strip_surface: np.ndarray) -> list[list[tu
             strip, side = int(edges.strip[i]), int(edges.side[i])
             strips = np.flatnonzero(strip_surface == strip_surface[strip])
             strips = strips[strips >= strip] if side == 0 else strips[strips <= strip][::-1]
-            joint.append((strip, side, *(int(q) for q in edges.first[i]), strips.copy()))
+            others = np.flatnonzero(strip_surface[edges.strip[at]] != strip_surface[strip])
+            joint.append((strip, side, others.tolist(), strips.copy()))
         out.append(joint)
     return out
 
@@ -599,13 +610,13 @@ def follow_shifts(xp: Any, joint: list[tuple], le: Any, te: Any, width: Any, n_c
     weight = _third_grid(xp, ends, chords, n_chord)
     if float(weight) == 0.0:
         return []
-    longest = chords[0]
+    longest = shortest = chords[0]
     for chord in chords[1:]:
-        longest = xp.maximum(longest, chord)
+        longest, shortest = xp.maximum(longest, chord), xp.minimum(shortest, chord)
     reach = FOLLOW_REACH_ROWS * longest / n_chord
     out = []
-    for (_, side, first, first_side, strips), (a, b), chord in zip(joint, ends, chords):
-        begin = (le[first, first_side] - a) @ (b - a) / chord
+    for (_, side, others, strips), (a, b), chord in zip(joint, ends, chords):
+        begin = common_start(xp, xp.stack([(ends[k][0] - a) @ (b - a) / chord for k in others]), shortest)
         # The first bound point is at 1/4 and the first control point at 3/4 of the first row.
         own = weight * (1.0 - smooth_step(2.0 * (begin * n_chord / chord - 0.25), xp))
         outer = xp.cumsum(width[strips], 0)

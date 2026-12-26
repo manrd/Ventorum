@@ -990,8 +990,8 @@ class TorchReference:
         if uneven is not None and uneven["joints"]:
             weights = self._uneven_weights(uneven["joints"], (chord_le_l, chord_le_r), (chord_te_l, chord_te_r))
         if uneven is not None and uneven["free"]:
-            kink_geom, leg_scale = self._free_legs(uneven["free"], (chord_le_l, chord_le_r), (a, bv), (a_te, b_te),
-                                                   kink_geom, leg_scale)
+            kink_geom, leg_scale = self._free_legs(uneven["free"], (chord_le_l, chord_le_r), (chord_te_l, chord_te_r), (a, bv),
+                                                   (a_te, b_te), kink_geom, leg_scale)
         cp_u = cp[b["unknown_panels"]]
         n_bc_u = n_bc[b["unknown_panels"]]
         # Target cross-core radii follow the strip widths (they are not fixed:
@@ -1584,29 +1584,30 @@ class TorchReference:
             out = out.index_put((strip, side), torch.as_tensor(fade, dtype=self.dtype, device=self.device).expand(len(edges)))
         return out
 
-    def _free_legs(self, free: list, le: tuple, bound: tuple, start: tuple, kinks: tuple | None,
+    def _free_legs(self, free: list, le: tuple, te: tuple, bound: tuple, start: tuple, kinks: tuple | None,
                    scale: torch.Tensor) -> tuple[tuple, torch.Tensor]:
         """Return the leg nodes and the leg-force scales with those of the free parts of the edges.
 
         The production code is :mod:`ventorum.geometry.chord_joints`. *free*
-        is the entry of ``_uneven_layout``, *le* the leading-edge points of the
-        strips [m], *bound* the bound points and *start* the starts of the wake
+        is the entry of ``_uneven_layout``, *le* and *te* the ends of the chord
+        lines of the strips [m], *bound* the bound points and *start* the starts of the wake
         legs of the panels [m], each at the left and the right edge. *kinks*
         are the nodes of the other legs with the flags of their panels, or None.
         """
-        from ventorum.geometry.chord_joints import free_leg_scales
+        from ventorum.geometry.chord_joints import common_start, free_leg_scales
 
         n_c, n_p = self.b["n_chord"], bound[0].shape[0]
         nodes = list(start if kinks is None else kinks[:2])
         flags = torch.zeros(n_p, dtype=torch.bool, device=self.device) if kinks is None else kinks[2]
         for item in free:
-            legs, (strip, side), (first, first_side) = item["legs"], item["edge"], item["first"]
+            legs, (strip, side) = item["legs"], item["edge"]
             rows = slice(strip * n_c, (strip + 1) * n_c)
             line = start[side][rows.start] - le[side][strip]
             end = torch.linalg.norm(line)
             unit = line / end
             x = (bound[side][rows] - le[side][strip]) @ unit
-            begin = (le[first_side][first] - le[side][strip]) @ unit
+            ahead = torch.stack([(le[k][s] - le[side][strip]) @ unit for s, k, other in item["joint"] if other])
+            begin = common_start(torch, ahead, torch.stack([torch.linalg.norm(te[k][s] - le[k][s]) for s, k, _ in item["joint"]]).min())
             split = rows.start + max(legs.split, 0)
             if legs.nodes is not None:
                 at = torch.as_tensor([rows.start + r for r, _ in legs.nodes], device=self.device)
@@ -1619,7 +1620,7 @@ class TorchReference:
             own, joint = free_leg_scales(legs, begin, x, end, part, torch)
             base = torch.as_tensor(item["own"], dtype=self.dtype, device=self.device)
             scale = scale.index_copy(0, torch.as_tensor(legs.rows, device=self.device), base * own)
-            scale = scale.index_copy(0, torch.as_tensor(legs.joint_rows, device=self.device), item["joint"] * joint)
+            scale = scale.index_copy(0, torch.as_tensor(legs.joint_rows, device=self.device), item["scale"] * joint)
         return (nodes[0], nodes[1], flags), scale
 
     def _control_fractions(self, le: torch.Tensor, te: torch.Tensor) -> torch.Tensor:
