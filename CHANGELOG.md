@@ -741,6 +741,19 @@ a minor version can change a public interface.
 
 ### Changed
 
+- **Early stall warning of the lifting lines (rating only).** The stall rules
+  of the linear and nonlinear lifting lines now read the section lift on the
+  speed of the section relation, `|W_s|`, not the strip `Cl` on the whole
+  onset speed. In sideslip on a swept wing, the old rule could miss the stall:
+  on a wing of aspect ratio 8 with 30 deg of sweep at 20 deg of sideslip, it
+  saw 71 % of `Cl_max` half a degree before the stall of the nonlinear line,
+  where the section had 96 %. On 140 random wings with a
+  stall polar (both lines, 4 to 22 deg in steps of 0.5 deg), the old rule
+  warned before the first stall on 108 (nonlinear) and 112 (linear) wings,
+  and the new rule on all 140. Each new warning is followed by a stall within
+  3 deg, as the warnings without sideslip are. 4 % (linear) and 1 %
+  (nonlinear) of the points change their rating. Loads do not change.
+
 - **Profile drag at the local speed of each section (results change).** The
   profile drag of a strip is now `1/2 rho |W|^2 c ds Cd`, with `W` the local
   velocity at the section: the onset plus the velocity that the vortices and

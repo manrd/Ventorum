@@ -72,6 +72,8 @@ from ventorum.core.trust import (
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
+    _line_section_lift,
+    _line_spanwise_stats,
     mean_line_lattice,
     mean_line_strip_jump,
     polar_limits,
@@ -1369,13 +1371,19 @@ class LatticeSolver(BaseSolver):
         # table range and the stall of each polar (None for linear sections).
         limits = cst["polar_limits"]
         polar = None
+        # The stall rules of a lifting line read the section lift on the speed |W_s| of its section relation.
+        line_cl = _line_section_lift(self.name, lattice, loads.spanwise) if lattice.collocation == "llt" else None
         if limits is not None:
             cl_strip = np.empty(lattice.n_strips)
             ae_strip = np.empty(lattice.n_strips)
             for surf, sw in zip(lattice.surfaces, loads.spanwise):
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
-            polar = polar_stats(limits, cl_strip, ae_strip)
+            polar = polar_stats(limits, cl_strip if line_cl is None else line_cl, ae_strip)
+        if spanwise_stats is None:
+            spanwise_stats = lattice_spanwise_stats(lattice, loads.spanwise)
+        if line_cl is not None:
+            spanwise_stats = _line_spanwise_stats(spanwise_stats, lattice, loads.spanwise, line_cl)
         margin = _section_margin(lattice, condition, ground, wd, ref_point)
         inflow = _inflow_wake_load(lattice, loads.spanwise, wd)
         if inflow is not None and inflow["rating"] == "LOW":
@@ -1395,8 +1403,7 @@ class LatticeSolver(BaseSolver):
             h_over_c=h_over_c,
             n_chord=lattice.n_chord,
             notes=notes,
-            spanwise_stats=(spanwise_stats if spanwise_stats is not None
-                            else lattice_spanwise_stats(lattice, loads.spanwise)),
+            spanwise_stats=spanwise_stats,
             polar=polar,
             CDp=totals.CDp,
             Cl=totals.Cl,
