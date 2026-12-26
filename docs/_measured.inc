@@ -64,8 +64,8 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | rectangular | gap of 10 mm | -6.51 % | -6.53 % | -6.53 % | 1 times their lift |
 | taper ratio 0.5 | 0.1 mm normal | 0.00 % | 0.00 % | +1.05 % | 13 times their lift |
 | taper ratio 0.5 | 1 mm normal | -0.01 % | -0.02 % | +2.34 % | 58 times their lift |
-| sections NACA 4412 and 0012 | 0.1 mm normal | +0.01 % | +0.01 % | -0.79 % | 23 times their lift |
-| sections NACA 4412 and 0012 | 1 mm normal | +0.07 % | +0.07 % | -4.43 % | 112 times their lift |
+| sections NACA 4412 and 0012 | 0.1 mm normal | +0.01 % | +0.01 % | +0.01 % | 23 times their lift |
+| sections NACA 4412 and 0012 | 1 mm normal | +0.07 % | +0.07 % | +0.07 % | 118 times their lift |
 <!-- joint-offsets:end -->
 
 <!-- fold-loads:start -->
