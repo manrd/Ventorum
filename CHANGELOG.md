@@ -1363,14 +1363,18 @@ a minor version can change a public interface.
   lattice solvers, three or more surfaces at one joint, the ground effect, the
   viscous coupling, the unsteady solvers, the gradients and the GPU. The lifting
   lines join such surfaces too. **The loads of most aircraft with winglets or a T-tail
-  change, also without a deflected control.** Joints of equal chords keep every bit.
-  The automatic spacing gives the strips at such a joint one width. The mean lines go
-  to the chord line there, and with a fold above 30 deg the rating of a cambered
-  aircraft is then at most MODERATE, as for one-sided camber. A control holds its
-  edge at the joint. The relaxed wake refuses these aircraft, as it does for equal
-  chords. A surface that passes through the joint needs a strip edge there: a fin on a
-  wing without a section at its root stays separate, and the result gets a note that
-  says so.
+  change, also without a deflected control.** The loads of joints of equal chords keep
+  every bit. Their derivatives with respect to the chords and to the nodes at the
+  joint change, because the wakes now leave the joint at one point. The automatic
+  spacing gives the strips at such a joint one width. The mean lines go to the chord
+  line there. When a cambered surface is at the joint and the fold is above 30 deg,
+  the rating is at most MODERATE, as for one-sided camber. A control holds its edge at
+  the joint. The relaxed wake refuses these aircraft, as it does for equal chords.
+  With three or more different chords at one joint the control points on narrow strips
+  move away from it. The loads are less accurate there, and the result gets a note. A
+  surface that goes on past the joint needs a strip edge there. A fin on a wing in one
+  piece stays separate, and the result gets a note: make two surfaces of the wing that
+  end at the fin.
 - A control that ends at a joint of two surfaces gives the loads of the same wing
   as one surface. There were two errors. The strip of the control has a hinge node
   on its legs and the strip of the other surface had none, so the forces of these

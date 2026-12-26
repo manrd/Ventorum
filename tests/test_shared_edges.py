@@ -187,7 +187,7 @@ def test_edges_with_different_chords_join_only_close_to_each_other(offset, joine
     if joined:
         assert not any("not joined" in w for w in lat.join_warnings)
     else:
-        note = "put a section" if offset < 0.05 else "nearly parallel"  # beyond a tenth of the chord they are a near miss
+        note = "split the surface" if offset < 0.05 else "nearly parallel"  # beyond a tenth of the chord they are a near miss
         assert any(f"{1e3 * offset:.1f} mm apart" in w and "not joined" in w and note in w for w in lat.join_warnings)
 
 

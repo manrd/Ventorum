@@ -1362,6 +1362,24 @@ def _close_joints(surfaces: list[SurfaceSlice], strips: dict) -> str | None:
     )
 
 
+def _moved_points_note(surfaces: list[SurfaceSlice], moved: np.ndarray) -> str:
+    """Return the note on the control points that move away from a joint of three or more chord grids.
+
+    *moved* is True for each strip with this rule
+    (:func:`ventorum.geometry.chord_joints.follow_outer_strips`), shape (n_strips,).
+    """
+    joints = [members for members in joint_lines(surfaces)
+              if any(moved[surfaces[s].strips][max(e - 1, 0):e + 1].any() for s, e in members)]
+    names = sorted({surfaces[s].name for s, _ in joints[-1]}) if joints else []
+    where = f"the joint of surfaces {', '.join(repr(name) for name in names)}" if names else "a joint"
+    more = "" if len(joints) < 2 else f" {len(joints)} joints have this rule."
+    return (
+        f"Three or more different chords meet at {where}. The strips there are narrower than a quarter of a chordwise "
+        f"panel, so the control points of {int(moved.sum())} strips move away from the joint. The loads are less accurate "
+        f"than at a joint of two chords.{more}"
+    )
+
+
 def _joint_strips(width: np.ndarray, joint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return the strips at a joint, the group and the least width of each one [m] and a flag of the narrowest strips.
 
@@ -1559,8 +1577,9 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
                     other = names["j" if side == "i" else "i"]
                     out.append(
                         f"An edge of surface '{other}' meets an interior strip edge of surface '{names[side]}'. "
-                        "The surfaces are joined there, but the join depends on the mesh. Put a section of "
-                        f"'{names[side]}' at the junction, or split it there."
+                        "The surfaces are joined there, but the join depends on the mesh. Split "
+                        f"'{names[side]}' there into two surfaces. A section of '{names[side]}' there moves a "
+                        "strip edge to the junction only where the planform has a kink or the airfoil changes."
                     )
                 continue
             if groups[i] == groups[j]:
@@ -1570,7 +1589,8 @@ def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
                     f"Surfaces '{surfaces[i].name}' and '{surfaces[j].name}' have edges with different chords "
                     f"{1e3 * info['distance']:.1f} mm apart. They are not joined: the cross-surface core acts between them. "
                     "The junction is not at a strip edge, or the two surfaces lie side by side. If the surfaces meet "
-                    "there, put a section of each one at the junction."
+                    "there, split the surface that goes on past the junction into two surfaces that end there. A section "
+                    "there gives a strip edge only where the planform has a kink or the airfoil changes."
                 )
             elif near is not None:
                 out.append(
@@ -4496,6 +4516,7 @@ def _build_lattice(
         first_joint = _find_strip_joints(surfaces, n_strips)
         flow_frac = follow_outer_strips(flow_frac, first_joint, cat["surface"].astype(int),
                                         np.stack([le_l, le_r], axis=1), np.stack([te_l, te_r], axis=1), width, n_chord)
+    follow_note = _moved_points_note(surfaces, flow_frac != cat["frac"]) if flow_frac is not cat["frac"] else None
     frac = flow_frac[:, None]
     strip_xi_arr = np.array(strip_xi_all)  # shape (n_strips, n_chord + 1)
     for k in range(n_chord):
@@ -4997,7 +5018,7 @@ def _build_lattice(
         fixed_control_points=fixed,
         surfaces=surfaces,
         strip_core_group=strip_core_group,
-        join_warnings=(near_miss_warnings(surfaces) + ([] if closed_note is None else [closed_note])
+        join_warnings=(near_miss_warnings(surfaces) + [note for note in (closed_note, follow_note) if note is not None]
                        + camber_warnings + offset_warnings),
         mesh_warnings=mesh_warnings,
         control_info=control_info,

@@ -466,6 +466,13 @@ def test_the_note_gives_the_gap():
     assert not any("on one line" in note for item in (_tail(), _tail(0.0, 0.004), _tail(0.3)) for note in _lattice(item).join_warnings)
 
 
+def test_a_note_tells_when_control_points_move():
+    narrow = _lattice(_wing(0.0, 0.0, 0.6, 0.3, 120, lower=(0.5, 0.1)))
+    note = [text for text in narrow.join_warnings if "control points" in text]
+    assert len(note) == 1 and f"{int(np.sum(narrow.flow_frac != narrow.cp_frac))} strips" in note[0] and "'lower', 'wing', 'winglet'" in note[0]
+    assert not any("control points" in text for text in _lattice(_wing(0.0, 0.0, 0.6, 0.3, lower=(0.5, 0.1))).join_warnings)
+
+
 def test_a_rigid_motion_keeps_the_line_and_the_given_nodes():
     from ventorum.geometry.transform import transform_lattice
 
