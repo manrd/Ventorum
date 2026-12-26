@@ -12,7 +12,10 @@ The checks:
 * with the same strips, a wing in parts has the lattice, the loads, the hinge
   moments, the derivatives and the time histories of the wing as one surface,
   to round-off: flaps, ailerons, two controls, sweep, taper, dihedral, camber,
-  narrow and wide strips, a short part,
+  narrow and wide strips, a short part, gap strips beside the joint,
+* two controls with different hinge fractions, meeting at the joint or one
+  clean strip apart, give the near-field lift of the circulation and the loads
+  of one surface,
 * with other strips it agrees with one surface for 0.1 to 20 deg and does not
   drift with more strips, also at a joint that is slightly off,
 * one control that goes on across a joint keeps every bit, and so do all
