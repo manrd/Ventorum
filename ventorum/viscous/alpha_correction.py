@@ -4017,6 +4017,15 @@ def _solve_condition(
         alpha0 = lattice.alpha_L0[strips].astype(float)
         # The strip airfoil of the lifting line already has the Glauert flap shift.
         alpha0_ta = alpha0.copy()
+    # The ground moment that the section polars hold and the lattice makes again: the coupling counts it once.
+    ground_moment = moment_data = None
+    if model == "vlm" and lattice.n_chord > 1 and not two_variable and not fixed_lift:
+        # The polar as given: a flap added by the coupling gives a table without Cm data a moment of its own.
+        moment_data = np.array([getattr(resolver._candidate(lattice, int(s)), "Cm_data", True) is not None
+                                for s in strips])
+        clean_shift = _clean_read_shift(lattice, aircraft, strips, resolver.last_flap_factor, flap_turn)
+        ground_moment = _ground_section_moment(lattice, strips, ground, uses_height, polar_lines, moment_data,
+                                               clean_shift)
     # Lift of the lattice section minus the lift of its thin-airfoil model.
     # The polar departs from thin-airfoil theory by cl_visc - cl_TA, and
     # this departure is added to the lift of the lattice section. The
@@ -4523,6 +4532,8 @@ def _solve_condition(
         if fixed_lift:
             _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full,
                                 None if polar_lines is None else np.column_stack([full(v) for v in polar_lines.T]))
+        if ground_moment is not None:
+            _take_ground_moment(res, aircraft, lattice, full(ground_moment[0]), full(ground_moment[1]))
         if response is None:
             _memory_fallback_note(res, dispatch.get("reason"))
         return res
@@ -4544,7 +4555,7 @@ def _solve_condition(
             non_unique=non_unique, branches=branches, full=full,
             B=B, lu=fact.lu, lu_matrix=fact.matrix, uses_height=uses_height,
             polar_height=resolver.last_polar_height, flap_factor=resolver.last_flap_factor,
-            assembly_lattice=assembly_lattice,
+            assembly_lattice=assembly_lattice, ground_moment=ground_moment, moment_data=moment_data,
         )
     if not primary["converged"]:
         warnings.warn(_not_converged_note(primary, max_iter, tol), RuntimeWarning, stacklevel=3)
@@ -4607,6 +4618,8 @@ def _fill_state(
     polar_height: np.ndarray,
     flap_factor: np.ndarray,
     assembly_lattice: Any,
+    ground_moment: tuple | None = None,
+    moment_data: np.ndarray | None = None,
 ) -> None:
     """Fill *state* with the converged coupling state (private).
 
@@ -4667,6 +4680,8 @@ def _fill_state(
         "non_unique": bool(non_unique),
         "n_branches": len(branches),
         "loads_lattice": loads_lattice,
+        "ground_moment": None if ground_moment is None else tuple(np.array(v, dtype=float) for v in ground_moment),
+        "moment_data": None if moment_data is None else np.array(moment_data, dtype=bool),
         "lattice": lattice,
         "umap": umap,
         "loads": result.details.get("loads"),
@@ -4870,6 +4885,81 @@ def _record_fixed_lift(result, angles, flags, change):
         result.totals.trust.warnings.append(note)
         if "panel_result" not in result.details:
             warnings.warn(note, RuntimeWarning, stacklevel=4)
+
+
+def _clean_read_shift(lattice, aircraft, strips, flap_factor, flap_turn):
+    """Return the shift [rad] of the angle at which the coupling reads a clean polar with an added flap.
+
+    NaN for the other strips. *flap_factor* is finite on the strips whose flap the coupling adds to one polar of a
+    ground height (``_StripPolars.last_flap_factor``), and *flap_turn* [rad] is their flap angle of the thin-airfoil
+    model (:func:`_thin_airfoil_zero_lift`).
+    """
+    shift = np.full(len(strips), np.nan)
+    for i in np.flatnonzero(np.isfinite(flap_factor)):
+        _, hinge = _strip_control(lattice, aircraft, int(strips[i]))
+        shift[i] = flap_effectiveness(float(hinge)) * flap_turn[i]
+    return shift
+
+
+def _ground_section_moment(lattice, strips, ground, uses_height, polar_lines, measured, clean_shift=None):
+    """Return the part of the 2D quarter-chord moment of each lattice strip that the ground adds, or None.
+
+    A section polar of a ground height (one polar with ``h_over_c``, or a table or source read at the height of the
+    strip) holds the moment of the ground images of its section. The lattice has its own images, so its forces already
+    give this moment. The one-variable coupling takes it out of the polar couple: ``M0 + M1 cl``, the change of the
+    moment of the 2D lattice section with the ground (:func:`_vlm_section_lines`). A strip on a mean line takes no
+    polar couple. *measured* is False on a strip whose polar has no Cm data: the coupling keeps the lattice moment
+    there. A strip with a finite *clean_shift* [rad]
+    (:func:`_clean_read_shift`) reads a clean polar at that larger angle: its ground moment is that of the clean
+    section at that attitude, as its thin-airfoil model (:func:`_clean_section_lift`).
+
+    Returns
+    -------
+    tuple of numpy.ndarray or None
+        ``M0`` [-] and ``M1`` [-] of each strip of *strips*, zero where the rule does not apply. None when it applies
+        to no strip.
+    """
+    on = np.asarray(uses_height, dtype=bool) & (ground is not None)
+    if polar_lines is not None:
+        on = on | np.isfinite(polar_lines[:, 0])
+    on &= np.asarray(measured, dtype=bool)
+    if lattice.geometric_camber is not None:
+        on &= ~lattice.geometric_camber[strips]
+    if not on.any():
+        return None
+    near, free = np.empty((len(strips), 3)), np.empty((len(strips), 3))
+    _vlm_section_lines(lattice, strips, ground, uses_height, section_moment=near, polar_lines=polar_lines)
+    _vlm_section_lines(lattice, strips, None, np.zeros(len(strips), dtype=bool), section_moment=free)
+    part = np.where(on[:, None], near - free, 0.0)
+    added = np.flatnonzero(on & np.isfinite(clean_shift)) if clean_shift is not None else np.empty(0, dtype=int)
+    if added.size:
+        angle = np.arctan2(-polar_lines[added, 0], polar_lines[added, 1]) + clean_shift[added]
+        rows = np.asarray(strips)[added]
+        lines = _ground_lines_at(angle, polar_lines[added, 2], rows)
+        # The clean section in free air: the same section with its images very far away.
+        far = lines.copy()
+        far[:, 2] = 1e9
+        clean, clean_free = np.empty((added.size, 3)), np.empty((added.size, 3))
+        for height_lines, out in ((lines, clean), (far, clean_free)):
+            _vlm_section_lines(lattice, rows, None, np.zeros(added.size, dtype=bool), section_moment=out,
+                               polar_lines=height_lines, without_flap=True)
+        part[added] = clean - clean_free
+    return part[:, 0], part[:, 1]
+
+
+def _take_ground_moment(result, aircraft, lattice, m0, m1):
+    """Take the ground moment ``m0 + m1 Cl`` [-] of each strip out of the section couples of *result*."""
+    condition = result.condition
+    cl = np.concatenate([sw.Cl for sw in result.spanwise])
+    onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
+    if has_rates(condition):
+        onset = onset + rotation_velocity(condition, lattice.qc_mid, result.details["ref_point"])
+    couple = -section_plane_couple(lattice, onset, m0 + m1 * cl, m0)
+    for surf, sw in zip(lattice.surfaces, result.spanwise):
+        sw.Cm_section = sw.Cm_section + couple[surf.strips]
+    speed = np.linalg.norm(onset, axis=-1)
+    _apply_couple(result, aircraft, lattice.width * lattice.chord, lattice.chord, couple_geometry(lattice).axis,
+                  (speed / condition.V_inf) ** 2, couple)
 
 
 def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips, resolver, full, polar_lines):

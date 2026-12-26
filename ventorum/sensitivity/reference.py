@@ -1377,6 +1377,11 @@ class TorchReference:
             # moment (at every angle). Its derivative is that of the loads.
             cm_s = cm_s + t["viscous_cm"]
             cm_zero = cm_zero + t["viscous_cm"]
+        if "viscous_ground_cm0" in t:
+            # Viscous coupling: the ground moment of the 2D lattice section that the section polar holds,
+            # M0 + M1 Cl (production: alpha_correction._take_ground_moment).
+            cm_s = cm_s - (t["viscous_ground_cm0"] + t["viscous_ground_cm1"] * cl_strip)
+            cm_zero = cm_zero - t["viscous_ground_cm0"]
         cos_mid, cos_hinge, flap_cm = self._couple_sweep(t, cdir, le_l, le_r, dl, inv_beta if mach_active else None)
         if b.get("strip_camber") is not None:
             cm_s = torch.where(b["strip_camber"], torch.zeros_like(cm_s), cm_s)

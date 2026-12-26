@@ -694,6 +694,14 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
                           device=dev).requires_grad_(True)
     cm_t = torch.zeros(n_ind, dtype=dtype, device=dev, requires_grad=True)
     t["viscous_cm"] = cm_t[col_t]
+    # The ground moment of the lattice that the section polars hold: its change with the flow direction enters the
+    # gradient through zero offsets on M0 and M1.
+    ground_leaves = []
+    if state.get("ground_moment") is not None:
+        for key, value in zip(("viscous_ground_cm0", "viscous_ground_cm1"), state["ground_moment"]):
+            leaf = torch.zeros(n_ind, dtype=dtype, device=dev, requires_grad=True)
+            ground_leaves.append(leaf)
+            t[key] = (torch.as_tensor(np.ascontiguousarray(value), dtype=dtype, device=dev) + leaf)[col_t]
     cl_offset = a_sec_t * (alpha0_t - alpha0_ta_t)
     m0 = torch.as_tensor(np.ascontiguousarray(m_ind), dtype=dtype, device=dev)
     delta_1 = delta_var[:n_ind]
@@ -763,14 +771,17 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
     pending: list[dict] = []
     for name in outputs:
         f = outputs_t[name]
-        *gf, f_cm = torch.autograd.grad(f, [g_var, delta_var, *extra, *leaves, cm_t], retain_graph=True,
-                                        allow_unused=True)
+        grads = torch.autograd.grad(f, [g_var, delta_var, *extra, *leaves, cm_t, *ground_leaves], retain_graph=True,
+                                    allow_unused=True)
+        gf, f_cm = list(grads[:-1 - len(ground_leaves)]), grads[-1 - len(ground_leaves)]
+        f_ground = grads[len(grads) - len(ground_leaves):]
         fg = _zeros(gf[0], g_var)
         fd = _zeros(gf[1], delta_var)
         lam2 = linalg.solve(jac_t, fd + fg @ G)
         gr2 = torch.autograd.grad((lam2 * R2).sum(), [g_var, *extra, *leaves],
                                  retain_graph=True, allow_unused=True)
         pending.append({"name": name, "gf": gf, "gr2": gr2, "cm": _scalar(_zeros(f_cm, cm_t)),
+                        "ground": [_scalar(_zeros(g, leaf)) for g, leaf in zip(f_ground, ground_leaves)],
                         "rhs1": fg - _zeros(gr2[0], g_var)})
     lam_all = linalg.solve(A_det.T, torch.stack([p["rhs1"] for p in pending], dim=1))
     section_diff = _SectionDifference(prep, state, (prod_col, model_col, n_model))
@@ -793,7 +804,8 @@ def _viscous_pass(prep: dict, state: dict, wrt: tuple[str, ...],
         part_a0ta = _total(gf[4], gr2[3], gr1[2])
         part_b = _total(gf[5], gr2[4], gr1[3])
         entry = _pack_jacobian(model, t, gmap, wrt, base, bool(prep["symmetric"]))
-        _add_section_terms(entry, section_diff, wrt, part_a, part_a0, part_a0ta, item["cm"], part_b)
+        _add_section_terms(entry, section_diff, wrt, part_a, part_a0, part_a0ta, item["cm"], part_b,
+                           item["ground"])
         jacobian[item["name"]] = entry
     prep["forward_mismatch"] = _forward_difference(prep, outputs_t, outputs)
     notes = _validity_notes(state, rcond, two_variable, prep["precision_primal"],
@@ -901,23 +913,26 @@ def _total(first: Any, second: Any, third: Any = None) -> np.ndarray:
 
 def _add_section_terms(entry: dict, fd: _SectionDifference, wrt: tuple[str, ...],
                        part_a: np.ndarray, part_a0: np.ndarray, part_a0ta: np.ndarray,
-                       part_cm: np.ndarray, part_b: np.ndarray) -> None:
+                       part_cm: np.ndarray, part_b: np.ndarray, part_ground: list | tuple = ()) -> None:
     """Add the central-difference terms of the section relation and B to *entry*.
 
     The extra term of an output is ``part_a . da_sec/dx + part_a0 . dalpha0/dx
-    + part_a0ta . dalpha0_ta/dx + part_cm . dcm_flap/dx + part_b . dB/dx``,
+    + part_a0ta . dalpha0_ta/dx + part_cm . dcm_flap/dx + part_b . dB/dx``, plus
+    ``part_ground[0] . dM0/dx + part_ground[1] . dM1/dx`` of the ground moment,
     with the differences of the production functions on the perturbed lattice.
     """
     if part_a.size == 0:
         return
-    for key, (da, da0, da0ta, dcm, db) in fd.terms(wrt).items():
+    ground = list(part_ground) or [np.empty(0), np.empty(0)]
+    for key, (da, da0, da0ta, dcm, db, dm0, dm1) in fd.terms(wrt).items():
         if key == ("reference", "ref_point"):
             # The first axis of each difference is the coordinate k = 0, 1, 2 of the reference point.
             target = entry["reference"]["ref_point"]
             for k in range(3):
                 target[k] = float(target[k]) + sum(
                     float(np.dot(part.ravel(), change[k].ravel()))
-                    for part, change in ((part_b, db), (part_a, da), (part_a0, da0), (part_a0ta, da0ta), (part_cm, dcm))
+                    for part, change in ((part_b, db), (part_a, da), (part_a0, da0), (part_a0ta, da0ta), (part_cm, dcm),
+                                         (ground[0], dm0), (ground[1], dm1))
                     if change.size)
             continue
         value = 0.0
@@ -929,6 +944,8 @@ def _add_section_terms(entry: dict, fd: _SectionDifference, wrt: tuple[str, ...]
             value += float(np.dot(part_a0ta, da0ta))
         if dcm.size:
             value += float(np.dot(part_cm, dcm))
+        if dm0.size:
+            value += float(np.dot(ground[0], dm0) + np.dot(ground[1], dm1))
         if db.size:
             value += float(np.dot(part_b.ravel(), db.ravel()))
         _add_entry(entry, key, value)
@@ -1019,7 +1036,7 @@ class _SectionDifference:
 
     def evaluate(self, key: tuple[str, str | None], value: float,
                  need: tuple[str, ...] = ("section", "B")) -> tuple:
-        """Return (a_sec, alpha0, alpha0_ta, cm_flap, B) on the perturbed lattice.
+        """Return (a_sec, alpha0, alpha0_ta, cm_flap, B, M0, M1) on the perturbed lattice.
 
         The quantities not in *need* are returned as empty arrays.
         """
@@ -1053,6 +1070,8 @@ class _SectionDifference:
         ground, _h, _notes, _wd = self.solver._case_setup(lattice, cond, st, ac.c_ref, None, rp)
         from ventorum.aero.system import freestream_direction, has_rates, rotation_velocity
         from ventorum.viscous.alpha_correction import (
+            _clean_read_shift,
+            _ground_section_moment,
             _llt_section_slopes,
             _polar_ground_lines,
             _rhs_derivative,
@@ -1098,6 +1117,12 @@ class _SectionDifference:
                 cm_flap = np.zeros(len(strips))
         else:
             a_sec = alpha0 = alpha0_ta = cm_flap = np.empty(0)
+        m0 = m1 = np.empty(0)
+        if "section" in need and self.state.get("ground_moment") is not None:
+            shift = _clean_read_shift(lattice, ac, strips, self.flap_factor, turn)
+            moment = _ground_section_moment(lattice, strips, ground, self.uses_height, lines,
+                                            self.state["moment_data"], shift)
+            m0, m1 = (np.zeros(len(strips)), np.zeros(len(strips))) if moment is None else moment
         if "B" in need:
             u_strip = _strip_onset_derivative(lattice, model, direction, strips)
             B = _rhs_derivative(lattice, model, self.state["umap"], speed, u_strip, strips)
@@ -1108,7 +1133,8 @@ class _SectionDifference:
         else:
             B = np.empty((0, 0))
         out = (np.asarray(a_sec, dtype=float), np.asarray(alpha0, dtype=float),
-               np.asarray(alpha0_ta, dtype=float), cm_flap, np.asarray(B, dtype=float))
+               np.asarray(alpha0_ta, dtype=float), cm_flap, np.asarray(B, dtype=float),
+               np.asarray(m0, dtype=float), np.asarray(m1, dtype=float))
         self.cache[cache_key] = out
         return out
 

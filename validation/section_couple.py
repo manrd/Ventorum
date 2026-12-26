@@ -478,6 +478,158 @@ def hinge_table(rows: list[dict]) -> str:
     return "\n".join(text)
 
 
+def section_polar(h_over_c: float, mp: tuple[float, float] | None = None, panels: int = CHORDWISE,
+                  alpha_deg: np.ndarray | None = None) -> vt.TabulatedAirfoil:
+    """Return the polar of a thin section at *h_over_c* [chord] above the ground (discrete vortices).
+
+    The 2D discrete-vortex method of J. Katz and A. Plotkin (Low-Speed Aerodynamics, 2nd ed., 2001, chapter 11):
+    a vortex at the quarter and a control point at three quarters of each panel on the mean line, with the images
+    in the ground line parallel to the onset. The polar gives the lift of the forces, the circulation lift and
+    the moment about the quarter chord (nose up positive). *alpha_deg* [deg] gives its angles (default: -10 to
+    14 deg in steps of 1 deg).
+    """
+    alpha_deg = np.arange(-10.0, 14.5, 1.0) if alpha_deg is None else np.asarray(alpha_deg, dtype=float)
+    x0 = np.arange(panels) / panels
+    xv, xc = x0 + 0.25 / panels, x0 + 0.75 / panels
+    m, p = (0.0, 0.5) if mp is None else mp
+
+    def line(x):
+        return np.where(x < p, m / p**2 * (2 * p * x - x * x), m / (1 - p) ** 2 * (1 - 2 * p + 2 * p * x - x * x))
+
+    def slope(x):
+        return np.where(x < p, 2 * m / p**2 * (p - x), 2 * m / (1 - p) ** 2 * (p - x))
+
+    vortex, control = np.column_stack([xv, line(xv)]), np.column_stack([xc, line(xc)])
+    normal = np.column_stack([-slope(xc), np.ones(panels)])
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+
+    def induced(points, sources, strength):
+        r = points[:, None, :] - sources[None, :, :]
+        r2 = np.sum(r * r, axis=2)
+        return strength * np.stack([r[:, :, 1], -r[:, :, 0]], axis=2) / (2 * math.pi * r2)[:, :, None]
+
+    lift, circulation, moment = [], [], []
+    for a in np.radians(alpha_deg):
+        onset = np.array([math.cos(a), math.sin(a)])
+        up = np.array([-math.sin(a), math.cos(a)])
+        image = vortex - 2.0 * ((vortex - [0.25, 0.0]) @ up + h_over_c)[:, None] * up
+        influence = induced(control, vortex, 1.0) - induced(control, image, 1.0)
+        matrix = np.einsum("ijk,ik->ij", influence, normal)
+        gamma = np.linalg.solve(matrix, -normal @ onset)
+        velocity = onset - np.sum(induced(vortex, image, 1.0) * gamma[None, :, None], axis=1)
+        force = gamma[:, None] * np.column_stack([-velocity[:, 1], velocity[:, 0]])
+        lift.append(2.0 * np.sum(force @ up))
+        circulation.append(2.0 * np.sum(gamma))
+        moment.append(2.0 * np.sum(-(vortex[:, 0] - 0.25) * force[:, 1] + vortex[:, 1] * force[:, 0]))
+    alpha = np.radians(alpha_deg)
+    name = f"thin section at h/c {h_over_c:g}" + ("" if mp is None else f", camber {mp}")
+    return vt.TabulatedAirfoil(name=name, alpha=alpha, Cl_data=np.array(lift), Cd_data=np.zeros_like(alpha),
+                               Cm_data=np.array(moment), Cl_circulation_data=np.array(circulation),
+                               h_over_c=h_over_c)
+
+
+def _flat(case: dict) -> vt.LiftingSurface:
+    """Return the wing of *case* without mean-line shapes: its strips take the polar couple."""
+    surface = wing(case)
+    for section in surface.sections:
+        section.shape = None
+    return surface
+
+
+def ground_moment_rows() -> list[dict]:
+    """Return Cm of wings near the ground: lattice on the mean line, and the coupling with 2D ground polars.
+
+    The coupled strips have no mean line: they take the polar couple. The polar is that of the section of the
+    lattice at the height of the wing. "Former" counts the ground moment twice.
+    """
+    from ventorum.viscous import alpha_correction
+
+    rows = []
+    for mp in (None, (0.04, 0.4)):
+        for height, polar_height in ((0.35, 0.35), (0.5, 0.5), (1.0, 1.0), (None, 0.35)):
+            case = dict(ar=8, sweep=0, mp=mp)
+            settings = vt.SolverSettings(solver_type="vlm", n_panels=STRIPS // 2, n_chord=CHORDWISE)
+            condition = vt.FlightCondition(V_inf=30.0, alpha=4.0 * DEG, h=height)
+            ref = np.array([0.25, 0.0, 0.0])
+
+            def cm(surface, polar=None, settings=settings, condition=condition, ref=ref):
+                aircraft = vt.Aircraft(surfaces=[surface], ref_point=ref)
+                if polar is None:
+                    return vt.analyze(aircraft, condition, settings).totals.Cm
+                from ventorum.viscous.alpha_correction import solve_viscous
+
+                return solve_viscous(aircraft, condition, settings, polar, model="vlm").totals.Cm
+
+            polar = section_polar(polar_height, mp)
+            keep = alpha_correction._ground_section_moment
+            now = cm(_flat(case), polar)
+            alpha_correction._ground_section_moment = lambda *args: None
+            try:
+                former = cm(_flat(case), polar)
+            finally:
+                alpha_correction._ground_section_moment = keep
+            rows.append(dict(mp=mp, height=height, polar_height=polar_height, lattice=cm(wing(case)), now=now,
+                             former=former))
+    return rows
+
+
+def ground_moment_table(rows: list[dict]) -> str:
+    """Return the table of Cm near the ground (Markdown)."""
+    text = ["| section | h [chord] | polar h/c | lattice on the mean line | coupled, former | coupled, now |",
+            "|---|---|---|---|---|---|"]
+    for row in rows:
+        section = "flat" if row["mp"] is None else "NACA 4412 mean line"
+        height = "free air" if row["height"] is None else f"{row['height']:g}"
+        text.append(f"| {section} | {height} | {row['polar_height']:g} | {row['lattice']:+.4f} | "
+                    f"{row['former']:+.4f} | {row['now']:+.4f} |")
+    return "\n".join(text)
+
+
+def ground_hinge_rows() -> list[dict]:
+    """Return the ground increment of the hinge moment: chordwise lattice and lifting line with ground polars [-].
+
+    "Former" takes the section angle from the ground polar, "now" from the line of the polar without its image.
+    """
+    from ventorum.aero import hinge
+
+    rows = []
+    for ar, height in ((6, 1.1), (12, 1.1), (12, 1.5)):
+        case = dict(ar=ar, sweep=0, mp=None, flap=dict(hinge=0.75, delta=5.0, eta=(0.0, 1.0)))
+
+        def moment(h, solver, polar=None, case=case):
+            surface = wing(case, lifting_line=solver != "vlm")
+            if polar is not None:
+                for section in surface.sections:
+                    section.airfoil = polar
+            settings = vt.SolverSettings(solver_type=solver, n_panels=STRIPS // 2,
+                                         n_chord=2 * CHORDWISE if solver == "vlm" else None)
+            aircraft = vt.Aircraft(surfaces=[surface], ref_point=np.array([0.25, 0.0, 0.0]))
+            result = vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=4.0 * DEG, h=h), settings)
+            return {m.side: m.H for m in vt.hinge_moments(result)}["right"]
+
+        free_lattice, free_line = moment(None, "vlm"), moment(None, "nonlinear")
+        polar = section_polar(height)
+        lattice = moment(height, "vlm") / free_lattice - 1.0
+        now = moment(height, "nonlinear", polar) / free_line - 1.0
+        keep = hinge._image_free_lift_angle
+        hinge._image_free_lift_angle = lambda *args: None
+        try:
+            former = moment(height, "nonlinear", polar) / free_line - 1.0
+        finally:
+            hinge._image_free_lift_angle = keep
+        rows.append(dict(ar=ar, height=height, lattice=lattice, now=now, former=former))
+    return rows
+
+
+def ground_hinge_table(rows: list[dict]) -> str:
+    """Return the table of the ground increment of the hinge moment (Markdown)."""
+    text = ["| aspect ratio | h [chord] | lattice | ground polar, former | ground polar, now |", "|---|---|---|---|---|"]
+    for row in rows:
+        text.append(f"| {row['ar']} | {row['height']:g} | {100 * row['lattice']:+.1f} % | "
+                    f"{100 * row['former']:+.1f} % | {100 * row['now']:+.1f} % |")
+    return "\n".join(text)
+
+
 def main() -> int:
     """Print the tables."""
     vt.gpu.set_device("cpu")
@@ -493,6 +645,8 @@ def main() -> int:
         print(pitch_damping_table(pitch_damping_rows()))
         print(mach_table(mach_rows()))
         print(hinge_table(hinge_rows()))
+        print(ground_moment_table(ground_moment_rows()))
+        print(ground_hinge_table(ground_hinge_rows()))
     return 0
 
 

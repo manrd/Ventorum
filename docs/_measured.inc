@@ -556,3 +556,24 @@ The table gives Cl and Cn at zero lift in 15 deg of sideslip (NACA 4412 mean lin
 | 45 | 12 | 69 / 89 / 107 | 3 / 14 / 17 |
 | all | 48 | 29 / 74 / 107 | 4 / 16 / 22 |
 <!-- section-hinge:end -->
+
+<!-- section-ground-moment:start -->
+| section | h [chord] | polar h/c | lattice on the mean line | coupled, former | coupled, now |
+|---|---|---|---|---|---|
+| flat | 0.35 | 0.35 | -0.0107 | -0.0247 | -0.0099 |
+| flat | 0.5 | 0.5 | -0.0052 | -0.0134 | -0.0048 |
+| flat | 1 | 1 | +0.0004 | -0.0021 | +0.0004 |
+| flat | free air | 0.35 | +0.0025 | -0.0068 | +0.0034 |
+| NACA 4412 mean line | 0.35 | 0.35 | -0.1087 | -0.1377 | -0.1090 |
+| NACA 4412 mean line | 0.5 | 0.5 | -0.1018 | -0.1205 | -0.1036 |
+| NACA 4412 mean line | 1 | 1 | -0.0961 | -0.1041 | -0.0990 |
+| NACA 4412 mean line | free air | 0.35 | -0.0965 | -0.1106 | -0.0899 |
+<!-- section-ground-moment:end -->
+
+<!-- section-ground-hinge:start -->
+| aspect ratio | h [chord] | lattice | ground polar, former | ground polar, now |
+|---|---|---|---|---|
+| 6 | 1.1 | +5.1 % | +2.4 % | +4.9 % |
+| 12 | 1.1 | +4.6 % | +2.8 % | +5.0 % |
+| 12 | 1.5 | +2.8 % | +2.3 % | +3.5 % |
+<!-- section-ground-hinge:end -->

@@ -208,6 +208,17 @@ section enters only through the strip lift, as the equivalent flat-plate
 angle $-\alpha_{L0}$ of the base section. The model omits the hinge moment
 of the camber line itself.
 
+A section polar of a ground height holds the 2D ground effect in its slope, and a lifting line takes the image out of
+it for the lift (see [Section polars of a ground height](numerical_lifting_line.md#section-polars-of-a-ground-height)).
+Near the ground, the lift angle $\alpha_{fp} + \tau\delta$ of such a strip is then $C_{l,i}/a_0'$, with $a_0'$ the slope of
+the polar without its image and $C_{l,i}$ the strip lift on the speed in the section plane. The table gives the change of
+the hinge moment from free air to near the ground of a rectangular wing with a full-span flap (thin flat plate, 5 deg).
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-ground-hinge:start -->
+:end-before: <!-- section-ground-hinge:end -->
+:::
+
 The solved effective angle already includes the effect of body wash.
 For the strip dynamic pressure, evaluate the onset at the quarter-chord
 midpoint $P_i$ of each strip, even at zero body rates. In ground effect,

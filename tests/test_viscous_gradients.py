@@ -2451,7 +2451,7 @@ def test_section_difference_terms_include_a_sec_alpha0_and_alpha0_ta() -> None:
         "aircraft": Aircraft(name="SingleWing", surfaces=[wing]),
     }
     section_difference = _SectionDifference(prep, state, None)
-    da, da0, da0ta, dcm_flap, _db = section_difference.terms(("h",))[("h", None)]
+    da, da0, da0ta, dcm_flap, _db, *_ground = section_difference.terms(("h",))[("h", None)]
     assert not np.any(dcm_flap)  # The strip moment has no term of the section relation without a flap.
     assert np.max(np.abs(da)) > 1e-2
     assert np.max(np.abs(da0)) > 1e-6

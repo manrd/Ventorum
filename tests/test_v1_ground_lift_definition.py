@@ -193,8 +193,10 @@ _BEFORE = {
     "vlm_ground_freepolar": dict(CL=0.48437998186320635, CDi=0.004038108120146665,
                                  CD_total=0.012085276827757369, Cm=-0.17726797265903152,
                                  delta_sum=-0.3759016353990824),
+    # Cm changed from -0.1722060563707576: the coupling takes the ground part of the lattice
+    # section moment out of the couple of a ground table, so the ground moment counts once.
     "vlm_ground_table_nocirc": dict(CL=0.5030628232398021, CDi=0.0043383279208605175,
-                                    CD_total=0.014338327920860516, Cm=-0.1722060563707576,
+                                    CD_total=0.014338327920860516, Cm=-0.16133497025851365,
                                     delta_sum=-0.44038872235847437),
 }
 

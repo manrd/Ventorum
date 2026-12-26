@@ -1407,6 +1407,17 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The hinge moment of a lifting line near the ground with a section polar of a
+  ground height takes its section angle from the polar without its image, as the
+  lift does. Before, it took the slope of the ground polar, and near the ground
+  the change of the hinge moment was much smaller than that of the vortex
+  lattice (theory manual, Control surfaces, Section mode).
+- The one-variable viscous coupling of the vortex lattice with more than one
+  chordwise panel counted the 2D ground moment of a section polar of a ground
+  height twice, on strips without a mean line: once from the polar and once from
+  its own images. It now takes the ground part out of the polar couple (theory
+  manual, Viscous alpha correction, Section moment near the ground). Gradients
+  of the coupling follow it.
 - The vortex-lattice coupling with strips past the stall converges in many
   cases that did not. Past the lift maximum the strip equations have many
   roots, and the line search of the Newton iteration can stop at a point that

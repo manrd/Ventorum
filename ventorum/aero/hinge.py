@@ -59,7 +59,7 @@ import numpy as np
 
 from ventorum.aero.loads import _near_field_velocity, _strip_onset, prandtl_glauert_beta
 from ventorum.aero.section_couple import couple_geometry
-from ventorum.aero.section_speed import section_speed_ratio
+from ventorum.aero.section_speed import ground_polar_points, line_without_image, section_speed_ratio
 from ventorum.aero.system import (
     UnknownMap,
     build_sources,
@@ -70,6 +70,7 @@ from ventorum.aero.system import (
 )
 from ventorum.aero.vortex import induced_velocity
 from ventorum.core.datatypes import SolverResult
+from ventorum.core.trust import _llt_weissinger_mask
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
 from ventorum.geometry.lattice import VortexLattice, _joined_camber_offset
 from ventorum.utils.vec import cross3
@@ -173,6 +174,26 @@ def _local_deflection(lattice: VortexLattice, info: dict[str, Any], strip: int) 
     if bool(lattice.strip_is_right[strip]) or bool(info["symmetric"]):
         return delta
     return -delta
+
+
+def _image_free_lift_angle(lattice: VortexLattice, strip: int, weissinger: np.ndarray, gamma: float,
+                           speed: float) -> float | None:
+    """Return the lift angle [rad] of a strip of a lifting line with a ground polar, or None without one.
+
+    The lift angle is that from zero lift of the section of free air that gives the strip lift. A polar of a ground
+    height holds the 2D ground effect in its slope, and the lifting line takes the image out of it
+    (:func:`ventorum.aero.section_speed.line_without_image`). So the angle is ``Cl / a0'``, with the slope ``a0'`` of
+    the polar without its image and the lift ``Cl = 2 Gamma / (|U_s| c)`` on the speed *speed* [m/s] in the section
+    plane.
+    """
+    airfoil = lattice.airfoils[strip]
+    points = ground_polar_points(airfoil)
+    if points is None:
+        return None
+    offset = 0.5 * float(weissinger[strip])
+    slope, _ = line_without_image(*points, airfoil.h_over_c, offset, np)
+    lift = 2.0 * gamma / (speed * float(lattice.chord[strip]))
+    return float(lift / max(float(slope), 1e-6))
 
 
 def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -366,6 +387,12 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
         ratio = section_speed_ratio(onset, lattice.chord_dir, lattice.dl, np)
         plane = np.broadcast_to(ratio * ratio, (lattice.n_strips,))
         cos_hinge = couple_geometry(lattice).cos_hinge
+        # A lifting line near the ground takes the image out of a ground polar, so its section angle does not come
+        # from the slope of that polar (see _image_free_lift_angle).
+        weissinger = None
+        if d.get("ground") is not None and lattice.collocation == "llt":
+            weissinger = _llt_weissinger_mask(lattice)
+            gamma_strip = np.asarray(d["loads"].strip_gamma, dtype=float)
 
     out: list[HingeMoment] = []
     for p_idx, (info, side, strips, weights) in enumerate(plan):
@@ -394,6 +421,11 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
                     lift = lift / math.sqrt(float(plane[s]))
                 a_fp = lift - tau * dl
                 q_s = (q if q_strip is None else float(q_strip[s])) * float(plane[s])
+                if weissinger is not None:
+                    speed = math.sqrt(2.0 * q_s / float(cond.rho))
+                    lift_angle = _image_free_lift_angle(lattice, int(s), weissinger, float(gamma_strip[s]), speed)
+                    if lift_angle is not None:
+                        a_fp = lift_angle - tau * dl
                 # The section normal to the span: the lift part (a_fp + tau dl) has one cosine of the hinge
                 # sweep, the flap part at zero lift two. Written so that no sweep keeps the bits.
                 cos_h = float(cos_hinge[s])

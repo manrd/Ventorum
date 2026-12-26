@@ -339,9 +339,13 @@ def test_an_ideal_polar_with_a_flap_gives_no_correction(h):
 
 @pytest.mark.parametrize("h", [0.4, 1.0, None])
 def test_the_flap_moment_of_one_polar_counts_once(h):
-    """The clean polar has no moment. The coupling adds the moment of the flap to it, and the loads take the same out."""
+    """The clean polar has no moment data. The coupling adds the moment of the flap, and the loads take the same out.
+
+    The ideal polar has a zero moment, which is not that of the section near the ground: without moment data, the
+    coupling keeps the lattice moment.
+    """
     wing = make_wing(FLAT, 8.0, 10.0)
-    result, _ = _solve(wing, _case(h), one_polar(FLAT, h), tol=1e-10)
+    result, _ = _solve(wing, _case(h), dataclasses.replace(one_polar(FLAT, h), Cm_data=None), tol=1e-10)
     assert result.totals.Cm == pytest.approx(vt.analyze(wing, _case(h), SETTINGS["vlm"]).totals.Cm, abs=1e-3)
 
 

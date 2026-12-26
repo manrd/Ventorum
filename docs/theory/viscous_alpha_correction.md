@@ -224,6 +224,29 @@ attitude of the strip, but the plate of the polar pitches with the section angle
 the plate as the section relation, as in the thick-surface coupling. A very long wing would then not have the lift of the
 polar at its geometric angle.
 
+**Section moment near the ground.** A polar of a ground height, and a table with a height axis, hold the moment of
+the ground images of the section. The lattice forces hold these images too. With more than one chordwise panel, the
+one-variable coupling therefore takes the ground part out of the polar couple of each strip without a mean line:
+
+$$
+\Delta C_{m,j} = -\,(M_{0,j} + M_{1,j}\,C_{l,j}),
+$$
+
+where $M_{0,j}$ and $M_{1,j}$ are the changes of the zero-lift moment and of the moment slope with lift of the 2D
+lattice section with the ground (the images of the section relation), and $C_{l,j}$ is the strip lift. On a strip
+where the coupling adds a flap to one polar of a ground height, the polar holds the ground moment of the clean section
+at the angle at which the coupling reads it (see "One polar of a ground height" above), and $M_0$, $M_1$ are those of
+that section. A polar without $C_m$ data adds no couple, and the coupling then keeps the lattice moment. A lattice
+with one chordwise panel and the lifting lines have no such moment of their own. The fixed-lift mode takes out the
+whole 2D moment of the lattice section. The table compares $C_m$ of wings with a flat section or a NACA 4412 mean line with the
+lattice on the mean line; the coupled strips have no mean line, and the polars are those of thin sections at a ground
+height (discrete vortices).
+
+:::{include} ../_measured.inc
+:start-after: <!-- section-ground-moment:start -->
+:end-before: <!-- section-ground-moment:end -->
+:::
+
 **Section point at the quarter chord.** Here $K_j = -\sin\theta_j/(4\pi h_s)$ and
 $K_{a,j} = -\cos\theta_j/(4\pi h_s)$. The image gives no upwash at the bound
 vortex. It only decreases the streamwise speed. The inviscid lifting line with this section point thus has no 2D upwash of
