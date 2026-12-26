@@ -3994,18 +3994,22 @@ def _build_lattice(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
             # Two gap strips can take different hinges. If the cubic puts
             # their shared node inside one join, both sides must turn that
-            # node about the hinge of that join, also at zero command.
+            # node about the hinge of that join, also at zero command. A gap
+            # strip next to a joint can have the hinge of a control of the
+            # other surface, and its neighbour can be a control strip.
             for j in range(1, n_s):
                 owner = node_field[j][1]
-                if (owner is not None and ctrl_surf[j - 1] is None and ctrl_surf[j] is None
+                gaps = (ctrl_surf[j - 1] is None) + (ctrl_surf[j] is None)
+                if (owner is not None and gaps > (0 if any(join_ends[s_idx]) else 1)
                         and edge_hinge[j - 1, 1] != edge_hinge[j, 0]):
                     edge_hinge[j - 1, 1] = edge_hinge[j, 0] = float(owner.hinge_x_c)
-                    has_transition_seal = True
             # The chord rows follow these hinges. The rule at a joint turns edge
             # nodes only (see ControlJoinField.seal_ends).
             row_hinge = edge_hinge.copy()
-            sealed += join_field.seal_ends(np.asarray(node_eta), edge_hinge)
-            has_transition_seal |= bool(sealed)
+            sealed += join_field.seal_ends(np.asarray(node_eta), ctrl_surf, edge_hinge)
+            # The lattice keeps the edge hinges when an edge does not turn about the hinge of its strip.
+            strip_hinge = np.array([np.nan if h is None else h for h in flap_hinge_surf])[:, None]
+            has_transition_seal |= bool(sealed) or bool(np.any(np.isfinite(strip_hinge) & (edge_hinge != strip_hinge)))
             for first, second in sorted({tuple(sorted(pair)) for pair in sealed}):
                 mesh_warnings.append(
                     f"[{surf.name}] the edge between controls {first!r} and {second!r} "
