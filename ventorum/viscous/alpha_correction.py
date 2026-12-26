@@ -5736,16 +5736,13 @@ def _continue_past_table_ends(newton: Callable, evaluate: Callable, polars: Sequ
     Springer, 1990) in the share of the change of the correction past the end.
     A share of 0 holds the correction at its value at the end, so the target is
     flat there. A share of 1 is the equation. Each increment starts from the
-    solution of the increment before and takes full Newton steps, the local
-    method for piecewise smooth equations (L. Qi and J. Sun, *A nonsmooth
-    version of Newton's method*, Math. Programming 58, 1993). A full step can
-    cross a table end although the residual rises for one step. A failed
+    solution of the increment before, with the same line search. A failed
     increment is halved.
 
     Parameters
     ----------
     newton : callable
-        ``newton(start, budget, residual, full_steps)`` of the coupling.
+        ``newton(start, budget, residual)`` of the coupling.
     evaluate : callable
         ``evaluate(x, past_end=...)`` of the coupling (:func:`_panel_residual`).
     polars : sequence
@@ -5777,7 +5774,7 @@ def _continue_past_table_ends(newton: Callable, evaluate: Callable, polars: Sequ
     share, step = 0.0, 0.5
     while state["converged"] and share < 1.0 and steps < budget:
         target = min(1.0, share + step)
-        trial = newton(state["x"], min(_END_STEP_ITERATIONS, budget - steps), at(target), True)
+        trial = newton(state["x"], min(_END_STEP_ITERATIONS, budget - steps), at(target))
         history += trial["hist"]
         steps += len(trial["hist"]) - 1
         if trial["converged"]:
@@ -6158,7 +6155,7 @@ class _PanelCoupling:
                                    zero, slope, polars, offset, up, lo, solver.kutta == "pressure",
                                    onset_sq, curves, references, **device_options, **kept)
 
-        def newton(start, budget=None, residual=evaluate, full_steps=False):
+        def newton(start, budget=None, residual=evaluate):
             x = start.copy()
             state = residual(x)
             hist = [float(np.max(np.abs(state["r"])))]
@@ -6186,10 +6183,8 @@ class _PanelCoupling:
                     f0 = float(state["r"] @ state["r"])
                     lam = 1.0
                     while lam >= 1 / 1024:
-                        if full_steps and not np.all(np.abs(x[:ns] + step[:ns]) < _CORRECTION_LIMIT):
-                            break
                         trial = residual(x + lam * step)
-                        if full_steps or float(trial["r"] @ trial["r"]) <= (1 - 1e-4 * lam) * f0:
+                        if float(trial["r"] @ trial["r"]) <= (1 - 1e-4 * lam) * f0:
                             x += lam * step
                             state = trial
                             accepted = True

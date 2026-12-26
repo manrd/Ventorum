@@ -36,8 +36,7 @@ The default remains `"one_variable"`.
 13. F. Wu, A. Gopalarathnam and S. Kim, [Post-Stall Aerodynamic Modeling and Gain-Scheduled Control Design](https://ntrs.nasa.gov/citations/20050207439), AIAA 2005-6169, NASA NTRS 20050207439, pp. 2-3, Fig. 2 (trajectory residual and stall tags).
 14. V. Proulx-Cabana, M. T. Nguyen, S. Prothin, G. Michon and E. Laurendeau, [A Hybrid Non-Linear Unsteady Vortex Lattice-Vortex Particle Method for Rotor Blades Aerodynamic Simulations](https://doi.org/10.3390/fluids7020081), *Fluids* 7(2), 81, 2022, sections 2.1 and 2.7 (collocation points at three quarters of the panel chord; the modified alpha method).
 15. E. L. Allgower and K. Georg, *Numerical Continuation Methods: An Introduction*, Springer, 1990 (the continuation of the 3D panel coupling past the ends of the polar tables).
-16. L. Qi and J. Sun, "A nonsmooth version of Newton's method", *Mathematical Programming* 58, 1993, pp. 353-367 (full Newton steps for piecewise smooth equations).
-17. L. Grippo, F. Lampariello and S. Lucidi, "A nonmonotone line search technique for Newton's method", *SIAM Journal on Numerical Analysis* 23(4), 1986, pp. 707-716 (the restarts of the vortex-lattice coupling past the stall).
+16. L. Grippo, F. Lampariello and S. Lucidi, "A nonmonotone line search technique for Newton's method", *SIAM Journal on Numerical Analysis* 23(4), 1986, pp. 707-716 (the restarts of the vortex-lattice coupling past the stall).
 
 ## Section plane of a strip
 
@@ -1968,10 +1967,9 @@ $$c_{l,\mathrm{target},j}(\alpha_v)=C_{l,\mathrm{visc},j}(\alpha_v)
 \qquad e_j=C_{l,\mathrm{mesh},j}-C_{l,\mathrm{conv},j},$$
 
 past the end $\alpha_{\mathrm{end},j}$ of the table. $s = 0$ gives a flat target,
-and $s = 1$ the equation above. Each increment of $s$ takes full Newton steps,
-the local method for piecewise smooth equations (Qi and Sun 1993), so a step can
-cross a table end although the residual rises for one step. A failed increment
-is halved. The continuation takes at most `max_iter` steps. A converged result
+and $s = 1$ the equation above. Each increment of $s$ takes Newton steps with the
+line search of the primary solve. A failed increment is halved. The continuation
+takes at most `max_iter` steps. A converged result
 has a note, and it does not change the start of a later angle of a sweep. When
 the continuation fails, the result keeps the state of the failed solve, and its
 note says that the strip equations can have no solution.
