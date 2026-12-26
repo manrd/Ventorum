@@ -2306,24 +2306,32 @@ def _drag_points(dl: DeviceLattice, lattice, half: bool) -> dict:
     The lifting line and the points are those of
     :func:`ventorum.aero.drag_speed.drag_speed`. With *half* only the strips
     of the right half are evaluated, and a left strip gets the value of its
-    mirror strip. The device data are made for each call and not kept: they
-    are small, and the device caches of a solve stay those of the records
-    (:mod:`ventorum.utils.gpu_peak_records`).
+    mirror strip. A vortex lattice keeps them in the cache of its device
+    lattice: they hold a second device lattice, whose Warp views are made
+    once. A lifting line has its own device lattice, and only the small point
+    set is made for each call, so the device caches of its solves stay those
+    of the records (:mod:`ventorum.utils.gpu_peak_records`).
     """
-    line = section_lattice(lattice)
-    dl_line = dl if line is lattice else DeviceLattice(line, dl.precision)
-    umap = make_unknown_map(line, half)
-    up = umap.unknown_panels
-    points, aft, own = section_points(line)
-    tg = panel_targets(line, up, section_rows=False)
-    strips = np.asarray(line.panel_strip, dtype=np.int64)
-    return {
-        "dl": dl_line, "line": line, "pts": PointSet(dl_line, points[up], None, tg.group, tg.rc, dl_line.use_tg),
-        "strip": _tensor(strips), "up": _tensor(np.asarray(up, dtype=np.int64)), "strip_np": strips[up],
-        "column": _tensor(np.asarray(umap.panel_column, dtype=np.int64)), "aft": _f64(aft[up]),
-        "own": None if own is None else _f64(own[up]),
-        "chord_dir": _f64(line.chord_dir[strips[up]]), "normal": _f64(line.normal[strips[up]]),
-    }
+    key = ("drag_points", half)
+    data = dl._cache.get(key)
+    if data is None:
+        line = section_lattice(lattice)
+        dl_line = dl if line is lattice else DeviceLattice(line, dl.precision)
+        umap = make_unknown_map(line, half)
+        up = umap.unknown_panels
+        points, aft, own = section_points(line)
+        tg = panel_targets(line, up, section_rows=False)
+        strips = np.asarray(line.panel_strip, dtype=np.int64)
+        data = {
+            "dl": dl_line, "line": line, "pts": PointSet(dl_line, points[up], None, tg.group, tg.rc, dl_line.use_tg),
+            "strip": _tensor(strips), "up": _tensor(np.asarray(up, dtype=np.int64)), "strip_np": strips[up],
+            "column": _tensor(np.asarray(umap.panel_column, dtype=np.int64)), "aft": _f64(aft[up]),
+            "own": None if own is None else _f64(own[up]),
+            "chord_dir": _f64(line.chord_dir[strips[up]]), "normal": _f64(line.normal[strips[up]]),
+        }
+        if line is not lattice:
+            dl._cache[key] = data
+    return data
 
 
 def drag_pressure(dl: DeviceLattice, lattice, G: torch.Tensor, V: torch.Tensor, Dfs: torch.Tensor,
