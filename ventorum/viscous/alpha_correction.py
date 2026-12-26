@@ -3494,6 +3494,32 @@ def _past_lift_peak(polars: Sequence[Any], alpha_v: np.ndarray, m: np.ndarray, a
     return past
 
 
+def _count_lift_peaks(stats: dict, past: np.ndarray, cl: np.ndarray) -> None:
+    """Count in the polar statistics of a restarted state the strips that are past a lift peak (in place).
+
+    The trust limits of a polar take the largest lift of its table as its stall
+    (:func:`ventorum.core.trust.polar_limits`). A table can reach its largest
+    lift again far past the stall, or lose lift before its largest value, and a
+    restarted root can have strips past such an earlier peak. ``n_past_stall``
+    becomes at least the number of strips of *past*.
+
+    Parameters
+    ----------
+    stats : dict
+        The result of :func:`ventorum.core.trust.polar_stats` for all strips.
+    past : np.ndarray
+        The mask of :func:`_past_lift_peak` for all strips.
+    cl : np.ndarray
+        Section lift coefficient [-] of all strips.
+    """
+    count = int(np.count_nonzero(past))
+    if count > stats["n_past_stall"]:
+        stats["n_past_stall"] = count
+        if not math.isfinite(stats["cl_max_at_peak"]):
+            # No strip has a stall limit at the peak ratio: the peak lift is that of the counted strips.
+            stats["peak_cl"] = float(cl[past][np.argmax(np.abs(cl[past]))])
+
+
 def _refuse_large_correction(sol: dict, delta: np.ndarray, past_stall: np.ndarray, outside: np.ndarray,
                              width: np.ndarray, surfaces: Sequence[slice]) -> bool:
     """Report a state with a correction of 90 deg or more as not converged.
@@ -4330,6 +4356,9 @@ def _solve_condition(
             polar = polar_stats(limits, cl_strip, ae_strip)
             if polar is not None:
                 polar["coverage"] = coverage
+                if model == "vlm" and "recovery_method" in sol:  # A lattice root from a restart.
+                    past = _past_lift_peak(polars, sol["alpha_v"], sol["m"], alpha0, use_circ)
+                    _count_lift_peaks(polar, full(past, dtype=bool), cl_strip)
         if polar is not None and two_note is not None:
             # The trust rules read the flag from the polar record.
             polar["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),
@@ -6558,6 +6587,9 @@ class _PanelCoupling:
             stats = polar_stats(limits, self.full(state["cl"]), av)
             if stats is not None:
                 stats["coverage"] = coverage
+                if state.get("continuation"):  # A root from the continuation past the table ends.
+                    past = _past_lift_peak(polars, state["alpha_v"], state["m"], zero)
+                    _count_lift_peaks(stats, np.asarray(self.full(past), dtype=bool), self.full(state["cl"]))
                 if state["two_note"] is not None:
                     # The trust rules read the flag from the polar record.
                     stats["two_solution"] = {"hard_span": coverage.get("two_span", 0.0),

@@ -52,6 +52,38 @@ def _solve(alpha_deg, h_over_c=0.5, polar_height=0.5, flap_deg=10.0, device="cpu
         gpu.set_device(previous)
 
 
+def _wide_polar():
+    """A table from -90 to 90 deg: a stall near 10 deg, then a flat plate that reaches 1.1 at 45 deg."""
+    deg = np.arange(-90.0, 91.0)
+    x = np.radians(deg)
+    stalled = 1.0 / (1.0 + np.exp(-(np.abs(deg) - 10.0) / 0.5))
+    lift = (1.0 - stalled) * 5.7 * x + stalled * 1.1 * np.sin(2.0 * x)
+    return vt.TabulatedAirfoil(name="wide", alpha=x, Cl_data=lift, Cd_data=0.01 + 1.8 * stalled * np.sin(x) ** 2,
+                               Re=2.0e5)
+
+
+def _dipped_polar(last_deg):
+    """A table that loses lift past 6 deg, rises again and reaches its largest lift near 16 deg or at its end."""
+    deg = np.arange(-24.0, last_deg + 0.25, 0.5)
+    x = np.radians(deg)
+    stalled = 1.0 / (1.0 + np.exp(-(np.abs(deg) - 16.0)))
+    past = np.abs(deg) - 6.0
+    lift = (1.0 - stalled) * 5.9 * x + stalled * 1.09 * np.sin(2.0 * x)
+    lift -= np.sign(deg) * 0.3 / (1.0 + np.exp(-past / 0.175)) * np.exp(-np.clip(past, 0.0, None) / 3.0)
+    return vt.TabulatedAirfoil(name="dipped", alpha=x, Cl_data=lift, Cd_data=0.008 + 0.05 * x**2, Re=1.0e6)
+
+
+def _solve_plain(alpha_deg, polar, **options):
+    """Solve a rectangular wing of aspect ratio 8 without a flap (chord 1 m, 16 strips per semi-span)."""
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, airfoil=vt.LinearAirfoil()) for eta in (0.0, 1.0)])
+    settings = vt.SolverSettings(n_panels=16, n_chord=4, spacing="uniform")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return alpha_correction.solve_viscous(wing, vt.FlightCondition(V_inf=30.0, alpha=math.radians(alpha_deg)),
+                                              settings, polar, **options)
+
+
 def _without_restarts(monkeypatch, *args, **kwargs):
     """Solve with the lattice restarts switched off."""
     with monkeypatch.context() as patch:
@@ -87,6 +119,23 @@ def test_neighbouring_cases_converge(monkeypatch, alpha_deg, h_over_c, polar_hei
     result = _solve(alpha_deg, h_over_c, polar_height, flap_deg)
     assert not former.converged and result.converged and result.residual_history[-1] < 1e-6
     assert result.details["recovery_runs"] >= 1 and len(_restart_notes(result)) == 1
+
+
+@pytest.mark.parametrize(("alpha_deg", "polar"), [
+    (11.25, _wide_polar()), (8.5, _dipped_polar(30.0)), (8.5, _dipped_polar(9.0))],
+    ids=["wide table", "lift loss below the maximum", "largest lift at the table end"])
+def test_a_restarted_state_past_a_lift_peak_is_not_better_than_low(alpha_deg, polar):
+    """The strips past an earlier lift peak count as past the stall, although the largest lift of the table is later.
+
+    Regression: the trust limits of a polar take the largest lift of its table as its stall, so these restarted
+    states had the rating HIGH.
+    """
+    result = _solve_plain(alpha_deg, polar)
+    assert result.converged and result.details["recovery_runs"] >= 1
+    trust = result.totals.trust
+    assert trust.rating in ("LOW", "UNRELIABLE") and trust.factors["stall_proximity"] >= 0.5
+    warning, = [w for w in trust.warnings if "are past the stall of their polar" in w]
+    assert "nan" not in warning and "peak section Cl=" in warning
 
 
 def test_a_failed_solve_keeps_its_state(monkeypatch):

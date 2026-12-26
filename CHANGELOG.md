@@ -1367,7 +1367,8 @@ a minor version can change a public interface.
   example, a wing of aspect ratio 8 with a flap of 10 deg on 60 % of the span
   at 8 deg and h/c 0.5 did not converge (residual 2.7e-6) and now converges to
   the same tolerance. A state that converged before keeps every digit. A
-  restarted result has a note, and the usual post-stall rules rate it.
+  restarted result has a note. It counts the strips past an earlier lift peak
+  of their polar as past the stall, so it is at most LOW when a strip is.
 - The 3D panel coupling with strips past a short polar table finds the
   solution of many cases that did not converge, in free air and near the
   ground, also with polar tables with a height axis and with one polar of a

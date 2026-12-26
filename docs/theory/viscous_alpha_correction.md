@@ -1008,6 +1008,13 @@ The descending pass of the hysteresis option and the unseeded comparison of a
 seeded start do not restart. When all restarts fail, the result keeps the state
 of the failed solve.
 
+The trust limits of a polar take the largest lift of its table as the stall. A
+table can reach that lift again far past the stall, or lose lift before it. For
+a restarted state, the [trust score](trust_score.md#rules) therefore counts as
+past the stall each strip whose lift curve does not rise all the way from zero
+lift to its angle. The rating is then at most LOW. The 3D panel coupling uses
+the same count for a state of its continuation.
+
 A root in this range can have strips on both sides of the maximum in turn, and
 other roots can exist. The roots depend on the last bits of the linear solves,
 so different devices and precisions can reach different roots. Check the strip
