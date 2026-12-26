@@ -179,7 +179,7 @@ import scipy.linalg
 from scipy.interpolate import PPoly
 from scipy.optimize import brentq
 
-from ventorum.aero.loads import compute_loads, max_onset_speed, prandtl_glauert_beta
+from ventorum.aero.loads import compute_loads, max_onset_speed, near_field_shares, prandtl_glauert_beta
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
@@ -219,6 +219,7 @@ from ventorum.core.trust import (
     _llt_weissinger_mask,
     evaluate_aerodynamic_trust,
     _joint_slit_error,
+    _near_field_input,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -3813,12 +3814,16 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        # The public trust entry does not take these five inputs. The height flags
+        # The public trust entry does not take these six inputs. The height flags
         # change only the text of the ground proximity warning.
         private_inputs = {}
         slit = _joint_slit_error(lattice, gamma_unk[umap.panel_column]) if model == "vlm" else 0.0
         if slit:
             private_inputs["joint_slit"] = slit
+        near = _near_field_input(near_field_shares(loads_lattice, condition, loads), trust_inputs["AR"],
+                                 trust_inputs["h_over_c"])
+        if near is not None:
+            private_inputs["near_field"] = near
         if "short_table" in sol:
             private_inputs["short_table"] = True
         if spike_strips:

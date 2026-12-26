@@ -1362,6 +1362,13 @@ a minor version can change a public interface.
   now use the same leg nodes. So `CL` changes by up to 2 %, to the lift of the
   circulation, and `CDi` stays. One control that goes on across a joint keeps its
   results.
+- The vortex lattice rates a near field that is far from its circulation (trust
+  factor `near_field`). Where the legs of two parts come close, the near-field
+  force can be many times the right one, and the result could be rated HIGH.
+  One case is a cambered T-tail with thin strips at the joint. Another is two
+  controls with different hinge fractions on a cambered wing. The rule reads the
+  whole lattice and the legs at strip edges whose two sides have other bound
+  points. Only the trust score and its notes change.
 - The vortex lattice gives the right loads for a T-tail with a deflected rudder.
   The trailing edge of the rudder left the root edge of the tailplane, and its
   trailing vortex lay on the tailplane next to the control points or on them. With

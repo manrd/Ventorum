@@ -179,7 +179,7 @@ class _Response:
         )
         speed = condition.V_inf if self.omega is None else strip_onset_speed(lattice, condition, self.ref_point)
         t = arrays["totals"][0].tolist()
-        return loads_result(
+        out = loads_result(
             lattice, CL=t[0], CDi=t[1], CDp=t[2] if t[10] else None, CD_total=t[3] if t[10] else None,
             e=t[4], Cl=t[5], Cm=t[6], Cn=t[7], CY=t[8], CDi_nearfield=t[9], AR=t[11],
             strip_gamma=span[0], Cl_strip=span[1], Cl_freestream=2.0 * span[0] / (condition.V_inf * lattice.chord),
@@ -188,3 +188,7 @@ class _Response:
             trefftz_normalwash=arrays["w_n"][0], force_total=arrays["F_total"][0], moment_total=arrays["M"][0],
             CY_farfield=float(cy[0]), Cn_trefftz=float(cn[0]),
         )
+        for name in ("circulation_force", "mixed_edge_force"):
+            if name in arrays:
+                out.extras[name] = arrays[name][0].copy()
+        return out

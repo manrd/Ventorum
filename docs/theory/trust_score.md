@@ -128,6 +128,7 @@ still set the reported aspect ratio and the coefficient references.
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
 | `ground_polar_flap` | viscous coupling of the vortex lattice, also in unsteady runs | Cap: a deflected flap and section polars of a ground height. The coupling counts a part of the 2D ground effect of the flap twice, and the estimated error is above 1 % of the lift. The rating is at most MODERATE. The field records the step of the score | [Flap near the ground](viscous_alpha_correction.md#section-relation-of-a-lattice-strip-and-the-effective-angle) |
 | `joint_slit` | vortex lattice with a deflected chordwise control, also with a viscous coupling and in unsteady runs | The trailing edge of a deflected control does not meet the edge of the other surface at a joint. The lattice closes the joints that it finds. A slit stays at a joint of two surfaces with two hinge fractions, when the gap between the two controls is too narrow for a strip of its own. With an open edge the lift is too low and the induced drag too high. The penalty is one minus the score of a predicted error (the score function of the error model, so the rating follows the error bands). The predicted error depends on the gap over the strip width at the joint. It is a fit to lattices with a joint against the same wing as one surface. It is larger when the deflected edge moves along another surface, for example along a winglet. It is smaller when one of the two surfaces has almost no circulation. At an inner edge of another surface (a rudder below a tail, or an elevator above a fin in sideslip) the error is larger. It goes with the gap over the strip width and with the trailing vortex at this edge | [Open slit at a joint](control_surfaces.md#open-slit-at-a-joint) |
+| `near_field` | vortex lattice, also with a viscous coupling and in unsteady runs (from their steady solve) | The near-field force is far from the force of the circulation: on the whole lattice, or on the legs at strip edges whose two sides have other bound points. The penalty is one minus the score of this share, so the rating follows the error bands | [Near field and circulation](#near-field-and-circulation) |
 | `short_polar_table` | viscous coupling by angle-of-attack correction (lattice solvers and 3D panel method) | Cap: a section polar table is too short. Tip strips hold an end value of the table and need a correction of 90 deg or more, but the coupling keeps the result. Its induced drag and its total drag are not usable. The penalty is 0.35. The held end values also give the 0.30 of `polar_range`, so the rating is UNRELIABLE (owner rule). A note names the strips and says to extend the table | [Limit of the correction](viscous_alpha_correction.md#limit-of-the-correction) |
 | `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
 | `polar_two_solution` | viscous coupling by angle-of-attack correction | A strip reads a section polar interval whose PCHIP interpolation uses a point flagged with two converged solutions at the UNRELIABLE level (the source found two solutions at a closed sharp trailing edge and their spread is above the graded limits, see [Ventorum-2D](panel2d_viscous.md)). The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads: the strength of a gap read of `polar_range`. The read also gets `two_solution_rating` | [Viscous alpha correction](viscous_alpha_correction.md) |
@@ -412,6 +413,39 @@ Rationale. A smooth load has physical extrema: the maximum at the root, and two 
 Control edges. A control edge is a spanwise strip boundary inside one surface where the control changes: a control starts or ends there, or two controls with different names, hinges or deflections meet. This includes a control at zero deflection (for example the base case of the control derivatives): such a control still changes the lattice at its span edges (the hinge nodes and the legs of the control strips). The root of a symmetric surface with a deflected antisymmetric control is also a control edge. A jump of the deflection gives a jump of the spanwise slope of the load with a logarithmic shape, and the change of the lattice at the edge gives a small local change of the load. When the mesh resolves the edge, these features can give a small peak, a dip one strip wide and a bump next to the edge. An example is a swept wing (25 deg, taper 0.5, aspect ratio 8, NACA 2412 mean line) with a flap and an aileron at zero deflection, 96 spanwise and 32 chordwise panels, at alpha 6 deg: the inner flap edge gives a run of 3 (test `test_zero_deflection_control_edge_is_not_flagged`). This is three consecutive sign changes of a correct result, not a numerical problem. The measure therefore does not count the steps near a control edge: a step $d_j$ whose two strips $j$ and $j + 1$ are both within two strips of a control edge (`ventorum.geometry.lattice.CONTROL_EDGE_STRIPS`) has no sign, as a step below the tolerance. These are the three steps across the edge. A saw-tooth that starts at a control edge and continues beyond these steps still gives a run of 3 or more. The lattice keeps the masked steps in `VortexLattice.control_edge_step` (`ventorum.geometry.lattice.control_edge_steps`), from the controls of the strips. The threshold (3) and the penalty (0.40) do not change.
 
 The single path (`ventorum.core.trust.lattice_spanwise_stats`, used by the lattice solvers and by the angle-of-attack coupling on a lattice), the batch path (`spanwise_stats_batch`, with the entry `control_edge_step`) and the GPU loads kernel (with the mask as an input) compute the same measure; the tests check that the paths agree. A result without a lattice (for example the 3D panel method) gets the measure without the control-edge mask. A wing with two or more controls that are each about one strip wide and have alternating deflections can still give a run of 3 or more. Such a mesh does not resolve the controls; use more spanwise panels.
+
+## Near field and circulation
+
+The vortex lattice takes its near-field loads from the velocity at the bound
+vortices and at the chordwise legs. The Kutta-Joukowski force of the
+circulation of strip $s$, $\rho\,\Gamma_s\,\mathbf{U}_s\times\mathbf{t}_s$,
+with the onset velocity $\mathbf{U}_s$ [m/s] (free stream, body rates and body
+wash) and the trailing-edge span vector $\mathbf{t}_s$ [m], does not use the
+velocity near the vortices. On a right lattice the two forces are close. A
+lattice can fail where the legs of two parts come close, for example on thin
+strips at a joint of two surfaces. Then the near-field force can be many times
+the right one, although the circulation can still be right. The rule
+`near_field` reads two shares of the force across the free stream, over the
+force of the circulation (not less than a force coefficient of 0.1 on the strip
+area) (`ventorum.aero.loads.near_field_shares`):
+
+- The whole lattice: the near-field force minus the force of the circulation.
+  The limit is 0.15 for a main-wing aspect ratio of 2 or more in free air or at
+  a ground clearance of one chord or more, else 1.0. The tip and side-edge loads
+  of a low aspect ratio and the ground images are real differences.
+- The legs at strip edges whose two sides have other bound points, for example
+  where two controls with other hinge fractions meet: the induced-velocity
+  force of these legs. The legs of the two sides are one vortex, so it should
+  almost cancel. The limit is 0.05 for an aspect ratio of 2 or more, else 0.25.
+  The rule does not use it below a ground clearance of 0.15 chord.
+
+A share above its limit gives the penalty of an error of that size. The limits
+are design values. They are above the shares of right results in a study of
+random lattices. A false force below them gets no penalty. The rule does not
+see a fault that changes the circulation and the near field together. The
+induced drag of the Trefftz plane does not use the near field. The march, the
+harmonic solver and the free flight take the rule from the steady solve of
+their mean state.
 
 ## Strip-spike rule (viscous lifting line)
 

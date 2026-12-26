@@ -24,7 +24,7 @@ from typing import Literal
 import numpy as np
 
 from ventorum.aero import vortex
-from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
+from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed, near_field_shares
 from ventorum.aero.section_speed import STEEP_STRIP_LIMIT_DEG, polar_ground_heights
 from ventorum.aero.vortex import _batch_kernel_record, _tensor_cache_policy, kernel_cache_scope
 from ventorum.aero.system import (
@@ -60,6 +60,7 @@ from ventorum.core.trust import (
     control_chord_note,
     evaluate_aerodynamic_trust,
     _joint_slit_error,
+    _near_field_input,
     lattice_error_inputs,
     lattice_convergence_notes,
     lattice_spanwise_stats,
@@ -1242,6 +1243,10 @@ class LatticeSolver(BaseSolver):
         slit = _joint_slit_error(lattice, gamma)
         if slit:
             trust_inputs["joint_slit"] = slit
+            evaluate = _evaluate_aerodynamic_trust_case
+        near = _near_field_input(near_field_shares(lattice, condition, loads), trust_inputs["AR"], h_over_c)
+        if near is not None:
+            trust_inputs["near_field"] = near
             evaluate = _evaluate_aerodynamic_trust_case
         if _trust_inputs is None:
             totals.trust = evaluate(**trust_inputs)

@@ -2209,6 +2209,47 @@ def check_polars(dl: DeviceLattice, lattice) -> tuple:
 
 
 # --------------------------------------------------------------------------- loads
+def _near_field_forces(lattice, G: torch.Tensor, GL: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
+                       V: torch.Tensor, rho: torch.Tensor, omega: torch.Tensor | None, rp: np.ndarray,
+                       body_flow, geo: dict) -> dict:
+    """Return the forces [N] of the near-field check of the trust score, shape (K, 3) each.
+
+    These are the forces that :func:`ventorum.aero.loads.compute_loads_batch`
+    gives to :func:`ventorum.aero.loads.near_field_shares`: the force of the
+    circulation at the onset velocity, and the induced force of the legs on
+    the mixed edges. *v_points* are the induced velocities without a body
+    wash, *GL* the circulations of the leg segments and *body_flow* the body
+    model when it washes the lattice, else None.
+    """
+    from ventorum.aero.loads import mixed_edge_leg_rows
+
+    n_p = lattice.n_panels
+    K = G.shape[0]
+    onset = (V[:, None, None] * Dfs[:, None, :]).expand(K, n_p, 3)
+    if omega is not None:
+        arm = _f64(lattice.force_points - rp)[None].expand(K, n_p, 3)
+        onset = onset - torch.linalg.cross(omega[:, None, :].expand(K, n_p, 3), arm, dim=-1)
+    if body_flow is not None:
+        onset = onset + body_flow.wash(lattice.force_points, lattice.panel_strip)
+    span = _f64((lattice.te_right - lattice.te_left)[lattice.panel_strip])[None].expand(K, n_p, 3)
+    g = G.to(_F64)
+    out = {"circulation_force": rho[:, None] * (g[:, :, None] * torch.linalg.cross(onset, span, dim=-1)).sum(dim=1)}
+    rows = mixed_edge_leg_rows(lattice)
+    if rows.size:
+        force = torch.zeros((K, 3), dtype=_F64, device=_dev())
+        for k, c in enumerate("abcd"[:geo["n_sets"]]):
+            panels = torch.as_tensor(rows[rows // n_p == k] % n_p, dtype=torch.int64, device=_dev())
+            if not panels.numel():
+                continue
+            normal = geo["nleg" + c][panels]
+            v = v_points[1 + k][:, panels]
+            v = v - (v * normal).sum(dim=-1, keepdim=True) * normal
+            legs = geo["leg" + c][panels][None].expand_as(v)
+            force += (GL.to(_F64)[:, panels, None] * torch.linalg.cross(v, legs, dim=-1)).sum(dim=1)
+        out["mixed_edge_force"] = rho[:, None] * force
+    return out
+
+
 def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tensor], Dfs: torch.Tensor,
           V: torch.Tensor, rho: torch.Tensor, alpha: torch.Tensor, WD: torch.Tensor, grounds: list,
           S_ref: float, b_ref: float, c_ref: float, ref_point, alpha_eff: torch.Tensor | None,
@@ -2337,6 +2378,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     strip_gamma = G.reshape(K, n_s, n_c).sum(dim=2) if n_c > 1 else G
     w_n, seg_len = trefftz(dl, lattice, strip_gamma, WD, grounds, symmetric=symmetric, GK=GK, GO=GO)
     washed = body_flow is not None and body_flow.model.tail.any()
+    induced = v_points  # the induced velocities, before a body wash [m/s]
     if washed:
         from ventorum.aero.loads import leg_segments
 
@@ -2381,6 +2423,9 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
             j = torch.as_tensor(np.flatnonzero(pos == t), device=dev)
             GL[:, j] = G[:, j] + GL[:, j - 1]
     aft_args.append(view(GL.contiguous(), wp.float64))
+    if use_leg:
+        extra = {**(extra or {}), **_near_field_forces(lattice, G, GL, induced, Dfs, V, rho, omega, rp,
+                                                      body_flow if washed else None, geo)}
     line = lattice.collocation == "llt"
     if line and alpha_eff is None:
         # The angle of the linear lifting line, as in the CPU loads.

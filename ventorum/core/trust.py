@@ -1131,6 +1131,60 @@ def _joint_slit_error(lattice: VortexLattice, gamma: np.ndarray | None, slits: l
     return error
 
 
+#: Near field against circulation (:func:`ventorum.aero.loads.near_field_shares`) [-]. The whole wing: the limit
+#: of a main wing with an aspect ratio of at least _NEAR_FIELD_AR that is one chord or more above the ground, and the
+#: limit elsewhere (tip and side-edge loads of a low aspect ratio and ground images are real). The legs on the
+#: mixed edges: the same two cases by aspect ratio, and not below _EDGE_LEG_CLEARANCE chords above the ground.
+_NEAR_FIELD_LIMIT = 0.15
+_NEAR_FIELD_LOOSE_LIMIT = 1.0
+_NEAR_FIELD_AR = 2.0
+_EDGE_LEG_LIMIT = 0.05
+_EDGE_LEG_LOOSE_LIMIT = 0.25
+_EDGE_LEG_CLEARANCE = 0.15
+
+
+def _near_field_outcome(shares: tuple[float, float], AR: float,
+                        h_over_c: float | None) -> tuple[float, list[str], list[str]]:
+    """Return the penalty [-], the warnings and the recommendations of a near field off the circulation.
+
+    *shares* is the result of :func:`ventorum.aero.loads.near_field_shares` [-],
+    *AR* the main-wing aspect ratio [-] and *h_over_c* the ground clearance over
+    the chord [-] (None in free air). A share above its limit gets the penalty
+    of an error of that size: one minus :func:`error_score`.
+    """
+    wing, legs = shares
+    regular = AR >= _NEAR_FIELD_AR
+    clearance = math.inf if h_over_c is None else h_over_c
+    wing_limit = _NEAR_FIELD_LIMIT if regular and clearance >= 1.0 else _NEAR_FIELD_LOOSE_LIMIT
+    leg_limit = _EDGE_LEG_LIMIT if regular else _EDGE_LEG_LOOSE_LIMIT
+    found = []
+    if not wing <= wing_limit:
+        found.append((wing, "The near-field force differs from the force of the circulation by"))
+    if not legs <= leg_limit and clearance >= _EDGE_LEG_CLEARANCE:
+        found.append((legs, "The legs at strip edges where the two sides have other bound points carry"))
+    if not found:
+        return 0.0, [], []
+    error, start = max(found)
+    size = "more than 100 %" if error > 1.0 else f"{100.0 * error:.2g} %"
+    warning = (
+        f"{start} {size} of the force of the circulation across the free stream ({error_band(error)}). "
+        "The near-field CL, CY, moments and strip loads can be wrong by about that fraction. The Trefftz-plane "
+        "induced drag does not use the near field.")
+    return 1.0 - error_score(error), [warning], [
+        "Change the chordwise panel count or the spanwise strips and compare the loads."]
+
+
+def _near_field_input(shares: tuple[float, float] | None, AR: float,
+                      h_over_c: float | None) -> tuple[float, float] | None:
+    """Return *shares* [-] when :func:`_near_field_outcome` gives them a penalty, else None.
+
+    The solvers pass the private input only then, as for an open slit.
+    """
+    if shares is None or not _near_field_outcome(shares, AR, h_over_c)[0]:
+        return None
+    return shares
+
+
 def _joint_slit_outcome(error: float) -> tuple[float, list[str], list[str]]:
     """Return the penalty [-], the warnings and the recommendations of an open slit at a joint.
 
@@ -5482,11 +5536,12 @@ def _evaluate_aerodynamic_trust_case(
     thick_wing: dict | None = None,
     short_table: bool = False,
     joint_slit: float = 0.0,
+    near_field: tuple[float, float] | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation.
 
-    The solvers give five inputs that the public entry does not take. The
+    The solvers give six inputs that the public entry does not take. The
     viscous coupling gives *strip_spike_strips* (the strip indices of a strip
     spike) and *uses_height* (one flag [-] per strip: the section polar or the
     boundary layer is at the height of the strip). The second one selects only
@@ -5495,7 +5550,8 @@ def _evaluate_aerodynamic_trust_case(
     ground (:mod:`ventorum.core._thick_wing` gives the rule). *short_table* is
     True for a viscous coupling whose held tip strips need a correction of 90 deg
     or more, because the polar table is too short. *joint_slit* is the result of
-    :func:`_joint_slit_error` [-].
+    :func:`_joint_slit_error` [-]. *near_field* is the result of
+    :func:`ventorum.aero.loads.near_field_shares` [-].
     """
     body_only = (
         bool(mesh_stats and mesh_stats.get("body_only"))
@@ -5687,6 +5743,14 @@ def _evaluate_aerodynamic_trust_case(
         penalties["joint_slit"], slit_warnings, slit_advice = _joint_slit_outcome(joint_slit)
         warnings.extend(slit_warnings)
         recommendations.extend(slit_advice)
+
+    # 3e. Near field off the circulation --------------------------------------------------
+    if near_field is not None:
+        penalty, near_warnings, near_advice = _near_field_outcome(near_field, AR, h_over_c)
+        if penalty:
+            penalties["near_field"] = penalty
+            warnings.extend(near_warnings)
+            recommendations.extend(near_advice)
 
     # 4. Compressibility (outside the valid envelope) ---------------------------------
     # A stated Mach number that does not agree with V_inf/a gets the penalty of

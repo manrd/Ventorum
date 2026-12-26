@@ -656,6 +656,9 @@ LEG_RULE_PAIR_BLOCK = 8192
 #: Leg kinds of :func:`leg_force_rules`.
 LEG_FREE, LEG_SHARED, LEG_KINK = 0, 1, 2
 
+# Largest difference of two bound points that counts as the same point, over the chord [-].
+_SAME_POINT_REL = 1e-9
+
 
 def _leg_edge_data(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return per leg the surface, the edge in the surface, the direction into the strip and a width.
@@ -739,6 +742,98 @@ def leg_ends(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray]:
     from ventorum.aero.vortex import chain_ends
 
     return chain_ends(lattice.a, lattice.b, lattice.a_te, lattice.b_te, lattice.leg_next)
+
+
+def mixed_edge_leg_rows(lattice: VortexLattice) -> np.ndarray:
+    """Return the rows of :func:`leg_segments` on the strip edges whose two sides have other bound points.
+
+    The legs of the two sides of a strip edge are one vortex. With the same
+    bound points on both sides they lie on the same points, so the forces of
+    the two sides add up to the force of the difference of their
+    circulations. Other bound points on the two sides (other chord rows, for
+    example of two controls with other hinge fractions) divide the legs in
+    two ways. Only there can the legs keep a false force on each other. The
+    edges inside a surface and the edges at a joint of surfaces count.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice. Lengths in metres.
+
+    Returns
+    -------
+    numpy.ndarray
+        Row indices of :func:`leg_segments`, shape (m,) int. Empty for most
+        lattices.
+    """
+    key = ("joint_legs", "mixed_rows")
+    cached = lattice.geom_cache.get(key)
+    if cached is not None:
+        return cached
+    n_s, n_c, n_p = lattice.n_strips, lattice.n_chord, lattice.n_panels
+    # Bound points of the left and of the right edge of each strip.
+    bound = np.stack((lattice.a.reshape(n_s, n_c, 3), lattice.b.reshape(n_s, n_c, 3)))
+    mixed = np.zeros((2, n_s), dtype=bool)
+    surface = np.asarray(lattice.strip_surface)
+    inner = np.flatnonzero(surface[:-1] == surface[1:])
+    gap = np.max(np.abs(bound[1, inner] - bound[0, inner + 1]), axis=(1, 2))
+    other = inner[gap > _SAME_POINT_REL * lattice.chord[inner]]
+    mixed[1, other] = mixed[0, other + 1] = True
+    joint = lattice.strip_joint
+    for number in np.unique(joint[joint >= 0]):
+        strips, sides = np.nonzero(joint == number)
+        points = bound[sides, strips]
+        if np.max(np.abs(points - points[0])) > _SAME_POINT_REL * float(np.max(lattice.chord[strips])):
+            mixed[sides, strips] = True
+    # The row sets of leg_segments alternate between the left and the right legs.
+    sets = 2 if lattice.a_kink is None else 4
+    rows = np.concatenate([k * n_p + np.flatnonzero(np.repeat(mixed[k % 2], n_c)) for k in range(sets)])
+    if rows.size:
+        lattice.geom_cache[key] = rows
+    return rows
+
+
+def near_field_shares(lattice: VortexLattice, condition: FlightCondition,
+                      loads: LoadsResult) -> tuple[float, float] | None:
+    """Return how far the near field is from the circulation: the whole wing and the legs on mixed edges [-].
+
+    The first value is the near-field force of the strips minus the
+    Kutta-Joukowski force of their circulation at the onset velocity (the
+    free stream, the body rates and the body wash). The second value is the
+    induced-velocity force of the legs on the mixed edges
+    (:func:`mixed_edge_leg_rows`). Both use the components across the free
+    stream, so the induced drag does not enter. Both are over the force of
+    the circulation, which is not smaller than that of a force coefficient of
+    0.1 on the strip area. The trust score reads both
+    (:mod:`ventorum.core.trust`).
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the loads.
+    condition : FlightCondition
+        The flight condition of the loads.
+    loads : LoadsResult
+        The loads of one case.
+
+    Returns
+    -------
+    tuple of float or None
+        ``(whole wing, mixed-edge legs)``, or None when the loads have no
+        circulation force (a lifting line).
+    """
+    circulation = loads.extras.get("circulation_force")
+    if circulation is None:
+        return None
+    wind = freestream_direction(condition.alpha, condition.beta)
+
+    def across(force: np.ndarray) -> float:
+        return float(np.linalg.norm(force - (force @ wind) * wind))
+
+    floor = 0.1 * 0.5 * condition.rho * condition.V_inf**2 * float(lattice.area.sum())
+    scale = max(across(circulation), floor)
+    edge = loads.extras.get("mixed_edge_force")
+    return across(loads.strip_force.sum(axis=0) - circulation) / scale, 0.0 if edge is None else across(edge) / scale
 
 
 def leg_strength(lattice: VortexLattice, gamma_panel: np.ndarray) -> np.ndarray:
@@ -1304,6 +1399,20 @@ def compute_loads_batch(
         M_geo += np.sum(_cross(leg_mid - rp, F_leg), axis=1)
         for r in range(0, F_leg.shape[1], n_p):
             F_panel = F_panel + F_leg[:, r:r + n_p]
+    # For the trust score (see near_field_shares): the force of the
+    # circulation at the onset velocity, and the induced-velocity force of the
+    # legs on the mixed strip edges [N].
+    F_circulation = F_mixed = None
+    if use_leg:
+        te_span = (lattice.te_right - lattice.te_left)[lattice.panel_strip]
+        F_circulation = rho[:, None] * np.sum(G[:, :, None] * _cross(U_mid, te_span), axis=1)
+    rows = mixed_edge_leg_rows(lattice) if use_leg else np.empty(0, dtype=int)
+    if rows.size:
+        normal = leg_normal[rows]
+        v_edge = v_leg[:, rows]
+        v_edge = v_edge - np.sum(v_edge * normal, axis=-1)[:, :, None] * normal
+        F_mixed = (rho[:, None, None] * (g_leg[:, rows] * leg_scale[rows])[:, :, None]
+                   * _cross(v_edge, leg_vec[rows])).sum(axis=1)
     F_strip = F_panel.reshape(K, n_s, n_c, 3).sum(axis=2)
     F_near = F_panel.sum(axis=1)
 
@@ -1452,6 +1561,10 @@ def compute_loads_batch(
             force_total=F_total, moment_total=M,
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
+        if F_circulation is not None:
+            out[-1].extras["circulation_force"] = F_circulation[k]
+        if F_mixed is not None:
+            out[-1].extras["mixed_edge_force"] = F_mixed[k]
         if models is not None:
             models[k].add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp, G[k])
     return out
