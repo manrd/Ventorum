@@ -1280,11 +1280,15 @@ def joint_lines(surfaces: list[SurfaceSlice]) -> list[list[tuple[int, int]]]:
 
     A line has at most one edge of each surface. The closest pairs come first.
     A tailplane can meet a fin close to the end of this fin, where a second
-    fin starts. The two fins then have a line of their own.
+    fin starts. The two fins then have a line of their own. Two edges whose
+    strips are side by side, such as the tips of a biplane with a small gap,
+    have no common line (:func:`_leave_apart`). They stay in one core group.
     """
     if len(surfaces) < 2 or not all(isinstance(sf, SurfaceSlice) for sf in surfaces):
         return []
-    pairs = _mark_joins(surfaces, mark=False)[2]
+    given = [_given_edges(sf) for sf in surfaces]
+    pairs = [pair for pair in _mark_joins(surfaces, mark=False)[2]
+             if _leave_apart(given[pair[0][0]], pair[0][1], given[pair[1][0]], pair[1][1])]
     lines: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for number, _ in sorted(_closest_pairs(surfaces, pairs), key=lambda item: item[1]):
         one, two = (lines.get(edge, [edge]) for edge in pairs[number])

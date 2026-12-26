@@ -457,6 +457,21 @@ def test_the_gradient_copy_keeps_the_values_of_edges_on_one_line():
 # Notes, rigid motion
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("gap", [0.05, 0.001])
+def test_the_tips_of_a_biplane_with_a_small_gap_stay_apart(gap):
+    """Two wings side by side have no common line: their tips keep their nodes, and a gap [m] of a core is accepted."""
+    wings = [L(name, semi_span=2.0, n_panels=12, spacing="uniform", position=np.array([0.0, 0.0, z]),
+               sections=[W(0.0, 1.0), W(1.0, 1.0)]) for name, z in (("Lower", 0.0), ("Upper", gap))]
+    lattice = _lattice(vt.Aircraft(surfaces=wings, S_ref=4.0, b_ref=4.0, c_ref=1.0))
+    lower, upper = lattice.surfaces
+    # The join rule still accepts these edges, so the two wings share the cores.
+    assert lattice_module.core_groups(lattice.surfaces)[0] == lattice_module.core_groups(lattice.surfaces)[1]
+    assert lattice_module.joint_lines(lattice.surfaces) == []
+    assert lower.edge_le_given is None and upper.edge_le_given is None
+    np.testing.assert_allclose(upper.edge_le - lower.edge_le, np.tile([0.0, 0.0, gap], (lower.edge_le.shape[0], 1)), atol=1e-14)
+    assert not any("closes this gap" in note for note in lattice.geom_cache.get("notes", []))
+
+
 def test_the_note_gives_the_gap():
     text = [note for note in _lattice(_tail(2.0)).join_warnings if "on one line" in note]
     gap = 0.75 * math.sin(2.0 * RAD)

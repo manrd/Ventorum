@@ -1601,7 +1601,9 @@ a minor version can change a public interface.
   the GPU. **The loads change for each aircraft whose edges part at a joint.** Edges
   on one line keep every bit. A small gap between two parts of a wing is closed too:
   a gap of 10 mm at strips of 0.1 m cost 6.5 % of the lift. The slit of a deflected
-  flap stays. The result gets a note when the gap was more than 0.5 % of the chord.
+  flap stays. The result gets a note when the lattice closed a gap of more than 0.5 %
+  of the chord. Wings side by side, such as a biplane with a gap below one strip width,
+  keep their edges.
   The join still ends at a distance of one strip width, and at most 10 % of the
   chord. The loads have a step there.
 - Two surfaces with different chords at their common edge are joined: a winglet with
