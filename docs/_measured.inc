@@ -107,6 +107,21 @@ The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.00170
 | 20 deg | 32 | +0.0374 | -0.3259 | 0.02606 | -0.0275 | -0.3529 | 0.03018 |
 <!-- held-edges:end -->
 
+<!-- joint-chords:start -->
+| surfaces | chord | start | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ | $C_L$, not joined | $C_Y$, not joined | $C_{Di}$, not joined |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| wing and winglets | 0.5 m | 0 m | 0.3161 | -0.0210 | -0.6 % | +0.2 % | +1.4 % | -4.1 % | +1.0 % | +3.4 % |
+| wing and winglets | 0.5 m | 0.25 m | 0.3185 | -0.0206 | -0.7 % | +0.1 % | +1.1 % | -4.7 % | +1.0 % | +3.1 % |
+| wing and winglets | 0.5 m | 0.5 m | 0.3171 | -0.0198 | -0.7 % | 0.0 % | +0.7 % | -4.4 % | +0.9 % | +4.0 % |
+| wing and winglets | 1 m | 0 m | 0.3245 | -0.0256 | -0.4 % | +0.1 % | +1.1 % | - | - | - |
+| wing and winglets | 2 m | -0.5 m | 0.3260 | -0.0286 | 0.0 % | +0.6 % | +0.9 % | -6.4 % | +1.5 % | +0.3 % |
+| tailplane on a fin | 0.5 m | 0 m | 0.1473 | -0.1213 | -2.2 % | -0.6 % | -1.9 % | +0.9 % | +8.1 % | +3.3 % |
+| tailplane on a fin | 0.5 m | 0.25 m | 0.1478 | -0.1231 | -2.1 % | -0.8 % | -0.9 % | +0.3 % | +7.9 % | 0.0 % |
+| tailplane on a fin | 0.5 m | 0.5 m | 0.1486 | -0.1191 | -2.0 % | -0.8 % | -0.2 % | -0.6 % | +7.5 % | +1.9 % |
+| tailplane on a fin | 1 m | 0 m | 0.2236 | -0.1297 | -2.3 % | -0.3 % | -0.7 % | - | - | - |
+| tailplane on a fin | 2 m | -0.5 m | 0.2934 | -0.1305 | -2.5 % | -0.2 % | -1.3 % | -2.9 % | +6.7 % | -3.1 % |
+<!-- joint-chords:end -->
+
 <!-- panel2d-reynolds:start -->
 | Chord Re | Section | Converged | Cl | Cd | Cm |
 | ---: | --- | --- | ---: | ---: | ---: |

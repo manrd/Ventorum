@@ -383,6 +383,65 @@ def _held_edges() -> str:
     return "\n".join(rows)
 
 
+def _joint_chords() -> str:
+    """Compare joints of different chords with a closed vortex-ring lattice, with and without the join of the two surfaces.
+
+    The rings are those of tests/ring_reference.py, which has no vortex core
+    and no join rule. The differences are in percent of the force.
+    """
+    from importlib import util
+    from unittest import mock
+
+    from ventorum.geometry import lattice as lattice_module
+    from ventorum.geometry import lattice_cache
+
+    spec = util.spec_from_file_location("ring_reference", ROOT / "tests" / "ring_reference.py")
+    rings = util.module_from_spec(spec)
+    spec.loader.exec_module(rings)
+    upright = {"is_symmetric": False, "dihedral": 0.5 * math.pi, "spacing": "uniform"}
+
+    def section(place: float, chord: float, start: float = 0.0) -> vt.WingSection:
+        return vt.WingSection(place, chord, x_le=start)
+
+    def wing(chord: float, start: float) -> vt.Aircraft:
+        main = vt.LiftingSurface("wing", semi_span=3.0, n_panels=24, spacing="uniform", sections=[section(0.0, 1.0), section(1.0, 1.0)])
+        plate = vt.LiftingSurface("winglet", semi_span=0.6, n_panels=4, position=np.array([start, 3.0, 0.0]),
+                                  sections=[section(0.0, chord), section(1.0, 0.5 * chord, 0.25 * chord)], **upright)
+        return vt.Aircraft(surfaces=[main, plate, plate.mirrored()], S_ref=6.0, b_ref=6.0, c_ref=1.0)
+
+    def tail(chord: float, start: float) -> vt.Aircraft:
+        fin = vt.LiftingSurface("fin", semi_span=1.5, n_panels=8, sections=[section(0.0, 1.0), section(1.0, 1.0)], **upright)
+        plane = vt.LiftingSurface("tailplane", semi_span=1.5, n_panels=16, spacing="uniform", position=np.array([start, 0.0, 1.5]),
+                                  sections=[section(0.0, chord), section(1.0, chord)])
+        return vt.Aircraft(surfaces=[fin, plane], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+
+    def solve(aircraft: vt.Aircraft) -> vt.IntegratedResult:
+        lattice_cache.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return vt.analyze(aircraft, vt.FlightCondition(alpha=math.radians(4.0), beta=math.radians(5.0)),
+                              vt.SolverSettings(solver_type="vlm", n_chord=8)).totals
+
+    rows = ["| surfaces | chord | start | $C_L$, rings | $C_Y$, rings | $C_L$ | $C_Y$ | $C_{Di}$ | $C_L$, not joined | $C_Y$, not joined | $C_{Di}$, not joined |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for name, make, reference in (("wing and winglets", wing, rings.wing_with_winglets), ("tailplane on a fin", tail, rings.tail_on_fin)):
+        for chord, start in ((0.5, 0.0), (0.5, 0.25), (0.5, 0.5), (1.0, 0.0), (2.0, -0.5)):
+            closed = reference(chord, start, incidence=4.0, sideslip=5.0)
+            joined = solve(make(chord, start))
+            with mock.patch.object(lattice_module, "JOIN_MIN_COMMON", 2.0):
+                apart = solve(make(chord, start))
+            force, cells = math.hypot(closed["CL"], closed["CY"]), []
+            for totals in (joined, apart):
+                cells += [100.0 * (totals.CL - closed["CL"]) / force, 100.0 * (totals.CY - closed["CY"]) / force,
+                          100.0 * (totals.CDi / closed["CDi"] - 1.0)]
+            text = [f"{value:+.1f} %".replace("-0.0", "0.0").replace("+0.0", "0.0") for value in cells]
+            if chord == 1.0:
+                text[3:] = ["-"] * 3
+            rows.append(f"| {name} | {chord:g} m | {start:g} m | {closed['CL']:.4f} | {closed['CY']:.4f} | {' | '.join(text)} |")
+    lattice_cache.clear()
+    return "\n".join(rows)
+
+
 def _joint_slits() -> str:
     """Compare a wing with a flap that ends at a joint with the wing as one surface [%].
 
@@ -1217,6 +1276,7 @@ def measurements() -> dict[str, str]:
         "fold-loads": _fold_loads(),
         "joint-slits": _joint_slits(),
         "held-edges": _held_edges(),
+        "joint-chords": _joint_chords(),
         "panel2d-reynolds": _panel2d_reynolds(),
         **relaxed_wake_sections(),
         "body-gap-threshold": _body_gap_threshold(),

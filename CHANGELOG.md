@@ -1332,6 +1332,27 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Two surfaces with different chords at their common edge are joined: a winglet with
+  a shorter root chord, a tailplane on a fin with a longer tip, a chord step in a
+  wing. The join needed equal chords. Above a chord difference of about one strip
+  width the surfaces were separate. The end-plate effect was lost, and the loads had
+  a step there, with the rating HIGH: a wing with winglets of half of its tip chord
+  lost 4 to 5 % of its lift, and the side force of a T-tail was 12 to 16 % too small.
+  Now the circulation continues in the other surface on the common part, the wake of
+  the shorter surface stays on the edge of the longer one, and the part ahead of it
+  is a free edge. The loads agree with closed vortex rings as well as those of equal
+  chords, and they are smooth from a chord ratio of 0.3 to 3. This holds for all
+  lattice solvers, three or more surfaces at one joint, the ground effect, the
+  viscous coupling, the unsteady solvers, the gradients and the GPU. The lifting
+  lines join such surfaces too. **The loads of most aircraft with winglets or a T-tail
+  change, also without a deflected control.** Joints of equal chords keep every bit.
+  The automatic spacing gives the strips at such a joint one width. The mean lines go
+  to the chord line there, and with a fold above 30 deg the rating of a cambered
+  aircraft is then at most MODERATE, as for one-sided camber. A control holds its
+  edge at the joint. The relaxed wake refuses these aircraft, as it does for equal
+  chords. A surface that passes through the joint needs a strip edge there: a fin on a
+  wing without a section at its root stays separate, and the result gets a note that
+  says so.
 - A control that ends at a joint of two surfaces gives the loads of the same wing
   as one surface. There were two errors. The strip of the control has a hinge node
   on its legs and the strip of the other surface had none, so the forces of these
@@ -1396,8 +1417,7 @@ a minor version can change a public interface.
   elevator between two fins (`CDi` 41 % too low at 10 deg) and to a control at a
   joint of three or more surfaces. The control now holds its edge there: the edge
   nodes go back to the other surface over 0.1 chord, and the flow condition keeps the
-  full deflection. A flap that ends at a fin on the wing does the same. The right
-  loads need chords at the joint that agree within one strip width. The loads
+  full deflection. A flap that ends at a fin on the wing does the same. The loads
   agree with an independent vortex-ring lattice to about 1 % up to 15 deg and,
   for unswept tails, to 2.5 % at 20 deg. With a swept fin and tail the error at
   20 deg is 5.4 to 5.9 %, rated LOW. This holds in all solvers, for the viscous
