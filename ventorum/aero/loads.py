@@ -1095,6 +1095,7 @@ def compute_loads(
     wake_dir: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_control: np.ndarray | None = None,
+    section_speed: np.ndarray | None = None,
 ) -> LoadsResult:
     """Integrate forces and moments of a solved lattice.
 
@@ -1136,6 +1137,10 @@ def compute_loads(
         Induced velocity at the control points [m/s] from the solver. On a
         lifting-line lattice without leg forces the force points are the
         control points, so this replaces the kernel evaluation of the loads.
+    section_speed : (n_panels,) or None
+        Speed ``|W|`` [m/s] at the section points of a lifting line from the
+        solver. The profile drag then needs no kernel evaluation of its own
+        (:func:`ventorum.aero.drag_speed.drag_speed` otherwise).
 
     Notes
     -----
@@ -1151,6 +1156,7 @@ def compute_loads(
         wake_dirs=None if wake_dir is None else np.asarray(wake_dir, dtype=float)[None, :],
         leg_forces=leg_forces,
         v_controls=None if v_control is None else np.asarray(v_control, dtype=float)[None, :, :],
+        section_speeds=[section_speed],
     )[0]
 
 
@@ -1167,6 +1173,7 @@ def compute_loads_batch(
     wake_dirs: np.ndarray | None = None,
     leg_forces: bool | None = None,
     v_controls: np.ndarray | None = None,
+    section_speeds: list | None = None,
 ) -> list[LoadsResult]:
     """Integrate forces and moments of K solved cases on the same lattice.
 
@@ -1205,6 +1212,9 @@ def compute_loads_batch(
     v_controls : (K, n_panels, 3) or None
         Induced velocity at the control points [m/s] from the solver (see
         ``v_control`` in :func:`compute_loads`).
+    section_speeds : list or None, optional
+        ``section_speed`` of :func:`compute_loads` of each case (K items, None
+        for a case without it).
 
     Returns
     -------
@@ -1402,8 +1412,17 @@ def compute_loads_batch(
     else:
         D_loc = D[:, None, :]
         q_loc = q_inf[:, None]
+    # A lifting line gives |W| at its section points; the other cases need an evaluation.
+    given = np.zeros(K, dtype=bool)
+    speeds = np.zeros((K, lattice.n_strips))
+    if section_speeds is not None and lattice.collocation == "llt":
+        for k, value in enumerate(section_speeds):
+            if value is not None and has_profile[k]:
+                speeds[k, lattice.panel_strip] = value
+                given[k] = True
     speed_w = drag_speed(lattice, strip_gamma, conditions, grounds, WD, rp, Vd[:, 0, :], models=wash,
-                         cases=has_profile)
+                         cases=has_profile & ~given)
+    speed_w[given] = speeds[given]
     D_p = 0.5 * rho[:, None] * speed_w * speed_w * chord * width * Cd_p
     F_prof = D_p[:, :, None] * D_loc
     M_geo += np.sum(_cross(lattice.qc_mid - rp, F_prof), axis=1)

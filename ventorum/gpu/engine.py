@@ -1418,7 +1418,14 @@ def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
 
 def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: torch.Tensor,
                omega: torch.Tensor | None = None, ref_point=None) -> tuple:
-    """Solve the linear lifting line of all cases; return the unknown circulation (K, n) and velocity (K, n, 3).
+    """Solve the linear lifting line of all cases; return ``(g, v, W)``.
+
+    *g* is the unknown circulation (K, n) [m^2/s], *v* the induced velocity
+    (K, n, 3) [m/s] at the force points and *W* the local velocity (K, n, 3)
+    [m/s] at the section points (:func:`section_speed` gives the speed of the
+    profile drag). With section points that are not the force points, the
+    section tensor comes first and gives *W*, then the force tensor: the two
+    are not alive together.
 
     The system is that of :func:`ventorum.solvers.core.solve_llt_linear`:
     ``[2 / (a0_i c_i)] G_i - sum_j (v_ij . z_i) G_j = V u . z_i`` with
@@ -1430,18 +1437,53 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     g_all = torch.empty((K, n), dtype=_F64, device=_dev())
     v_all = torch.empty((K, n, 3), dtype=_F64, device=_dev())
     elem = 8 if dl.T == torch.float64 else 4
-    diag, rhs, _ = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
-    for k0, k1 in linear_chunks(K, n, elem):
-        Vt, An = llt_tensors(dl, md, cs, k0, k1)
-        g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
-        g_all[k0:k1] = g
-        v = v_all[k0:k1]
+    diag, rhs, onset = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
+    section = "section" in md
+    # The velocity at section points that are not the force points, per chunk and made after its solve.
+    w_parts: list = []
+
+    def contract(Vt, g, out):
         fold = fold_cases(n, elem_bytes(Vt, dl.k.vec))
         kern = dl.k.fold.contract if fold else dl.k.contract
-        launch(kern, (k1 - k0, n), [view_fold(Vt, dl.k.vec, fold, view), view(g, wp.float64), view(v, wp.vec3d)])
-        # The next chunk uses the memory of these arrays again.
+        launch(kern, (g.shape[0], n), [view_fold(Vt, dl.k.vec, fold, view), view(g, wp.float64), view(out, wp.vec3d)])
+
+    for k0, k1 in linear_chunks(K, n, elem):
+        Vt, An = _llt_influence(dl, md, cs, k0, k1, True, section=section)
+        g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
+        g_all[k0:k1] = g
+        if section:
+            w_parts.append(torch.empty((k1 - k0, n, 3), dtype=_F64, device=_dev()))
+            contract(Vt, g, w_parts[-1])
+        else:
+            contract(Vt, g, v_all[k0:k1])
+        # The next tensor and the next chunk use the memory of these arrays again.
         del Vt, An
-    return g_all, v_all
+        if section:
+            Vt, _ = _llt_influence(dl, md, cs, k0, k1, True)
+            contract(Vt, g, v_all[k0:k1])
+            del Vt, _
+    induced = v_all if not section else w_parts[0] if len(w_parts) == 1 else torch.cat(w_parts)
+    return g_all, v_all, induced + (onset if onset.dim() == 3 else onset[:, None, :])
+
+
+def section_speed(md: dict, cs: CaseData, lattice, W: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """Return |W| [m/s] (K, n) of the linear lifting line at its section points (:func:`llt_linear`).
+
+    The image of a ground polar is removed here: the linear line holds it in
+    its section line, not in the velocity tensor. *g* is the circulation
+    (K, n) [m^2/s].
+    """
+    images = _polar_images(md, cs, lattice)
+    if images is not None:
+        W = W - images * g[..., None]
+    return torch.linalg.vector_norm(W, dim=-1)
+
+
+def strip_speeds(lattice, md: dict, speed: torch.Tensor) -> torch.Tensor:
+    """Return the speed (K, n_strips) [m/s] of each strip of a lifting line from that of its unknowns (K, n)."""
+    out = torch.empty((speed.shape[0], lattice.n_strips), dtype=speed.dtype, device=speed.device)
+    out[:, _tensor(np.asarray(lattice.panel_strip, dtype=np.int64))] = speed[:, md["panel_column"]]
+    return out
 
 
 def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:

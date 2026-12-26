@@ -594,14 +594,17 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
     alpha_eff = None
     cpu_cases: dict = {}
     symmetric = umap.symmetric
+    speeds = None   # |W| of each strip of a lifting line, from the solve, for the profile drag
+    q_drag = None
     if solver.name == "linear":
-        g, v = engine.llt_linear(dl, md, cs, Dfs, V, omega=omega, ref_point=ref_point)
+        g, v, W = engine.llt_linear(dl, md, cs, Dfs, V, omega=omega, ref_point=ref_point)
         G, vp = engine.to_panels(lattice, md, g, v)
         v_points = [vp]
+        speeds = engine.strip_speeds(lattice, md, engine.section_speed(md, cs, lattice, W, g))
     elif solver.name == "nonlinear":
-        G, vp, alpha_eff, infos, cpu_cases = _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings,
-                                                        grounds, wds, Dfs, V, umap, continuation, gamma0,
-                                                        omega=omega, ref_point=ref_point, previous=previous)
+        G, vp, alpha_eff, infos, cpu_cases, speeds = _nonlinear(
+            solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap, continuation,
+            gamma0, omega=omega, ref_point=ref_point, previous=previous)
         v_points = [vp]
     else:
         from ventorum.solvers.horseshoe import _has_tabulated
@@ -637,7 +640,9 @@ def _solve_group(solver, lattice, conditions: list, setups: list, settings, S_re
                             pg_beta=math.sqrt(1.0 - float(conditions[0].mach) ** 2) if has_mach else 1.0,
                             polar_token=polar_token, q_drag=q_drag)
 
-    arrays = solve_loads(G, v_points, q_drag if solver.name == "vlm" else None)
+    if speeds is not None:
+        q_drag = 0.5 * rho[:, None] * speeds * speeds
+    arrays = solve_loads(G, v_points, q_drag)
     if solver.name == "vlm" and engine.any_deferred_bad(pending):
         # A case with a zero pivot or a non-finite float32 solution: solve
         # again with the check (float64 LU of these cases, or the error of a
@@ -666,7 +671,11 @@ MAX_CONTINUATION_PASSES = 3
 
 def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, grounds, wds, Dfs, V, umap,
                continuation: bool, gamma0, omega=None, ref_point=None, previous=None):
-    """Newton solves of the nonlinear lifting line on the GPU; return panel circulation, velocity, alpha and infos.
+    """Newton solves of the nonlinear lifting line on the GPU.
+
+    Return the panel circulation, the velocity at the force points, the
+    section angle, the infos, the CPU cases and the speed |W| (K, n_strips)
+    [m/s] at the section points.
 
     With *continuation* (a sweep out of ground effect), the CPU solver starts
     each case from the converged circulation of the case before it. The GPU
@@ -745,6 +754,7 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
     else:
         vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
     G, vp = engine.to_panels(lattice, md, g, vp_sub)
+    speeds = engine.strip_speeds(lattice, md, torch.linalg.vector_norm(W, dim=-1))
     alpha_full = torch.empty((K, lattice.n_strips), dtype=torch.float64, device=g.device)
     alpha_full[:, md["strip"]] = alpha_u
     if umap.symmetric:
@@ -810,9 +820,11 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 G[k] = engine._f64(gk)
                 alpha_full[k] = engine._f64(ak)
                 vp[k] = engine._f64(v_control)
+                speeds[k, engine._tensor(np.asarray(lattice.panel_strip, dtype=np.int64))] = engine._f64(
+                    info.section_speed)
                 info.v_control = None
                 infos[k] = info
-    return G, vp, alpha_full, infos, cpu_cases
+    return G, vp, alpha_full, infos, cpu_cases, speeds
 
 
 # The kernel groups of a GPU batch of each solver family and the backend that

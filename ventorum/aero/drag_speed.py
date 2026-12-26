@@ -52,7 +52,7 @@ from ventorum.aero.system import (
     make_unknown_map,
     panel_targets,
 )
-from ventorum.aero.vortex import induced_velocity
+from ventorum.aero.vortex import _induced_velocity_batch, induced_velocity
 from ventorum.geometry.lattice import VortexLattice, _strip_frame
 
 
@@ -197,14 +197,18 @@ def drag_speed(
     points, aft, own = section_points(line)
     strips = line.panel_strip
     images = {}
+    # A symmetric state is evaluated on the right half, so its two halves have the same bits.
+    fold = {k: extra is None and _symmetric_state(lattice, strip_gamma[k], conditions[k], grounds[k]) for k in wanted}
+    together = _free_air_velocities(line, points, strip_gamma, wake_dirs, grounds, fold)
     for k in wanted:
         condition, ground = conditions[k], grounds[k]
-        # A symmetric state is evaluated on the right half, so its two halves have the same bits.
-        unknowns = make_unknown_map(line, extra is None and _symmetric_state(lattice, strip_gamma[k], condition, ground))
+        unknowns = make_unknown_map(line, fold[k])
         up = unknowns.unknown_panels
-        targets = panel_targets(line, up, section_rows=False)
         g = strip_gamma[k][strips]
-        v = induced_velocity(points[up], build_sources(line, wake_dirs[k], unknowns, ground), g[up], targets)
+        v = together.get(k)
+        if v is None:
+            targets = panel_targets(line, up, section_rows=False)
+            v = induced_velocity(points[up], build_sources(line, wake_dirs[k], unknowns, ground), g[up], targets)
         if own is not None:
             v = v + own[up] * g[up, None]
         if ground is not None:
@@ -221,6 +225,33 @@ def drag_speed(
         if extra is not None:
             v = v + extra[k]
         out[k, strips] = np.linalg.norm(onset + v, axis=-1)[unknowns.panel_column]
+    return out
+
+
+def _free_air_velocities(
+    line: VortexLattice, points: np.ndarray, strip_gamma: np.ndarray, wake_dirs: np.ndarray, grounds: list,
+    fold: dict,
+) -> dict:
+    """Return the induced velocity [m/s] of the free-air cases that one batched kernel call can evaluate.
+
+    Such cases differ only in the wake direction and the circulation. The
+    result maps a case to the velocity (n, 3) at the unknown points of its
+    fold. It is empty when the kernel backend has no batched call; the caller
+    then evaluates each case (the same bits).
+    """
+    out: dict = {}
+    for symmetric in (False, True):
+        group = [k for k, value in fold.items() if value is symmetric and grounds[k] is None]
+        if len(group) < 2:
+            continue
+        unknowns = make_unknown_map(line, symmetric)
+        up = unknowns.unknown_panels
+        velocity = _induced_velocity_batch(
+            points[up], build_sources(line, wake_dirs[group[0]], unknowns, None),
+            strip_gamma[group][:, line.panel_strip[up]], np.asarray(wake_dirs, dtype=float)[group],
+            panel_targets(line, up, section_rows=False))
+        if velocity is not None:
+            out.update(zip(group, velocity))
     return out
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import warnings
 
@@ -127,6 +128,52 @@ def test_speed_converges_with_the_mesh(sweep, dihedral) -> None:
     assert factors[1] == pytest.approx(factors[0], abs=1.5e-3)
 
 
+def _kernel_calls(monkeypatch) -> dict:
+    """Count the calls of the horseshoe kernels that run; return the counter."""
+    count = {"n": 0}
+    names = ("induced_velocity", "velocity_tensor_unknowns", "influence_matrix", "_induced_velocity_batch",
+             "_induced_uniform_batch")
+    for module in ("ventorum.aero.vortex", "ventorum.solvers.core", "ventorum.aero.loads", "ventorum.aero.drag_speed"):
+        module = importlib.import_module(module)
+        for name in names:
+            real = module.__dict__.get(name)
+            if real is None:
+                continue
+
+            def counted(*args, _real=real, **kwargs):
+                out = _real(*args, **kwargs)
+                count["n"] += out is not None   # a batched kernel that does not run returns None
+                return out
+
+            monkeypatch.setattr(module, name, counted)
+    return count
+
+
+@pytest.mark.parametrize("solver,low_memory", [("linear", False), ("nonlinear", False), ("nonlinear", True)])
+@pytest.mark.parametrize("state", [dict(beta=math.radians(8.0)), dict(p=0.6, q=0.3, r=0.2), dict(h=2.5)],
+                         ids=["sideslip", "rates", "ground"])
+def test_lifting_line_drag_takes_the_velocity_of_the_solve(monkeypatch, solver, low_memory, state) -> None:
+    """The profile drag of a lifting line adds no kernel call, and it has the speed of drag_speed."""
+    calls = _kernel_calls(monkeypatch)
+    settings = vt.SolverSettings(solver_type=solver, n_panels=16, tolerance=1e-10, nonlinear_low_memory=low_memory)
+    condition = vt.FlightCondition(V_inf=V, alpha=math.radians(5.0), **state)
+    runs = {}
+    for cd0 in (0.0, 0.01):
+        ac = _wing(sweep=30.0, airfoil=vt.LinearAirfoil(Cd0=cd0))
+        line = vt.solvers.factory.make_solver(solver)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            calls["n"] = 0
+            single = line.solve(ac, condition, settings)
+            sweep = line.solve_sweep(ac, condition, settings, np.radians([3.0, 6.0]))
+        runs[cd0] = (calls["n"], [single, *sweep], ac)
+    without, (with_drag, results, ac) = runs[0.0][0], runs[0.01]
+    assert with_drag == without > 0
+    for r in results:
+        speed = _speed(r) / V
+        assert r.totals.CDp == pytest.approx(float((speed * speed * _section_drag(r)).sum()) / ac.S_ref, rel=1e-12)
+
+
 @pytest.mark.parametrize("h", [None, 1.0])
 def test_no_step_at_zero_dihedral(h) -> None:
     """A swept, twisted vortex lattice has no step of CDp at zero dihedral: the strip normal keeps the sweep."""
@@ -206,3 +253,28 @@ def test_gpu_gives_the_same_profile_drag(solver) -> None:
     dev = _solve(ac, solver, alpha=6.0, beta=4.0, h=1.5)
     assert dev.details["dispatch"]["device"] == "gpu"
     assert dev.totals.CDp == pytest.approx(cpu.totals.CDp, rel=1e-11)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_gpu_lifting_line_takes_the_velocity_of_the_solve(monkeypatch, solver) -> None:
+    """The GPU loads of a lifting line need no velocity of their own, and they give the CPU drag."""
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    from ventorum.gpu import engine
+
+    ac = _wing(sweep=30.0, dihedral=4.0)
+    settings = vt.SolverSettings(solver_type=solver, n_panels=16, tolerance=1e-10)
+    condition = vt.FlightCondition(V_inf=V, beta=math.radians(8.0), q=0.3, h=2.5)
+    line = vt.solvers.factory.make_solver(solver)
+    angles = np.radians([3.0, 6.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        cpu = line.solve_sweep(ac, condition, settings, angles)
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        monkeypatch.setattr(engine, "drag_pressure", lambda *a, **k: pytest.fail("a second velocity evaluation"))
+        device = line.solve_sweep(ac, condition, settings, angles)
+    assert all(r.details["dispatch"]["device"] == "gpu" for r in device)
+    for r, s in zip(cpu, device):
+        assert s.totals.CDp == pytest.approx(r.totals.CDp, rel=1e-10)
