@@ -128,6 +128,26 @@ def test_speed_converges_with_the_mesh(sweep, dihedral) -> None:
     assert factors[1] == pytest.approx(factors[0], abs=1.5e-3)
 
 
+@pytest.mark.parametrize("solver", ["vlm", "nonlinear"])
+@pytest.mark.parametrize("sweep,dihedral", [(30.0, 0.0), (0.0, 10.0), (30.0, 10.0), (0.0, 30.0)])
+def test_drag_converges_with_the_mesh_in_sideslip(sweep, dihedral, solver) -> None:
+    """In sideslip, the drag factor and the speed of the strips converge with the solution.
+
+    One exception: the strips at a kink of a vortex lattice (the manual states
+    it), so the test of the lattice leaves out the root region. On a bent wing
+    the circulation itself converges slowly (CL changes by some tenths of a
+    percent for each doubling of the strips), and the factor follows it."""
+    ac = _wing(sweep=sweep, dihedral=dihedral)
+    factors = []
+    for n in (48, 96):
+        r = _solve(ac, solver, n=n, alpha=8.0, beta=20.0)
+        y = np.abs(r.details["lattice"].qc_mid[:, 1])
+        strips = y > 0.15 * y.max() if solver == "vlm" else np.ones(y.size, dtype=bool)
+        assert np.max(_speed(r)[strips]) < 1.05 * V
+        factors.append(_factor(r, ac))
+    assert factors[1] == pytest.approx(factors[0], abs=1e-3)
+
+
 def _kernel_calls(monkeypatch) -> dict:
     """Count the calls of the horseshoe kernels that run; return the counter."""
     count = {"n": 0}
