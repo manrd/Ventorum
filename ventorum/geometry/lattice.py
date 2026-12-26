@@ -2184,6 +2184,13 @@ def _hinge_grids(
     contributing line, also at zero deflection. Where a set meets a clean
     strip or the end of a joined surface, move one node per hinge, so that
     the legs of both strips can share nodes.
+
+    *edge_hinge* holds the hinge fraction [-] at the two edges of each
+    strip without the rules of a joint (see
+    :meth:`~ventorum.geometry.controls.ControlJoinField.seal_ends`). A row
+    for the hinge of another surface would go through the whole connected
+    control. It moves the rows at the other end of the control, and the legs
+    there do not coincide with those of the strip next to the control.
     """
     n = len(xi) - 1
     count = len(flap_hinges)
@@ -3985,8 +3992,6 @@ def _build_lattice(
             strip_mean_terms_all.extend(_strip_join_terms(join_field, node_eta, secs))
             edge_hinge, sealed = join_field._seal_deflected_edges(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
-            sealed += join_field.seal_ends(np.asarray(node_eta), edge_hinge)
-            has_transition_seal |= bool(sealed)
             # Two gap strips can take different hinges. If the cubic puts
             # their shared node inside one join, both sides must turn that
             # node about the hinge of that join, also at zero command.
@@ -3996,6 +4001,11 @@ def _build_lattice(
                         and edge_hinge[j - 1, 1] != edge_hinge[j, 0]):
                     edge_hinge[j - 1, 1] = edge_hinge[j, 0] = float(owner.hinge_x_c)
                     has_transition_seal = True
+            # The chord rows follow these hinges. The rule at a joint turns edge
+            # nodes only (see ControlJoinField.seal_ends).
+            row_hinge = edge_hinge.copy()
+            sealed += join_field.seal_ends(np.asarray(node_eta), edge_hinge)
+            has_transition_seal |= bool(sealed)
             for first, second in sorted({tuple(sorted(pair)) for pair in sealed}):
                 mesh_warnings.append(
                     f"[{surf.name}] the edge between controls {first!r} and {second!r} "
@@ -4006,10 +4016,10 @@ def _build_lattice(
         else:
             strip_crossing_all.extend([False] * n_s)
             strip_mean_terms_all.extend([] for _ in range(n_s))
-            edge_hinge = np.full((n_s, 2), np.nan)
+            edge_hinge = row_hinge = np.full((n_s, 2), np.nan)
             strip_side_terms_all.extend(([], []) for _ in range(len(node_eta) - 1))
         strip_edge_hinge_all.extend(edge_hinge)
-        xi_surf = _hinge_grids(xi, surf, controls, lines, node_eta, flap_hinge_surf, edge_hinge, mesh_warnings,
+        xi_surf = _hinge_grids(xi, surf, controls, lines, node_eta, flap_hinge_surf, row_hinge, mesh_warnings,
                                chord_spacing, joined_end=joined_ends[s_idx] or any(join_ends[s_idx]))
         strip_xi_all.extend(xi_surf)
         if join_field is not None:
