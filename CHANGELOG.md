@@ -1470,23 +1470,35 @@ a minor version can change a public interface.
   The check now takes each pair of strips with a common end of the trailing
   edge. The loads do not change.
 - The nonlinear lifting line converges on wings with round, elliptic and pointed
-  tips. Since the section relation has the local chordwise speed, many of these
-  cases did not converge in attached flow, and the lift could be much too low
-  (rating UNRELIABLE). The outer trailing leg of the last strip can pass over
-  the section point of this strip. It gives a negative chordwise speed there,
-  and the relation then has no solution. When all starts fail, a last solve
-  follows. It gives such strips the chordwise speed of the free stream, and it
-  tests its converged state against this rule again. A note
-  and `details["onset_speed_strips"]` give the strips. The last solve can also
-  move one strip that stops the iteration at the maximum of its lift curve, so
-  more cases converge past the maximum lift on all wings. A second note marks
-  such a state: the solution may not be unique. Each state that
-  converged before keeps its result to the last bit. Only in a hysteresis sweep
-  can its warnings and its rating change, for example from LOW to UNRELIABLE,
-  because the other branch now converges too. The sweeps, the batches, the
-  low-memory path, the GPU solves (the CPU solves such cases again), ground
-  effect and the gradients have the same rule. The lifting-line page gives the
-  cause and a table.
+  tips, with far fewer false states at their tip strips. Since the
+  section relation has the local chordwise speed, many of these cases did not
+  converge in attached flow, and the lift could be much too low. Many others
+  converged to a state with a very large section angle at a tip strip, where
+  the linear lifting line gives a few degrees, and were often rated UNRELIABLE
+  without need. The outer trailing leg of the last strip can pass over the
+  section point of this strip and give a negative chordwise speed there. Now
+  the strips where the induced velocity takes more than one half of the
+  chordwise speed in the linear solution take the chordwise speed of the free
+  stream, from the first solve on. When a strip without this rule is past its
+  stall, the solver keeps the solution of the full relation, as before this
+  change, and a note says so. A note and
+  `details["onset_speed_strips"]` give the strips. States of wings with such
+  strips can change: in attached flow their loads change little, and many
+  ratings go from UNRELIABLE to LOW. States of other wings keep their results to
+  the last bit. In sweeps past the stall, another branch of the solution can be
+  found. A state of a sweep whose stalled strips are all at the ends of the
+  surfaces is compared with a solve of the case alone, and takes that state
+  when it has no stall, so a sweep does not keep a false state of a tip
+  strip. A state with strips of this rule, or of the last solve, with a strip
+  lift far from that of the linear lifting line is not a solution: it is not
+  converged, with a note. In sideslip, a trailing leg also disturbs the normal
+  speed at a tip strip. The rule does not remove this false state, and the
+  linear lifting line has the same limit. The last solve can also move
+  one strip that stops the iteration at the maximum of its lift curve, so more
+  cases converge past the maximum lift on all wings. A second note marks such a
+  state: the solution may not be unique. The sweeps, the batches, the low-memory
+  path, the GPU solves, ground effect and the gradients have the same rule. The
+  lifting-line page gives the cause and a table.
 - The edges of the surfaces at a joint are on one line. The join accepts edges up to
   one strip width apart: a tailplane with an incidence on its fin, a winglet on a
   wing with washout, or rounded coordinates. Each edge stayed on its own chord line,

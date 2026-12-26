@@ -27,8 +27,8 @@ A strip at a round wing tip is short, and its bound vortex has a large
 sweep. A trailing leg can pass over its section point at a small distance.
 The sweep turns the spanwise velocity of this leg into a chordwise speed
 ``W . a_s`` that is near zero or negative. The relation then has no solution.
-The nonlinear lifting line solves such a case again: these strips take the
-chordwise speed of their onset ``U`` (:func:`_onset_speed_relation`)::
+The nonlinear lifting line therefore gives these strips the chordwise speed of
+their onset ``U`` from the first solve on (:func:`_onset_speed_relation`)::
 
     W . a_s  ->  U . a
 

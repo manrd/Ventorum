@@ -795,9 +795,12 @@ NONLINEAR_LOW_MEMORY_BLOCK_ARRAYS = 4
 #: chained legs, the group and the chain flags: 36): 145. The restart of
 #: :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`
 #: (the linear start, 4 scaled starts, the best circulation and angles and
-#: the panel circulation): 8. The sum is 257; the constant is 320, which
-#: keeps a margin for the small index arrays and temporaries that the list
-#: does not name.
+#: the panel circulation): 8. The state of the solves with the onset-speed
+#: rule that stays while the full relation runs, with its start (circulation
+#: and angles of the panels and strips, velocities of the panels and of the
+#: section points): 15. The sum is 272; the constant is 320, which keeps a
+#: margin for the small index arrays and temporaries that the list does not
+#: name.
 NONLINEAR_LOW_MEMORY_STATE_VALUES = 320
 
 #: Dense float64 work arrays of the batch path [count]. The count is the

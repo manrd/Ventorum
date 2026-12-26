@@ -675,22 +675,26 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
         return torch.where(lin, pol.cd0[idx], cd_t), torch.where(lin, pol.cm0[idx], cm_t)
 
     # ----------------------------------------------------------------------- nonlinear lifting line
-    def nl_residual(W, g, c, nv, sv, pol, idx):
+    def nl_residual(W, g, c, nv, sv, pol, idx, rule, s0):
         # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of the strips (the
-        # equations of ventorum.aero.section_speed).
+        # equations of ventorum.aero.section_speed). A strip of the onset-speed
+        # rule (rule != 0) has the chordwise speed s0. None: no strip has it.
         w_n = _dot(W, nv)
-        w_s = _dot(W, sv)
+        w_s = _dot(W, sv) if rule is None else torch.where(rule != 0, s0, _dot(W, sv))
         cl, _ = polar_cl(pol, idx, torch.atan2(w_n, w_s))
         return 2.0 * g - c * torch.sqrt(w_n * w_n + w_s * w_s) * cl
 
     @_torch_kernel
-    def nl_state(dim, W, g, chord, nrm, axis, pol, R, alpha, c_n, c_s, d2):
+    def nl_state(dim, W, g, chord, nrm, axis, pol, rule, s0, R, alpha, c_n, c_s, d2):
         # The state of strip i of case k (see the Warp kernel nl_state).
         K, n = int(dim[0]), int(dim[1])
         with torch.no_grad():
             idx = torch.arange(n, device=W.device)[None, :].expand(K, n)
             w_n = _dot(W, nrm[None])
+            marked = None if rule is None else rule != 0
             w_s = _dot(W, axis[None])
+            if marked is not None:
+                w_s = torch.where(marked, s0, w_s)
             speed = torch.sqrt(w_n * w_n + w_s * w_s)
             al = torch.atan2(w_n, w_s)
             cl, dcl = polar_cl(pol, idx, al)
@@ -699,7 +703,8 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             R.copy_(2.0 * g - lift)
             fac = chord[None] / torch.clamp(speed, min=1e-300)
             c_n.copy_(fac * (cl * w_n + dcl * w_s))
-            c_s.copy_(fac * (cl * w_s - dcl * w_n))
+            c_s_value = fac * (cl * w_s - dcl * w_n)
+            c_s.copy_(c_s_value if marked is None else torch.where(marked, 0.0, c_s_value))
             d2.copy_(0.5 * lift - g)
 
     @_torch_kernel
@@ -746,20 +751,21 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             iters.add_((active != 0).to(iters.dtype))
 
     @_torch_kernel
-    def nl_trials(dim, W0, U1, U2, g, d1, d2, lam, sel, chord, nrm, axis, scale, pol, rr):
+    def nl_trials(dim, W0, U1, U2, g, d1, d2, lam, sel, chord, nrm, axis, scale, pol, rule, s0, rr):
         # Squared scaled residual of strip i at the trial point l of case k.
         # The polar tables are copied for each trial point and strip.
         K, L, n = int(dim[0]), int(dim[1]), int(dim[2])
         t = lam[None, :, None]
-        s0 = (sel.long() == 0)[None, :, None]
+        newton = (sel.long() == 0)[None, :, None]
 
         def block(k0, k1):
             c = slice(k0, k1)
-            Wt = W0[c, None] + t[..., None] * torch.where(s0[..., None], U1[c, None], U2[c, None])
-            gt = g[c, None] + t * torch.where(s0, d1[c, None], d2[c, None])
+            Wt = W0[c, None] + t[..., None] * torch.where(newton[..., None], U1[c, None], U2[c, None])
+            gt = g[c, None] + t * torch.where(newton, d1[c, None], d2[c, None])
             idx = torch.arange(n, device=W0.device)[None, None, :].expand(k1 - k0, L, n)
             sc = scale[c, None, :]
-            r = nl_residual(Wt, gt, chord[None, None], nrm[None, None], axis[None, None], pol, idx) / sc
+            r = nl_residual(Wt, gt, chord[None, None], nrm[None, None], axis[None, None], pol, idx,
+                            None if rule is None else rule[c, None], None if s0 is None else s0[c, None]) / sc
             rr[c].copy_(r * r)
 
         with torch.no_grad():

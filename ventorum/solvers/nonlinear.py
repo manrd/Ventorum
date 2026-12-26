@@ -56,10 +56,17 @@ from ventorum.core.trust import (
 )
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import (
+    _LINEAR_LIFT_LIMIT,
     SolveInfo,
     _LastSolveStart,
     _linear_llt_from_blocks,
+    _llt_distance_from_linear,
     _llt_onset_speed_strips,
+    _llt_past_stall,
+    _llt_rule_start,
+    _llt_stalled_strips,
+    _llt_strip_data,
+    _llt_tip_stall,
     _LLTInfluenceBlocks,
     _llt_velocity_blocks,
     _next_start,
@@ -99,10 +106,202 @@ HYSTERESIS_CL_DIFFERENCE = 1.0e-3
 _ASYMMETRIC_ROOT_LIMIT = 1.0e-3
 
 
-#: Largest number of times that the last solve runs again, because its
-#: converged state shows more strips for the onset-speed rule [-]. This is a
+#: Largest number of times that a solve with the onset-speed rule runs again,
+#: because its converged state shows more strips for the rule [-]. This is a
 #: code setting.
 _ONSET_SPEED_RECHECKS = 3
+#: Factors of the linear solution in the restarts of a solve that does not
+#: converge [-]. These are code settings.
+_RESTART_SCALES = (0.85, 0.7, 0.55, 1.15)
+
+
+class _SeededStart(np.ndarray):
+    """Hold a seeded start of all panels [m^2/s] and the parts that the solves with the onset-speed rule need.
+
+    The array is the seeded start of the full relation: the linear solution,
+    or the state of the case before it, times the seed factor. ``factor``
+    holds that factor of every panel [-], and ``continued`` is True for a
+    start from the case before. ``rule_start`` is the seeded linear solution
+    with the rule (:func:`ventorum.solvers.core._llt_rule_start`) when the
+    start is the linear solution and the two differ, else None.
+    """
+
+    factor: np.ndarray | None = None
+    continued: bool = True
+    rule_start: np.ndarray | None = None
+
+
+def _grown(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    strips: np.ndarray,
+    result: tuple[np.ndarray, np.ndarray, SolveInfo],
+    options: dict,
+) -> np.ndarray | None:
+    """Return the mask with the strips that the state of *result* adds, or None.
+
+    None also when the strips of the new mask have too much area.
+    """
+    more = _llt_onset_speed_strips(lattice, condition, umap, options["Vt"], result[0][umap.unknown_panels],
+                                   options["ref_point"], strips, velocity=result[2].velocity)
+    return None if more is None or np.array_equal(more, strips) else more
+
+
+def _rechecked(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ground: GroundPlane | None,
+    umap: UnknownMap,
+    strips: np.ndarray,
+    result: tuple[np.ndarray, np.ndarray, SolveInfo],
+    options: dict,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
+    """Test the converged state of *result* against the onset-speed rule again.
+
+    When a strip with the full relation meets the rule there, it joins the mask
+    *strips* of the unknowns, and the solve runs again from this state, at most
+    ``_ONSET_SPEED_RECHECKS`` times. The converged state before it stays when
+    the new solve does not converge, or when the strips of the new mask have
+    too much area. The strip steps of the result count those of all these
+    solves. *options* are the other arguments of the solver.
+    """
+    steps = result[2].strip_steps
+    for _ in range(_ONSET_SPEED_RECHECKS):
+        more = _grown(lattice, condition, umap, strips, result, options)
+        if more is None:
+            break
+        # The converged state is the start. The seed is in it already.
+        again = solve_llt_nonlinear(lattice, condition, ground, gamma0=result[0],
+                                    **dict(options, _onset_strips=more, asymmetric_seed=0.0))
+        if not again[2].converged:
+            break
+        result, strips, steps = again, more, steps + again[2].strip_steps
+    result[2].strip_steps = steps
+    return result
+
+
+def _linear_rule_start(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    strips: np.ndarray,
+    g_linear: np.ndarray,
+    options: dict,
+) -> np.ndarray:
+    """Return the linear solution with the onset-speed rule on *strips*, of all panels [m^2/s].
+
+    Without camber on these strips it is the linear solution *g_linear* itself.
+    *options* are the arguments of the solver.
+    """
+    if not np.any(_llt_strip_data(lattice, umap)["alpha_L0"][strips]):
+        return g_linear
+    return _llt_rule_start(lattice, condition, umap, options["Vt"], strips, options["ref_point"])[umap.panel_column]
+
+
+def _rule_solve(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ground: GroundPlane | None,
+    umap: UnknownMap,
+    strips: np.ndarray,
+    g_linear: np.ndarray,
+    g_rule: np.ndarray,
+    start: np.ndarray | None,
+    seed: float,
+    options: dict,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo] | None:
+    """Return the converged state of the solves with the onset-speed rule on *strips*, or None.
+
+    The strips of the mask *strips* of the unknowns take the chordwise speed of
+    their onset from the first solve on. The first solve starts from *start*
+    (circulation of all panels [m^2/s], in a sweep that of the case before it),
+    or from the linear solution with the same rule, *g_rule*
+    (:func:`_linear_rule_start`). When it does not converge,
+    the solve starts again from that linear solution and from scaled values of
+    it, and then the last solve (:func:`_last_solve`, with strip steps) runs
+    from *start*, from that linear solution and from *g_linear* [m^2/s] of all
+    panels. A converged state is tested again (:func:`_rechecked`). *options*
+    are the other arguments of the solver, and *seed* [-] is the asymmetric
+    seed of the first solve and of the last solve.
+    """
+    kw = dict(options, _onset_strips=strips, _strip_steps=False)
+    first = g_rule if start is None else np.asarray(start)
+    result = solve_llt_nonlinear(lattice, condition, ground, gamma0=first, asymmetric_seed=seed, **kw)
+    if not result[2].converged:
+        starts = ([] if start is None else [g_rule]) + [f * g_rule for f in _RESTART_SCALES]
+        for g_start in starts:
+            result = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **kw)
+            if result[2].converged:
+                break
+    if result[2].converged:
+        return _rechecked(lattice, condition, ground, umap, strips, result, kw)
+    starts = ([] if start is None else [first]) + [g_rule] + ([] if g_rule is g_linear else [g_linear])
+    return _last_solve(lattice, condition, ground, umap, g_linear, starts, dict(options, asymmetric_seed=seed))
+
+
+def _full_solve(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ground: GroundPlane | None,
+    umap: UnknownMap,
+    g_linear: np.ndarray,
+    gamma0: np.ndarray | None,
+    last_start: np.ndarray | None,
+    seed: float,
+    options: dict,
+    first_result: tuple[np.ndarray, np.ndarray, SolveInfo] | None = None,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
+    """Solve with the full section relation, and with the last solve when no start converges.
+
+    The first solve starts from *gamma0* [m^2/s] or from the linear solution
+    *g_linear* [m^2/s] of all panels. When it does not converge, the solve starts
+    again from the linear solution (if *gamma0* was given) and from scaled values
+    of it, and keeps the result with the smallest finite residual. Then the last
+    solve follows (:func:`_last_solve`). It starts from *last_start*, the start of
+    the case before it, and from the linear solution. *first_result* is the
+    result of the first solve, when the caller has it.
+    """
+    if first_result is None:
+        first = g_linear if gamma0 is None else gamma0
+        first_result = solve_llt_nonlinear(lattice, condition, ground, gamma0=first, asymmetric_seed=seed, **options)
+    gamma, alpha_eff, info = first_result
+    if not info.converged:
+        # Past the maximum lift Newton's method can stop in a local minimum of
+        # the residual. Start again from the linear solution (if a start value
+        # was given) and from scaled linear solutions, and keep the best result.
+        starts = ([None] if gamma0 is not None else []) + [f * g_linear for f in _RESTART_SCALES]
+        for g_start in starts:
+            g2, a2, i2 = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **options)
+            candidate = i2.residual_history[-1]
+            best = info.residual_history[-1]
+            if np.isfinite(candidate) and (not np.isfinite(best) or candidate < best):
+                gamma, alpha_eff, info = g2, a2, i2
+            if info.converged:
+                break
+    if not info.converged:
+        last = _last_solve(lattice, condition, ground, umap, g_linear,
+                           [g_linear] if last_start is None else [last_start, g_linear],
+                           dict(options, asymmetric_seed=seed))
+        if last is not None:
+            gamma, alpha_eff, info = last
+    return gamma, alpha_eff, info
+
+
+def _far_from_linear(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    g_linear: np.ndarray,
+    result: tuple[np.ndarray, np.ndarray, SolveInfo],
+) -> float | None:
+    """Return the distance of *result* from the linear line *g_linear* [m^2/s] when it is above the limit, or None.
+
+    *g_linear* holds the circulation of the unknowns. See
+    :func:`ventorum.solvers.core._llt_distance_from_linear`.
+    """
+    distance = _llt_distance_from_linear(lattice, condition, umap, result[0][umap.unknown_panels], g_linear)
+    return distance if distance > _LINEAR_LIFT_LIMIT else None
 
 
 def _last_solve(
@@ -117,53 +316,122 @@ def _last_solve(
     """Return the converged result of the last solve of a case, or None.
 
     The last solve (:func:`ventorum.solvers.core.solve_llt_nonlinear` with a
-    mask of strips) runs when the other solves do not converge. At a round
-    wing tip, the section relation can have no solution. The strips there
-    take the chordwise speed of their onset
-    (:func:`ventorum.solvers.core._llt_onset_speed_strips`). The linear
-    solution *g_linear* [m^2/s] gives these strips. When the solve does not
-    converge, its last state can add strips, and the solve runs again.
-
-    A converged state is tested too. When a strip with the full relation meets
-    the rule there, it joins the mask, and the solve runs again from this
-    state, at most ``_ONSET_SPEED_RECHECKS`` times. The converged state before
-    it stays when the new solve does not converge, or when the strips of the
-    new mask have too much area. The strip steps of the result count those of
-    all these solves.
+    mask of strips) runs when the other solves do not converge. The strips of
+    the onset-speed rule take the chordwise speed of their onset
+    (:func:`ventorum.solvers.core._llt_onset_speed_strips`), and the last solve
+    also has strip steps. The linear solution *g_linear* [m^2/s] of all panels
+    gives these strips. When the solve does not converge, its last state can
+    add strips, and the solve runs again. A converged state is tested too
+    (:func:`_rechecked`).
 
     *starts* are the start circulations of all panels [m^2/s], in order.
     *options* are the other arguments of the solver.
     """
-    influence, ref_point = options["Vt"], options["ref_point"]
-
-    def grown(result: tuple, strips: np.ndarray) -> np.ndarray | None:
-        """Return the mask with the strips that the state of *result* adds, or None."""
-        more = _llt_onset_speed_strips(lattice, condition, umap, influence, result[0][umap.unknown_panels],
-                                       ref_point, strips)
-        return None if more is None or np.array_equal(more, strips) else more
-
-    first = _llt_onset_speed_strips(lattice, condition, umap, influence, g_linear[umap.unknown_panels], ref_point)
+    first = _llt_onset_speed_strips(lattice, condition, umap, options["Vt"], g_linear[umap.unknown_panels],
+                                    options["ref_point"])
     for start in starts:
         strips = first
         while strips is not None:
             result = solve_llt_nonlinear(lattice, condition, ground, gamma0=start, _onset_strips=strips, **options)
-            if not result[2].converged:
-                strips = grown(result, strips)
-                continue
-            steps = result[2].strip_steps
-            for _ in range(_ONSET_SPEED_RECHECKS):
-                strips = grown(result, strips)
-                if strips is None:
-                    break
-                # The converged state is the start. The seed is in it already.
-                again = solve_llt_nonlinear(lattice, condition, ground, gamma0=result[0], _onset_strips=strips,
-                                            **dict(options, asymmetric_seed=0.0))
-                if not again[2].converged:
-                    break
-                result, steps = again, steps + again[2].strip_steps
-            result[2].strip_steps = steps
-            return result
+            if result[2].converged:
+                return _rechecked(lattice, condition, ground, umap, strips, result, options)
+            strips = _grown(lattice, condition, umap, strips, result, options)
     return None
+
+
+def _solve_case(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ground: GroundPlane | None,
+    umap: UnknownMap,
+    g_lin: np.ndarray,
+    gamma0: np.ndarray | None,
+    seed: float,
+    options: dict,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
+    """Solve one case from the start *gamma0* (:meth:`NonlinearLLTSolver.solve_circulation`, without warnings).
+
+    *g_lin* [m^2/s] is the linear solution of the unknowns, *seed* [-] the
+    asymmetric seed, and *options* are the other arguments of the solver.
+    """
+    Vt, ref_point = options["Vt"], options["ref_point"]
+    g_panels = g_lin[umap.panel_column]
+    last_start = gamma0
+    # A seeded linear start gives the solves with the rule their own linear start.
+    rule_from = getattr(gamma0, "rule_start", None)
+    if isinstance(gamma0, _LastSolveStart):
+        gamma0 = None
+    # The strips of the rule from the linear solution (None: too much area).
+    found: list[np.ndarray | None] = []
+
+    def has_strips(velocity: np.ndarray | None) -> bool:
+        found.append(_llt_onset_speed_strips(lattice, condition, umap, Vt, g_lin, ref_point, velocity=velocity))
+        return found[0] is not None and bool(found[0].any())
+
+    first = None
+    if gamma0 is None and seed == 0.0:
+        # The first solve with the full relation starts from the linear solution: the velocity of its start
+        # state tests the strips, and it stops there when there are strips.
+        first = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_panels, _start_test=has_strips, **options)
+    else:
+        has_strips(None)
+    strips = found[0]
+    rule = None
+    if strips is not None and strips.any():
+        g_rule = _linear_rule_start(lattice, condition, umap, strips, g_panels, options)
+        rule = _rule_solve(lattice, condition, ground, umap, strips, g_panels, g_rule,
+                           last_start if rule_from is None else rule_from, seed, options)
+        if rule is not None and _far_from_linear(lattice, condition, umap, g_lin, rule) is not None:
+            rule = None
+        if rule is not None and not _llt_past_stall(lattice, rule[1], rule[2].onset_speed_strips):
+            return rule
+    gamma, alpha_eff, info = _full_solve(lattice, condition, ground, umap, g_panels, gamma0, last_start, seed,
+                                         options, first)
+    if strips is not None and not strips.any() and info.converged and info.onset_speed_strips is None:
+        # The linear solution gives no strip. Test the converged state too.
+        tested = _rechecked(lattice, condition, ground, umap, strips, (gamma, alpha_eff, info),
+                            dict(options, _strip_steps=False))
+        if (tested[2].onset_speed_strips is not None
+                and _far_from_linear(lattice, condition, umap, g_lin, tested) is None
+                and not _llt_past_stall(lattice, tested[1], tested[2].onset_speed_strips)):
+            gamma, alpha_eff, info = tested
+    if info.converged and info.onset_speed_strips is not None:
+        distance = _far_from_linear(lattice, condition, umap, g_lin, (gamma, alpha_eff, info))
+        if distance is not None:
+            info.converged, info.far_from_linear = False, distance
+    if rule is not None:
+        if not info.converged:
+            gamma, alpha_eff, info = rule
+        elif info.onset_speed_strips is None or not len(info.onset_speed_strips):
+            info.rule_given_up = True
+    return gamma, alpha_eff, info
+
+
+def _single_start(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    umap: UnknownMap,
+    g_lin: np.ndarray,
+    gamma0: np.ndarray,
+    options: dict,
+) -> np.ndarray | None:
+    """Return the start of a single solve of the case whose continued start is *gamma0* [m^2/s], or None.
+
+    Without a seed it is None (the linear solution). A seeded start gives the
+    seeded linear solution, with the seeded start of the rule.
+    """
+    factor = getattr(gamma0, "factor", None)
+    if factor is None:
+        return None
+    g_panels = g_lin[umap.panel_column]
+    start = (g_panels * factor).view(_SeededStart)
+    start.factor, start.continued = factor, False
+    strips = _llt_onset_speed_strips(lattice, condition, umap, options["Vt"], g_lin, options["ref_point"])
+    if strips is not None and strips.any():
+        g_rule = _linear_rule_start(lattice, condition, umap, strips, g_panels, options)
+        if g_rule is not g_panels:
+            start.rule_start = g_rule * factor
+    return start
 
 
 class NonlinearLLTSolver(_NumericalLLTSolver):
@@ -184,23 +452,46 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
     ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
         """Solve for the panel circulation with Newton's method.
 
-        If the solve does not converge, the method starts again from the
-        solution of the linear form of the section relation and from scaled
-        values of it. It keeps the result with the smallest finite residual.
+        At a round wing tip, the section relation can have no solution, or a
+        state with a false section angle of the tip strips. The strips of the
+        onset-speed rule (:func:`ventorum.solvers.core._llt_onset_speed_strips`,
+        from the linear solution) therefore take the chordwise speed of their
+        onset from the first solve on (:func:`_rule_solve`). This state stays
+        unless a strip without the rule is past the stall of its polar
+        (:func:`ventorum.solvers.core._llt_past_stall`). Then, and when the
+        solves with the rule do not converge, the solver solves with the full
+        relation (:func:`_full_solve`). If this does not converge, the state of
+        the rule stays. When the linear solution gives no strip, a converged
+        state of the full relation is tested against the rule too.
+        ``info.onset_speed_strips`` holds the strips of the rule.
 
-        A last solve follows when no start converges (:func:`_last_solve`). At
-        a round wing tip, the section relation can have no solution: the strips
-        there then take the chordwise speed of their onset.
-        ``info.onset_speed_strips`` holds these strips. The last solve also
-        moves a single strip that stops the iteration. It starts from *gamma0*
-        and then from the linear solution. It tests its converged state against
-        the rule of the strips again. The influence (*Vt*, a
-        velocity tensor or the blockwise influence, built here if None) is
-        shared by all starts. With ``settings.nonlinear_low_memory=True`` the
-        built influence is blockwise and no full velocity tensor is kept; the
-        default builds the full velocity tensor. *ref_point* [m] is the
-        moment reference point, the centre of the body rates of *condition*
-        (the origin if None).
+        In a sweep, a case starts from the case before it (*gamma0*). Its state
+        can keep a false section angle at a tip strip that a solve of this case
+        alone does not reach. When only strips at the ends of the surfaces are
+        past their stall (:func:`ventorum.solvers.core._llt_tip_stall`), the
+        solver also solves the case alone (from the linear solution, with the
+        seed of a seeded start). It takes that state if it converges and, when
+        the state from the case before converges too, if no strip is past its
+        stall. A stall of the wing that reaches farther from the ends keeps the
+        state from the case before: the branch of a hysteresis sweep stays.
+
+        The solve with the full relation starts from *gamma0*. If it does not
+        converge, it starts again from the solution of the linear form of the
+        section relation and from scaled values of it. It keeps the result with
+        the smallest finite residual. A last solve follows when no start
+        converges (:func:`_last_solve`). The last solve also moves a single
+        strip that stops the iteration.
+
+        A converged state with strips of the rule, or of the last solve, is no
+        solution when its strip lift is far from that of the linear lifting
+        line (:func:`ventorum.solvers.core._llt_distance_from_linear`):
+        ``info.converged`` is then False and ``info.far_from_linear`` holds the
+        distance. The influence (*Vt*, a velocity tensor or the blockwise
+        influence, built here if None) is shared by all solves. With
+        ``settings.nonlinear_low_memory=True`` the built influence is blockwise
+        and no full velocity tensor is kept; the default builds the full
+        velocity tensor. *ref_point* [m] is the moment reference point, the
+        centre of the body rates of *condition* (the origin if None).
 
         ``settings.asymmetric_seed`` (dimensionless, default 0 = off) starts
         the solve from a state with a left-right difference (see
@@ -219,9 +510,6 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'nonlinear' does not support compressibility (mach > 0). Use solver='vlm'.")
         seed = check_asymmetric_seed(getattr(settings, "asymmetric_seed", 0.0))
-        last_start = gamma0
-        if isinstance(gamma0, _LastSolveStart):
-            gamma0 = None
         lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         if seed > 0.0:
@@ -246,33 +534,27 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             ref_point=ref_point,
             low_memory=low_memory,
         )
-        gamma, alpha_eff, info = solve_llt_nonlinear(lattice, condition, ground, gamma0=gamma0,
-                                                     asymmetric_seed=seed, **kw)
-        if not info.converged:
-            # Past the maximum lift Newton's method can stop in a local
-            # minimum of the residual. Start again from the linear solution
-            # (if a start value was given) and from scaled linear solutions,
-            # and keep the best result.
-            if isinstance(Vt, np.ndarray):
-                g_lin = linear_llt_from_tensor(lattice, condition, umap, Vt, ref_point)[umap.panel_column]
-            else:
-                g_lin = _linear_llt_from_blocks(Vt, lattice, condition, umap, ref_point)[umap.panel_column]
-            starts = ([None] if gamma0 is not None else []) + [f * g_lin for f in (0.85, 0.7, 0.55, 1.15)]
-            for g_start in starts:
-                g2, a2, i2 = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **kw)
-                candidate = i2.residual_history[-1]
-                best = info.residual_history[-1]
-                if np.isfinite(candidate) and (not np.isfinite(best) or candidate < best):
-                    gamma, alpha_eff, info = g2, a2, i2
-                if info.converged:
-                    break
-            if not info.converged:
-                last = _last_solve(lattice, condition, ground, umap, g_lin,
-                                   [g_lin] if last_start is None else [last_start, g_lin],
-                                   dict(kw, asymmetric_seed=seed))
-                if last is not None:
-                    gamma, alpha_eff, info = last
-        if not info.converged:
+        if isinstance(Vt, np.ndarray):
+            g_lin = linear_llt_from_tensor(lattice, condition, umap, Vt, ref_point)
+        else:
+            g_lin = _linear_llt_from_blocks(Vt, lattice, condition, umap, ref_point)
+        gamma, alpha_eff, info = _solve_case(lattice, condition, ground, umap, g_lin, gamma0, seed, kw)
+        # A state that continues from the case before it can keep a false section angle at a tip strip: compare
+        # it with the state of a single solve.
+        if gamma0 is not None and getattr(gamma0, "continued", True) and _llt_tip_stall(lattice, alpha_eff):
+            start = _single_start(lattice, condition, umap, g_lin, gamma0, kw)
+            single = _solve_case(lattice, condition, ground, umap, g_lin, start, seed, kw)
+            if single[2].converged and not (info.converged and _llt_stalled_strips(lattice, single[1]).any()):
+                gamma, alpha_eff, info = single
+        if info.far_from_linear is not None:
+            warnings.warn(
+                f"NonlinearLLTSolver found no solution: the lift of a strip differs from that of the linear lifting "
+                f"line by {info.far_from_linear:.2g} times the largest strip lift of that line (limit "
+                f"{_LINEAR_LIFT_LIMIT:g}). The result is not reliable.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+        elif not info.converged:
             last = info.residual_history[-1] if info.residual_history else float("nan")
             warnings.warn(
                 f"NonlinearLLTSolver did not converge in {info.iterations} Newton iterations "
@@ -372,11 +654,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         local.use_symmetry = False
         local.asymmetric_seed = 0.0
         base = None if gamma0 is None or isinstance(gamma0, _LastSolveStart) else np.asarray(gamma0, dtype=float)
+        continued = base is not None
         if base is None:
             base = self._linear_start_full(lattice, condition, local, ref_point, c_ref, ground)
         gamma = np.asarray(base, dtype=float).copy()
         sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
-        gamma = gamma * (1.0 + seed * sign)
+        gamma = _seeded(base, gamma * (1.0 + seed * sign), 1.0 + seed * sign, continued)
         res = super().solve_lattice(
             lattice, condition, local, S_ref, b_ref, c_ref, ground=ground,
             ref_point=ref_point, gamma0=gamma, main_surface=main_surface,
@@ -520,7 +803,11 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         c_ref: float,
         ground: GroundPlane | None = None,
     ) -> np.ndarray:
-        """Return the linear lifting-line circulation of every panel on the full map."""
+        """Return the linear lifting-line circulation of every panel on the full map.
+
+        When the strips of the onset-speed rule have camber, the result is a
+        :class:`_SeededStart` without a seed, which holds the start with the rule too.
+        """
         from ventorum.bodies.coupling import surface_lattice
 
         lat = _section_lattice(lattice, settings)
@@ -533,13 +820,19 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
             ground_map = ground
         umap = _unknown_map(lat, condition, ground_map, False)
         if bool(getattr(settings, "nonlinear_low_memory", False)):
-            influence = _llt_velocity_blocks(lat, umap, np.asarray(wd, dtype=float), ground)
-            g = _linear_llt_from_blocks(influence, lat, condition, umap, ref_point)
+            Vt = _llt_velocity_blocks(lat, umap, np.asarray(wd, dtype=float), ground)
+            g = _linear_llt_from_blocks(Vt, lat, condition, umap, ref_point)
         else:
             Vt, = remove_polar_images(llt_velocity_tensors(lat, umap, np.asarray(wd, dtype=float)[None, :], [ground]),
                                       lat, umap, [ground])
             g = linear_llt_from_tensor(lat, condition, umap, Vt, ref_point)
-        return g[umap.panel_column]
+        start = g[umap.panel_column]
+        strips = _llt_onset_speed_strips(lat, condition, umap, Vt, g, ref_point)
+        if strips is None or not np.any(_llt_strip_data(lat, umap)["alpha_L0"][strips]):
+            return start
+        start = start.view(_SeededStart)
+        start.rule_start = _llt_rule_start(lat, condition, umap, Vt, strips, ref_point)[umap.panel_column]
+        return start
 
     def _seeded_start(
         self,
@@ -552,11 +845,12 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         seed: float,
     ) -> np.ndarray:
         """Return the seeded full-panel start: base or linear circulation times 1 + s sign(y)."""
+        continued = base is not None
         if base is None:
             base = self._linear_start_full(lattice, condition, settings, ref_point, c_ref)
         gamma = np.asarray(base, dtype=float).copy()
         sign = np.where(lattice.qc_mid[:, 1] >= 0.0, 1.0, -1.0)
-        return gamma * (1.0 + seed * sign)
+        return _seeded(base, gamma * (1.0 + seed * sign), 1.0 + seed * sign, continued)
 
     def _ordered_pass(
         self,
@@ -765,6 +1059,19 @@ def _asymmetry_measure(res: SolverResult) -> float:
     if scale == 0.0 or not np.any(ok):
         return 0.0
     return float(np.max(np.abs(gamma[ok] - gamma[mirror[ok]])) / scale)
+
+
+def _seeded(base: np.ndarray, start: np.ndarray, factor: np.ndarray, continued: bool) -> np.ndarray:
+    """Return the seeded *start* [m^2/s] with its *factor* [-] and the start of the rule of *base* times *factor*.
+
+    *continued* is True when *base* is the state of the case before.
+    """
+    rule = getattr(base, "rule_start", None)
+    start = start.view(_SeededStart)
+    start.factor, start.continued = factor, continued
+    if rule is not None:
+        start.rule_start = rule * factor
+    return start
 
 
 def _report_asymmetry(res: SolverResult, seed: float) -> float:

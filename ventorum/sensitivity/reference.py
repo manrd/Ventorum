@@ -1880,7 +1880,8 @@ class TorchReference:
         In ground effect it leaves out the image velocity of a section polar
         of a ground height (``ventorum.solvers.core.polar_image_velocity``).
         The unknowns of ``b["onset_strips"]`` take the chordwise speed of their
-        onset, as in the last solve of the production solver.
+        onset, as in the production solver, which applies the onset-speed rule
+        from the first solve on.
         ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the

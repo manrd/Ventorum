@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -70,18 +71,18 @@ from ventorum.aero.vortex import (
 )
 from ventorum.core.datatypes import FlightCondition, LinearAirfoil, TabulatedAirfoil
 from ventorum.core.errors import ValidityError
-from ventorum.core.trust import check_mach_scope
+from ventorum.core.trust import check_mach_scope, polar_limits
 from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slope
 from ventorum.utils import memory
 
 
 class _LastSolveStart(np.ndarray):
-    """Hold a start circulation [m^2/s] that only the last solve of the nonlinear lifting line uses.
+    """Hold a start circulation [m^2/s] of a state with the rule of the strips or of the last solve.
 
-    The last solve runs when all other solves of a case do not converge
-    (:meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`).
-    In a sweep, the case after it takes the same first starts as after a case
-    without convergence. Only its own last solve starts from this circulation.
+    :meth:`ventorum.solvers.nonlinear.NonlinearLLTSolver.solve_circulation`
+    uses such a start only in the solves with the rule of the strips and in the
+    last solve. In a sweep, a case without such strips takes the same first
+    starts as after a case without convergence.
     """
 
 
@@ -110,21 +111,34 @@ class SolveInfo:
     # use it instead of a second kernel evaluation at the same points.
     v_control: np.ndarray | None = None
     # Strips (indices of the lattice) that took the chordwise speed of their
-    # onset in the last solve of the nonlinear lifting line (see
-    # _llt_onset_speed_strips). An empty array: the solution is from the last
-    # solve, and all strips have the full section relation. None: the solution
-    # is not from the last solve.
+    # onset in the nonlinear lifting line (see _llt_onset_speed_strips). An
+    # empty array: the solution is from the last solve, and all strips have the
+    # full section relation. None: all strips have the full relation, and the
+    # solution is not from the last solve.
     onset_speed_strips: np.ndarray | None = None
     # Number of strip steps that the solve took (_own_circulation). Only the
     # last solve of the nonlinear lifting line has strip steps.
     strip_steps: int = 0
+    # Distance of a repaired state of the nonlinear lifting line from the
+    # linear lifting line (_llt_distance_from_linear), when it is above
+    # _LINEAR_LIFT_LIMIT. The state is then no solution: converged is False.
+    far_from_linear: float | None = None
+    # True when strips of the onset-speed rule exist, but a strip without the
+    # rule is past its stall in their state, so the result has the full
+    # section relation on all strips.
+    rule_given_up: bool = False
+    # Local velocity [m/s] at the section point of every unknown at the last
+    # state of the nonlinear lifting line, shape (n_unknowns, 3). The
+    # onset-speed rule tests it without another kernel pass.
+    velocity: np.ndarray | None = None
 
 
 def _next_start(info: SolveInfo, gamma: np.ndarray) -> np.ndarray | None:
     """Return the start of the next case of a sweep from the solution *gamma* [m^2/s], or None.
 
     *info* is the information of the solve. A case without convergence gives
-    no start. A solution of the last solve is a start of the last solve only
+    no start. A solution with strips of the rule, or of the last solve, is a
+    start of the solves with the rule and of the last solve only
     (:class:`_LastSolveStart`).
     """
     if not info.converged:
@@ -1365,7 +1379,12 @@ def _linear_llt_from_blocks(
     numpy.ndarray
         Circulation of the unknowns [m^2/s], shape (n,).
     """
-    direction, diagonal, rhs = _linear_llt_terms(lattice, condition, umap, ref_point)
+    return _solve_llt_blocks(influence, umap, *_linear_llt_terms(lattice, condition, umap, ref_point))
+
+
+def _solve_llt_blocks(influence: _LLTInfluenceBlocks, umap: UnknownMap, direction: np.ndarray,
+                      diagonal: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Return the circulation [m^2/s] of the system of :func:`_linear_llt_terms`, assembled block by block."""
     M = np.empty((umap.n, umap.n))
 
     def fill(i0: int, i1: int, block: np.ndarray) -> None:
@@ -1374,6 +1393,45 @@ def _linear_llt_from_blocks(
     influence.for_each(fill)
     M.reshape(-1)[::umap.n + 1] += diagonal
     return np.linalg.solve(M, rhs)
+
+
+def _llt_rule_terms(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap, strips: np.ndarray,
+    ref_point: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the terms of :func:`_linear_llt_terms` with the rule of the strips.
+
+    A strip of *strips* (a mask of the unknowns) takes the chordwise speed of
+    its onset in the relation: ``a_s' = 0`` and ``s' = U . a``
+    (:func:`ventorum.aero.section_speed._onset_speed_relation`). The linear
+    form is then ``2 G / (a0 c) = W . (n - alpha_L0 a_s') - alpha_L0 s'``.
+    """
+    _, diagonal, _ = _linear_llt_terms(lattice, condition, umap, ref_point)
+    sd = _llt_strip_data(lattice, umap)
+    onset = llt_onset(lattice, umap, condition, ref_point)
+    if onset is None:
+        onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
+    axis, chord_onset = _onset_speed_relation(strips, onset, sd["chord_dir"], sd["axis"], np)
+    direction = zero_lift_direction(sd["normal"], axis, sd["alpha_L0"])
+    return direction, diagonal, (onset * direction).sum(axis=1) - sd["alpha_L0"] * chord_onset
+
+
+def _llt_rule_start(
+    lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap,
+    Vt: np.ndarray | _LLTInfluenceBlocks, strips: np.ndarray, ref_point: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the linear start of the solves with the rule of *strips*, the circulation of the unknowns [m^2/s].
+
+    It is the linear solution with the chordwise speed of the onset on the
+    strips of the rule (:func:`_llt_rule_terms`). Without camber it is the
+    linear solution. The start of the full relation can lie far from the
+    solution of the rule, and Newton's method can then reach a state past the
+    stall of the tip strips.
+    """
+    terms = _llt_rule_terms(lattice, condition, umap, strips, ref_point)
+    if isinstance(Vt, _LLTInfluenceBlocks):
+        return _solve_llt_blocks(Vt, umap, *terms)
+    return np.linalg.solve(_linear_llt_matrix(Vt, terms[0], terms[1]), terms[2])
 
 
 def llt_strip_groups(lattice: VortexLattice, umap: UnknownMap) -> list:
@@ -1422,12 +1480,86 @@ def check_asymmetric_seed(asymmetric_seed: float) -> float:
 
 
 # Largest part of the area of one surface that can take the onset speed in the
-# last solve of the nonlinear lifting line [-]. Above this limit the case has no
-# last solve: the change of the section relation is then too large. This limit
-# is a code setting.
+# nonlinear lifting line [-]. Above this limit no strip takes it: the change of
+# the section relation is then too large. This limit is a code setting.
 _ONSET_SPEED_AREA_LIMIT = 0.05
 # Largest number of strip steps of the last solve (_own_circulation).
 _STRIP_STEPS = 20
+# Largest distance of a repaired state from the linear lifting line [-]
+# (_llt_distance_from_linear). A state farther away is no solution. This limit
+# is a code setting. Right states, also past the stall, reach at most about 1.05
+# on the wings of the tests; states with a strip angle near 90 deg start at 1.9.
+_LINEAR_LIFT_LIMIT = 1.5
+# Smallest scale of that distance [-]: the lift coefficient of the largest
+# chord at the free-stream speed. It keeps the distance finite near zero lift.
+# This is a code setting.
+_LINEAR_LIFT_SCALE_CL = 0.1
+
+
+def _llt_distance_from_linear(lattice: VortexLattice, condition: FlightCondition, umap: UnknownMap,
+                              g: np.ndarray, g_linear: np.ndarray) -> float:
+    """Return the distance of the strip lift of *g* from that of the linear lifting line [-].
+
+    The lift per unit span of a strip is about ``rho V G``, so the circulations
+    *g* and *g_linear* [m^2/s] of the unknowns give the distance::
+
+        max_i |G_i - G_lin,i| / max(max_i |G_lin,i|, V c_max Cl_0 / 2)
+
+    with ``Cl_0`` the code setting ``_LINEAR_LIFT_SCALE_CL`` and ``c_max`` the
+    largest chord. A state past the stall keeps a distance of about one or
+    less: each strip has between no lift and about the lift of the linear line.
+    """
+    sd = _llt_strip_data(lattice, umap)
+    scale = max(float(np.max(np.abs(g_linear))),
+                0.5 * condition.V_inf * float(np.max(sd["chord"])) * _LINEAR_LIFT_SCALE_CL)
+    return float(np.max(np.abs(g - g_linear))) / scale
+
+
+def _llt_stalled_strips(lattice: VortexLattice, alpha: np.ndarray) -> np.ndarray:
+    """Return the mask of the strips past the stall of their polar, shape (n_strips,), bool.
+
+    *alpha* [rad] is the section angle of every strip. A strip is past its
+    stall when its angle is beyond that of the largest or the smallest lift of
+    its table (:func:`ventorum.core.trust.polar_limits`). A linear airfoil has
+    no stall.
+    """
+    limits = polar_limits(lattice.airfoils)
+    if limits is None:
+        return np.zeros(lattice.n_strips, dtype=bool)
+    # A strip without a stall has NaN limits: the comparisons are then False.
+    return (alpha > limits["alpha_cl_max"]) | (alpha < limits["alpha_cl_min"])
+
+
+def _llt_past_stall(lattice: VortexLattice, alpha: np.ndarray, strips: np.ndarray) -> bool:
+    """Return True if a strip without the rule is past the stall of its polar (:func:`_llt_stalled_strips`).
+
+    *alpha* [rad] is the section angle of every strip and *strips* are the
+    strips of the rule (indices of the lattice).
+    """
+    past = _llt_stalled_strips(lattice, alpha)
+    past[strips] = False
+    return bool(past.any())
+
+
+def _llt_tip_stall(lattice: VortexLattice, alpha: np.ndarray) -> bool:
+    """Return True if some strips are past their stall and all of them are at the ends of their surface.
+
+    *alpha* [rad] is the section angle of every strip. A strip is at an end
+    when the strips between it and the nearer end of its surface have at most
+    the area limit of the onset-speed rule (``_ONSET_SPEED_AREA_LIMIT``) of the
+    area of the surface. The false states of tip strips are of this kind. A
+    stall of the wing reaches farther from the ends.
+    """
+    past = _llt_stalled_strips(lattice, alpha)
+    if not past.any():
+        return False
+    for surface in lattice.surfaces:
+        # The strips of a surface are in order along its span.
+        area = lattice.area[surface.strips]
+        outboard = np.minimum(np.cumsum(area) - area, np.sum(area) - np.cumsum(area))
+        if np.any(past[surface.strips] & (outboard > _ONSET_SPEED_AREA_LIMIT * np.sum(area))):
+            return False
+    return True
 
 
 def _llt_onset_speed_strips(
@@ -1438,8 +1570,9 @@ def _llt_onset_speed_strips(
     g: np.ndarray,
     ref_point: np.ndarray | None = None,
     known: np.ndarray | None = None,
+    velocity: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Return the strips that take the onset speed in the last solve of the nonlinear lifting line.
+    """Return the strips that take the onset speed in the nonlinear lifting line.
 
     At a round wing tip, the outer trailing leg of the last strip leaves the
     wing upstream of the section point of this strip. The leg then passes
@@ -1452,9 +1585,11 @@ def _llt_onset_speed_strips(
     *g* [m^2/s] is the circulation that gives the induced velocity of the test,
     shape (n_unknowns,). The first test takes the linear solution, so its strips
     depend on the case only, and not on the path of the iteration. The later
-    tests of the last solve take a state of the solve
-    (``ventorum.solvers.nonlinear._last_solve``). *known* is the mask of an
-    earlier test. The result holds its strips too.
+    tests take a state of a solve (``ventorum.solvers.nonlinear._rechecked``).
+    *known* is the mask of an earlier test. The result holds its strips too.
+    *velocity* [m/s], shape (n_unknowns, 3), is the local velocity (onset and
+    induced velocity) of *g*, if the caller has it: *Vt* and *g* are then not
+    used.
 
     Returns
     -------
@@ -1467,25 +1602,35 @@ def _llt_onset_speed_strips(
     onset = llt_onset(lattice, umap, condition, ref_point)
     if onset is None:
         onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :]
-    if isinstance(Vt, _LLTInfluenceBlocks):
-        velocity = np.empty((umap.n, 3))
+    if velocity is None:
+        if isinstance(Vt, _LLTInfluenceBlocks):
+            induced = np.empty((umap.n, 3))
 
-        def contract(i0: int, i1: int, block: np.ndarray) -> None:
-            velocity[i0:i1] = np.einsum("ijk,j->ik", block, g)
+            def contract(i0: int, i1: int, block: np.ndarray) -> None:
+                induced[i0:i1] = np.einsum("ijk,j->ik", block, g)
 
-        Vt.for_each(contract)
-    else:
-        velocity = np.einsum("ijk,j->ik", Vt, g)
-    mask = _onset_speed_strips(onset + velocity, onset, sd["axis"])
+            Vt.for_each(contract)
+        else:
+            induced = np.einsum("ijk,j->ik", Vt, g)
+        velocity = onset + induced
+    mask = _onset_speed_strips(velocity, onset, sd["axis"])
     if known is not None:
         mask = mask | known
+    return mask if _onset_speed_area_ok(lattice, umap, mask) else None
+
+
+def _onset_speed_area_ok(lattice: VortexLattice, umap: UnknownMap, mask: np.ndarray) -> bool:
+    """Return True when the strips of the mask *mask* of the unknowns are not more than the area limit.
+
+    The limit ``_ONSET_SPEED_AREA_LIMIT`` applies to each surface of the lattice.
+    """
     marked = np.zeros(lattice.n_strips, dtype=bool)
     marked[_unknown_strips(lattice, umap, mask)] = True
     for surface in lattice.surfaces:
         area = lattice.area[surface.strips]
         if np.sum(area[marked[surface.strips]]) > _ONSET_SPEED_AREA_LIMIT * np.sum(area):
-            return None
-    return mask
+            return False
+    return True
 
 
 def _unknown_strips(lattice: VortexLattice, umap: UnknownMap, mask: np.ndarray) -> np.ndarray:
@@ -1557,7 +1702,9 @@ def solve_llt_nonlinear(
     asymmetric_seed: float = 0.0,
     low_memory: bool = False,
     _onset_strips: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
+    _strip_steps: bool = True,
+    _start_test: Callable[[np.ndarray], bool] | None = None,
+) -> tuple[np.ndarray, np.ndarray, SolveInfo] | None:
     """Solve the nonlinear lifting line with section polars (Newton's method).
 
     The residual of strip i is (:mod:`ventorum.aero.section_speed`)::
@@ -1597,15 +1744,18 @@ def solve_llt_nonlinear(
     equations have an asymmetric solution. The size of the seed is a code
     setting, not from a source.
 
-    The private *_onset_strips* makes this solve the last solve of a case. It
-    is the mask of :func:`_llt_onset_speed_strips` (None: not the last solve).
-    The strips of the mask take the chordwise speed of their onset
-    (:func:`ventorum.aero.section_speed._onset_speed_relation`). The last solve
-    also has strip steps: when no Newton step and no fixed-point step lowers
+    The private *_onset_strips* is the mask of :func:`_llt_onset_speed_strips`
+    (None: all strips have the full relation). The strips of the mask take the
+    chordwise speed of their onset
+    (:func:`ventorum.aero.section_speed._onset_speed_relation`). With a mask,
+    the private *_strip_steps* (default True) gives strip steps, which the last
+    solve of a case uses: when no Newton step and no fixed-point step lowers
     the residual, the strip with the largest residual takes the solution of its
     own equation (:func:`_own_circulation`), and Newton's method goes on.
     Without this step, one strip at the maximum of its lift curve can stop the
-    solve.
+    solve. When the private *_start_test* returns True for the local velocity
+    [m/s] of the start state, shape (n_unknowns, 3), the solve does not iterate
+    and returns None.
 
     Returns
     -------
@@ -1714,7 +1864,7 @@ def solve_llt_nonlinear(
         g[i] = x
         return g
 
-    strip_budget = 0 if _onset_strips is None else _STRIP_STEPS
+    strip_budget = 0 if _onset_strips is None or not _strip_steps else _STRIP_STEPS
     strip_steps = 0  # the steps that were taken
 
     if isinstance(Vt, _LLTInfluenceBlocks):
@@ -1822,6 +1972,8 @@ def solve_llt_nonlinear(
         states, J = evaluate_blocks([g], build_j_idx=0)
         complete_state(states[0], g)
         R, W, flow, cl, dcl = states[0]
+        if _start_test is not None and _start_test(W):
+            return None
         res = float(np.max(np.abs(R) / scale))
         history.append(res)
         converged = res < tolerance
@@ -1899,7 +2051,7 @@ def solve_llt_nonlinear(
             left = np.flatnonzero(~lattice.strip_is_right)
             alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
         info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric,
-                         strip_steps=strip_steps)
+                         strip_steps=strip_steps, velocity=W)
         if _onset_strips is not None:
             info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
         if separate_force:
@@ -1925,6 +2077,8 @@ def solve_llt_nonlinear(
 
     history: list[float] = []
     R, W, flow, cl, dcl = evaluate(g)
+    if _start_test is not None and _start_test(W):
+        return None
     res = float(np.max(np.abs(R) / scale))
     history.append(res)
     converged = res < tolerance
@@ -1992,7 +2146,7 @@ def solve_llt_nonlinear(
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
     info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric,
-                     strip_steps=strip_steps)
+                     strip_steps=strip_steps, velocity=W)
     if _onset_strips is not None:
         info.onset_speed_strips = _unknown_strips(lattice, umap, _onset_strips)
     if separate_force:

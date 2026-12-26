@@ -1069,17 +1069,22 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         return wp.vec2d(cd, cm)
 
     @wp.func(module=module)
-    def nl_residual(W: wp.vec3d, g: wp.float64, c: wp.float64, nv: wp.vec3d, sv: wp.vec3d, pol: Polars, i: int):
+    def nl_residual(W: wp.vec3d, g: wp.float64, c: wp.float64, nv: wp.vec3d, sv: wp.vec3d, pol: Polars, i: int,
+                    marked: int, s0: wp.float64):
         # Residual R_i = 2 G - c |W_s| Cl(alpha_s) of one strip (the equations
         # of ventorum.aero.section_speed) with the normal nv and the axis sv.
+        # A strip of the onset-speed rule (marked != 0) has the chordwise speed s0.
         w_n = wp.dot(W, nv)
         w_s = wp.dot(W, sv)
+        if marked != 0:
+            w_s = s0
         cl = polar_cl(pol, i, wp.atan2(w_n, w_s))
         return wp.float64(2.0) * g - c * wp.sqrt(w_n * w_n + w_s * w_s) * cl[0]
 
     @wp.kernel(module=module)
     def nl_state(W: wp.array2d(dtype=wp.vec3d), g: wp.array2d(dtype=wp.float64), chord: wp.array(dtype=wp.float64),
                  nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d), pol: Polars,
+                 rule: wp.array2d(dtype=wp.int32), s0: wp.array2d(dtype=wp.float64),
                  R: wp.array2d(dtype=wp.float64), alpha: wp.array2d(dtype=wp.float64),
                  c_n: wp.array2d(dtype=wp.float64), c_s: wp.array2d(dtype=wp.float64),
                  d2: wp.array2d(dtype=wp.float64)):
@@ -1087,9 +1092,17 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         # angle alpha_s, the residual R = 2 G - c |W_s| Cl, the Jacobian terms
         # c_n = c (Cl W.n + Cl' W.a_s) / |W_s| and c_s = c (Cl W.a_s - Cl' W.n)
         # / |W_s|, and the damped fixed-point direction d2 = c |W_s| Cl / 2 - G.
+        # A strip of the onset-speed rule has the chordwise speed s0 [m/s] in
+        # place of W.a_s, so its Jacobian has no part along the axis: c_s = 0.
+        # Without strips of the rule in the batch, rule and s0 are empty.
         k, i = wp.tid()
         w_n = wp.dot(W[k, i], nrm[i])
         w_s = wp.dot(W[k, i], axis[i])
+        marked = 0
+        if rule.shape[0] > 0:
+            marked = rule[k, i]
+        if marked != 0:
+            w_s = s0[k, i]
         speed = wp.sqrt(w_n * w_n + w_s * w_s)
         al = wp.atan2(w_n, w_s)
         c = polar_cl(pol, i, al)
@@ -1099,7 +1112,10 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         R[k, i] = wp.float64(2.0) * gi - lift
         fac = chord[i] / wp.max(speed, wp.float64(1e-300))
         c_n[k, i] = fac * (c[0] * w_n + c[1] * w_s)
-        c_s[k, i] = fac * (c[0] * w_s - c[1] * w_n)
+        c_s_i = fac * (c[0] * w_s - c[1] * w_n)
+        if marked != 0:
+            c_s_i = wp.float64(0.0)
+        c_s[k, i] = c_s_i
         d2[k, i] = wp.float64(0.5) * lift - gi
 
     @wp.kernel(module=module)
@@ -1188,7 +1204,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                   g: wp.array2d(dtype=wp.float64), d1: wp.array2d(dtype=wp.float64), d2: wp.array2d(dtype=wp.float64),
                   lam: wp.array(dtype=wp.float64), sel: wp.array(dtype=wp.int32),
                   chord: wp.array(dtype=wp.float64), nrm: wp.array(dtype=wp.vec3d), axis: wp.array(dtype=wp.vec3d),
-                  scale: wp.array2d(dtype=wp.float64), pol: Polars, rr: wp.array3d(dtype=wp.float64)):
+                  scale: wp.array2d(dtype=wp.float64), pol: Polars, rule: wp.array2d(dtype=wp.int32),
+                  s0: wp.array2d(dtype=wp.float64), rr: wp.array3d(dtype=wp.float64)):
         # The squared scaled residual (R / (V c))^2 of strip i at the trial
         # point l of case k: the circulation g + lam d and the velocity
         # W0 + lam U, with (d, U) the Newton step (sel 0) or the fixed-point
@@ -1204,7 +1221,12 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         else:
             Wt = Wt + t * U2[k, i]
             gt = gt + t * d2[k, i]
-        r = nl_residual(Wt, gt, chord[i], nrm[i], axis[i], pol, i) / scale[k, i]
+        marked = 0
+        onset_speed = wp.float64(0.0)
+        if rule.shape[0] > 0:
+            marked = rule[k, i]
+            onset_speed = s0[k, i]
+        r = nl_residual(Wt, gt, chord[i], nrm[i], axis[i], pol, i, marked, onset_speed) / scale[k, i]
         rr[k, l, i] = r * r
 
     @wp.kernel(module=module)

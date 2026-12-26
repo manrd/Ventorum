@@ -92,7 +92,7 @@ from ventorum.geometry.lattice import (
     fitted_panel_growth,
 )
 from ventorum.solvers.base import BaseSolver
-from ventorum.solvers.core import SolveInfo, _next_start
+from ventorum.solvers.core import _LINEAR_LIFT_LIMIT, SolveInfo, _next_start
 from ventorum.utils import memory
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -325,8 +325,13 @@ def _onset_speed_note(lattice: VortexLattice, strips: np.ndarray) -> str:
     share = 100.0 * float(np.sum(lattice.area[strips]) / np.sum(lattice.area))
     return (f"{_ONSET_SPEED_PREFIX}: {len(strips)} of {lattice.n_strips} strips ({share:.2g} % of the area) took the "
             "chordwise speed of the free stream, without the induced velocity. On these strips, the bound vortex has a "
-            "large sweep, and the induced velocity can make the local chordwise speed too low or negative. The solver "
-            "found no solution of the full relation. The load of these strips is less accurate.")
+            "large sweep, and the induced velocity can make the local chordwise speed too low or negative. The load of "
+            "these strips is less accurate.")
+
+
+#: Note of a state with the full relation on all strips, although strips of a tip met the onset-speed rule.
+_RULE_GIVEN_UP_NOTE = (f"{_ONSET_SPEED_PREFIX}: strips of a tip met the rule of the free-stream chordwise speed, but a "
+                       "strip without it is past its stall. The solver used the full relation on all strips.")
 
 
 #: Start of the note of :func:`_last_solve_note`.
@@ -345,6 +350,17 @@ def _last_solve_note(strip_steps: int) -> str:
     how = ("The last solve moved single strips." if strip_steps
            else "The last solve found this state from the solution of the case before.")
     return f"{_LAST_SOLVE_PREFIX}: the usual solves did not converge. {how} The solution may not be unique."
+
+
+def _far_from_linear_note(distance: float) -> str:
+    """Return the note about a state that is too far from the linear lifting line to be a solution.
+
+    *distance* [-] is ``SolveInfo.far_from_linear``. See
+    :func:`ventorum.solvers.core._llt_distance_from_linear`.
+    """
+    return (f"{_LAST_SOLVE_PREFIX}: the state that it reached is no solution. The lift of a strip differs from that of "
+            f"the linear lifting line by {distance:.2g} times the largest strip lift of that line (limit "
+            f"{_LINEAR_LIFT_LIMIT:g}).")
 
 
 def _result_start(result: SolverResult) -> np.ndarray | None:
@@ -1361,6 +1377,10 @@ class LatticeSolver(BaseSolver):
             strip_steps = getattr(info, "strip_steps", 0)
             if strip_steps or not len(onset_strips):
                 notes.append(_last_solve_note(strip_steps))
+            if getattr(info, "far_from_linear", None) is not None:
+                notes.append(_far_from_linear_note(info.far_from_linear))
+        if getattr(info, "rule_given_up", False):
+            notes.append(_RULE_GIVEN_UP_NOTE)
         # Measured mesh-convergence limits of the geometry (no penalty). The
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
