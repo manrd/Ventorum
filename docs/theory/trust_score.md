@@ -137,7 +137,7 @@ still set the reported aspect ratio and the coefficient references.
 | `error_model` | lifting line, vortex lattice, 3D panel method (not a body-only 3D panel case) | The calibrated error model (see above): $1 - \text{score}(kE)$. It replaced the former rules of the aspect ratio and of the sweep of the lifting line, the slender-wing rule of the vortex lattice, the penalty of the coarse spanwise mesh, the penalty of "chordwise panels longer than the ground gap", the chordwise-count rule of the 3D panel method and the penalty of its elongated-panel rule | this chapter |
 | `aspect_ratio` | all | Cap: a non-positive or undefined aspect ratio gives the full penalty | |
 | `sideslip` | steady methods that support sideslip | The magnitude of sideslip limits the score. The calibration excludes lateral loads. | [Sideslip](#sideslip) |
-| `stall_proximity` | all methods with a lifting surface | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. A state from the restarts of the viscous lattice coupling, or from the continuation of the panel coupling, also counts the strips past an earlier lift peak of their polar. The fixed limits apply only to strips without a polar stall limit for their lift sign. Without strip loads the rule takes 1.25 times the total lift coefficient as the section load. A body alone (3D panel method) has no wing section, so the rule does not act on it | [Numerical lifting line](numerical_lifting_line.md) |
+| `stall_proximity` | all methods with a lifting surface | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle: those of its first real lift peak from zero lift (see [Stall of a tabulated section polar](#stall-of-a-tabulated-section-polar)). A state from the restarts of the viscous lattice coupling, or from the continuation of the panel coupling, also counts the strips past an earlier lift peak of their polar, also a small one. The fixed limits apply only to strips without a polar stall limit for their lift sign. Without strip loads the rule takes 1.25 times the total lift coefficient as the section load. A body alone (3D panel method) has no wing section, so the rule does not act on it | [Numerical lifting line](numerical_lifting_line.md) |
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
 | `short_polar_table` | viscous coupling by angle-of-attack correction (lattice solvers and 3D panel method) | Cap: a section polar table is too short. Tip strips hold an end value of the table and need a correction of 90 deg or more, but the coupling keeps the result. Its induced drag and its total drag are not usable. The penalty is 0.35. The held end values also give the 0.30 of `polar_range`, so the rating is UNRELIABLE (owner rule). A note names the strips and says to extend the table. The factor also applies when the strips outside the table make the lift wrong: the estimated error is above 5 % of the lift and above 0.015 in `CL`. A note gives the estimated lift coefficient, when it is known. The rule does not check the drag, the side force and the moments, and it does not see a stall past the end of the table | [Limit of the correction](viscous_alpha_correction.md#limit-of-the-correction), [Lift error of a short table](viscous_alpha_correction.md#lift-error-of-a-short-table) |
 | `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
@@ -414,6 +414,28 @@ each solver. For the vortex lattice it is the lowest rating of all solved cases
 The rule changes no coefficient. The trust score, the rating and the bands of
 $C_L$ and $C_{D_i}$ do not use it, because the height centre does not enter them.
 `ventorum.core.trust._lifting_line_height_note` gives the text.
+
+## Stall of a tabulated section polar
+
+The rule `stall_proximity` reads one stall point on each side of each section polar. The lift and the angle of this point are the limits of the rule. `ventorum.core.trust.polar_limits` gives them to all solvers, to the load histories and to the viscous coupling. The loads do not depend on them. The [lift estimate of a short table](viscous_alpha_correction.md#lift-error-of-a-short-table) does not use this point: it stops only past the largest lift of a table.
+
+The largest lift of a table is not always its stall. A table of wide angles contains the deep stall. There the lift can reach a second maximum near 45 deg (the flat-plate branch of L. A. Viterna and R. D. Corrigan, NASA CP-2230, 1982). For a thin section at a low Reynolds number, this maximum can be larger than the lift of the attached flow. The attached lift of a thin section can also stay almost constant after a first small fall (the thin-airfoil stall of G. B. McCullough and D. E. Gault, NACA TN 2502, 1951).
+
+Therefore the rule finds the first real lift peak of this walk:
+
+1. Start at the zero lift of the attached flow: the zero lift next to an angle of 0 deg. A table that does not reach this zero lift starts at the table end on that side. A second zero lift in reverse flow does not count.
+2. Go to larger angles for the positive stall. Go to smaller angles with the negative lift for the negative stall.
+3. A lift maximum of this walk is a real peak when all of these conditions apply: the lift falls below it by at least 0.5 % of its value; the lift does not rise above it again within 2 deg; and the maximum is at least 25 % of the largest lift of the walk. The first real peak is the stall.
+4. Without a real peak, the stall is at the largest lift of the walk. A point at an end of the table is not a stall: the table can stop before the stall. With the completion option, the walk reads the input points only.
+
+The values 2 deg, 0.5 % and 25 % are code settings. They are not calibrated. A dip that the lift passes within 2 deg is, for example, a step of a table of several Reynolds numbers, a short dip from a laminar separation bubble or the noise of digitised data. The share of 25 % keeps a small lift reversal near zero lift from being a stall.
+
+The rule reads the lift only. These cases are wrong:
+
+- The lift never falls before the deep stall. The rule then finds no stall before the deep stall.
+- The lift rises above the attached peak again within 2 deg of it. The rule does not find this peak.
+- A dip of more than 2 deg is not a stall, for example a long separation bubble at a very low Reynolds number. The rule takes it as the stall. The rating is then lower than necessary.
+- Noise near a flat top can move the stall by a small angle.
 
 ## Saw-tooth rule
 

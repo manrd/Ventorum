@@ -1382,6 +1382,17 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The trust score takes the stall of a tabulated section polar at its first
+  real lift peak from zero lift, not at the largest lift of the table. A table
+  of wide angles can reach a larger lift in the deep stall, for example near
+  45 deg for a thin section at a low Reynolds number. Strips past the stall
+  then counted as attached, and a stalled wing could get the rating HIGH. A
+  peak is real when the lift falls below it by at least 0.5 %, does not rise
+  above it again within 2 deg and is at least 25 % of the largest lift of its
+  side. Both stall sides use the rule. A table over +-180 deg whose lobe of
+  reverse flow is as large as its lobe at 45 deg counted every strip as
+  stalled; it does not now. A table whose largest lift is its first real peak
+  keeps its ratings. The loads do not change.
 - The vortex-lattice coupling with strips past the stall converges in many
   cases that did not. Past the lift maximum the strip equations have many
   roots, and the line search of the Newton iteration can stop at a point that
