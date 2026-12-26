@@ -98,7 +98,7 @@ def test_one_gpu_call_at_a_time_and_no_lock_for_the_cpu(monkeypatch):
         most.append(len(inside))
         time.sleep(0.02)
         inside.pop()
-        return args[0], SimpleNamespace(any=lambda: False)
+        return args[0], SimpleNamespace(cpu=lambda: SimpleNamespace(any=lambda: False))
 
     for name in ("solve_ex", "lu_factor", "lu_factor_ex", "lu_solve", "inv_ex", "det", "lstsq", "solve_triangular"):
         monkeypatch.setattr(torch.linalg, name, slow)
