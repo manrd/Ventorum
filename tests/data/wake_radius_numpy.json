@@ -2151,6 +2151,18 @@
       "weighted_sum": 0.3066997439448176
     },
     {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 138.2924493021213,
+      "sum_abs": 150.41499074901208,
+      "weighted_sum": 179.62244033247578
+    },
+    {
       "path": ".base.details.loads.extras.force_total_body",
       "shape": [
         3
@@ -4356,6 +4368,18 @@
       "sum": 0.22297183146144298,
       "sum_abs": 0.22297183146144298,
       "weighted_sum": 0.3066997439448176
+    },
+    {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 138.2924493021213,
+      "sum_abs": 150.41499074901208,
+      "weighted_sum": 179.62244033247578
     },
     {
       "path": ".base.details.loads.extras.force_total_body",
@@ -6576,6 +6600,18 @@
       "weighted_sum": 0.36670206538745664
     },
     {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 159.37940895934312,
+      "sum_abs": 173.3529832261054,
+      "weighted_sum": 207.74831653948672
+    },
+    {
       "path": ".base.details.loads.extras.force_total_body",
       "shape": [
         3
@@ -8792,6 +8828,18 @@
       "sum": 0.26342888539995524,
       "sum_abs": 0.26342888539995524,
       "weighted_sum": 0.36670206538745664
+    },
+    {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 159.37940895934312,
+      "sum_abs": 173.3529832261054,
+      "weighted_sum": 207.74831653948672
     },
     {
       "path": ".base.details.loads.extras.force_total_body",
@@ -11258,6 +11306,18 @@
       "weighted_sum": 0.3066997439448176
     },
     {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 138.2924493021213,
+      "sum_abs": 150.41499074901208,
+      "weighted_sum": 179.62244033247578
+    },
+    {
       "path": ".base.details.loads.extras.force_total_body",
       "shape": [
         3
@@ -13720,6 +13780,18 @@
       "sum": 0.22297183146144298,
       "sum_abs": 0.22297183146144298,
       "weighted_sum": 0.3066997439448176
+    },
+    {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 138.2924493021213,
+      "sum_abs": 150.41499074901208,
+      "weighted_sum": 179.62244033247578
     },
     {
       "path": ".base.details.loads.extras.force_total_body",
@@ -16197,6 +16269,18 @@
       "weighted_sum": 0.36670206538745664
     },
     {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 159.37940895934312,
+      "sum_abs": 173.3529832261054,
+      "weighted_sum": 207.74831653948672
+    },
+    {
       "path": ".base.details.loads.extras.force_total_body",
       "shape": [
         3
@@ -18670,6 +18754,18 @@
       "sum": 0.26342888539995524,
       "sum_abs": 0.26342888539995524,
       "weighted_sum": 0.36670206538745664
+    },
+    {
+      "path": ".base.details.loads.extras.circulation_force",
+      "shape": [
+        16,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 159.37940895934312,
+      "sum_abs": 173.3529832261054,
+      "weighted_sum": 207.74831653948672
     },
     {
       "path": ".base.details.loads.extras.force_total_body",
