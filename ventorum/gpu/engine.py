@@ -1733,7 +1733,8 @@ def _trial_steps() -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor | None = None,
-                  active0: torch.Tensor | None = None, handover: int = 0, handover_after: int = 8) -> dict:
+                  active0: torch.Tensor | None = None, handover: int = 0, handover_after: int = 8,
+                  rule: torch.Tensor | None = None) -> dict:
     """Solve the nonlinear lifting line of all cases with Newton's method.
 
     The method of :func:`ventorum.solvers.core.solve_llt_nonlinear` for all
@@ -1758,6 +1759,11 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     handover, handover_after : int
         After *handover_after* iterations, stop when no more than *handover*
         cases are still iterating; they are returned in ``unresolved``.
+    rule : (K, n) bool tensor or None
+        The strips of the onset-speed rule of each case: they take the
+        chordwise speed of their onset
+        (:func:`ventorum.aero.section_speed._onset_speed_relation`). None:
+        all strips have the full relation.
 
     Returns
     -------
@@ -1775,6 +1781,14 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     Vt, An, As, pol = prep["Vt"], prep["An"], prep["As"], prep["pol"]
     Vinf, scale = prep["Vinf"], prep["scale"]
     strip = [cview(md, "chord", wp.float64), cview(md, "normal", wp.vec3d), cview(md, "axis", wp.vec3d)]
+    # The strips of the onset-speed rule and their chordwise onset speed U . a [m/s]. Without such strips, the
+    # kernels get no array and read none.
+    w_rule = [None, None]
+    if rule is not None:
+        marked = rule.to(i32).contiguous()
+        onset = Vinf if Vinf.dim() == 3 else Vinf[:, None, :]
+        chord_onset = (onset * md["chord_dir"]).sum(-1).expand(K, n).contiguous()
+        w_rule = [view(marked, wp.int32), view(chord_onset, wp.float64)]
     w_scale = view(scale, wp.float64)
     fold = fold_cases(n, elem_bytes(Vt, k.vec))
     w_Vt = view_fold(Vt, k.vec, fold, view)
@@ -1809,8 +1823,8 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
     w_W, w_g = view(W, wp.vec3d), view(g, wp.float64)
 
     def state() -> None:
-        launch(k.nl_state, (K, n), [w_W, w_g, *strip, pol, w_st["R"], w_st["alpha"], w_st["c_n"], w_st["c_s"],
-                                    w_st["d2"]])
+        launch(k.nl_state, (K, n), [w_W, w_g, *strip, pol, *w_rule, w_st["R"], w_st["alpha"], w_st["c_n"],
+                                    w_st["c_s"], w_st["d2"]])
 
     def reduce(first: int) -> torch.Tensor:
         res = torch.empty(K, dtype=_F64, device=dev)
@@ -1846,7 +1860,7 @@ def llt_nonlinear(prep: dict, tol: float, max_iter: int, g_start: torch.Tensor |
         flags["has_step"][idx] = (~bad).to(i32)
         launch(contract2, (K, n), [w_Vt, w_step, w_st["d2"], w_U1, w_U2])
         launch(k.nl_trials, (K, L, n), [w_W, w_U1, w_U2, w_g, w_step, w_st["d2"], w_lam, w_sel, *strip,
-                                        w_scale, pol, w_rr])
+                                        w_scale, pol, *w_rule, w_rr])
         launch(k.nl_merit, (K, L), [w_rr, w_mer])
         # The first accepted trial of each case (the order of the CPU rules)
         # and the new state.
