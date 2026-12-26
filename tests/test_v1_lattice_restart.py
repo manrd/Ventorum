@@ -222,21 +222,53 @@ def test_restarts_do_not_change_the_hysteresis_comparison(monkeypatch, solve):
             assert after[key] == before[key], key
 
 
-def test_a_seeded_solve_does_not_restart(monkeypatch):
-    """A restart starts without the asymmetric seed, so a seeded solve does not restart.
+@pytest.mark.parametrize(("alpha_deg", "width_deg", "converged"), [(15.0, 1.4, False), (16.75, 0.6, True)],
+                         ids=["seeded solve fails", "unseeded comparison fails"])
+def test_a_seeded_solve_does_not_restart(monkeypatch, alpha_deg, width_deg, converged):
+    """A restart starts without the asymmetric seed, so neither the seeded solve nor its comparison restarts.
 
-    Regression: the restart gave the exactly symmetric root, rated LOW, with a note that the start had a left-right part.
+    Regression: the restart of a failed seeded solve gave the exactly symmetric root, rated LOW, with a note that the
+    start had a left-right part.
     """
-    polar = _blended_polar(-24.0, 30.0, 1.0, width_deg=1.4)
+    polar = _blended_polar(-24.0, 30.0, 1.0, width_deg=width_deg)
     with monkeypatch.context() as patch:
         patch.setattr(alpha_correction, "_restart_lattice", lambda primary, *values: primary)
-        former = _solve_plain(15.0, polar, seed_deg=0.3)
-    result = _solve_plain(15.0, polar, seed_deg=0.3)
-    assert not result.converged and result.details["asymmetry"] > 0.01 and "recovery_runs" not in result.details
+        former = _solve_plain(alpha_deg, polar, seed_deg=0.3)
+    result = _solve_plain(alpha_deg, polar, seed_deg=0.3)
+    assert result.converged == converged and result.details["asymmetry"] > 0.01 and "recovery_runs" not in result.details
     for name in LOADS:
         assert getattr(result.totals, name) == getattr(former.totals, name), name
     np.testing.assert_array_equal(result.details["delta"], former.details["delta"])
+    assert len(result.details.get("branches", [])) == len(former.details.get("branches", []))
     assert result.totals.trust == former.totals.trust and result.details["notes"] == former.details["notes"]
+
+
+def test_the_two_stall_starts_are_past_and_before_the_stall():
+    """The first seed puts every strip past the stall, the second before it."""
+    polar = _blended_polar(-24.0, 30.0, 1.0)
+    peak = alpha_correction._alpha_cl_extremum(polar, False, negative=False)
+    margin = math.radians(alpha_correction.STALL_START_MARGIN_DEG)
+    state = {"delta": np.array([0.01, 0.02]), "alpha_v": np.radians([8.0, 20.0])}
+    stalled, attached = alpha_correction._stall_seeds(state, [polar, polar], np.zeros(2, dtype=bool))
+    assert np.all(state["alpha_v"] + stalled - state["delta"] >= peak + margin - 1e-12)
+    assert np.all(state["alpha_v"] + attached - state["delta"] <= peak - margin + 1e-12)
+
+
+def test_a_restart_skips_a_root_that_the_correction_limit_refuses():
+    """The first root that the limit does not refuse is the result."""
+    polar = _blended_polar(-24.0, 30.0, 1.0)
+    primary = {"delta": np.zeros(2), "alpha_v": np.radians([20.0, 20.0]), "m": np.array([-1.0, -1.0]),
+               "converged": False, "hist": [1.0, 0.5]}
+    roots = []
+
+    def newton(start, budget, **options):
+        roots.append({"delta": np.full(2, 1.0 + len(roots)), "converged": True, "hist": [1.0, 0.0]})
+        return roots[-1]
+
+    result = alpha_correction._restart_lattice(primary, newton, 10, [polar, polar], np.zeros(2, dtype=bool),
+                                               lambda state: state is roots[0])
+    assert result is roots[1] and len(roots) == 2
+    assert result["recovery_method"] == "full Newton steps" and result["total_iterations"] == 3
 
 
 @pytest.mark.gpu
