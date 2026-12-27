@@ -73,20 +73,14 @@ __all__ = [
 class CoupleGeometry(NamedTuple):
     """Lattice data of the strip couples (see the module text).
 
-    Attributes
-    ----------
-    axis : numpy.ndarray
-        Unit span axis ``e`` of each strip [-], shape (n_strips, 3).
-    cos_mid : numpy.ndarray
-        Cosine of the sweep of the mid-chord line of each strip [-].
-    cos_hinge : numpy.ndarray
-        Cosine of the sweep of the hinge line of each strip with a section-mode control [-]; ``cos_mid`` on the
-        other strips.
-    flap_cm : numpy.ndarray
-        Flap moment ``dCm/ddelta delta`` inside ``Cm(alpha_L0)`` of each strip of a section-mode control [-],
-        without the compressibility factor; 0 on the other strips.
-    hinge : numpy.ndarray
-        Hinge position of the section-mode control of each strip [-, chord fraction]; 0 on the other strips.
+    * ``axis``: unit span axis ``e`` of each strip [-], shape (n_strips, 3).
+    * ``cos_mid``: cosine of the sweep of the mid-chord line of each strip [-].
+    * ``cos_hinge``: cosine of the sweep of the hinge line of each strip with a section-mode control [-];
+      ``cos_mid`` on the other strips.
+    * ``flap_cm``: flap moment ``dCm/ddelta delta`` inside ``Cm(alpha_L0)`` of each strip of a section-mode
+      control [-], without the compressibility factor; 0 on the other strips.
+    * ``hinge``: hinge position of the section-mode control of each strip [-, chord fraction]; 0 on the other
+      strips.
     """
 
     axis: np.ndarray
