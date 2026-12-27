@@ -117,7 +117,12 @@ def joint_moves(xp: Any, le: list, te: list, members: list[tuple[int, int]]) -> 
             weight = eye - (1.0 - SPAN_WEIGHT**2) * away[:, None] * away[None, :]
             left = left + moments[:, None, :, None] * weight[None, :, None, :]
             right = right + moments @ xp.stack([point, slope]) @ weight
-    point, slope = xp.linalg.solve(left.reshape(6, 6), right.reshape(6)).reshape(2, 3)
+    if xp is np:
+        solve = np.linalg.solve
+    else:
+        # The lock of the package for the dense solves on the GPU.
+        from ventorum.gpu.linalg import solve
+    point, slope = solve(left.reshape(6, 6), right.reshape(6)).reshape(2, 3)
     return [(point + xa * slope - a, point + xb * slope - b) for xa, xb, a, b in lines]
 
 
