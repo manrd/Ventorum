@@ -1451,14 +1451,16 @@ def llt_linear(dl: DeviceLattice, md: dict, cs: CaseData, Dfs: torch.Tensor, V: 
     for k0, k1 in linear_chunks(K, n, elem):
         Vt, An = _llt_influence(dl, md, cs, k0, k1, True, section=section)
         g = batched_solve(An, rhs[k0:k1], diag64=diag[k0:k1], kern=dl.k)
+        # The PyTorch kernels copy the velocity tensor to float64 for the sum: give the matrix back before.
+        del An
         g_all[k0:k1] = g
         if section:
             w_parts.append(torch.empty((k1 - k0, n, 3), dtype=_F64, device=_dev()))
             contract(Vt, g, w_parts[-1])
         else:
             contract(Vt, g, v_all[k0:k1])
-        # The next tensor and the next chunk use the memory of these arrays again.
-        del Vt, An
+        # The next tensor and the next chunk use the memory of this array again.
+        del Vt
         if section:
             Vt, _ = _llt_influence(dl, md, cs, k0, k1, True)
             contract(Vt, g, v_all[k0:k1])
